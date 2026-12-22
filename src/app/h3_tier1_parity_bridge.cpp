@@ -1,4 +1,5 @@
 #include "app/h3_tier1_parity_bridge.hpp"
+#include "models/h3/h3_controlnet_prep.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -110,7 +111,10 @@ bool Tier1ParityBridge::build_and_validate_plan(
     for (const auto& [lbl, val] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
              {"dit_model_path", req.dit_model_path}, {"qwen_model_path", req.qwen_model_path},
              {"video_vae_path", req.video_vae_path}, {"audio_vae_path", req.audio_vae_path},
-             {"image_vae_path", req.image_vae_path}, {"upscaler_3d_path", req.upscaler_3d_path}}) {
+             {"image_vae_path", req.image_vae_path}, {"upscaler_3d_path", req.upscaler_3d_path},
+             {"controlnet_path", req.controlnet_path}, {"control_video_path", req.control_video_path},
+             {"control_image_path", req.control_image_path}, {"control_inpaint_mask_path", req.control_inpaint_mask_path},
+             {"control_source_video_path", req.control_source_video_path}, {"prompt_cache_dir", req.prompt_cache_dir}}) {
         if (!check_path_lossless(lbl, val, err)) return false;
     }
     for (const auto& l : req.loras) if (!check_path_lossless("lora", l.path, err)) return false;
@@ -223,7 +227,7 @@ TwoPassBackendHooks Tier1ParityBridge::make_orchestrator_hooks(
     }
 
     if (!hooks.run_stage_a) {
-        hooks.run_stage_a = [this](const FullModeExecutionPlan& p, StageACondArtifacts& io_cond, std::string*) -> bool {
+        hooks.run_stage_a = [this, trace_sink](const FullModeExecutionPlan& p, StageACondArtifacts& io_cond, std::string* err) -> bool {
             const int32_t dim = std::max(64, cfg_.synthetic.default_hidden_size);
             if (io_cond.text_embed.empty()) {
                 io_cond.text_tokens = std::max(1, p.request.text_len);
@@ -235,6 +239,91 @@ TwoPassBackendHooks Tier1ParityBridge::make_orchestrator_hooks(
                 io_cond.neg_text_tokens = std::max(1, p.request.neg_text_len);
                 io_cond.neg_text_embed.resize(static_cast<size_t>(io_cond.neg_text_tokens * dim));
                 fill_deterministic_wave(io_cond.neg_text_embed, fnv1a_hash(p.request.negative_prompt + "#neg"), 0.05f);
+            }
+            if (p.validated.controlnet_active && !io_cond.has_control_latent) {
+                const int32_t t_lat = std::max<int32_t>(1, static_cast<int32_t>(p.validated.video_latent_shape[2]));
+                const int32_t h_lat = std::max<int32_t>(1, static_cast<int32_t>(p.validated.video_latent_shape[3]));
+                const int32_t w_lat = std::max<int32_t>(1, static_cast<int32_t>(p.validated.video_latent_shape[4]));
+                const int32_t target_frames = models::h3::compute_controlnet_frame_count(t_lat);
+                const int32_t dst_w = p.validated.aligned_width;
+                const int32_t dst_h = p.validated.aligned_height;
+                const bool is_inpaint = (p.request.control_mode == models::h3::H3ControlNetMode::Inpaint) ||
+                                        !p.request.control_inpaint_mask_path.empty();
+                const std::string ctrl_media = !p.request.control_video_path.empty()
+                    ? p.request.control_video_path
+                    : p.request.control_image_path;
+
+                if (video_encoder_ && video_encoder_->is_loaded() && !ctrl_media.empty() &&
+                    std::filesystem::exists(ctrl_media)) {
+                    std::vector<float> raw_thwc, fitted_thwc, vae_in, hint_lat;
+                    int32_t ft = 0, fh = 0, fw = 0, oc = 0, ot = 0, oh = 0, ow = 0;
+                    if (!models::h3::load_control_media_frames_rgb_f32(ctrl_media, target_frames, raw_thwc, ft, fh, fw, err) ||
+                        !models::h3::fit_and_upscale_control_frames(
+                            raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err)) {
+                        return false;
+                    }
+                    models::h3::pack_control_thwc01_to_vae_ncthw_neg1_1(fitted_thwc.data(), target_frames, dst_h, dst_w, vae_in);
+                    if (!video_encoder_->encode_video_f32(
+                            vae_in.data(), target_frames, dst_h, dst_w, hint_lat, oc, ot, oh, ow,
+                            cfg_.synthetic.max_cpu_threads, err)) {
+                        return false;
+                    }
+                    if (!is_inpaint) {
+                        io_cond.control_latent_shape = {1, oc, ot, oh, ow};
+                        io_cond.control_latent = std::move(hint_lat);
+                    } else {
+                        std::vector<float> mask_thwc, src_thwc, masked_vae_in, vis_1thw, masked_lat, vis_lat;
+                        int32_t mt = 0, mh = 0, mw = 0, st = 0, sh = 0, sw = 0;
+                        if (!models::h3::load_control_media_frames_rgb_f32(
+                                p.request.control_inpaint_mask_path, target_frames, mask_thwc, mt, mh, mw, err)) {
+                            return false;
+                        }
+                        const float* src_ptr = nullptr;
+                        if (!p.request.control_source_video_path.empty()) {
+                            if (!models::h3::load_control_media_frames_rgb_f32(
+                                    p.request.control_source_video_path, target_frames, src_thwc, st, sh, sw, err)) {
+                                return false;
+                            }
+                            src_ptr = src_thwc.data();
+                        }
+                        int32_t mc = 0, mot = 0, moh = 0, mow = 0;
+                        if (!models::h3::prepare_inpaint_masked_rgb_and_visibility(
+                                src_ptr, mask_thwc.data(), st, sh, sw, mt, mh, mw, 3,
+                                target_frames, dst_w, dst_h, masked_vae_in, vis_1thw, err) ||
+                            !video_encoder_->encode_video_f32(
+                                masked_vae_in.data(), target_frames, dst_h, dst_w, masked_lat, mc, mot, moh, mow,
+                                cfg_.synthetic.max_cpu_threads, err) ||
+                            !models::h3::interpolate_visibility_trilinear_f32(
+                                vis_1thw.data(), target_frames, dst_h, dst_w, ot, oh, ow, vis_lat, err) ||
+                            !models::h3::concat_inpaint_control_latent_49ch(
+                                hint_lat.data(), vis_lat.data(), masked_lat.data(), ot, oh, ow, io_cond.control_latent, err)) {
+                            return false;
+                        }
+                        io_cond.control_latent_shape = {1, 49, ot, oh, ow};
+                    }
+                    io_cond.has_control_latent = true;
+                } else if (cfg_.synthetic.allow_synthetic_media) {
+                    const size_t plane = static_cast<size_t>(t_lat) * static_cast<size_t>(h_lat) * static_cast<size_t>(w_lat);
+                    if (!is_inpaint) {
+                        io_cond.control_latent_shape = {1, 24, t_lat, h_lat, w_lat};
+                        io_cond.control_latent.resize(24 * plane);
+                        fill_deterministic_wave(io_cond.control_latent, fnv1a_hash(ctrl_media + "#cn_hint"), 0.2f);
+                    } else {
+                        std::vector<float> hint_24(24 * plane), vis_1(plane, 1.0f), masked_24(24 * plane);
+                        fill_deterministic_wave(hint_24, fnv1a_hash(ctrl_media + "#cn_hint"), 0.2f);
+                        fill_deterministic_wave(masked_24, fnv1a_hash(p.request.control_inpaint_mask_path + "#cn_masked"), 0.15f);
+                        if (!models::h3::concat_inpaint_control_latent_49ch(
+                                hint_24.data(), vis_1.data(), masked_24.data(), t_lat, h_lat, w_lat, io_cond.control_latent, err)) {
+                            return false;
+                        }
+                        io_cond.control_latent_shape = {1, 49, t_lat, h_lat, w_lat};
+                    }
+                    io_cond.has_control_latent = true;
+                } else {
+                    if (err) *err = "ControlNet Stage-A prep requires loaded VideoVAE CPU encoder and existing control media: " + ctrl_media;
+                    return false;
+                }
+                if (trace_sink) trace_sink->controlnet_prepared = true;
             }
             return true;
         };

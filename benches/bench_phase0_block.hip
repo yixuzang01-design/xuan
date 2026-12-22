@@ -214,7 +214,7 @@ int main() {
     // Allocate activation arena sized for Workload B (S=77,824, H=56, inner=7168) + single x_work
     // Note: H3 dynamically probes H=56, head_dim=128 (inner=7168 = 4/3 * hidden=5376),
     // so pure Attention footprint (qkv 3.117 GiB + attn_ws 2.326 GiB + attn_out 1.039 GiB) is 6.484 GiB,
-    // with 0.000 GiB incremental MLP workspace under mlp_chunk_tokens=8192 (+ x_work 0.779 GiB = 7.291 GiB).
+    // with 0.000 GiB incremental MLP workspace under mlp_chunk_tokens=0 (unchunked 1-shot MLP; fc1+act_q 5.195 GiB <= 5.443 GiB slab0) (+ x_work 0.779 GiB = 7.291 GiB).
     if (!act_arena.init(7550ull * 1024 * 1024)) {
         std::fprintf(stderr, "Failed act_arena.init (7550 MiB)\n");
         return 1;
@@ -222,7 +222,7 @@ int main() {
     const int32_t kMaxS = 77824;
     const int32_t kMaxM = 4;
     H3BlockWorkspace ws;
-    if (!block.allocate_workspace(act_arena, kMaxS, kMaxM, ws, &err, /*mlp_chunk_tokens=*/8192)) {
+    if (!block.allocate_workspace(act_arena, kMaxS, kMaxM, ws, &err, /*mlp_chunk_tokens=*/0)) {
         std::fprintf(stderr, "Failed block.allocate_workspace: %s\n", err.c_str());
         return 1;
     }

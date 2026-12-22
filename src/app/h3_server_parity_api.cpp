@@ -201,7 +201,8 @@ ServerParityCapabilities H3ServerParityApi::probe_capabilities() const {
         probe_one_asset("video_vae", cfg_.video_vae_path, base, "vae/minimax_h3_video_vae_fp16.safetensors"),
         probe_one_asset("audio_vae", cfg_.audio_vae_path, base, "vae/minimax_h3_audio_vae_fp32.safetensors"),
         probe_one_asset("image_vae", cfg_.image_vae_path, base, "vae/minimax_h3_image_vae_fp16.safetensors"),
-        probe_one_asset("upscaler_3d", cfg_.upscaler_3d_path, base, "latent_upscale_models/minimax_h3_latent_upscaler_3d_bf16.safetensors")};
+        probe_one_asset("upscaler_3d", cfg_.upscaler_3d_path, base, "latent_upscale_models/minimax_h3_latent_upscaler_3d_bf16.safetensors"),
+        probe_one_asset("controlnet_union20", "", base, "model_patches/MiniMax-H3-Fun-Controlnet-Union-2.0-comfy.safetensors")};
     if (cfg_.bridge_config.probe_weights_on_disk && caps.assets[0].exists && caps.assets[0].lossless_allowed) {
         models::h3::H3DitProbeReport rep{};
         if (models::h3::probe_h3_dit_safetensors(caps.assets[0].path, rep, nullptr)) {
@@ -395,6 +396,75 @@ bool H3ServerParityApi::validate_and_confine_http_paths(
     }
     for (auto& a : req.ref_audios) {
         if (!check_media(a.path, "ref_audio")) return false;
+    }
+    if (!check_media(req.control_video_path, "control_video") ||
+        !check_media(req.control_image_path, "control_image") ||
+        !check_media(req.control_inpaint_mask_path, "control_inpaint_mask") ||
+        !check_media(req.control_source_video_path, "control_source_video")) {
+        return false;
+    }
+    if (!req.controlnet_path.empty()) {
+        if (has_dotdot_or_nul(req.controlnet_path)) {
+            return fail("controlnet_path rejected: path traversal ('..') or NUL is forbidden");
+        }
+        if (is_forbidden_lossy_quant_identifier(req.controlnet_path)) {
+            return fail("controlnet_path rejected: forbidden lossy quant identifier");
+        }
+        if (req.controlnet_path.starts_with("synth://")) {
+            if (!allow_synth) {
+                return fail("controlnet_path rejected: synthetic patch disabled on live server");
+            }
+        } else {
+            const fs::path models_root(req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir);
+            ec.clear();
+            const fs::path base_patches = fs::weakly_canonical(models_root / "model_patches", ec);
+            if (ec || base_patches.empty()) {
+                return fail("failed to canonicalize server model_patches directory");
+            }
+            const fs::path raw_p(req.controlnet_path);
+            const fs::path joined = raw_p.is_absolute() ? raw_p : (base_patches / raw_p);
+            ec.clear();
+            if (fs::is_symlink(raw_p, ec) || has_symlink_component_from(base_patches, joined)) {
+                return fail("controlnet_path rejected: symlinks are forbidden");
+            }
+            ec.clear();
+            const fs::path canon_cn = fs::weakly_canonical(joined, ec);
+            if (ec || !is_path_strictly_inside(canon_cn, base_patches)) {
+                return fail("controlnet_path rejected: must reside strictly inside <models_dir>/model_patches/");
+            }
+            ec.clear();
+            if (!allow_synth) {
+                if (!fs::is_regular_file(canon_cn, ec) || ec) {
+                    return fail("controlnet_path rejected: patch is not an existing regular file");
+                }
+            } else if (fs::exists(canon_cn, ec) && !fs::is_regular_file(canon_cn, ec)) {
+                return fail("controlnet_path rejected: patch is not a regular file");
+            }
+            req.controlnet_path = canon_cn.string();
+        }
+    }
+    if (!req.prompt_cache_dir.empty()) {
+        if (has_dotdot_or_nul(req.prompt_cache_dir)) {
+            return fail("prompt_cache_dir rejected: path traversal ('..') or NUL is forbidden");
+        }
+        if (cfg_.out_dir.empty()) {
+            return fail("prompt_cache_dir rejected: server out_dir is not configured");
+        }
+        ec.clear();
+        const fs::path base_out = fs::weakly_canonical(fs::path(cfg_.out_dir), ec);
+        if (ec || base_out.empty()) return fail("failed to canonicalize server out_dir");
+        const fs::path raw_p(req.prompt_cache_dir);
+        const fs::path joined = raw_p.is_absolute() ? raw_p : (base_out / raw_p);
+        ec.clear();
+        if (fs::is_symlink(raw_p, ec) || has_symlink_component_from(base_out, joined)) {
+            return fail("prompt_cache_dir rejected: symlinks are forbidden");
+        }
+        ec.clear();
+        const fs::path canon_pc = fs::weakly_canonical(joined, ec);
+        if (ec || !is_path_strictly_inside(canon_pc, base_out)) {
+            return fail("prompt_cache_dir rejected: must reside strictly inside server output directory");
+        }
+        req.prompt_cache_dir = canon_pc.string();
     }
     auto check_lora = [&](const std::string& lp, const char* label) -> bool {
         if (lp.empty()) return true;

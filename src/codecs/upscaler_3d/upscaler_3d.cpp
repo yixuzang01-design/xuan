@@ -414,14 +414,16 @@ UpscalerVramBudget LatentUpscaler3D::estimate_vram_budget(
     size_t one_slab = static_cast<size_t>(batch) * max_slab_t * max_hw * ch * sizeof(__hip_bfloat16);
     b.slab_scratch_bytes = 2ULL * align_up_bytes(one_slab, 256) + (2ULL << 20);
 
-    // L3-resident im2col + Conv3D weight repack staging buffer (strictly <= 36 MiB).
+    // GPU Stage-C im2col + Conv3D weight repack staging buffer (288 MiB col cap -> tile_m = 10,880).
     L3Conv3dTilePlan plan = plan_l3_conv3d_tiling(
         max_slab_t,
         std::max(in_h, out_h),
         std::max(in_w, out_w),
         ch,
         ch,
-        3, 3, 3);
+        3, 3, 3,
+        kUpscalerGpuStageColCapBytes,
+        kUpscalerGpuStageAccCapBytes);
     b.l3_im2col_col_bytes = align_up_bytes(std::max(plan.col_tile_bytes, max_conv_weight_bytes()), 256);
     b.l3_im2col_acc_bytes = 0;
     b.blas_workspace_bytes = 32ULL * 1024ULL * 1024ULL;

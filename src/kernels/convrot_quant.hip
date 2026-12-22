@@ -1,6 +1,7 @@
 #include "r9700/kernels.hpp"
 
 #include <cstdio>
+#include <utility>
 
 namespace r9700::kernels {
 
@@ -8,6 +9,7 @@ namespace {
 
 constexpr int32_t kTileM = 128;
 constexpr int32_t kTileK = 64;
+constexpr float   kInv127 = 1.0f / 127.0f;
 
 struct alignas(16) BF16x8 {
     __hip_bfloat16 v[8];
@@ -17,6 +19,24 @@ struct alignas(8) I8x8 {
     int8_t v[8];
 };
 
+__device__ __forceinline__ float readfirstlane_f32(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
+}
+
+__device__ __forceinline__ float fast_rcp_f32(float x) {
+    float inv = __builtin_amdgcn_rcpf(x);
+    inv = inv * fmaf(-x, inv, 2.0f);
+    inv = inv * fmaf(-x, inv, 2.0f);
+    return inv;
+}
+
+__device__ __forceinline__ float fast_silu_exact(float g) {
+    const float denom = 1.0f + __expf(-g);
+    float inv = __builtin_amdgcn_rcpf(denom);
+    inv = inv * fmaf(-denom, inv, 2.0f);
+    return (g < -80.0f) ? 0.0f : (g * inv);
+}
+
 __device__ __forceinline__ void hadamard4_inplace(float& x0, float& x1, float& x2, float& x3) {
     float a0 = x0, a1 = x1, a2 = x2, a3 = x3;
     float s = a0 + a1 + a2 + a3;
@@ -24,10 +44,6 @@ __device__ __forceinline__ void hadamard4_inplace(float& x0, float& x1, float& x
     x1 = s - 2.0f * a2;
     x2 = s - 2.0f * a1;
     x3 = s - 2.0f * a0;
-}
-
-__device__ __forceinline__ float silu_f32(float x) {
-    return x / (1.0f + expf(-x));
 }
 
 __device__ __forceinline__ float lane_xor1(float v) {
@@ -91,7 +107,7 @@ __device__ __forceinline__ float block256_sum(float v, float* s_red, int32_t wav
     wv += lane_xor1(wv);
     wv += lane_xor2(wv);
     wv += lane_xor4(wv);
-    return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, wv)));
+    return readfirstlane_f32(wv);
 }
 
 __device__ __forceinline__ float block256_max(float v, float* s_red, int32_t wave_id, int32_t lane) {
@@ -102,7 +118,7 @@ __device__ __forceinline__ float block256_max(float v, float* s_red, int32_t wav
     wv = fmaxf(wv, lane_xor1(wv));
     wv = fmaxf(wv, lane_xor2(wv));
     wv = fmaxf(wv, lane_xor4(wv));
-    return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, wv)));
+    return readfirstlane_f32(wv);
 }
 
 __device__ __forceinline__ int32_t find_segment_mod_row(
@@ -132,7 +148,7 @@ __device__ __forceinline__ int32_t find_segment_mod_row(
 }
 
 // Transform 256 elements (or up to 4 independent G=64 groups) inside one Wave32
-// purely in registers via Wave32 __shfl_xor (ZERO LDS, ZERO __syncthreads).
+// purely in registers via Wave32 DPP/permlane (ZERO LDS, ZERO ds_bpermute).
 // Input/Output: x[0..7] in lane `lane` holds contiguous elements [8*lane .. 8*lane+7].
 __device__ __forceinline__ void wave32_convrot_256(
     float (&x)[8],
@@ -182,37 +198,345 @@ __device__ __forceinline__ void wave32_convrot_256(
     }
 }
 
-__device__ __forceinline__ int8_t quant_i8_elem(float v, float row_scale) {
-    float q = rintf(v / row_scale);
-    q = fminf(fmaxf(q, -127.0f), 127.0f);
-    return static_cast<int8_t>(static_cast<int32_t>(q));
+__device__ __forceinline__ uint32_t quant_i8x4_u32(
+    float v0, float v1, float v2, float v3, float inv_scale)
+{
+    auto qbyte = [inv_scale](float v) __attribute__((always_inline)) -> uint32_t {
+        float q = rintf(v * inv_scale);
+        q = fminf(fmaxf(q, -127.0f), 127.0f);
+        return static_cast<uint32_t>(static_cast<int32_t>(q)) & 0xFFu;
+    };
+    return qbyte(v0) | (qbyte(v1) << 8) | (qbyte(v2) << 16) | (qbyte(v3) << 24);
 }
 
-__device__ __forceinline__ void store_q_vec8(
+__device__ __forceinline__ uint64_t quant_i8x8_u64(const float (&v)[8], float inv_scale) {
+    const uint32_t lo = quant_i8x4_u32(v[0], v[1], v[2], v[3], inv_scale);
+    const uint32_t hi = quant_i8x4_u32(v[4], v[5], v[6], v[7], inv_scale);
+    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+}
+
+__device__ __forceinline__ void store_q_u64(
     int8_t* __restrict__ out_q_i8,
     int32_t row,
     int32_t col,
     int32_t K,
     bool tiled_a,
-    const I8x8& pack)
+    bool preswizzle_a,
+    uint64_t packed)
 {
     if (tiled_a && ((K & (kTileK - 1)) == 0)) {
         const int32_t m_blk = row >> 7;
         const int32_t m_in  = row & 127;
         const int32_t k_blk = col >> 6;
-        const int32_t k_in  = col & 63;
+        const int32_t logical_k8 = (col & 63) >> 3;
+        const int32_t phys_k8 = preswizzle_a ? (logical_k8 ^ ((m_in >> 1) & 7)) : logical_k8;
         const int32_t num_k_tiles = K >> 6;
         const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
-        *reinterpret_cast<I8x8*>(out_q_i8 + tile_base + (m_in << 6) + k_in) = pack;
+        *reinterpret_cast<uint64_t*>(out_q_i8 + tile_base + (m_in << 6) + (phys_k8 << 3)) = packed;
     } else {
-        *reinterpret_cast<I8x8*>(out_q_i8 + static_cast<int64_t>(row) * K + col) = pack;
+        *reinterpret_cast<uint64_t*>(out_q_i8 + static_cast<int64_t>(row) * K + col) = packed;
     }
 }
 
+// Multi-row LDS-coalesced global_store_b128 tiled_a kernel (requires tiled_a && (K % 64 == 0)).
+// Uses strictly 16,384 B LDS (4 CTAs/WGP = 8 waves/SIMD32 on gfx1201) with zero LDS bank conflicts.
 // Mode 0: plain / silu convrot quant
-// Mode 1: swiglu convrot quant (fc1 is [S, 2*K])
+// Mode 1: swiglu convrot quant (Gate at col, Up at K + col with custom in_stride)
 // Mode 2: rmsnorm + mod + convrot quant
-template <int MODE, int MAX_ITERS>
+template <int MODE, bool APPLY_SILU, int MAX_ITERS, int ROWS_PER_CTA>
+__global__ __launch_bounds__(256)
+void fused_convrot_quant_tiled_multirow_kernel(
+    const __hip_bfloat16* __restrict__ x,
+    const __hip_bfloat16* __restrict__ norm_w,
+    const __hip_bfloat16* __restrict__ shift_table,
+    const __hip_bfloat16* __restrict__ scale_table,
+    const ModSegment* __restrict__ segments_dev,
+    int32_t n_segments,
+    int8_t* __restrict__ out_q_i8,
+    float* __restrict__ out_scale_f32,
+    int32_t S,
+    int32_t K,
+    int64_t in_stride,
+    int32_t group_size,
+    float inv_K,
+    float eps,
+    int32_t row_offset,
+    bool preswizzle_a)
+{
+    static_assert(ROWS_PER_CTA == 2 || ROWS_PER_CTA == 4, "ROWS_PER_CTA must be 2 or 4");
+    // Direct-staged LDS chunk: R=4 uses 1 iter (32 k-tiles = 8,192 B + 256 B red = 8,448 B <= 16 KiB);
+    // R=2 uses 3 iters (96 k-tiles = 12,288 B + 128 B red = 12,416 B <= 16 KiB).
+    // Both stay strictly <= 16 KiB LDS (4 CTAs/WGP = 8 waves/SIMD32 on gfx1201) with 0 bank conflicts,
+    // while spilling it < kChunkIters directly to LDS to keep VGPR <= 96 (R=4) and <= 128 (R=2).
+    constexpr int32_t kChunkIters   = (ROWS_PER_CTA == 4) ? 1 : 3;
+    constexpr int32_t kFirstChunk   = (MAX_ITERS < kChunkIters) ? MAX_ITERS : kChunkIters;
+    constexpr int32_t kChunkKTiles  = kChunkIters * 32; // 32 (R=4) or 96 (R=2)
+    constexpr int32_t kNumPasses    = (MAX_ITERS + kChunkIters - 1) / kChunkIters;
+    constexpr int32_t kBufIters     = (MAX_ITERS > kChunkIters) ? (MAX_ITERS - kChunkIters) : 1;
+    constexpr int32_t kVecsPerKTile = ROWS_PER_CTA * 4; // 16 (R=4) or 8 (R=2)
+    constexpr int32_t kTilesPerStep = 256 / kVecsPerKTile;
+    constexpr int32_t kFlushSteps   = kChunkKTiles / kTilesPerStep;
+
+    struct alignas(16) SharedStorage {
+        uint64_t tile[kChunkKTiles][ROWS_PER_CTA][8]; // 8,192 B (R=4) or 12,288 B (R=2)
+        float red_sum[2][8];
+        float red_max[2][8];
+    };
+    static_assert(sizeof(SharedStorage) <= 16384, "SharedStorage must stay <= 16 KiB for 4 CTAs/WGP");
+    __shared__ SharedStorage sh;
+
+    const int32_t row_base    = static_cast<int32_t>(blockIdx.x) * ROWS_PER_CTA;
+    const int32_t m_blk       = row_base >> 7;
+    const int32_t m_in_base   = row_base & 127;
+    const int32_t num_k_tiles = K >> 6;
+    const int32_t wave_id     = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t lane        = static_cast<int32_t>(threadIdx.x & 31);
+
+    const int32_t tid_k    = static_cast<int32_t>(threadIdx.x) / kVecsPerKTile;
+    const int32_t rem      = static_cast<int32_t>(threadIdx.x) & (kVecsPerKTile - 1);
+    const int32_t r_log    = rem >> 2;
+    const int32_t c16      = rem & 3;
+    const int32_t m_in_out = m_in_base + r_log;
+
+    // Full-padding CTA fast path: coalesced 16B zero-fill without touching LDS or out_scale_f32.
+    if (row_base >= S) {
+        const ulong2 z16{0ULL, 0ULL};
+        for (int32_t k_blk = tid_k; k_blk < num_k_tiles; k_blk += kTilesPerStep) {
+            const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
+            *reinterpret_cast<ulong2*>(
+                out_q_i8 + tile_base + (static_cast<int64_t>(m_in_out) << 6) + (c16 << 4)) = z16;
+        }
+        return;
+    }
+
+    uint64_t q_buf0[kBufIters];
+    uint64_t q_buf1[kBufIters];
+    uint64_t q_buf2[(ROWS_PER_CTA == 4) ? kBufIters : 1];
+    uint64_t q_buf3[(ROWS_PER_CTA == 4) ? kBufIters : 1];
+
+    const int32_t logical_k8 = lane & 7;
+    const int32_t lane_k_off = wave_id * 4 + (lane >> 3);
+
+    #pragma nounroll
+    for (int r = 0; r < ROWS_PER_CTA; ++r) {
+        const int32_t row     = row_base + r;
+        const int32_t m_in    = m_in_base + r;
+        const int32_t swiz    = preswizzle_a ? ((m_in >> 1) & 7) : 0;
+        const int32_t phys_k8 = logical_k8 ^ swiz;
+
+        if (row >= S) {
+            #pragma unroll
+            for (int it = 0; it < kFirstChunk; ++it) {
+                const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+                if (col < K) {
+                    const int32_t k_local = it * 32 + lane_k_off;
+                    const int32_t r_phys  = r ^ (k_local & 1);
+                    sh.tile[k_local][r_phys][phys_k8] = 0ULL;
+                }
+            }
+            if constexpr (MAX_ITERS > kChunkIters) {
+                #pragma unroll
+                for (int bi = 0; bi < kBufIters; ++bi) {
+                    if (r == 0) q_buf0[bi] = 0ULL;
+                    else if (r == 1) q_buf1[bi] = 0ULL;
+                    else if constexpr (ROWS_PER_CTA == 4) {
+                        if (r == 2) q_buf2[bi] = 0ULL;
+                        else q_buf3[bi] = 0ULL;
+                    }
+                }
+            }
+            continue;
+        }
+
+        int32_t mod_row = -1;
+        if constexpr (MODE == 2) {
+            mod_row = find_segment_mod_row(segments_dev, n_segments, row + row_offset);
+        }
+
+        float regs[MAX_ITERS][8];
+        float sum_sq = 0.0f;
+
+        #pragma unroll
+        for (int it = 0; it < MAX_ITERS; ++it) {
+            const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+            if (col < K) {
+                if constexpr (MODE == 1) {
+                    const int64_t rb = static_cast<int64_t>(row) * in_stride;
+                    BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
+                    BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        float g = __bfloat162float(pg.v[i]);
+                        float u = __bfloat162float(pu.v[i]);
+                        regs[it][i] = fast_silu_exact(g) * u;
+                    }
+                } else {
+                    const int64_t off = static_cast<int64_t>(row) * in_stride + col;
+                    BF16x8 px = *reinterpret_cast<const BF16x8*>(x + off);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        float v = __bfloat162float(px.v[i]);
+                        if constexpr (MODE == 0 && APPLY_SILU) {
+                            v = fast_silu_exact(v);
+                        } else if constexpr (MODE == 2) {
+                            sum_sq = fmaf(v, v, sum_sq);
+                        }
+                        regs[it][i] = v;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) regs[it][i] = 0.0f;
+            }
+        }
+
+        if constexpr (MODE == 2) {
+            const float total_sq = block256_sum(sum_sq, sh.red_sum[r & 1], wave_id, lane);
+            const float rstd = readfirstlane_f32(rsqrtf(fmaf(total_sq, inv_K, eps)));
+            const bool has_mod = (mod_row >= 0) && (scale_table != nullptr) && (shift_table != nullptr);
+            const int64_t mod_base = has_mod ? (static_cast<int64_t>(mod_row) * K) : 0;
+
+            #pragma unroll
+            for (int it = 0; it < MAX_ITERS; ++it) {
+                const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+                if (col < K) {
+                    const BF16x8 pw = *reinterpret_cast<const BF16x8*>(norm_w + col);
+                    if (has_mod) {
+                        BF16x8 psc = *reinterpret_cast<const BF16x8*>(scale_table + mod_base + col);
+                        BF16x8 psh = *reinterpret_cast<const BF16x8*>(shift_table + mod_base + col);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float nw = __bfloat162float(pw.v[i]);
+                            float sc = __bfloat162float(psc.v[i]);
+                            float shv = __bfloat162float(psh.v[i]);
+                            float h = (regs[it][i] * rstd) * nw;
+                            regs[it][i] = fmaf(h, 1.0f + sc, shv);
+                        }
+                    } else {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float nw = __bfloat162float(pw.v[i]);
+                            regs[it][i] = (regs[it][i] * rstd) * nw;
+                        }
+                    }
+                }
+            }
+        }
+
+        float local_max = 0.0f;
+        #pragma unroll
+        for (int it = 0; it < MAX_ITERS; ++it) {
+            const int32_t wave_col = it * 2048 + wave_id * 256;
+            if (wave_col < K) {
+                wave32_convrot_256(regs[it], group_size);
+                const int32_t col = wave_col + lane * 8;
+                if (col < K) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        local_max = fmaxf(local_max, fabsf(regs[it][i]));
+                    }
+                }
+            }
+        }
+
+        const float row_max   = block256_max(local_max, sh.red_max[r & 1], wave_id, lane);
+        const float row_scale = readfirstlane_f32(fmaxf(row_max * kInv127, 1e-30f));
+        const float inv_scale = readfirstlane_f32(fast_rcp_f32(row_scale));
+        if (threadIdx.x == 0) {
+            out_scale_f32[row] = row_scale;
+        }
+
+        #pragma unroll
+        for (int it = 0; it < kFirstChunk; ++it) {
+            const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+            if (col < K) {
+                const uint64_t qp = quant_i8x8_u64(regs[it], inv_scale);
+                const int32_t k_local = it * 32 + lane_k_off;
+                const int32_t r_phys  = r ^ (k_local & 1);
+                sh.tile[k_local][r_phys][phys_k8] = qp;
+            }
+        }
+        if constexpr (MAX_ITERS > kChunkIters) {
+            #pragma unroll
+            for (int bi = 0; bi < kBufIters; ++bi) {
+                const int32_t it  = kChunkIters + bi;
+                const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+                const uint64_t qp = (col < K) ? quant_i8x8_u64(regs[it], inv_scale) : 0ULL;
+                if (r == 0) q_buf0[bi] = qp;
+                else if (r == 1) q_buf1[bi] = qp;
+                else if constexpr (ROWS_PER_CTA == 4) {
+                    if (r == 2) q_buf2[bi] = qp;
+                    else q_buf3[bi] = qp;
+                }
+            }
+        }
+    }
+
+    // Flush Pass 0 (already staged directly in sh.tile) via 100% coalesced 16B global_store_b128.
+    lds_barrier_gfx12();
+    #pragma unroll
+    for (int step = 0; step < kFlushSteps; ++step) {
+        const int32_t k_local = step * kTilesPerStep + tid_k;
+        if (k_local < num_k_tiles) {
+            const int32_t r_phys = r_log ^ (k_local & 1);
+            const ulong2 v16 = *reinterpret_cast<const ulong2*>(
+                &sh.tile[k_local][r_phys][c16 * 2]);
+            const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_local) << 13;
+            *reinterpret_cast<ulong2*>(
+                out_q_i8 + tile_base + (static_cast<int64_t>(m_in_out) << 6) + (c16 << 4)) = v16;
+        }
+    }
+
+    // Flush remaining passes from q_buf through sh.tile (<= 16 KiB LDS, 0 bank conflicts).
+    if constexpr (kNumPasses > 1) {
+        #pragma unroll
+        for (int pass = 1; pass < kNumPasses; ++pass) {
+            const int32_t it_base    = pass * kChunkIters;
+            const int32_t k_blk_base = it_base * 32;
+            if (k_blk_base < num_k_tiles) {
+                lds_barrier_gfx12();
+                #pragma unroll
+                for (int d = 0; d < kChunkIters; ++d) {
+                    const int32_t it = it_base + d;
+                    if (it < MAX_ITERS) {
+                        const int32_t bi  = (it < MAX_ITERS) ? (it - kChunkIters) : 0;
+                        const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+                        if (col < K) {
+                            const int32_t k_local = d * 32 + lane_k_off;
+                            const int32_t sw0 = preswizzle_a ? (((m_in_base + 0) >> 1) & 7) : 0;
+                            const int32_t sw1 = preswizzle_a ? (((m_in_base + 1) >> 1) & 7) : 0;
+                            sh.tile[k_local][0 ^ (k_local & 1)][logical_k8 ^ sw0] = q_buf0[bi];
+                            sh.tile[k_local][1 ^ (k_local & 1)][logical_k8 ^ sw1] = q_buf1[bi];
+                            if constexpr (ROWS_PER_CTA == 4) {
+                                const int32_t sw2 = preswizzle_a ? (((m_in_base + 2) >> 1) & 7) : 0;
+                                const int32_t sw3 = preswizzle_a ? (((m_in_base + 3) >> 1) & 7) : 0;
+                                sh.tile[k_local][2 ^ (k_local & 1)][logical_k8 ^ sw2] = q_buf2[bi];
+                                sh.tile[k_local][3 ^ (k_local & 1)][logical_k8 ^ sw3] = q_buf3[bi];
+                            }
+                        }
+                    }
+                }
+                lds_barrier_gfx12();
+                #pragma unroll
+                for (int step = 0; step < kFlushSteps; ++step) {
+                    const int32_t k_local = step * kTilesPerStep + tid_k;
+                    const int32_t k_blk   = k_blk_base + k_local;
+                    if (k_blk < num_k_tiles) {
+                        const int32_t r_phys = r_log ^ (k_local & 1);
+                        const ulong2 v16 = *reinterpret_cast<const ulong2*>(
+                            &sh.tile[k_local][r_phys][c16 * 2]);
+                        const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
+                        *reinterpret_cast<ulong2*>(
+                            out_q_i8 + tile_base + (static_cast<int64_t>(m_in_out) << 6) + (c16 << 4)) = v16;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Single-row register-resident kernel for non-tiled or unaligned-K (K % 8 == 0, K <= 16384).
+template <int MODE, bool APPLY_SILU, int MAX_ITERS>
 __global__ __launch_bounds__(256)
 void fused_convrot_quant_reg_kernel(
     const __hip_bfloat16* __restrict__ x,
@@ -225,10 +549,10 @@ void fused_convrot_quant_reg_kernel(
     float* __restrict__ out_scale_f32,
     int32_t S,
     int32_t K,
+    int64_t in_stride,
     int32_t group_size,
+    float inv_K,
     float eps,
-    bool apply_silu,
-    bool tiled_a,
     int32_t row_offset)
 {
     __shared__ float s_red_sum[8];
@@ -238,18 +562,11 @@ void fused_convrot_quant_reg_kernel(
     const int32_t wave_id = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
 
-    // Padding rows for tiled_a: zero-fill out_q_i8 without touching out_scale_f32.
     if (row >= S) {
-        I8x8 z{};
-        for (int32_t col = static_cast<int32_t>(threadIdx.x) * 8; col < K; col += 256 * 8) {
-            if (col + 8 <= K) {
-                store_q_vec8(out_q_i8, row, col, K, tiled_a, z);
-            }
-        }
         return;
     }
 
-    int32_t mod_row = 0;
+    int32_t mod_row = -1;
     if constexpr (MODE == 2) {
         mod_row = find_segment_mod_row(segments_dev, n_segments, row + row_offset);
     }
@@ -262,25 +579,25 @@ void fused_convrot_quant_reg_kernel(
         const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
         if (col < K) {
             if constexpr (MODE == 1) {
-                const int64_t row_base = static_cast<int64_t>(row) * (2 * K);
-                BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + row_base + col);
-                BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + row_base + K + col);
+                const int64_t rb = static_cast<int64_t>(row) * in_stride;
+                BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
+                BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float g = __bfloat162float(pg.v[i]);
                     float u = __bfloat162float(pu.v[i]);
-                    regs[it][i] = silu_f32(g) * u;
+                    regs[it][i] = fast_silu_exact(g) * u;
                 }
             } else {
-                const int64_t off = static_cast<int64_t>(row) * K + col;
+                const int64_t off = static_cast<int64_t>(row) * in_stride + col;
                 BF16x8 px = *reinterpret_cast<const BF16x8*>(x + off);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float v = __bfloat162float(px.v[i]);
-                    if constexpr (MODE == 0) {
-                        if (apply_silu) v = silu_f32(v);
+                    if constexpr (MODE == 0 && APPLY_SILU) {
+                        v = fast_silu_exact(v);
                     } else if constexpr (MODE == 2) {
-                        sum_sq += v * v;
+                        sum_sq = fmaf(v, v, sum_sq);
                     }
                     regs[it][i] = v;
                 }
@@ -292,8 +609,8 @@ void fused_convrot_quant_reg_kernel(
     }
 
     if constexpr (MODE == 2) {
-        float total_sq = block256_sum(sum_sq, s_red_sum, wave_id, lane);
-        float rstd = rsqrtf(total_sq / static_cast<float>(K) + eps);
+        const float total_sq = block256_sum(sum_sq, s_red_sum, wave_id, lane);
+        const float rstd = readfirstlane_f32(rsqrtf(fmaf(total_sq, inv_K, eps)));
         const bool has_mod = (mod_row >= 0) && (scale_table != nullptr) && (shift_table != nullptr);
         const int64_t mod_base = has_mod ? (static_cast<int64_t>(mod_row) * K) : 0;
 
@@ -311,7 +628,7 @@ void fused_convrot_quant_reg_kernel(
                         float sc = __bfloat162float(psc.v[i]);
                         float sh = __bfloat162float(psh.v[i]);
                         float h = (regs[it][i] * rstd) * nw;
-                        regs[it][i] = h * (1.0f + sc) + sh;
+                        regs[it][i] = fmaf(h, 1.0f + sc, sh);
                     }
                 } else {
                     #pragma unroll
@@ -340,8 +657,9 @@ void fused_convrot_quant_reg_kernel(
         }
     }
 
-    float row_max = block256_max(local_max, s_red_max, wave_id, lane);
-    float row_scale = fmaxf(row_max / 127.0f, 1e-30f);
+    const float row_max   = block256_max(local_max, s_red_max, wave_id, lane);
+    const float row_scale = readfirstlane_f32(fmaxf(row_max * kInv127, 1e-30f));
+    const float inv_scale = readfirstlane_f32(fast_rcp_f32(row_scale));
     if (threadIdx.x == 0) {
         out_scale_f32[row] = row_scale;
     }
@@ -350,18 +668,14 @@ void fused_convrot_quant_reg_kernel(
     for (int it = 0; it < MAX_ITERS; ++it) {
         const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
         if (col < K) {
-            I8x8 qpack;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                qpack.v[i] = quant_i8_elem(regs[it][i], row_scale);
-            }
-            store_q_vec8(out_q_i8, row, col, K, tiled_a, qpack);
+            const uint64_t packed = quant_i8x8_u64(regs[it], inv_scale);
+            *reinterpret_cast<uint64_t*>(out_q_i8 + static_cast<int64_t>(row) * K + col) = packed;
         }
     }
 }
 
 // Fallback 2-pass kernel for arbitrarily large K (> 16384).
-template <int MODE>
+template <int MODE, bool APPLY_SILU>
 __global__ __launch_bounds__(256)
 void fused_convrot_quant_2pass_kernel(
     const __hip_bfloat16* __restrict__ x,
@@ -374,10 +688,12 @@ void fused_convrot_quant_2pass_kernel(
     float* __restrict__ out_scale_f32,
     int32_t S,
     int32_t K,
+    int64_t in_stride,
     int32_t group_size,
+    float inv_K,
     float eps,
-    bool apply_silu,
     bool tiled_a,
+    bool preswizzle_a,
     int32_t row_offset)
 {
     __shared__ float s_red_sum[8];
@@ -388,9 +704,10 @@ void fused_convrot_quant_2pass_kernel(
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
 
     if (row >= S) {
-        I8x8 z{};
         for (int32_t col = static_cast<int32_t>(threadIdx.x) * 8; col < K; col += 2048) {
-            if (col + 8 <= K) store_q_vec8(out_q_i8, row, col, K, tiled_a, z);
+            if (col + 8 <= K) {
+                store_q_u64(out_q_i8, row, col, K, tiled_a, preswizzle_a, 0ULL);
+            }
         }
         return;
     }
@@ -404,14 +721,15 @@ void fused_convrot_quant_2pass_kernel(
         mod_base = has_mod ? (static_cast<int64_t>(mr) * K) : 0;
         float sum_sq = 0.0f;
         for (int32_t col = static_cast<int32_t>(threadIdx.x) * 8; col < K; col += 2048) {
-            BF16x8 px = *reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * K + col);
+            BF16x8 px = *reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * in_stride + col);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float v = __bfloat162float(px.v[i]);
-                sum_sq += v * v;
+                sum_sq = fmaf(v, v, sum_sq);
             }
         }
-        rstd = rsqrtf(block256_sum(sum_sq, s_red_sum, wave_id, lane) / static_cast<float>(K) + eps);
+        const float total_sq = block256_sum(sum_sq, s_red_sum, wave_id, lane);
+        rstd = readfirstlane_f32(rsqrtf(fmaf(total_sq, inv_K, eps)));
     }
 
     auto load_and_rot = [&](int32_t wave_col, float (&vals)[8]) {
@@ -419,20 +737,23 @@ void fused_convrot_quant_2pass_kernel(
         const int32_t col = wave_col + lane * 8;
         if (active && col < K) {
             if constexpr (MODE == 1) {
-                const int64_t rb = static_cast<int64_t>(row) * (2 * K);
+                const int64_t rb = static_cast<int64_t>(row) * in_stride;
                 BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
                 BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    vals[i] = silu_f32(__bfloat162float(pg.v[i])) * __bfloat162float(pu.v[i]);
+                    vals[i] = fast_silu_exact(__bfloat162float(pg.v[i])) * __bfloat162float(pu.v[i]);
                 }
             } else {
-                BF16x8 px = *reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * K + col);
+                BF16x8 px = *reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * in_stride + col);
                 if constexpr (MODE == 0) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
                         float v = __bfloat162float(px.v[i]);
-                        vals[i] = apply_silu ? silu_f32(v) : v;
+                        if constexpr (APPLY_SILU) {
+                            v = fast_silu_exact(v);
+                        }
+                        vals[i] = v;
                     }
                 } else {
                     BF16x8 pw = *reinterpret_cast<const BF16x8*>(norm_w + col);
@@ -442,7 +763,7 @@ void fused_convrot_quant_2pass_kernel(
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             float h = (__bfloat162float(px.v[i]) * rstd) * __bfloat162float(pw.v[i]);
-                            vals[i] = h * (1.0f + __bfloat162float(psc.v[i])) + __bfloat162float(psh.v[i]);
+                            vals[i] = fmaf(h, 1.0f + __bfloat162float(psc.v[i]), __bfloat162float(psh.v[i]));
                         }
                     } else {
                         #pragma unroll
@@ -472,7 +793,9 @@ void fused_convrot_quant_2pass_kernel(
         }
     }
 
-    float row_scale = fmaxf(block256_max(local_max, s_red_max, wave_id, lane) / 127.0f, 1e-30f);
+    const float row_max   = block256_max(local_max, s_red_max, wave_id, lane);
+    const float row_scale = readfirstlane_f32(fmaxf(row_max * kInv127, 1e-30f));
+    const float inv_scale = readfirstlane_f32(fast_rcp_f32(row_scale));
     if (threadIdx.x == 0) out_scale_f32[row] = row_scale;
 
     for (int32_t base = 0; base < K; base += 2048) {
@@ -481,15 +804,13 @@ void fused_convrot_quant_2pass_kernel(
         load_and_rot(wave_col, vals);
         const int32_t col = wave_col + lane * 8;
         if (col < K) {
-            I8x8 qp;
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) qp.v[i] = quant_i8_elem(vals[i], row_scale);
-            store_q_vec8(out_q_i8, row, col, K, tiled_a, qp);
+            const uint64_t packed = quant_i8x8_u64(vals, inv_scale);
+            store_q_u64(out_q_i8, row, col, K, tiled_a, preswizzle_a, packed);
         }
     }
 }
 
-template <int MODE>
+template <int MODE, bool APPLY_SILU>
 void dispatch_convrot(
     const __hip_bfloat16* x,
     const __hip_bfloat16* norm_w,
@@ -501,10 +822,11 @@ void dispatch_convrot(
     float* out_scale_f32,
     int32_t M,
     int32_t K,
+    int64_t in_stride,
     int32_t group_size,
     float eps,
-    bool apply_silu,
     bool tiled_a,
+    bool preswizzle_a,
     hipStream_t stream,
     int32_t row_offset = 0)
 {
@@ -521,29 +843,66 @@ void dispatch_convrot(
     }
     const bool use_tiled_a = tiled_a && ((K & (kTileK - 1)) == 0);
     const int32_t grid_rows = use_tiled_a ? ((M + kTileM - 1) & ~(kTileM - 1)) : M;
-    const dim3 grid(static_cast<uint32_t>(grid_rows));
+    const float inv_K = static_cast<float>(1.0 / static_cast<double>(K));
     const dim3 block(256);
 
-    if (K <= 6144) {
-        hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, 3>), grid, block, 0, stream,
-            x, norm_w, shift_table, scale_table, segments_dev, n_segments,
-            out_q_i8, out_scale_f32, M, K, group_size, eps, apply_silu, tiled_a, row_offset);
-    } else if (K <= 8192) {
-        hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, 4>), grid, block, 0, stream,
-            x, norm_w, shift_table, scale_table, segments_dev, n_segments,
-            out_q_i8, out_scale_f32, M, K, group_size, eps, apply_silu, tiled_a, row_offset);
-    } else if (K <= 14336) {
-        hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, 7>), grid, block, 0, stream,
-            x, norm_w, shift_table, scale_table, segments_dev, n_segments,
-            out_q_i8, out_scale_f32, M, K, group_size, eps, apply_silu, tiled_a, row_offset);
-    } else if (K <= 16384) {
-        hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, 8>), grid, block, 0, stream,
-            x, norm_w, shift_table, scale_table, segments_dev, n_segments,
-            out_q_i8, out_scale_f32, M, K, group_size, eps, apply_silu, tiled_a, row_offset);
+    if (use_tiled_a && K <= 16384) {
+        if (K <= 4096) {
+            const dim3 grid(static_cast<uint32_t>(grid_rows / 4));
+            hipLaunchKernelGGL((fused_convrot_quant_tiled_multirow_kernel<MODE, APPLY_SILU, 2, 4>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset, preswizzle_a);
+        } else if (K <= 6144) {
+            const dim3 grid(static_cast<uint32_t>(grid_rows / 4));
+            hipLaunchKernelGGL((fused_convrot_quant_tiled_multirow_kernel<MODE, APPLY_SILU, 3, 4>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset, preswizzle_a);
+        } else if (K <= 8192) {
+            const dim3 grid(static_cast<uint32_t>(grid_rows / 4));
+            hipLaunchKernelGGL((fused_convrot_quant_tiled_multirow_kernel<MODE, APPLY_SILU, 4, 4>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset, preswizzle_a);
+        } else if (K <= 14336) {
+            const dim3 grid(static_cast<uint32_t>(grid_rows / 2));
+            hipLaunchKernelGGL((fused_convrot_quant_tiled_multirow_kernel<MODE, APPLY_SILU, 7, 2>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset, preswizzle_a);
+        } else {
+            const dim3 grid(static_cast<uint32_t>(grid_rows / 2));
+            hipLaunchKernelGGL((fused_convrot_quant_tiled_multirow_kernel<MODE, APPLY_SILU, 8, 2>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset, preswizzle_a);
+        }
+        return;
+    }
+
+    const dim3 grid(static_cast<uint32_t>(grid_rows));
+    if (!use_tiled_a && K <= 16384) {
+        if (K <= 4096) {
+            hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, APPLY_SILU, 2>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset);
+        } else if (K <= 6144) {
+            hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, APPLY_SILU, 3>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset);
+        } else if (K <= 8192) {
+            hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, APPLY_SILU, 4>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset);
+        } else if (K <= 14336) {
+            hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, APPLY_SILU, 7>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset);
+        } else {
+            hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, APPLY_SILU, 8>), grid, block, 0, stream,
+                x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, row_offset);
+        }
     } else {
-        hipLaunchKernelGGL((fused_convrot_quant_2pass_kernel<MODE>), grid, block, 0, stream,
+        hipLaunchKernelGGL((fused_convrot_quant_2pass_kernel<MODE, APPLY_SILU>), grid, block, 0, stream,
             x, norm_w, shift_table, scale_table, segments_dev, n_segments,
-            out_q_i8, out_scale_f32, M, K, group_size, eps, apply_silu, tiled_a, row_offset);
+            out_q_i8, out_scale_f32, M, K, in_stride, group_size, inv_K, eps, tiled_a, preswizzle_a, row_offset);
     }
 }
 
@@ -560,10 +919,12 @@ void launch_fused_rmsnorm_mod_convrot_quant_i8(
     float* out_scale_f32,
     int32_t S, int32_t K, int32_t group_size,
     float eps, bool tiled_a, hipStream_t stream,
-    int32_t row_offset)
+    int32_t row_offset,
+    bool preswizzle_a)
 {
-    dispatch_convrot<2>(x, norm_w, shift_table, scale_table, segments_dev, n_segments,
-                        out_q_i8, out_scale_f32, S, K, group_size, eps, false, tiled_a, stream, row_offset);
+    dispatch_convrot<2, false>(x, norm_w, shift_table, scale_table, segments_dev, n_segments,
+                               out_q_i8, out_scale_f32, S, K, static_cast<int64_t>(K),
+                               group_size, eps, tiled_a, preswizzle_a, stream, row_offset);
 }
 
 void launch_fused_swiglu_convrot_quant_i8(
@@ -571,10 +932,14 @@ void launch_fused_swiglu_convrot_quant_i8(
     int8_t* out_q_i8,
     float* out_scale_f32,
     int32_t S, int32_t K_out, int32_t group_size,
-    bool tiled_a, hipStream_t stream)
+    bool tiled_a, hipStream_t stream,
+    int64_t in_row_stride_elems,
+    bool preswizzle_a)
 {
-    dispatch_convrot<1>(fc1_bf16, nullptr, nullptr, nullptr, nullptr, 0,
-                        out_q_i8, out_scale_f32, S, K_out, group_size, 0.0f, false, tiled_a, stream);
+    const int64_t in_stride = (in_row_stride_elems > 0) ? in_row_stride_elems : (2LL * static_cast<int64_t>(K_out));
+    dispatch_convrot<1, false>(fc1_bf16, nullptr, nullptr, nullptr, nullptr, 0,
+                               out_q_i8, out_scale_f32, S, K_out, in_stride,
+                               group_size, 0.0f, tiled_a, preswizzle_a, stream);
 }
 
 void launch_convrot_quant_i8(
@@ -582,10 +947,20 @@ void launch_convrot_quant_i8(
     int8_t* out_q_i8,
     float* out_scale_f32,
     int32_t M, int32_t K, int32_t group_size,
-    bool apply_silu, bool tiled_a, hipStream_t stream)
+    bool apply_silu, bool tiled_a, hipStream_t stream,
+    int64_t in_row_stride_elems,
+    bool preswizzle_a)
 {
-    dispatch_convrot<0>(x, nullptr, nullptr, nullptr, nullptr, 0,
-                        out_q_i8, out_scale_f32, M, K, group_size, 0.0f, apply_silu, tiled_a, stream);
+    const int64_t in_stride = (in_row_stride_elems > 0) ? in_row_stride_elems : static_cast<int64_t>(K);
+    if (apply_silu) {
+        dispatch_convrot<0, true>(x, nullptr, nullptr, nullptr, nullptr, 0,
+                                  out_q_i8, out_scale_f32, M, K, in_stride,
+                                  group_size, 0.0f, tiled_a, preswizzle_a, stream);
+    } else {
+        dispatch_convrot<0, false>(x, nullptr, nullptr, nullptr, nullptr, 0,
+                                   out_q_i8, out_scale_f32, M, K, in_stride,
+                                   group_size, 0.0f, tiled_a, preswizzle_a, stream);
+    }
 }
 
 } // namespace r9700::kernels

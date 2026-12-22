@@ -572,13 +572,17 @@ public:
     // Unbind device pointers and release Stage A physical pages back to ROCm via VmmPool.
     void release_stage_a(VmmPool& pool);
 
+    void set_drop_pagecache_on_release(bool enable) noexcept { drop_pagecache_on_release_ = enable; }
+    void advise_drop_pagecache() noexcept;
+
     // Full GPU forward pass: Vision Tower (27 blocks + 3 DeepStack mergers + PatchMerger)
     // + Token Embedding + Vision scatter + 50-layer Qwen3 LM (no final RMSNorm).
     bool encode(
         const H3EncodedPrompt& prompt,
         Qwen3VLEncoderOutput& out,
         hipStream_t stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        bool populate_hidden_f32 = true);
 
     bool is_probed() const { return probed_; }
     bool is_stage_loaded() const { return stage_loaded_; }
@@ -601,6 +605,7 @@ private:
     float lm_rope_theta_ = kQwen3VLMropeTheta;
     bool probed_ = false;
     bool stage_loaded_ = false;
+    bool drop_pagecache_on_release_ = false;
 
     // Device weight views (all sub-allocated inside VmmPool Stage A)
     const __hip_bfloat16* d_embed_tokens_ = nullptr;

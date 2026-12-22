@@ -28,6 +28,7 @@ struct H3QuantLinearFoldTarget {
     int32_t N = 0;
     int32_t K = 0;
     int32_t convrot_group = 256;   // 256 (or 64)
+    bool weight_preswizzled = false; // true when B-tile preswizzle is baked into qdata_btiled
 };
 
 struct H3BlockFoldTargets {
@@ -53,6 +54,17 @@ void launch_dequant_inv_convrot_to_f32(
     int32_t K,
     int32_t group_size,
     bool src_btiled,
+    hipStream_t stream,
+    bool src_preswizzled);
+
+void launch_dequant_inv_convrot_to_f32(
+    const int8_t* qdata,
+    const float* scale,
+    float* out_w_f32,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    bool src_btiled,
     hipStream_t stream);
 
 void launch_convrot_requant_pack_btiled(
@@ -64,7 +76,27 @@ void launch_convrot_requant_pack_btiled(
     int32_t K,
     int32_t group_size,
     hipStream_t stream,
+    uint32_t sr_seed,
+    bool dst_preswizzled);
+
+void launch_convrot_requant_pack_btiled(
+    float* w_f32_scratch,
+    int8_t* out_btiled_i8,
+    float* out_scale_f32,
+    int8_t* out_rowmajor_i8_opt,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    hipStream_t stream,
     uint32_t sr_seed = 0);
+
+void launch_unpack_btiled_i8_to_rowmajor(
+    const int8_t* btiled_i8,
+    int8_t* out_rowmajor_i8,
+    int32_t N,
+    int32_t K,
+    hipStream_t stream,
+    bool src_preswizzled);
 
 void launch_unpack_btiled_i8_to_rowmajor(
     const int8_t* btiled_i8,
@@ -94,18 +126,27 @@ public:
         void* block_arena_begin,
         size_t block_arena_bytes,
         H3BlockFoldTargets& out_targets,
+        std::string* err = nullptr,
+        bool preswizzled = true);
+
+    // Collect deduplicated normalized module prefixes (e.g. "blocks.0.attn.qkv_proj")
+    // touched by a list of LoRA specs (used for selective base-matrix restore on LoRA switch).
+    static bool collect_touched_module_prefixes(
+        std::span<const H3LoRASpec> loras,
+        std::vector<std::string>& out_prefixes,
         std::string* err = nullptr);
 
     // Fold a list of quantized linear targets (e.g., 1 block = 4 matrices, or 50 blocks = 200 matrices)
-    // in-place on GPU using reusable single-matrix temporary buffers (freed before returning).
-    // Short-circuits in 0.00 ms when strength == 0.0f.
+    // in-place on GPU using reusable single-matrix temporary buffers (carved from scratch_arena when
+    // large enough, else transient hipMalloc/hipFree). Short-circuits in 0.00 ms when strength == 0.0f.
     bool fold_targets_inplace(
         const SafetensorsMmap& lora_st,
         const kernels::BlasLtContext& blas,
         const std::vector<H3QuantLinearFoldTarget>& targets,
         float strength,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        StaticArena* scratch_arena = nullptr);
 
     // Multi-LoRA single-quantization fold: dequantizes + unrotates each target matrix once,
     // accumulates all matching LoRA deltas in FP32, and rotates + quantizes to INT8 once.
@@ -116,7 +157,8 @@ public:
         const std::vector<H3QuantLinearFoldTarget>& targets,
         hipStream_t compute_stream,
         std::string* err = nullptr,
-        std::span<const std::string> extra_known_prefixes = {});
+        std::span<const std::string> extra_known_prefixes = {},
+        StaticArena* scratch_arena = nullptr);
 
     // Convenience wrapper for folding all 4 projections of a single block (with optional row-major
     // INT8 output buffers for direct numerical inspection in unit tests).
@@ -127,7 +169,8 @@ public:
         float strength,
         const std::array<int8_t*, 4>* debug_rowmajor_out,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        StaticArena* scratch_arena = nullptr);
 
     // Optional helper to also fold BF16 weights in-place (e.g. token_refiner.* if present in LoRA).
     static bool fold_bf16_weight_inplace(
@@ -139,7 +182,8 @@ public:
         int32_t K,
         float strength,
         hipStream_t stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        StaticArena* scratch_arena = nullptr);
 
     static bool fold_bf16_weight_inplace(
         std::span<const H3LoRASpec> loras,
@@ -149,7 +193,8 @@ public:
         int32_t N,
         int32_t K,
         hipStream_t stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        StaticArena* scratch_arena = nullptr);
 
 private:
     H3LoRAFoldStats stats_{};

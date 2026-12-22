@@ -226,13 +226,13 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
     gpu_->d_emb_out = alloc_bf16(embed_2_.out_features);
     gpu_->d_all_mod = alloc_bf16(static_cast<size_t>(total_res) * 2 * C);
 
-    PinnedStagingBuffer h2d_stage;
+    DoublePinnedStagingBuffer h2d_stage;
     if (!h2d_stage.init()) {
         if (err) *err = "hipHostMalloc failed for Upscaler3D H2D staging";
         return false;
     }
     auto stage_h2d = [&](void* dst, const void* src, size_t nb, const char* what) -> bool {
-        if (h2d_stage.h2d(dst, src, nb, stream)) return true;
+        if (h2d_stage.h2d_async(dst, src, nb, stream)) return true;
         if (err) *err = std::string(what) + ": pinned H2D failed";
         return false;
     };
@@ -347,6 +347,10 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
         !stage_h2d(gpu_->d_latents_mean, latents_mean_.data(), latents_mean_.size() * 4, "mean") ||
         !stage_h2d(gpu_->d_latents_std, latents_std_.data(), latents_std_.size() * 4, "std")) return false;
     gpu_->cached_mean = latents_mean_; gpu_->cached_std = latents_std_;
+    if (!h2d_stage.flush()) {
+        if (err) *err = "Upscaler3D H2D staging flush failed";
+        return false;
+    }
     return check_hip(hipStreamSynchronize(stream), "stage sync", err);
 }
 

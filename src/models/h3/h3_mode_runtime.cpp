@@ -1554,6 +1554,30 @@ bool H3DualPassScheduler::build_schedule(
         set_err(err, "H3DualPassScheduleConfig.dense_steps must be >= 0");
         return false;
     }
+    if (cfg.spark_layer_mask_reuse < 1) {
+        set_err(err, "H3DualPassScheduleConfig.spark_layer_mask_reuse must be >= 1");
+        return false;
+    }
+    std::vector<float> step_spark_topk(static_cast<size_t>(cfg.steps), cfg.spark_topk);
+    if (!cfg.spark_topk_per_step.empty()) {
+        if (static_cast<int32_t>(cfg.spark_topk_per_step.size()) != cfg.steps) {
+            set_err(err, "H3DualPassScheduleConfig.spark_topk_per_step size mismatch vs steps");
+            return false;
+        }
+        for (int32_t s = 0; s < cfg.steps; ++s) {
+            const float r = cfg.spark_topk_per_step[static_cast<size_t>(s)];
+            if (!std::isfinite(r) || r <= 0.0f || r > 1.0f) {
+                set_err(err, "H3DualPassScheduleConfig.spark_topk_per_step ratio must be in (0, 1]");
+                return false;
+            }
+            step_spark_topk[static_cast<size_t>(s)] = r;
+        }
+    } else if (!cfg.spark_topk_schedule.empty()) {
+        if (!build_spark_topk_schedule(
+                cfg.spark_topk_schedule, cfg.steps, cfg.dense_steps, cfg.spark_topk, step_spark_topk, err)) {
+            return false;
+        }
+    }
 
     static constexpr int32_t kDiscreteTimesteps = 1000;
     std::array<double, kDiscreteTimesteps> table_sigmas{};
@@ -1604,6 +1628,7 @@ bool H3DualPassScheduler::build_schedule(
         p.need_uncond_pass = need_uncond;
         p.use_spark = (s >= cfg.dense_steps);
         p.lock_audio = cfg.lock_audio;
+        p.spark_topk = step_spark_topk[static_cast<size_t>(s)];
         out_table.steps[static_cast<size_t>(s)] = p;
     }
     return true;

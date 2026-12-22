@@ -241,19 +241,39 @@ bool probe_h3_fun_controlnet(const std::string& safetensors_path, H3FunControlNe
         if (parse_idx(k, "control_blocks.", idx, &rest) || parse_idx(k, "blocks.", idx, &rest)) {
             blks.insert(idx);
             if (!dt_set && (e.dtype == DType::BF16 || e.dtype == DType::F16 || e.dtype == DType::I8 || e.dtype == DType::F32)) { out.weight_dtype = e.dtype; dt_set = true; }
-            if (idx == *blks.begin() && rest.find("before_proj") != std::string_view::npos) out.first_block_has_before_proj = true;
             if (rest.find("after_proj") != std::string_view::npos) afters.insert(idx);
             if ((rest == "mlp.fc2.weight" || rest == "ffn.fc2.weight") && e.shape.size() == 2) { out.hidden_size = static_cast<int32_t>(e.shape[0]); out.ffn_hidden_size = static_cast<int32_t>(e.shape[1]); }
-            else if (rest == "attn.out_proj.weight" && e.shape.size() == 2) attn_inner = static_cast<int32_t>(e.shape[1]);
+            else if (rest == "attn.out_proj.weight" && e.shape.size() == 2) { attn_inner = static_cast<int32_t>(e.shape[1]); if (out.hidden_size == 0) out.hidden_size = static_cast<int32_t>(e.shape[0]); }
+            else if (rest == "attn.qkv_proj.weight" && e.shape.size() == 2) { if (attn_inner == 0) attn_inner = static_cast<int32_t>(e.shape[0] / 3); if (out.hidden_size == 0) out.hidden_size = static_cast<int32_t>(e.shape[1]); }
             else if ((rest == "attn.q_norm.weight" || rest == "attn.norm_q.weight") && e.shape.size() == 1) out.attention_head_dim = static_cast<int32_t>(e.shape[0]);
-            else if ((rest == "adaln_proj.linear.weight" || rest == "adaln_proj.weight") && e.shape.size() == 2) { out.adaln_out_features = static_cast<int32_t>(e.shape[0]); out.time_embed_dim = static_cast<int32_t>(e.shape[1]); }
+            else if ((rest == "adaln_proj.linear.weight" || rest == "adaln_proj.weight") && e.shape.size() == 2) {
+                out.adaln_out_features = static_cast<int32_t>(e.shape[0]);
+                out.adaln_in_dim = static_cast<int32_t>(e.shape[1]);
+                out.time_embed_dim = out.adaln_in_dim;
+                if (out.adaln_in_dim > 0 && out.adaln_in_dim <= 64) out.use_adaln_curves = true;
+            }
             else if (rest.find("adaln_curves") != std::string_view::npos && !e.shape.empty()) { out.use_adaln_curves = true; out.adaln_out_features = static_cast<int32_t>(e.shape.back()); }
         }
         if ((k.find("control_proj_in") != std::string::npos || k.find("control_img_in") != std::string::npos) && k.find("weight") != std::string::npos && e.shape.size() >= 2) {
             out.has_control_proj_in = true;
+            out.control_proj_in_dtype = e.dtype;
+            out.control_proj_in_shape = e.shape;
             int64_t cin = 1; for (size_t d = 1; d < e.shape.size(); ++d) cin *= e.shape[d];
             out.control_in_dim = static_cast<int32_t>(cin);
+            if (out.hidden_size == 0) out.hidden_size = static_cast<int32_t>(e.shape[0]);
             if (out.patch_dim == 0) out.patch_dim = out.control_in_dim / 2;
+        }
+    }
+    if (!blks.empty()) {
+        const int32_t first_blk = *blks.begin();
+        for (const auto& rk : st.keys()) {
+            std::string k = strip_pfx(rk);
+            int32_t idx = -1; std::string_view rest;
+            if ((parse_idx(k, "control_blocks.", idx, &rest) || parse_idx(k, "blocks.", idx, &rest)) &&
+                idx == first_blk && rest.find("before_proj") != std::string_view::npos) {
+                out.first_block_has_before_proj = true;
+                break;
+            }
         }
     }
     out.num_control_blocks = static_cast<int32_t>(blks.size());
@@ -262,8 +282,14 @@ bool probe_h3_fun_controlnet(const std::string& safetensors_path, H3FunControlNe
     out.all_blocks_have_after_proj = static_cast<int32_t>(afters.size()) >= out.num_control_blocks;
     for (const auto& [mk, mv] : st.metadata()) {
         if (mk == "converted_from") out.converted_from = mv;
+        if (mk == "minimax_h3_fun_controlnet") {
+            out.minimax_h3_fun_controlnet_tag = mv;
+            if (lower_str(mv).find("adaln_basis") != std::string::npos || lower_str(mv).find("curve") != std::string::npos) {
+                out.use_adaln_curves = true;
+            }
+        }
         if (mk == "inpaint_masked_pixel_mode" && mv.find("post_norm") != std::string::npos) out.inpaint_post_norm = true;
-        if (mk == "fc1_swiglu_swapped" && mv == "true") out.fc1_swiglu_swapped = true;
+        if (mk == "fc1_swiglu_swapped" && lower_str(mv) == "true") out.fc1_swiglu_swapped = true;
         std::vector<double> il;
         if ((mk == "control_blocks_places" || mk == "injection_layers") && parse_num_list(mv, il)) {
             out.injection_layers.clear(); for (double v : il) out.injection_layers.push_back(static_cast<int32_t>(v));
@@ -277,6 +303,43 @@ bool probe_h3_fun_controlnet(const std::string& safetensors_path, H3FunControlNe
     }
     out.contains_layers_0_10_20_30_40 = true;
     for (int32_t r : {0, 10, 20, 30, 40}) if (std::find(out.injection_layers.begin(), out.injection_layers.end(), r) == out.injection_layers.end()) out.contains_layers_0_10_20_30_40 = false;
+    return true;
+}
+
+bool validate_h3_fun_controlnet_union20(const std::string& safetensors_path, H3FunControlNetSchema& out, std::string* err) {
+    if (!probe_h3_fun_controlnet(safetensors_path, out, err)) return false;
+    if (out.use_adaln_curves) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: pruned/curve-basis AdaLN checkpoints are unsupported");
+        return false;
+    }
+    if (out.num_control_blocks != 10) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: expected 10 control_blocks, got " + std::to_string(out.num_control_blocks));
+        return false;
+    }
+    static const std::vector<int32_t> kExpectedPlaces = {0, 5, 10, 15, 20, 25, 30, 35, 40, 45};
+    if (out.injection_layers != kExpectedPlaces) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: control_blocks_places must be [0,5,10,15,20,25,30,35,40,45]");
+        return false;
+    }
+    if (!out.has_control_proj_in || out.control_proj_in_dtype != DType::F32 ||
+        out.control_proj_in_shape.size() != 2 ||
+        out.control_proj_in_shape[0] != 5376 || out.control_proj_in_shape[1] != 196) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: control_proj_in.weight must be F32 [5376, 196]");
+        return false;
+    }
+    if (out.adaln_in_dim != 2688 || out.adaln_out_features != 96768) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: adaln_proj.linear.weight must be [96768, 2688] (got [" +
+                         std::to_string(out.adaln_out_features) + ", " + std::to_string(out.adaln_in_dim) + "])");
+        return false;
+    }
+    if (out.hidden_size != 5376 || out.num_attention_heads != 56 || out.attention_head_dim != 128) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: expected hidden=5376 heads=56 head_dim=128");
+        return false;
+    }
+    if (!out.first_block_has_before_proj || !out.all_blocks_have_after_proj) {
+        set_err(err, "Fun-ControlNet Union 2.0 rejected: missing before_proj on block 0 or after_proj across 10 blocks");
+        return false;
+    }
     return true;
 }
 

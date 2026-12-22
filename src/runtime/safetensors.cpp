@@ -223,6 +223,12 @@ void SafetensorsMmap::close() {
     metadata_.clear();
 }
 
+void SafetensorsMmap::advise(int posix_advice) const noexcept {
+    if (map_base_ != nullptr && map_size_ > 0) {
+        (void)::posix_madvise(const_cast<uint8_t*>(map_base_), map_size_, posix_advice);
+    }
+}
+
 bool SafetensorsMmap::open(const std::string& path, std::string* err) {
     close();
 

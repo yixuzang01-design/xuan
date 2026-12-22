@@ -304,7 +304,10 @@ public:
         fs::path out_dir,
         std::string models_dir = r9700::default_models_dir(),
         std::string input_dir = "",
-        std::string tokenizer_dir = "")
+        std::string tokenizer_dir = "",
+        std::string prompt_cache_dir = "",
+        bool no_prompt_cache = false,
+        bool resident_dit = false)
         : host_(std::move(host)),
           port_(port),
           mock_worker_(mock_worker),
@@ -312,6 +315,9 @@ public:
           models_dir_(std::move(models_dir)),
           input_dir_(std::move(input_dir)),
           tokenizer_dir_(std::move(tokenizer_dir)),
+          prompt_cache_dir_(std::move(prompt_cache_dir)),
+          no_prompt_cache_(no_prompt_cache),
+          resident_dit_(resident_dit),
           parity_api_(make_server_api_config(models_dir_, out_dir_, input_dir_, tokenizer_dir_, mock_worker)) {}
 
     ~H3SingleQueueServer() { stop(); }
@@ -385,7 +391,7 @@ private:
 #ifdef R9700_HAVE_FULL_PIPELINE
                 Tier1BridgeResult bres{};
                 std::string err;
-                const int rc = r9700::app::execute_full_h3_parity_render(job.plan, &bres, &err);
+                const int rc = r9700::app::execute_full_h3_parity_render(job.plan, &bres, &err, warm_ctx_.get());
                 if (rc != 0) {
                     job.error_msg = err.empty() ? "execute_full_h3_parity_render failed" : err;
                     job.sync_resp = ServerHttpResponse{
@@ -453,7 +459,7 @@ private:
 #ifdef R9700_HAVE_FULL_PIPELINE
         Tier1BridgeResult bres{};
         std::string err;
-        const int rc = r9700::app::execute_full_h3_parity_render(job.plan, &bres, &err);
+        const int rc = r9700::app::execute_full_h3_parity_render(job.plan, &bres, &err, warm_ctx_.get());
         if (rc != 0) {
             job.error_msg = err.empty() ? "execute_full_h3_parity_render failed" : err;
             return;
@@ -469,6 +475,26 @@ private:
     }
 
     void worker_loop() {
+#ifdef R9700_HAVE_FULL_PIPELINE
+        if (!mock_worker_) {
+            r9700::app::ParityWarmContext::Options wopts{};
+            wopts.models_dir = models_dir_;
+            wopts.tokenizer_dir = tokenizer_dir_;
+            wopts.prompt_cache_dir = prompt_cache_dir_;
+            wopts.no_prompt_cache = no_prompt_cache_;
+            wopts.resident_dit = resident_dit_;
+            warm_ctx_ = std::make_unique<r9700::app::ParityWarmContext>(std::move(wopts));
+            std::string tok_err;
+            if (!warm_ctx_->prewarm_tokenizer(&tok_err)) {
+                std::fprintf(stderr, "[h3_server] tokenizer prewarm deferred: %s\n", tok_err.c_str());
+            } else {
+                std::fprintf(stderr, "[h3_server] ParityWarmContext ready (prompt_cache=%s dir=%s resident_dit=%s)\n",
+                             warm_ctx_->prompt_cache_enabled() ? "on" : "off",
+                             warm_ctx_->prompt_cache_dir().c_str(),
+                             warm_ctx_->resident_dit_enabled() ? "on" : "off");
+            }
+        }
+#endif
         while (true) {
             std::shared_ptr<QueuedParityJob> job;
             {
@@ -515,6 +541,12 @@ private:
             }
             done_cv_.notify_all();
         }
+#ifdef R9700_HAVE_FULL_PIPELINE
+        if (warm_ctx_) {
+            warm_ctx_->release_gpu_residency();
+            warm_ctx_.reset();
+        }
+#endif
     }
 
     void http_worker_loop() {
@@ -792,6 +824,8 @@ private:
                << "{\"status\":\"ok\",\"single_gpu_queue\":true,\"queue_length\":" << qlen
                << ",\"running_job_id\":" << (run_id.empty() ? "null" : ("\"" + json_escape(run_id) + "\""))
                << ",\"completed_jobs\":" << done_n << ",\"error_jobs\":" << err_n
+               << ",\"resident_dit\":" << (resident_dit_ ? "true" : "false")
+               << ",\"prompt_cache_enabled\":" << (!no_prompt_cache_ ? "true" : "false")
                << ",\"gpu\":{\"found\":" << (g.found ? "true" : "false")
                << ",\"card\":\"" << json_escape(g.card)
                << "\",\"vram_used_bytes\":" << g.vram_used
@@ -961,7 +995,12 @@ private:
     uint16_t port_ = 8799, bound_port_ = 0;
     bool mock_worker_ = false;
     fs::path out_dir_, out_dir_canon_;
-    std::string models_dir_, input_dir_, tokenizer_dir_;
+    std::string models_dir_, input_dir_, tokenizer_dir_, prompt_cache_dir_;
+    bool no_prompt_cache_ = false;
+    bool resident_dit_ = false;
+#ifdef R9700_HAVE_FULL_PIPELINE
+    std::unique_ptr<r9700::app::ParityWarmContext> warm_ctx_;
+#endif
     H3ServerParityApi parity_api_;
     int listen_fd_ = -1;
     std::atomic<bool> running_{false};
@@ -1146,7 +1185,8 @@ bool parse_port_strict(const std::string& raw, uint16_t& out_port) {
 
 void print_server_usage(std::ostream& os) {
     os << "Usage: h3_server [--host 127.0.0.1] [--port 8799] [--output-dir dir] [--input-dir dir] "
-       << "[--models-dir dir] [--tokenizer-dir dir] [--mock-worker] [--self-test]\n";
+       << "[--models-dir dir] [--tokenizer-dir dir] [--prompt-cache-dir dir] [--no-prompt-cache] "
+       << "[--resident-dit] [--mock-worker] [--self-test]\n";
 }
 
 }  // namespace
@@ -1160,6 +1200,9 @@ int main(int argc, char** argv) {
     std::string models_dir = r9700::default_models_dir();
     std::string input_dir;
     std::string tokenizer_dir;
+    std::string prompt_cache_dir;
+    bool no_prompt_cache = false;
+    bool resident_dit = false;
     if (const char* env_in = std::getenv("H3_SERVER_INPUT_DIR"); env_in && env_in[0] != '\0') {
         input_dir = env_in;
     }
@@ -1224,6 +1267,15 @@ int main(int argc, char** argv) {
                 std::cerr << "Error: missing value for --tokenizer-dir\n";
                 return 2;
             }
+        } else if (a == "--prompt-cache-dir") {
+            if (!take_val(prompt_cache_dir)) {
+                std::cerr << "Error: missing value for --prompt-cache-dir\n";
+                return 2;
+            }
+        } else if (a == "--no-prompt-cache" && !has_eq) {
+            no_prompt_cache = true;
+        } else if (a == "--resident-dit" && !has_eq) {
+            resident_dit = true;
         } else {
             std::cerr << "Error: unknown option: " << (argv[i] ? argv[i] : "") << "\n";
             print_server_usage(std::cerr);
@@ -1239,7 +1291,9 @@ int main(int argc, char** argv) {
     (void)::sigaction(SIGINT, &sa, nullptr);
     (void)::sigaction(SIGTERM, &sa, nullptr);
 
-    H3SingleQueueServer srv(host, port, mock_worker, out_dir, models_dir, input_dir, tokenizer_dir);
+    H3SingleQueueServer srv(
+        host, port, mock_worker, out_dir, models_dir, input_dir, tokenizer_dir,
+        prompt_cache_dir, no_prompt_cache, resident_dit);
     if (!srv.start()) {
         std::cerr << "Failed to start h3_server on " << host << ":" << port << "\n";
         return 1;

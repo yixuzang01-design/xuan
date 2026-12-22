@@ -108,6 +108,10 @@ void print_usage() {
               << "    [--ref-image img] [--ref-image-size match|max|32N] [--ref-video mp4] [--ref-audio wav]\n"
               << "    [--lora path[:strength]] [--pass2-lora path[:strength]] [--cfg F] [--pass2-cfg F]\n"
               << "    [--seed N] [--steps N] [--dense-steps N] [--spark-topk F] [--reuse-kv 0|1 (experimental)]\n"
+              << "    [--spark-topk-schedule SPEC] [--pass2-spark-topk-schedule SPEC] [--spark-layer-mask-reuse 1|2] (opt-in Track B; default off)\n"
+              << "    [--controlnet path] [--control-video mp4 | --control-image img] [--control-mode depth|canny|pose|tile|inpaint]\n"
+              << "    [--control-strength F] [--control-start F] [--control-end F] [--control-inpaint-mask path] [--control-source-video mp4] [--pass2-controlnet 0|1]\n"
+              << "    [--prompt-cache-dir dir] [--no-prompt-cache] [--keep-qwen-pagecache]\n"
               << "    [--shift-v F] [--shift-a F] [--video-vae-mode fp16|int8] [--models-dir dir] [--tokenizer-dir dir]\n"
               << "    [--out out.mp4] [--plan-only] [--dry-run] [--json]\n"
               << "  doctor  [--models-dir dir] [--json]\n"
@@ -205,6 +209,21 @@ bool parse_h3_cli_args(const std::vector<std::string>& args, ParsedCli& out, std
             } else if (a == "--spark-topk") {
                 if (!need_val(i, a, v) || !parse_f32_strict(v, out.render.spark_topk) || !(out.render.spark_topk > 0.0f && out.render.spark_topk <= 1.0f))
                     return set_err(err, "invalid --spark-topk: " + v);
+            } else if (a == "--spark-topk-schedule") {
+                if (!need_val(i, a, out.render.spark_topk_schedule)) return false;
+            } else if (a == "--pass2-spark-topk-schedule") {
+                if (!need_val(i, a, out.render.pass2_spark_topk_schedule)) return false;
+            } else if (a == "--spark-layer-mask-reuse") {
+                if (!need_val(i, a, v) || !parse_i32_strict(v, out.render.spark_layer_mask_reuse) ||
+                    (out.render.spark_layer_mask_reuse != 1 && out.render.spark_layer_mask_reuse != 2)) {
+                    return set_err(err, "--spark-layer-mask-reuse expects 1 or 2");
+                }
+            } else if (a == "--prompt-cache-dir") {
+                if (!need_val(i, a, out.render.prompt_cache_dir) || out.render.prompt_cache_dir.empty()) return set_err(err, "empty --prompt-cache-dir");
+            } else if (a == "--no-prompt-cache") {
+                out.render.no_prompt_cache = true;
+            } else if (a == "--keep-qwen-pagecache") {
+                out.render.keep_qwen_pagecache = true;
             } else if (a == "--reuse-kv") {
                 if (!need_val(i, a, v) || (v != "0" && v != "1")) return set_err(err, "--reuse-kv expects 0 or 1");
                 out.render.reuse_kv = (v == "1");
@@ -229,6 +248,12 @@ bool parse_h3_cli_args(const std::vector<std::string>& args, ParsedCli& out, std
             const std::string& a = args[i]; std::string v; uint64_t p = 0;
             if (a == "--help" || a == "-h") return (out.subcommand = CliSubcommand::Help, true);
             if (a == "--mock-worker") { out.serve.mock_worker = true; continue; }
+            if (a == "--resident-dit") { out.serve.resident_dit = true; continue; }
+            if (a == "--no-prompt-cache") { out.serve.no_prompt_cache = true; continue; }
+            if (a == "--prompt-cache-dir") {
+                if (!need_val(i, a, out.serve.prompt_cache_dir) || out.serve.prompt_cache_dir.empty()) return set_err(err, "empty --prompt-cache-dir");
+                continue;
+            }
             if (a == "--host") { if (!need_val(i, a, out.serve.host) || out.serve.host.empty()) return set_err(err, "empty --host"); }
             else if (a == "--port") {
                 if (!need_val(i, a, v) || !parse_u64_strict(v, p) || p == 0 || p > 65535) return set_err(err, "invalid --port: " + v);

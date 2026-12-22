@@ -60,6 +60,9 @@ struct ParityCliRequest {
     int32_t dense_steps = 4;
     int32_t pass2_dense_steps = 1;
     float spark_topk = 0.20f;
+    std::string spark_topk_schedule;
+    std::string pass2_spark_topk_schedule;
+    int32_t spark_layer_mask_reuse = 1;
     bool reuse_kv = false;
     bool lock_audio = false;
     // Reference video embedded soundtrack mode: -1 = auto (extract only when prompt cites <Audio/@audio_),
@@ -96,6 +99,23 @@ struct ParityCliRequest {
     std::string audio_vae_path;
     std::string image_vae_path;
     std::string upscaler_3d_path;
+
+    // R5 Fun-ControlNet Union 2.0 options (off by default when controlnet_path is empty)
+    std::string controlnet_path;
+    std::string control_video_path;
+    std::string control_image_path;
+    models::h3::H3ControlNetMode control_mode = models::h3::H3ControlNetMode::Depth;
+    float control_strength = 0.70f;
+    float control_start = 0.0f;
+    float control_end = 0.40f;
+    std::string control_inpaint_mask_path;
+    std::string control_source_video_path;
+    bool pass2_controlnet = false;
+
+    // R3 Prompt Cache & pagecache residency options
+    std::string prompt_cache_dir;
+    bool no_prompt_cache = false;
+    bool keep_qwen_pagecache = false;
 
     bool plan_only = false;
     bool dry_run = false;

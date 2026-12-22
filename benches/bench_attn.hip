@@ -345,13 +345,15 @@ bool run_perf_benchmarks(hipStream_t stream) {
         float dense_limit_ms;
         float spark_limit_ms;
     };
-    const Workload workloads[2] = {
-        {"Workload A (544p)",  21504,   95.0f,  40.0f},
-        {"Workload B (1088p)", 77824, 1050.0f, 320.0f},
+    const Workload workloads[4] = {
+        {"Workload A (544p)",            21504,   95.0f,  40.0f},
+        {"Workload B (1088p)",           77824, 1050.0f, 320.0f},
+        {"Workload C (544p-unaligned)",  37580,  290.0f, 110.0f},
+        {"Workload D (1088p-unaligned)", 79778, 1120.0f, 350.0f},
     };
 
-    // Allocate once from StaticArena for the largest workload (S=77824)
-    const int32_t max_S = 77824;
+    // Allocate once from StaticArena for the largest workload (S=79778)
+    const int32_t max_S = 79778;
     const size_t qkv_elems = static_cast<size_t>(max_S) * 3 * H * D;
     const size_t out_elems = static_cast<size_t>(max_S) * H * D;
     const size_t ws_bytes  = r9700::kernels::attn_workspace_bytes(max_S, H, D, true);

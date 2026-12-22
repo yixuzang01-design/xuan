@@ -118,7 +118,8 @@ void cpu_pack_tiled_a(
     const int8_t* src,
     int32_t M,
     int32_t K,
-    std::vector<int8_t>& dst)
+    std::vector<int8_t>& dst,
+    bool preswizzle = false)
 {
     const int32_t m_pad = r9700::kernels::tiled_a_padded_rows(M);
     const int32_t num_k_tiles = K / 64;
@@ -126,22 +127,73 @@ void cpu_pack_tiled_a(
     for (int32_t m = 0; m < M; ++m) {
         const int32_t mb = m / 128;
         const int32_t mi = m % 128;
+        const int32_t x16 = (mi >> 2) & 3;
+        const bool swap8 = ((mi >> 1) & 1) != 0;
         for (int32_t kb = 0; kb < num_k_tiles; ++kb) {
-            std::memcpy(
-                dst.data() + (static_cast<size_t>(mb) * num_k_tiles + kb) * (128 * 64) + mi * 64,
-                src + static_cast<size_t>(m) * K + kb * 64,
-                64);
+            const int8_t* row_src = src + static_cast<size_t>(m) * K + kb * 64;
+            int8_t* row_dst =
+                dst.data() + (static_cast<size_t>(mb) * num_k_tiles + kb) * (128 * 64) + mi * 64;
+            if (!preswizzle) {
+                std::memcpy(row_dst, row_src, 64);
+            } else {
+                for (int32_t c16 = 0; c16 < 4; ++c16) {
+                    const int32_t pc16 = c16 ^ x16;
+                    const int8_t* s16 = row_src + c16 * 16;
+                    int8_t* d16 = row_dst + pc16 * 16;
+                    if (swap8) {
+                        std::memcpy(d16 + 0, s16 + 8, 8);
+                        std::memcpy(d16 + 8, s16 + 0, 8);
+                    } else {
+                        std::memcpy(d16, s16, 16);
+                    }
+                }
+            }
         }
     }
+}
+
+__device__ __forceinline__ uint32_t pcg_hash_u32(uint32_t v) {
+    uint32_t state = v * 747796405u + 2891336453u;
+    uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+// High-entropy zero-mean Gaussian-like (Irwin-Hall) INT8 generator mimicking ConvRot/Hadamard activations
+__global__ void fill_hadamard_int8_kernel(uint32_t* dst_u32, size_t n_u32, uint32_t seed) {
+    const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= n_u32) return;
+    uint32_t packed = 0u;
+    #pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+        uint32_t h = pcg_hash_u32(static_cast<uint32_t>(idx * 4u + lane) ^ seed);
+        // Sum 4 uniform bytes in [0, 255] -> [0, 1020], mean 510; shift and scale to [-127, 127]
+        int32_t s = static_cast<int32_t>((h & 0xFFu) + ((h >> 8) & 0xFFu) +
+                                         ((h >> 16) & 0xFFu) + ((h >> 24) & 0xFFu)) - 510;
+        int32_t q = s >> 2; // [-127, 127], approx N(0, ~37^2)
+        if (q < -127) q = -127;
+        if (q > 127) q = 127;
+        packed |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (lane * 8));
+    }
+    dst_u32[idx] = packed;
+}
+
+__global__ void fill_realistic_scales_kernel(float* scales, int32_t M) {
+    const int32_t idx = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= M) return;
+    uint32_t h = pcg_hash_u32(static_cast<uint32_t>(idx) ^ 0x51A7E123u);
+    float u = static_cast<float>(h & 0xFFFFu) * (1.0f / 65536.0f);
+    scales[idx] = 0.008f + 0.012f * u;
 }
 
 struct DeviceLinearWeight {
     int8_t* d_raw = nullptr;
     int8_t* d_tiled = nullptr;
+    int8_t* d_tiled_preswiz = nullptr;
     float* d_scale = nullptr;
     __hip_bfloat16* d_bias = nullptr;
     r9700::QuantWeightView view_raw{};
     r9700::QuantWeightView view_tiled{};
+    r9700::QuantWeightView view_tiled_preswiz{};
 
     void load(const r9700::SafetensorsMmap& st,
               const std::string& w_key,
@@ -166,24 +218,32 @@ struct DeviceLinearWeight {
             HIP_CHECK(hipMemcpy(d_bias, eb.host_ptr, eb.nbytes(), hipMemcpyHostToDevice));
         }
 
-        view_raw = r9700::QuantWeightView{d_raw, d_scale, d_bias, N, K, group_size, false};
+        view_raw = r9700::QuantWeightView{d_raw, d_scale, d_bias, N, K, group_size, false, false};
         view_tiled = view_raw;
+        view_tiled_preswiz = view_raw;
         if (build_tiled) {
             size_t tb = r9700::kernels::tiled_weight_i8_bytes(N, K);
             HIP_CHECK(hipMalloc(&d_tiled, tb));
-            r9700::kernels::launch_repack_weight_i8_tiled(d_raw, d_tiled, N, K, nullptr);
+            r9700::kernels::launch_repack_weight_i8_tiled(d_raw, d_tiled, N, K, nullptr, false);
+            HIP_CHECK(hipMalloc(&d_tiled_preswiz, tb));
+            r9700::kernels::launch_repack_weight_i8_tiled(d_raw, d_tiled_preswiz, N, K, nullptr, true);
             HIP_CHECK(hipDeviceSynchronize());
             view_tiled.qdata = d_tiled;
             view_tiled.weight_tiled = true;
+            view_tiled.weight_preswizzled = false;
+            view_tiled_preswiz.qdata = d_tiled_preswiz;
+            view_tiled_preswiz.weight_tiled = true;
+            view_tiled_preswiz.weight_preswizzled = true;
         }
     }
 
     void release() {
         if (d_raw) HIP_CHECK(hipFree(d_raw));
         if (d_tiled) HIP_CHECK(hipFree(d_tiled));
+        if (d_tiled_preswiz) HIP_CHECK(hipFree(d_tiled_preswiz));
         if (d_scale) HIP_CHECK(hipFree(d_scale));
         if (d_bias) HIP_CHECK(hipFree(d_bias));
-        d_raw = d_tiled = nullptr;
+        d_raw = d_tiled = d_tiled_preswiz = nullptr;
         d_scale = nullptr;
         d_bias = nullptr;
     }
@@ -314,7 +374,8 @@ int main() {
                             bool test_tiled_a,
                             const __hip_bfloat16* h_ref_ck,
                             const __hip_bfloat16* h_ref_deq,
-                            int32_t M_deq)
+                            int32_t M_deq,
+                            bool a_preswizzled = false)
     {
         int8_t* d_a = nullptr;
         float* d_as = nullptr;
@@ -322,7 +383,7 @@ int main() {
 
         if (test_tiled_a) {
             std::vector<int8_t> h_tiled;
-            cpu_pack_tiled_a(h_aq, M, wv.K, h_tiled);
+            cpu_pack_tiled_a(h_aq, M, wv.K, h_tiled, a_preswizzled);
             HIP_CHECK(hipMalloc(&d_a, h_tiled.size()));
             HIP_CHECK(hipMemcpy(d_a, h_tiled.data(), h_tiled.size(), hipMemcpyHostToDevice));
         } else {
@@ -333,7 +394,8 @@ int main() {
         HIP_CHECK(hipMemcpy(d_as, h_as, M * sizeof(float), hipMemcpyHostToDevice));
         HIP_CHECK(hipMalloc(&d_out, static_cast<size_t>(M) * wv.N * sizeof(__hip_bfloat16)));
 
-        r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_out, M, test_tiled_a, nullptr);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_out, M, test_tiled_a, nullptr,
+                                            nullptr, a_preswizzled, 0);
         HIP_CHECK(hipDeviceSynchronize());
 
         std::vector<__hip_bfloat16> h_out(static_cast<size_t>(M) * wv.N);
@@ -397,6 +459,8 @@ int main() {
                      keys.qkv_weight, keys.qkv_scale, keys.qkv_bias, false, r_ck, r_dq, 64);
         check_linear("qkv_proj (tiled A+B)", aq, as, 1024, w_qkv.view_tiled,
                      keys.qkv_weight, keys.qkv_scale, keys.qkv_bias, true, r_ck, r_dq, 64);
+        check_linear("qkv_proj (preswiz A+B)", aq, as, 1024, w_qkv.view_tiled_preswiz,
+                     keys.qkv_weight, keys.qkv_scale, keys.qkv_bias, true, r_ck, r_dq, 64, true);
     }
 
     // 3. out_proj (M=64 WMMA)
@@ -411,7 +475,7 @@ int main() {
                      static_cast<const __hip_bfloat16*>(st_b0.at("out_deq64").host_ptr), 64);
     }
 
-    // 4. mlp.fc1 (M=64 WMMA)
+    // 4. mlp.fc1 (M=64 WMMA, tiled + preswizzled + paired SwiGLU parity)
     {
         std::vector<int8_t> aq; std::vector<float> as;
         cpu_convrot_quant_ref(
@@ -421,6 +485,10 @@ int main() {
                      keys.fc1_weight, keys.fc1_scale, keys.fc1_bias, true,
                      static_cast<const __hip_bfloat16*>(st_b0.at("fc1_out").host_ptr),
                      static_cast<const __hip_bfloat16*>(st_b0.at("fc1_deq64").host_ptr), 64);
+        check_linear("mlp.fc1 (preswiz A+B)", aq.data(), as.data(), 64, w_fc1.view_tiled_preswiz,
+                     keys.fc1_weight, keys.fc1_scale, keys.fc1_bias, true,
+                     static_cast<const __hip_bfloat16*>(st_b0.at("fc1_out").host_ptr),
+                     static_cast<const __hip_bfloat16*>(st_b0.at("fc1_deq64").host_ptr), 64, true);
     }
 
     // 5. mlp.fc2 (M=1024 WMMA)
@@ -431,6 +499,133 @@ int main() {
         const auto* r_dq = static_cast<const __hip_bfloat16*>(st_b0.at("fc2_deq64").host_ptr);
         check_linear("mlp.fc2 (tiled A+B)", aq, as, 1024, w_fc2.view_tiled,
                      keys.fc2_weight, keys.fc2_scale, keys.fc2_bias, true, r_ck, r_dq, 64);
+        check_linear("mlp.fc2 (preswiz A+B)", aq, as, 1024, w_fc2.view_tiled_preswiz,
+                     keys.fc2_weight, keys.fc2_scale, keys.fc2_bias, true, r_ck, r_dq, 64, true);
+    }
+
+    // 6. R1-3b: launch_gemm_i8_paired_swiglu_bf16 numerical parity vs w_fc1 + SwiGLU
+    {
+        auto check_paired_swiglu = [&](const char* name,
+                                       const int8_t* h_aq,
+                                       const float* h_as,
+                                       int32_t M,
+                                       const r9700::QuantWeightView& wv,
+                                       bool test_tiled_a,
+                                       bool a_preswizzled,
+                                       int64_t out_row_stride_elems)
+        {
+            const int32_t F = wv.N / 2;
+            const int64_t ldc = (out_row_stride_elems > 0) ? out_row_stride_elems : static_cast<int64_t>(F);
+            int8_t* d_a = nullptr;
+            float* d_as = nullptr;
+            __hip_bfloat16* d_fc1 = nullptr;
+            __hip_bfloat16* d_mid = nullptr;
+
+            if (test_tiled_a) {
+                std::vector<int8_t> h_tiled;
+                cpu_pack_tiled_a(h_aq, M, wv.K, h_tiled, a_preswizzled);
+                HIP_CHECK(hipMalloc(&d_a, h_tiled.size()));
+                HIP_CHECK(hipMemcpy(d_a, h_tiled.data(), h_tiled.size(), hipMemcpyHostToDevice));
+            } else {
+                HIP_CHECK(hipMalloc(&d_a, static_cast<size_t>(M) * wv.K));
+                HIP_CHECK(hipMemcpy(d_a, h_aq, static_cast<size_t>(M) * wv.K, hipMemcpyHostToDevice));
+            }
+            HIP_CHECK(hipMalloc(&d_as, static_cast<size_t>(M) * sizeof(float)));
+            HIP_CHECK(hipMemcpy(d_as, h_as, static_cast<size_t>(M) * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMalloc(&d_fc1, static_cast<size_t>(M) * wv.N * sizeof(__hip_bfloat16)));
+            HIP_CHECK(hipMalloc(&d_mid, static_cast<size_t>(M) * static_cast<size_t>(ldc) * sizeof(__hip_bfloat16)));
+            HIP_CHECK(hipMemset(d_mid, 0, static_cast<size_t>(M) * static_cast<size_t>(ldc) * sizeof(__hip_bfloat16)));
+
+            // Reference 1: separate w_fc1 GEMM -> BF16 -> SwiGLU on host
+            r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_fc1, M, test_tiled_a, nullptr,
+                                                nullptr, a_preswizzled, 0);
+            // Target: fused paired Gate+Up GEMM + SwiGLU
+            r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(
+                d_a, wv, d_as, d_mid, M, test_tiled_a, nullptr, a_preswizzled, out_row_stride_elems);
+            HIP_CHECK(hipDeviceSynchronize());
+
+            std::vector<__hip_bfloat16> h_fc1(static_cast<size_t>(M) * wv.N);
+            std::vector<__hip_bfloat16> h_mid_strided(static_cast<size_t>(M) * static_cast<size_t>(ldc));
+            HIP_CHECK(hipMemcpy(h_fc1.data(), d_fc1, h_fc1.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_mid_strided.data(), d_mid, h_mid_strided.size() * sizeof(__hip_bfloat16),
+                                hipMemcpyDeviceToHost));
+
+            std::vector<__hip_bfloat16> h_mid(static_cast<size_t>(M) * F);
+            std::vector<__hip_bfloat16> h_ref_sep(static_cast<size_t>(M) * F);
+            for (int32_t m = 0; m < M; ++m) {
+                const __hip_bfloat16* fc1_row = h_fc1.data() + static_cast<size_t>(m) * wv.N;
+                const __hip_bfloat16* mid_row = h_mid_strided.data() + static_cast<size_t>(m) * static_cast<size_t>(ldc);
+                for (int32_t f = 0; f < F; ++f) {
+                    h_mid[static_cast<size_t>(m) * F + f] = mid_row[f];
+                    float g = __bfloat162float(fc1_row[f]);
+                    float u = __bfloat162float(fc1_row[f + F]);
+                    float silu = (g < -80.0f) ? 0.0f : (g / (1.0f + std::exp(-g)));
+                    h_ref_sep[static_cast<size_t>(m) * F + f] = __float2bfloat16(silu * u);
+                }
+            }
+
+            // Reference 2: exact CPU INT8 GEMM -> BF16 -> SwiGLU (first M_exact rows)
+            const int32_t M_exact = std::min(M, 4);
+            const auto* hw = static_cast<const int8_t*>(st_model.at(keys.fc1_weight).host_ptr);
+            const auto* hws = static_cast<const float*>(st_model.at(keys.fc1_scale).host_ptr);
+            const __hip_bfloat16* hb = (!keys.fc1_bias.empty() && st_model.has(keys.fc1_bias))
+                ? static_cast<const __hip_bfloat16*>(st_model.at(keys.fc1_bias).host_ptr) : nullptr;
+            std::vector<__hip_bfloat16> h_exact(static_cast<size_t>(M_exact) * F);
+            for (int32_t f = 0; f < F; ++f) {
+                const int8_t* wg_row = hw + static_cast<size_t>(f) * wv.K;
+                const int8_t* wu_row = hw + static_cast<size_t>(f + F) * wv.K;
+                const float wsg = hws[f];
+                const float wsu = hws[f + F];
+                const float bzg = hb ? __bfloat162float(hb[f]) : 0.0f;
+                const float bzu = hb ? __bfloat162float(hb[f + F]) : 0.0f;
+                for (int32_t m = 0; m < M_exact; ++m) {
+                    const int8_t* a_row = h_aq + static_cast<size_t>(m) * wv.K;
+                    int32_t acc_g = 0;
+                    int32_t acc_u = 0;
+                    for (int32_t k = 0; k < wv.K; ++k) {
+                        const int32_t av = static_cast<int32_t>(a_row[k]);
+                        acc_g += av * static_cast<int32_t>(wg_row[k]);
+                        acc_u += av * static_cast<int32_t>(wu_row[k]);
+                    }
+                    float g = __bfloat162float(__float2bfloat16(static_cast<float>(acc_g) * (h_as[m] * wsg) + bzg));
+                    float u = __bfloat162float(__float2bfloat16(static_cast<float>(acc_u) * (h_as[m] * wsu) + bzu));
+                    float silu = (g < -80.0f) ? 0.0f : (g / (1.0f + std::exp(-g)));
+                    h_exact[static_cast<size_t>(m) * F + f] = __float2bfloat16(silu * u);
+                }
+            }
+
+            auto m_sep = compute_bf16_metrics(h_mid.data(), h_ref_sep.data(), h_mid.size());
+            auto m_i8  = compute_bf16_metrics(h_mid.data(), h_exact.data(), h_exact.size());
+            std::printf("[%-30s] vs_SepFc1SwiGLU: relL2=%.4e PSNR=%.1f dB | vs_ExactI8: relL2=%.4e PSNR=%.1f dB\n",
+                        name, m_sep.rel_l2, m_sep.psnr, m_i8.rel_l2, m_i8.psnr);
+            if (m_sep.rel_l2 >= 3e-3 || m_i8.rel_l2 >= 3e-3) {
+                all_pass = false;
+            }
+
+            HIP_CHECK(hipFree(d_a));
+            HIP_CHECK(hipFree(d_as));
+            HIP_CHECK(hipFree(d_fc1));
+            HIP_CHECK(hipFree(d_mid));
+        };
+
+        std::vector<int8_t> aq64; std::vector<float> as64;
+        cpu_convrot_quant_ref(
+            static_cast<const __hip_bfloat16*>(st_b0.at("h2_mod64").host_ptr),
+            64, 5376, 256, false, aq64, as64);
+        check_paired_swiglu("paired_swiglu (raw, M=64)", aq64.data(), as64.data(), 64,
+                            w_fc1.view_raw, false, false, 0);
+        check_paired_swiglu("paired_swiglu (tiled, M=64)", aq64.data(), as64.data(), 64,
+                            w_fc1.view_tiled, true, false, 0);
+        check_paired_swiglu("paired_swiglu (preswiz, M=64)", aq64.data(), as64.data(), 64,
+                            w_fc1.view_tiled_preswiz, true, true, 0);
+        check_paired_swiglu("paired_swiglu (fallback M=4)", aq64.data(), as64.data(), 4,
+                            w_fc1.view_tiled_preswiz, true, true, 14464);
+
+        // Multi-tile M=1024 parity + padded out_row_stride_elems=14464 (uses real [1024, 5376] quantized input)
+        const auto* aq1024 = static_cast<const int8_t*>(st_b0.at("norm1_mod_q").host_ptr);
+        const auto* as1024 = static_cast<const float*>(st_b0.at("norm1_mod_scale").host_ptr);
+        check_paired_swiglu("paired_swiglu (M=1024,ld=14464)", aq1024, as1024, 1024,
+                            w_fc1.view_tiled_preswiz, true, true, 14464);
     }
 
     // Benchmark adaln_proj GEMV (M=3)
@@ -577,6 +772,113 @@ int main() {
 
     bench_4_gemms("Workload-A", 21504, 95.0);
     bench_4_gemms("Workload-B", 77824, 310.0);
+
+    // High-entropy Hadamard-distributed INT8 benchmark report (preswizzle=true + paired fc1+SwiGLU)
+    auto bench_high_entropy = [&](const char* label, int32_t S_bench) {
+        const int32_t m_pad = r9700::kernels::tiled_a_padded_rows(S_bench);
+        r9700::StaticArena arena;
+        const size_t a_bytes = static_cast<size_t>(m_pad) * 14336;
+        const size_t need =
+            a_bytes +
+            static_cast<size_t>(S_bench) * sizeof(float) +
+            static_cast<size_t>(S_bench) * 28672 * sizeof(__hip_bfloat16) +
+            16 * 1024 * 1024;
+        if (!arena.init(need)) {
+            std::fprintf(stderr, "[FAIL] StaticArena init failed for high-entropy S=%d\n", S_bench);
+            std::exit(1);
+        }
+        auto* d_a   = static_cast<int8_t*>(arena.alloc(a_bytes));
+        auto* d_as  = static_cast<float*>(arena.alloc(static_cast<size_t>(S_bench) * sizeof(float)));
+        auto* d_out = static_cast<__hip_bfloat16*>(arena.alloc(static_cast<size_t>(S_bench) * 28672 * sizeof(__hip_bfloat16)));
+
+        hipStream_t st;
+        HIP_CHECK(hipStreamCreate(&st));
+        const size_t n_u32 = a_bytes / 4;
+        fill_hadamard_int8_kernel<<<static_cast<uint32_t>((n_u32 + 255) / 256), 256, 0, st>>>(
+            reinterpret_cast<uint32_t*>(d_a), n_u32, 20261221u ^ static_cast<uint32_t>(S_bench));
+        fill_realistic_scales_kernel<<<static_cast<uint32_t>((S_bench + 255) / 256), 256, 0, st>>>(d_as, S_bench);
+        HIP_CHECK(hipStreamSynchronize(st));
+
+        hipEvent_t e0, e1;
+        HIP_CHECK(hipEventCreate(&e0));
+        HIP_CHECK(hipEventCreate(&e1));
+
+        auto bench_op = [&](const char* op_name, int32_t N_ops, int32_t K_ops, auto&& launch_fn) {
+            for (int w = 0; w < 3; ++w) launch_fn(st);
+            HIP_CHECK(hipStreamSynchronize(st));
+            std::vector<float> ts(11);
+            for (int i = 0; i < 11; ++i) {
+                HIP_CHECK(hipEventRecord(e0, st));
+                launch_fn(st);
+                HIP_CHECK(hipEventRecord(e1, st));
+                HIP_CHECK(hipEventSynchronize(e1));
+                HIP_CHECK(hipEventElapsedTime(&ts[i], e0, e1));
+            }
+            std::sort(ts.begin(), ts.end());
+            double med = ts[5], p90 = ts[9];
+            double tops = (2.0 * S_bench * N_ops * K_ops) / (med * 1e9);
+            std::printf("  [HiEnt %-15s S=%d] [M=%d, N=%d, K=%d] Median=%.3f ms  P90=%.3f ms (%.1f TOPS)\n",
+                        op_name, S_bench, S_bench, N_ops, K_ops, med, p90, tops);
+            return med;
+        };
+
+        std::printf("--- %s (S=%d) High-Entropy Hadamard INT8 (preswizzle=1 + Paired SwiGLU) ---\n",
+                    label, S_bench);
+        bench_op("qkv_proj(pw)", w_qkv.view_tiled_preswiz.N, w_qkv.view_tiled_preswiz.K, [&](hipStream_t s) {
+            r9700::kernels::launch_gemm_i8_bf16(d_a, w_qkv.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);
+        });
+        bench_op("out_proj(pw)", w_out.view_tiled_preswiz.N, w_out.view_tiled_preswiz.K, [&](hipStream_t s) {
+            r9700::kernels::launch_gemm_i8_bf16(d_a, w_out.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);
+        });
+        bench_op("mlp.fc1(pw)", w_fc1.view_tiled_preswiz.N, w_fc1.view_tiled_preswiz.K, [&](hipStream_t s) {
+            r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);
+        });
+        bench_op("fc1+swiglu(pw)", w_fc1.view_tiled_preswiz.N, w_fc1.view_tiled_preswiz.K, [&](hipStream_t s) {
+            r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(
+                d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, true, 14464);
+        });
+        bench_op("mlp.fc2(pw)", w_fc2.view_tiled_preswiz.N, w_fc2.view_tiled_preswiz.K, [&](hipStream_t s) {
+            r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc2.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);
+        });
+
+        // Full 4-GEMM HIP Graph with preswizzle + fused paired fc1+SwiGLU
+        r9700::GraphRunner gr;
+        gr.begin_capture(st);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_qkv.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, 0);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_out.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, 0);
+        r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, st, true, 14464);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc2.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, 0);
+        gr.end_capture_and_instantiate(st);
+
+        for (int w = 0; w < 3; ++w) gr.launch(st);
+        HIP_CHECK(hipStreamSynchronize(st));
+        std::vector<float> gts(11);
+        for (int i = 0; i < 11; ++i) {
+            HIP_CHECK(hipEventRecord(e0, st));
+            gr.launch(st);
+            HIP_CHECK(hipEventRecord(e1, st));
+            HIP_CHECK(hipEventSynchronize(e1));
+            HIP_CHECK(hipEventElapsedTime(&gts[i], e0, e1));
+        }
+        std::sort(gts.begin(), gts.end());
+        double med = gts[5], p90 = gts[9];
+        double total_ops = 2.0 * S_bench * (
+            static_cast<double>(w_qkv.view_tiled_preswiz.N) * w_qkv.view_tiled_preswiz.K +
+            static_cast<double>(w_out.view_tiled_preswiz.N) * w_out.view_tiled_preswiz.K +
+            static_cast<double>(w_fc1.view_tiled_preswiz.N) * w_fc1.view_tiled_preswiz.K +
+            static_cast<double>(w_fc2.view_tiled_preswiz.N) * w_fc2.view_tiled_preswiz.K);
+        double avg_tops = total_ops / (med * 1e9);
+        std::printf("[PERF-HiEnt %s S=%d 4-GEMM(pw+PairedSwiGLU) Graph] Median=%.3f ms  P90=%.3f ms  Avg=%.1f TOPS\n",
+                    label, S_bench, med, p90, avg_tops);
+
+        HIP_CHECK(hipEventDestroy(e0));
+        HIP_CHECK(hipEventDestroy(e1));
+        gr.reset();
+        HIP_CHECK(hipStreamDestroy(st));
+    };
+
+    bench_high_entropy("Workload-A", 21504);
+    bench_high_entropy("Workload-B", 77824);
 
     w_adaln.release();
     w_qkv.release();

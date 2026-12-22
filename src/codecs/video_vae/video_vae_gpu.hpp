@@ -1,5 +1,6 @@
 #pragma once
 
+#include "codecs/video_vae/av_mux_io.hpp"
 #include "codecs/video_vae/video_vae.hpp"
 
 namespace r9700::video_vae {
@@ -72,6 +73,22 @@ bool decode_video_vae_latents_gpu(
     int32_t latent_h,
     int32_t latent_w,
     std::vector<float>& out_frames_thwc_f32,
+    int32_t& out_num_frames,
+    int32_t& out_height,
+    int32_t& out_width,
+    hipStream_t stream,
+    std::string* err = nullptr);
+
+bool decode_video_vae_latents_u8_stream_gpu(
+    VideoVaeGpuSession& sess,
+    const float* h_z_ncthw,
+    int32_t batch,
+    int32_t channels,
+    int32_t latent_t,
+    int32_t latent_h,
+    int32_t latent_w,
+    int32_t max_output_frames,
+    StreamingMp4Muxer& muxer,
     int32_t& out_num_frames,
     int32_t& out_height,
     int32_t& out_width,

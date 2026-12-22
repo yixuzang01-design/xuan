@@ -24,6 +24,7 @@ public:
 
     bool open(const std::string& path, std::string* err = nullptr);
     void close();
+    void advise(int posix_advice) const noexcept;
 
     bool has(const std::string& key) const;
     const SafetensorEntry& at(const std::string& key) const;

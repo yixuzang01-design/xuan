@@ -1,4 +1,5 @@
 #include "codecs/video_vae/video_vae.hpp"
+#include "kernels/attn_common.hpp"
 
 namespace r9700::video_vae::kernels {
 namespace {
@@ -9,9 +10,28 @@ struct alignas(8)  BF16x4 { __hip_bfloat16 v[4]; };
 struct alignas(16) BF16x8 { __hip_bfloat16 v[8]; };
 struct alignas(8)  I8x8   { int8_t v[8]; };
 
-constexpr int32_t kTileM = 128;
-constexpr int32_t kTileK = 64;
-constexpr float kLog2E = 1.44269504088896340736f;
+constexpr int32_t kTileM  = 128;
+constexpr float   kLog2E  = 1.44269504088896340736f;
+constexpr float   kInv127 = 1.0f / 127.0f;
+
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ float readfirstlane_f32(float v) {
+    return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, v)));
+}
+
+__device__ __forceinline__ float fast_rcp_f32(float x) {
+    float inv = __builtin_amdgcn_rcpf(x);
+    inv = inv * fmaf(-x, inv, 2.0f);
+    inv = inv * fmaf(-x, inv, 2.0f);
+    return inv;
+}
 
 __device__ __forceinline__ float lane_xor1(float v) {
     return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
@@ -82,23 +102,29 @@ __device__ __forceinline__ void wave32_convrot_256(float (&x)[8], int32_t group_
         }
     }
 }
+
 __device__ __forceinline__ void store_q_vec8(
     int8_t* __restrict__ out_q_i8, int32_t row, int32_t col, int32_t K, bool tiled_a, const I8x8& pack)
 {
-    if (tiled_a && (K % kTileK == 0)) {
-        const int64_t tile_base = (static_cast<int64_t>(row / kTileM) * (K / kTileK) + (col / kTileK)) * (kTileM * kTileK);
-        *reinterpret_cast<I8x8*>(out_q_i8 + tile_base + (row % kTileM) * kTileK + (col % kTileK)) = pack;
+    if (tiled_a && ((K & 63) == 0)) {
+        const int32_t m_blk = row >> 7;
+        const int32_t m_in  = row & 127;
+        const int32_t k_blk = col >> 6;
+        const int32_t k_in  = col & 63;
+        const int64_t tile_base = (static_cast<int64_t>(m_blk) * (K >> 6) + k_blk) << 13;
+        *reinterpret_cast<I8x8*>(out_q_i8 + tile_base + (m_in << 6) + k_in) = pack;
     } else {
         *reinterpret_cast<I8x8*>(out_q_i8 + static_cast<int64_t>(row) * K + col) = pack;
     }
 }
 
+// 1 CTA = 1 row (VGPR ~37, 0 global_inv, 0 v_div_scale_f32)
 __global__ __launch_bounds__(256)
 void k_vit3d_rmsnorm_convrot_quant_i8(
     __hip_bfloat16* __restrict__ x_inout, const __hip_bfloat16* __restrict__ res_delta,
     const __hip_bfloat16* __restrict__ res_scale, const __hip_bfloat16* __restrict__ norm_w,
     int8_t* __restrict__ out_q_i8, float* __restrict__ out_scale_f32,
-    int32_t M, int32_t D, int32_t group_size, float eps, bool tiled_a)
+    int32_t M, int32_t D, float inv_D, int32_t group_size, float eps, bool tiled_a)
 {
     __shared__ float s_red[8];
     const int32_t row = static_cast<int32_t>(blockIdx.x);
@@ -136,10 +162,10 @@ void k_vit3d_rmsnorm_convrot_quant_i8(
     }
     sum_sq = wave32_sum(sum_sq);
     if (lane == 0) s_red[wave_id] = sum_sq;
-    __syncthreads();
+    lds_barrier_gfx12();
     float wsq = (lane < 8) ? s_red[lane] : 0.0f;
     wsq += lane_xor1(wsq); wsq += lane_xor2(wsq); wsq += lane_xor4(wsq);
-    float rstd = rsqrtf(__builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, wsq))) / static_cast<float>(D) + eps);
+    const float rstd = rsqrtf(readfirstlane_f32(wsq) * inv_D + eps);
     if (col < D) {
         if (norm_w != nullptr) {
             BF16x8 pw = *reinterpret_cast<const BF16x8*>(norm_w + col);
@@ -157,21 +183,64 @@ void k_vit3d_rmsnorm_convrot_quant_i8(
         for (int i = 0; i < 8; ++i) lmax = fmaxf(lmax, fabsf(regs[i]));
     }
     lmax = wave32_max(lmax);
-    __syncthreads();
+    lds_barrier_gfx12();
     if (lane == 0) s_red[wave_id] = lmax;
-    __syncthreads();
+    lds_barrier_gfx12();
     float wmx = (lane < 8) ? s_red[lane] : 0.0f;
     wmx = fmaxf(wmx, lane_xor1(wmx)); wmx = fmaxf(wmx, lane_xor2(wmx)); wmx = fmaxf(wmx, lane_xor4(wmx));
-    float row_scale = fmaxf(__builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, wmx))) / 127.0f, 1e-30f);
+    const float row_scale = readfirstlane_f32(fmaxf(readfirstlane_f32(wmx) * kInv127, 1e-30f));
+    const float inv_scale = readfirstlane_f32(fast_rcp_f32(row_scale));
     if (tid == 0) out_scale_f32[row] = row_scale;
     if (col < D) {
         I8x8 qpack;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            qpack.v[i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(regs[i] / row_scale), -127.0f), 127.0f)));
+            qpack.v[i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(regs[i] * inv_scale), -127.0f), 127.0f)));
         }
         store_q_vec8(out_q_i8, row, col, D, tiled_a, qpack);
     }
+}
+
+// Specialized single-iteration D==2048 ConvRot + INT8 quant (1 CTA/row, VGPR <= 36, 0 global_inv, 0 v_div_scale_f32)
+__global__ __launch_bounds__(256)
+void k_vit3d_convrot_quant_d2048_i8(
+    const __hip_bfloat16* __restrict__ x,
+    int8_t* __restrict__ out_q_i8,
+    float* __restrict__ out_scale_f32,
+    int32_t M, int32_t group_size, bool tiled_a)
+{
+    constexpr int32_t kD = 2048;
+    __shared__ float s_red[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5, lane = tid & 31, col = tid << 3;
+    if (row >= M) {
+        I8x8 z{};
+        store_q_vec8(out_q_i8, row, col, kD, tiled_a, z);
+        return;
+    }
+    const BF16x8 px = *reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * kD + col);
+    float regs[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) regs[i] = __bfloat162float(px.v[i]);
+    wave32_convrot_256(regs, group_size);
+    float lmax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) lmax = fmaxf(lmax, fabsf(regs[i]));
+    lmax = wave32_max(lmax);
+    if (lane == 0) s_red[wave_id] = lmax;
+    lds_barrier_gfx12();
+    float wmx = (lane < 8) ? s_red[lane] : 0.0f;
+    wmx = fmaxf(wmx, lane_xor1(wmx)); wmx = fmaxf(wmx, lane_xor2(wmx)); wmx = fmaxf(wmx, lane_xor4(wmx));
+    const float row_scale = readfirstlane_f32(fmaxf(readfirstlane_f32(wmx) * kInv127, 1e-30f));
+    const float inv_scale = readfirstlane_f32(fast_rcp_f32(row_scale));
+    if (tid == 0) out_scale_f32[row] = row_scale;
+    I8x8 qpack;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qpack.v[i] = static_cast<int8_t>(static_cast<int32_t>(fminf(fmaxf(rintf(regs[i] * inv_scale), -127.0f), 127.0f)));
+    }
+    store_q_vec8(out_q_i8, row, col, kD, tiled_a, qpack);
 }
 
 __global__ __launch_bounds__(256)
@@ -224,7 +293,7 @@ void k_vit3d_qk_norm_rope_d64_fast_bf16(
             for (int i = 0; i < 4; ++i) s_qk[wid][half][d_base + i] = v[i];
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
     if (active) {
         const float* cos_row = cos_f32 + static_cast<int64_t>(s_idx) * half_rot;
         const float* sin_row = sin_f32 + static_cast<int64_t>(s_idx) * half_rot;
@@ -245,14 +314,6 @@ void k_vit3d_qk_norm_rope_d64_fast_bf16(
         for (int i = 0; i < 4; ++i) out_p.v[i] = __float2bfloat16(v[i]);
         *reinterpret_cast<BF16x4*>(head_ptr + d_base) = out_p;
     }
-}
-
-__device__ __forceinline__ void lds_barrier_gfx12_vae() {
-#if defined(__gfx1201__) || defined(__gfx1200__)
-    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
-#else
-    __syncthreads();
-#endif
 }
 
 __global__ __launch_bounds__(256, 3)
@@ -300,33 +361,24 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
     const int32_t vt_sub = r_pair & 3; // 0..3
     const int32_t nk_tiles = (S + kBc - 1) / kBc;
 
-    auto load_kv_gmem = [&](int32_t kb_base, s16x8& kv0, s16x8& kv1, s16x8& vv0, s16x8& vv1) {
-        const int32_t gk0 = kb_base + r0;
-        const int32_t gk1 = kb_base + r1;
-        if (kb_base + kBc <= S) {
-            const short* rb0 = qkv_s16 + static_cast<int64_t>(gk0) * qkv_stride + load_d;
-            const short* rb1 = qkv_s16 + static_cast<int64_t>(gk1) * qkv_stride + load_d;
-            kv0 = *reinterpret_cast<const s16x8*>(rb0 + k_off_h);
-            vv0 = *reinterpret_cast<const s16x8*>(rb0 + v_off_h);
-            kv1 = *reinterpret_cast<const s16x8*>(rb1 + k_off_h);
-            vv1 = *reinterpret_cast<const s16x8*>(rb1 + v_off_h);
-        } else {
-            kv0 = {0, 0, 0, 0, 0, 0, 0, 0}; vv0 = {0, 0, 0, 0, 0, 0, 0, 0};
-            kv1 = {0, 0, 0, 0, 0, 0, 0, 0}; vv1 = {0, 0, 0, 0, 0, 0, 0, 0};
-            if (gk0 < S) {
-                const short* rb0 = qkv_s16 + static_cast<int64_t>(gk0) * qkv_stride + load_d;
-                kv0 = *reinterpret_cast<const s16x8*>(rb0 + k_off_h);
-                vv0 = *reinterpret_cast<const s16x8*>(rb0 + v_off_h);
-            }
-            if (gk1 < S) {
-                const short* rb1 = qkv_s16 + static_cast<int64_t>(gk1) * qkv_stride + load_d;
-                kv1 = *reinterpret_cast<const s16x8*>(rb1 + k_off_h);
-                vv1 = *reinterpret_cast<const s16x8*>(rb1 + v_off_h);
-            }
-        }
+    // Branchless clamped VMEM prefetch (0 conditional s_wait_loadcnt 0x0 before WMMAs!)
+    auto load_kv_gmem_clamped = [&](int32_t kb_base, s16x8& kv0, s16x8& kv1, s16x8& vv0, s16x8& vv1) __attribute__((always_inline)) {
+        const int32_t gk0 = (kb_base + r0 < S) ? (kb_base + r0) : (S - 1);
+        const int32_t gk1 = (kb_base + r1 < S) ? (kb_base + r1) : (S - 1);
+        const short* rb0 = qkv_s16 + static_cast<int64_t>(gk0) * qkv_stride + load_d;
+        const short* rb1 = qkv_s16 + static_cast<int64_t>(gk1) * qkv_stride + load_d;
+        kv0 = *reinterpret_cast<const s16x8*>(rb0 + k_off_h);
+        vv0 = *reinterpret_cast<const s16x8*>(rb0 + v_off_h);
+        kv1 = *reinterpret_cast<const s16x8*>(rb1 + k_off_h);
+        vv1 = *reinterpret_cast<const s16x8*>(rb1 + v_off_h);
     };
 
-    auto store_kv_lds = [&](int32_t stage, const s16x8& kv0, const s16x8& kv1, const s16x8& vv0, const s16x8& vv1) {
+    auto store_kv_lds = [&](int32_t stage, int32_t kb_base, s16x8 kv0, s16x8 kv1, s16x8 vv0, s16x8 vv1) __attribute__((always_inline)) {
+        if (kb_base + kBc > S) {
+            const s16x8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (kb_base + r0 >= S) { kv0 = zero8; vv0 = zero8; }
+            if (kb_base + r1 >= S) { kv1 = zero8; vv1 = zero8; }
+        }
         smem_k[stage][r0][c8 ^ (r0 & 7)] = kv0;
         smem_k[stage][r1][c8 ^ (r1 & 7)] = kv1;
         #pragma unroll
@@ -341,9 +393,9 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
 
     {
         s16x8 kv0, kv1, vv0, vv1;
-        load_kv_gmem(0, kv0, kv1, vv0, vv1);
-        store_kv_lds(0, kv0, kv1, vv0, vv1);
-        lds_barrier_gfx12_vae();
+        load_kv_gmem_clamped(0, kv0, kv1, vv0, vv1);
+        store_kv_lds(0, 0, kv0, kv1, vv0, vv1);
+        lds_barrier_gfx12();
     }
 
     const int32_t sw_k = idx16 & 7;
@@ -352,11 +404,10 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
     for (int32_t ti = 0; ti < nk_tiles; ++ti) {
         const int32_t stage = ti & 1;
         const int32_t kb = ti * kBc;
+        const int32_t pf_kb = ((ti + 1 < nk_tiles) ? (ti + 1) : ti) * kBc;
 
         s16x8 n_kv0, n_kv1, n_vv0, n_vv1;
-        if (ti + 1 < nk_tiles) {
-            load_kv_gmem(kb + kBc, n_kv0, n_kv1, n_vv0, n_vv1);
-        }
+        load_kv_gmem_clamped(pf_kb, n_kv0, n_kv1, n_vv0, n_vv1);
         __builtin_amdgcn_sched_barrier(0);
 
         if (wave_q_base < S) {
@@ -397,15 +448,16 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
                         for (int dt = 0; dt < 4; ++dt) o_acc[dt] *= alpha;
                         m_i = m_sub;
                     }
-                    s16x8 p_bf16_0, p_bf16_1;
+                    float pv0[8];
                     float p_sum = 0.0f;
                     #pragma unroll
                     for (int r = 0; r < 8; ++r) {
-                        float pv0 = (full32 || (k_lane0 + r < S)) ? __builtin_amdgcn_exp2f(s_acc0[r] - m_i) : 0.0f;
-                        p_sum += pv0;
-                        p_bf16_0[r] = __builtin_bit_cast(short, __float2bfloat16(pv0));
+                        pv0[r] = (full32 || (k_lane0 + r < S)) ? __builtin_amdgcn_exp2f(s_acc0[r] - m_i) : 0.0f;
+                        p_sum += pv0[r];
                     }
-                    __builtin_amdgcn_sched_barrier(0);
+                    const s16x8 p_bf16_0 = __builtin_bit_cast(s16x8,
+                        r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+                            pv0[0], pv0[1], pv0[2], pv0[3], pv0[4], pv0[5], pv0[6], pv0[7]));
                     #pragma unroll
                     for (int dt = 0; dt < 4; ++dt) {
                         const int32_t d_row = dt * 16 + idx16;
@@ -413,15 +465,17 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
                         s16x8 a_vt0 = smem_vt[stage][d_row][pk_vt0];
                         o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_vt0, p_bf16_0, o_acc[dt]);
                     }
+                    float pv1[8];
                     #pragma unroll
                     for (int r = 0; r < 8; ++r) {
-                        float pv1 = (full32 || (k_lane1 + r < S)) ? __builtin_amdgcn_exp2f(s_acc1[r] - m_i) : 0.0f;
-                        p_sum += pv1;
-                        p_bf16_1[r] = __builtin_bit_cast(short, __float2bfloat16(pv1));
+                        pv1[r] = (full32 || (k_lane1 + r < S)) ? __builtin_amdgcn_exp2f(s_acc1[r] - m_i) : 0.0f;
+                        p_sum += pv1[r];
                     }
                     l_i += p_sum + swap_half_wave32(p_sum);
                     if (k_pair_base + 16 < S) {
-                        __builtin_amdgcn_sched_barrier(0);
+                        const s16x8 p_bf16_1 = __builtin_bit_cast(s16x8,
+                            r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+                                pv1[0], pv1[1], pv1[2], pv1[3], pv1[4], pv1[5], pv1[6], pv1[7]));
                         #pragma unroll
                         for (int dt = 0; dt < 4; ++dt) {
                             const int32_t d_row = dt * 16 + idx16;
@@ -434,21 +488,22 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
             }
         }
 
+        __builtin_amdgcn_sched_barrier(0);
         if (ti + 1 < nk_tiles) {
-            store_kv_lds(stage ^ 1, n_kv0, n_kv1, n_vv0, n_vv1);
+            store_kv_lds(stage ^ 1, pf_kb, n_kv0, n_kv1, n_vv0, n_vv1);
+            lds_barrier_gfx12();
         }
-        lds_barrier_gfx12_vae();
     }
 
     if (qr < S) {
-        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        short* out_row = reinterpret_cast<short*>(out_b + (static_cast<int64_t>(qr) * H + h) * kD);
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __hip_bfloat16* out_row = out_b + (static_cast<int64_t>(qr) * H + h) * kD;
         #pragma unroll
         for (int dt = 0; dt < 4; ++dt) {
-            s16x8 ov;
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) ov[r] = __builtin_bit_cast(short, __float2bfloat16(o_acc[dt][r] * inv_l));
-            *reinterpret_cast<s16x8*>(out_row + dt * 16 + half * 8) = ov;
+            *reinterpret_cast<uint4*>(out_row + dt * 16 + half * 8) =
+                r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+                    o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l, o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l,
+                    o_acc[dt][4] * inv_l, o_acc[dt][5] * inv_l, o_acc[dt][6] * inv_l, o_acc[dt][7] * inv_l);
         }
     }
 }
@@ -516,6 +571,83 @@ void k_finalize_chunk_rgb_f32(
     dst[2] = fminf(fmaxf(fmaf(b, 0.225f, 0.406f), 0.0f), 1.0f);
 }
 
+__global__ __launch_bounds__(256)
+void k_finalize_chunk_rgb_u8(
+    const float* __restrict__ chunk_acc, const float* __restrict__ prev_tail, uint8_t* __restrict__ dst_rgb_u8,
+    int64_t frame_pixels, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames)
+{
+    const int32_t k = static_cast<int32_t>(blockIdx.y);
+    const int64_t p = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (k >= emit_frames || p >= frame_pixels) return;
+    const int64_t p_off = p * 3;
+    const float* cur = chunk_acc + (static_cast<int64_t>(frame_pre_pad + k) * frame_pixels) * 3 + p_off;
+    float r = cur[0], g = cur[1], b = cur[2];
+    if (k < prev_tail_frames) {
+        const float a = static_cast<float>(k + 1) / static_cast<float>(prev_tail_frames + 1), oma = 1.0f - a;
+        const float* prv = prev_tail + (static_cast<int64_t>(k) * frame_pixels) * 3 + p_off;
+        r = oma * prv[0] + a * r; g = oma * prv[1] + a * g; b = oma * prv[2] + a * b;
+    }
+    uint8_t* dst = dst_rgb_u8 + (static_cast<int64_t>(k) * frame_pixels + p) * 3;
+    dst[0] = static_cast<uint8_t>(__builtin_floorf(fminf(fmaxf(fmaf(r, 0.229f, 0.485f), 0.0f), 1.0f) * 255.0f + 0.5f));
+    dst[1] = static_cast<uint8_t>(__builtin_floorf(fminf(fmaxf(fmaf(g, 0.224f, 0.456f), 0.0f), 1.0f) * 255.0f + 0.5f));
+    dst[2] = static_cast<uint8_t>(__builtin_floorf(fminf(fmaxf(fmaf(b, 0.225f, 0.406f), 0.0f), 1.0f) * 255.0f + 0.5f));
+}
+
+__global__ __launch_bounds__(256)
+void k_gather_denorm_post_quant_to_tokens_bf16(
+    const float* __restrict__ d_z_full_ncthw,
+    const VaeTileGatherDesc* __restrict__ d_tile_descs,
+    const VaeChunkBatchCursor* __restrict__ d_cursor,
+    int32_t h_t0_fallback,
+    int32_t h_tile_offset_fallback,
+    const float* __restrict__ latents_mean,
+    const float* __restrict__ latents_std,
+    const float* __restrict__ post_quant_w_f32,
+    const float* __restrict__ post_quant_b_f32,
+    __hip_bfloat16* __restrict__ out_tokens_bf16,
+    int32_t c_in,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    r9700::kernels::FastDivmod fd_cout,
+    r9700::kernels::FastDivmod fd_lx,
+    r9700::kernels::FastDivmod fd_ly,
+    r9700::kernels::FastDivmod fd_ct,
+    uint32_t total)
+{
+    const uint32_t idx = static_cast<uint32_t>(blockIdx.x) * 256u + static_cast<uint32_t>(threadIdx.x);
+    if (idx >= total) return;
+
+    uint32_t rem = 0u, co_u = 0u, dx_u = 0u, dy_u = 0u, dt_u = 0u, bi_u = 0u;
+    fd_cout.divmod(idx, rem, co_u);
+    fd_lx.divmod(rem, rem, dx_u);
+    fd_ly.divmod(rem, rem, dy_u);
+    fd_ct.divmod(rem, bi_u, dt_u);
+
+    const int32_t co = static_cast<int32_t>(co_u);
+    const int32_t dx = static_cast<int32_t>(dx_u);
+    const int32_t dy = static_cast<int32_t>(dy_u);
+    const int32_t dt = static_cast<int32_t>(dt_u);
+    const int32_t bi = static_cast<int32_t>(bi_u);
+
+    const int32_t t0 = (d_cursor != nullptr) ? d_cursor->t0 : h_t0_fallback;
+    const int32_t tile_offset = (d_cursor != nullptr) ? d_cursor->tile_offset : h_tile_offset_fallback;
+    const VaeTileGatherDesc td = d_tile_descs[tile_offset + bi];
+    const int32_t src_t = (t0 + dt < latent_t) ? (t0 + dt) : (latent_t - 1);
+    const int32_t src_y = td.ly0 + dy;
+    const int32_t src_x = td.lx0 + dx;
+
+    const int64_t thw_full = static_cast<int64_t>(latent_t) * latent_h * latent_w;
+    const int64_t sp_full = (static_cast<int64_t>(src_t) * latent_h + src_y) * latent_w + src_x;
+    const float* z_sp = d_z_full_ncthw + sp_full;
+    const float* w_row = post_quant_w_f32 + static_cast<int64_t>(co) * c_in;
+
+    float acc = post_quant_b_f32 ? post_quant_b_f32[co] : 0.0f;
+    for (int32_t ci = 0; ci < c_in; ++ci) {
+        const float z_raw = fmaf(z_sp[static_cast<int64_t>(ci) * thw_full], latents_std[ci], latents_mean[ci]);
+        acc = fmaf(z_raw, w_row[ci], acc);
+    }
+    out_tokens_bf16[idx] = __float2bfloat16(acc);
+}
+
 } // namespace
 
 void launch_vit3d_rmsnorm_convrot_quant_i8(
@@ -524,10 +656,11 @@ void launch_vit3d_rmsnorm_convrot_quant_i8(
     int32_t M, int32_t D, int32_t group_size, float eps, bool tiled_a, hipStream_t stream)
 {
     if (M <= 0 || D <= 0) return;
-    if (D <= 2048 && (D % 8 == 0)) {
+    if (D <= 2048 && ((D & 7) == 0)) {
         const int32_t grid_rows = tiled_a ? (((M + kTileM - 1) / kTileM) * kTileM) : M;
+        const float inv_D = 1.0f / static_cast<float>(D);
         hipLaunchKernelGGL(k_vit3d_rmsnorm_convrot_quant_i8, dim3(static_cast<uint32_t>(grid_rows)), dim3(256), 0, stream,
-                           x_inout, res_delta, res_scale, norm_w, out_q_i8, out_scale_f32, M, D, group_size, eps, tiled_a);
+                           x_inout, res_delta, res_scale, norm_w, out_q_i8, out_scale_f32, M, D, inv_D, group_size, eps, tiled_a);
         return;
     }
     if (res_delta != nullptr) launch_scaled_residual_vec8_bf16(x_inout, res_delta, res_scale, M, D, stream);
@@ -535,32 +668,46 @@ void launch_vit3d_rmsnorm_convrot_quant_i8(
     r9700::kernels::launch_convrot_quant_i8(fallback_norm_buf, out_q_i8, out_scale_f32, M, D, group_size, false, tiled_a, stream);
 }
 
+void launch_vit3d_convrot_quant_d2048_i8(
+    const __hip_bfloat16* x, int8_t* out_q_i8, float* out_scale_f32,
+    int32_t M, int32_t D, int32_t group_size, bool tiled_a, hipStream_t stream)
+{
+    if (M <= 0 || D <= 0) return;
+    if (D == 2048) {
+        const int32_t grid_rows = tiled_a ? (((M + kTileM - 1) / kTileM) * kTileM) : M;
+        hipLaunchKernelGGL(k_vit3d_convrot_quant_d2048_i8, dim3(static_cast<uint32_t>(grid_rows)), dim3(256), 0, stream,
+                           x, out_q_i8, out_scale_f32, M, group_size, tiled_a);
+        return;
+    }
+    r9700::kernels::launch_convrot_quant_i8(x, out_q_i8, out_scale_f32, M, D, group_size, false, tiled_a, stream);
+}
+
 void launch_scaled_residual_vec8_bf16(
     __hip_bfloat16* residual_inout, const __hip_bfloat16* delta, const __hip_bfloat16* scale_vec,
     int32_t M, int32_t D, hipStream_t stream)
 {
     if (M <= 0 || D <= 0) return;
-    if (D % 8 == 0) {
-        const int64_t total_vec8 = (static_cast<int64_t>(M) * D) >> 3;
+    if ((D & 7) == 0) {
+        const int64_t total_vec8 = static_cast<int64_t>(M) * (D >> 3);
         hipLaunchKernelGGL(k_scaled_residual_vec8_bf16, dim3(static_cast<uint32_t>((total_vec8 + 255) / 256)), dim3(256), 0, stream,
                            residual_inout, delta, scale_vec, total_vec8, D >> 3);
-    } else {
-        launch_scaled_residual_add_bf16(residual_inout, delta, scale_vec, M, D, stream);
+        return;
     }
+    launch_scaled_residual_add_bf16(residual_inout, delta, scale_vec, M, D, stream);
 }
 
 void launch_vit3d_qk_norm_rope_d64_fast_bf16(
     __hip_bfloat16* qkv_bf16, const float* cos_f32, const float* sin_f32,
     int32_t batch, int32_t S, int32_t H, int32_t D_head, int32_t rot_dim, float eps, hipStream_t stream)
 {
-    if (batch <= 0 || S <= 0 || H <= 0) return;
-    if (D_head == 64 && rot_dim > 0 && rot_dim <= 64 && (rot_dim % 8 == 0)) {
+    if (batch <= 0 || S <= 0 || H <= 0 || D_head <= 0) return;
+    if (D_head == 64 && (rot_dim % 8 == 0) && rot_dim <= 64) {
         const int64_t total_pairs = static_cast<int64_t>(batch) * S * H;
         hipLaunchKernelGGL(k_vit3d_qk_norm_rope_d64_fast_bf16, dim3(static_cast<uint32_t>((total_pairs + 7) / 8)), dim3(256), 0, stream,
                            qkv_bf16, cos_f32, sin_f32, total_pairs, S, H, rot_dim, eps);
-    } else {
-        launch_qk_unit_rmsnorm_3d_rope_bf16(qkv_bf16, cos_f32, sin_f32, batch, S, H, D_head, rot_dim, eps, stream);
+        return;
     }
+    launch_qk_unit_rmsnorm_3d_rope_bf16(qkv_bf16, cos_f32, sin_f32, batch, S, H, D_head, rot_dim, eps, stream);
 }
 
 void launch_vit3d_flash_attn_d64_wmma_bf16_batched(
@@ -568,22 +715,19 @@ void launch_vit3d_flash_attn_d64_wmma_bf16_batched(
     int32_t B_tiles, int32_t S, int32_t H, float scale, hipStream_t stream)
 {
     if (B_tiles <= 0 || S <= 0 || H <= 0) return;
-    hipLaunchKernelGGL(k_vit3d_flash_attn_d64_wmma_bf16_batched,
-                       dim3(static_cast<uint32_t>((S + 127) / 128), static_cast<uint32_t>(H), static_cast<uint32_t>(B_tiles)),
-                       dim3(256), 0, stream, qkv_bf16, out_bf16, S, H, scale);
+    dim3 grid(static_cast<uint32_t>((S + 127) / 128), static_cast<uint32_t>(H), static_cast<uint32_t>(B_tiles));
+    hipLaunchKernelGGL(k_vit3d_flash_attn_d64_wmma_bf16_batched, grid, dim3(256), 0, stream, qkv_bf16, out_bf16, S, H, scale);
 }
 
 void launch_blend_spatial_tiles_rgb_f32(
-    const float* tile_rgb, const SpatialTileGpuDesc* descs, const float* tile_weights,
-    const float* inv_wsum, float* chunk_acc,
-    int32_t b_cur, int32_t clip_frames, int32_t py_len, int32_t px_len,
+    const float* tile_rgb, const SpatialTileGpuDesc* descs, const float* tile_weights, const float* inv_wsum,
+    float* chunk_acc, int32_t b_cur, int32_t clip_frames, int32_t py_len, int32_t px_len,
     int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, hipStream_t stream)
 {
     if (b_cur <= 0 || clip_frames <= 0 || out_h <= 0 || out_w <= 0) return;
-    hipLaunchKernelGGL(k_blend_spatial_tiles_rgb_f32,
-                       dim3(static_cast<uint32_t>((out_w + 15) / 16), static_cast<uint32_t>((out_h + 15) / 16), static_cast<uint32_t>(clip_frames)),
-                       dim3(256), 0, stream, tile_rgb, descs, tile_weights, inv_wsum, chunk_acc,
-                       b_cur, clip_frames, py_len, px_len, out_h, out_w, first_batch, last_batch);
+    dim3 grid(static_cast<uint32_t>((out_w + 15) / 16), static_cast<uint32_t>((out_h + 15) / 16), static_cast<uint32_t>(clip_frames));
+    hipLaunchKernelGGL(k_blend_spatial_tiles_rgb_f32, grid, dim3(256), 0, stream,
+                       tile_rgb, descs, tile_weights, inv_wsum, chunk_acc, b_cur, clip_frames, py_len, px_len, out_h, out_w, first_batch, last_batch);
 }
 
 void launch_finalize_chunk_rgb_f32(
@@ -594,6 +738,46 @@ void launch_finalize_chunk_rgb_f32(
     const int64_t frame_pixels = static_cast<int64_t>(out_h) * out_w;
     hipLaunchKernelGGL(k_finalize_chunk_rgb_f32, dim3(static_cast<uint32_t>((frame_pixels + 255) / 256), static_cast<uint32_t>(emit_frames)), dim3(256), 0, stream,
                        chunk_acc, prev_tail, dst_rgb, frame_pixels, emit_frames, frame_pre_pad, prev_tail_frames);
+}
+
+void launch_finalize_chunk_rgb_u8(
+    const float* chunk_acc, const float* prev_tail, uint8_t* dst_rgb_u8,
+    int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames, hipStream_t stream)
+{
+    if (emit_frames <= 0 || out_h <= 0 || out_w <= 0) return;
+    const int64_t frame_pixels = static_cast<int64_t>(out_h) * out_w;
+    hipLaunchKernelGGL(k_finalize_chunk_rgb_u8, dim3(static_cast<uint32_t>((frame_pixels + 255) / 256), static_cast<uint32_t>(emit_frames)), dim3(256), 0, stream,
+                       chunk_acc, prev_tail, dst_rgb_u8, frame_pixels, emit_frames, frame_pre_pad, prev_tail_frames);
+}
+
+void launch_gather_denorm_post_quant_to_tokens_bf16(
+    const float* d_z_full_ncthw,
+    const VaeTileGatherDesc* d_tile_descs,
+    const VaeChunkBatchCursor* d_cursor,
+    int32_t h_t0_fallback,
+    int32_t h_tile_offset_fallback,
+    const float* latents_mean,
+    const float* latents_std,
+    const float* post_quant_w_f32,
+    const float* post_quant_b_f32,
+    __hip_bfloat16* out_tokens_bf16,
+    int32_t b_cur, int32_t c_in, int32_t c_out,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    int32_t clip_t, int32_t ly_len, int32_t lx_len,
+    hipStream_t stream)
+{
+    const int64_t total64 = static_cast<int64_t>(b_cur) * clip_t * ly_len * lx_len * c_out;
+    if (total64 <= 0 || c_in <= 0 || c_out <= 0 || latent_t <= 0 || latent_h <= 0 || latent_w <= 0) return;
+    const uint32_t total = static_cast<uint32_t>(total64);
+    const auto fd_cout = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(c_out));
+    const auto fd_lx   = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(lx_len));
+    const auto fd_ly   = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(ly_len));
+    const auto fd_ct   = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(clip_t));
+    hipLaunchKernelGGL(k_gather_denorm_post_quant_to_tokens_bf16,
+                       dim3((total + 255u) / 256u), dim3(256), 0, stream,
+                       d_z_full_ncthw, d_tile_descs, d_cursor, h_t0_fallback, h_tile_offset_fallback,
+                       latents_mean, latents_std, post_quant_w_f32, post_quant_b_f32, out_tokens_bf16,
+                       c_in, latent_t, latent_h, latent_w, fd_cout, fd_lx, fd_ly, fd_ct, total);
 }
 
 } // namespace r9700::video_vae::kernels

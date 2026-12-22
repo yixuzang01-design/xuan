@@ -71,6 +71,7 @@ struct Tier1BridgeResult {
     int32_t encoded_ref_videos = 0;
     int32_t encoded_ref_audios = 0;
     int32_t encoded_guide_items = 0;
+    bool controlnet_prepared = false;
     bool upscaler_invoked = false;
     bool decode_invoked = false;
     std::string plan_json;

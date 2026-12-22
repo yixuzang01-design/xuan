@@ -44,6 +44,9 @@ struct StageACondArtifacts {
     std::vector<int32_t> neg_text_token_tags;
     int32_t neg_text_dim = 0;
     std::vector<models::h3::H3ResolvedKeyframe> encoded_keyframes;
+    bool has_control_latent = false;
+    std::array<int64_t, 5> control_latent_shape{1, 0, 0, 0, 0};
+    std::vector<float> control_latent;
 };
 
 struct DitPassInvokeContext {

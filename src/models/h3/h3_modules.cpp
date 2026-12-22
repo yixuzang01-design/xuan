@@ -14,7 +14,8 @@ bool copy_typed_tensor(
     const std::string& key,
     DType expected_dtype,
     StaticArena& arena,
-    PinnedStagingBuffer& h2d_stage,
+    PinnedStagingBuffer* h2d_stage,
+    PipelinedWeightStreamer* streamer,
     const T** out_ptr,
     int32_t& loaded_counter,
     hipStream_t stream,
@@ -34,9 +35,20 @@ bool copy_typed_tensor(
         if (err) *err = "StaticArena OOM loading tensor: " + key;
         return false;
     }
-    if (!h2d_stage.h2d(dev, e.host_ptr, e.nbytes(), stream)) {
-        if (err) *err = "Pinned H2D copy failed for " + key;
-        return false;
+    if (streamer != nullptr) {
+        WeightStreamItem item{};
+        item.src_host = e.host_ptr;
+        item.dst_dev = dev;
+        item.nbytes = e.nbytes();
+        item.repack_i8_btiled = false;
+        if (!streamer->enqueue(item, err)) {
+            return false;
+        }
+    } else {
+        if (!h2d_stage || !h2d_stage->h2d(dev, e.host_ptr, e.nbytes(), stream)) {
+            if (err) *err = "Pinned H2D copy failed for " + key;
+            return false;
+        }
     }
     *out_ptr = static_cast<const T*>(dev);
     ++loaded_counter;
@@ -51,14 +63,18 @@ bool H3NonBlockModules::load_weights(
     StaticArena& weight_arena,
     hipStream_t stream,
     std::string* err,
-    PinnedStagingBuffer* h2d_stage)
+    PinnedStagingBuffer* h2d_stage,
+    PipelinedWeightStreamer* streamer)
 {
     loaded_tensors_ = 0;
     PinnedStagingBuffer local_stage;
-    PinnedStagingBuffer& stage = h2d_stage ? *h2d_stage : local_stage;
-    if (!stage.init()) {
-        if (err) *err = "hipHostMalloc failed for H3NonBlockModules H2D staging";
-        return false;
+    PinnedStagingBuffer* stage = nullptr;
+    if (streamer == nullptr) {
+        stage = h2d_stage ? h2d_stage : &local_stage;
+        if (!stage->init()) {
+            if (err) *err = "hipHostMalloc failed for H3NonBlockModules H2D staging";
+            return false;
+        }
     }
     dims_ = H3NonBlockDims{};
     dims_.hidden_size = cfg.hidden_size;
@@ -90,10 +106,10 @@ bool H3NonBlockModules::load_weights(
         dims_.time_freq_dim = static_cast<int32_t>(ein.shape[1]);
         dims_.time_embed_dim = static_cast<int32_t>(eout.shape[0]);
     }
-    if (!copy_typed_tensor(st, "time_embedder.proj_in.weight", DType::F32, weight_arena, stage, &te_in_w_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "time_embedder.proj_in.bias",   DType::F32, weight_arena, stage, &te_in_b_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "time_embedder.proj_out.weight", DType::F32, weight_arena, stage, &te_out_w_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "time_embedder.proj_out.bias",   DType::F32, weight_arena, stage, &te_out_b_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "time_embedder.proj_in.weight", DType::F32, weight_arena, stage, streamer, &te_in_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "time_embedder.proj_in.bias",   DType::F32, weight_arena, stage, streamer, &te_in_b_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "time_embedder.proj_out.weight", DType::F32, weight_arena, stage, streamer, &te_out_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "time_embedder.proj_out.bias",   DType::F32, weight_arena, stage, streamer, &te_out_b_, loaded_tensors_, stream, err)) return false;
 
     // 2. ConditionProj & TokenRefiner (2 + 2*8 + 1 = 19 BF16 tensors)
     if (!st.has("condition_proj.weight")) {
@@ -101,8 +117,8 @@ bool H3NonBlockModules::load_weights(
         return false;
     }
     dims_.text_dim = static_cast<int32_t>(st.at("condition_proj.weight").shape[1]);
-    if (!copy_typed_tensor(st, "condition_proj.weight", DType::BF16, weight_arena, stage, &cond_proj_w_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "condition_proj.bias",   DType::BF16, weight_arena, stage, &cond_proj_b_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "condition_proj.weight", DType::BF16, weight_arena, stage, streamer, &cond_proj_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "condition_proj.bias",   DType::BF16, weight_arena, stage, streamer, &cond_proj_b_, loaded_tensors_, stream, err)) return false;
 
     int32_t ref_layers = 0;
     while (st.has("token_refiner.blocks." + std::to_string(ref_layers) + ".norm1.weight")) {
@@ -117,16 +133,16 @@ bool H3NonBlockModules::load_weights(
     for (int32_t l = 0; l < ref_layers; ++l) {
         const std::string p = "token_refiner.blocks." + std::to_string(l) + ".";
         auto& rw = refiner_layers_[static_cast<size_t>(l)];
-        if (!copy_typed_tensor(st, p + "norm1.weight",         DType::BF16, weight_arena, stage, &rw.norm1_w,  loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "norm2.weight",         DType::BF16, weight_arena, stage, &rw.norm2_w,  loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "attn.qkv_proj.weight", DType::BF16, weight_arena, stage, &rw.qkv_w,    loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "attn.q_norm.weight",   DType::BF16, weight_arena, stage, &rw.q_norm_w, loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "attn.k_norm.weight",   DType::BF16, weight_arena, stage, &rw.k_norm_w, loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "attn.out_proj.weight", DType::BF16, weight_arena, stage, &rw.out_w,    loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "mlp.fc1.weight",       DType::BF16, weight_arena, stage, &rw.fc1_w,    loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, p + "mlp.fc2.weight",       DType::BF16, weight_arena, stage, &rw.fc2_w,    loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "norm1.weight",         DType::BF16, weight_arena, stage, streamer, &rw.norm1_w,  loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "norm2.weight",         DType::BF16, weight_arena, stage, streamer, &rw.norm2_w,  loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "attn.qkv_proj.weight", DType::BF16, weight_arena, stage, streamer, &rw.qkv_w,    loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "attn.q_norm.weight",   DType::BF16, weight_arena, stage, streamer, &rw.q_norm_w, loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "attn.k_norm.weight",   DType::BF16, weight_arena, stage, streamer, &rw.k_norm_w, loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "attn.out_proj.weight", DType::BF16, weight_arena, stage, streamer, &rw.out_w,    loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "mlp.fc1.weight",       DType::BF16, weight_arena, stage, streamer, &rw.fc1_w,    loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, p + "mlp.fc2.weight",       DType::BF16, weight_arena, stage, streamer, &rw.fc2_w,    loaded_tensors_, stream, err)) return false;
     }
-    if (!copy_typed_tensor(st, "token_refiner.final_norm.weight", DType::BF16, weight_arena, stage, &refiner_final_norm_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "token_refiner.final_norm.weight", DType::BF16, weight_arena, stage, streamer, &refiner_final_norm_w_, loaded_tensors_, stream, err)) return false;
 
     // 3. Patch projections (4 F32 tensors)
     if (!st.has("video_patch_proj.weight")) {
@@ -138,14 +154,14 @@ bool H3NonBlockModules::load_weights(
     dims_.patch_h = 2;
     dims_.patch_w = 2;
     dims_.video_channels = dims_.video_patch_dim / (dims_.patch_t * dims_.patch_h * dims_.patch_w);
-    if (!copy_typed_tensor(st, "video_patch_proj.weight", DType::F32, weight_arena, stage, &video_patch_w_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "video_patch_proj.bias",   DType::F32, weight_arena, stage, &video_patch_b_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "video_patch_proj.weight", DType::F32, weight_arena, stage, streamer, &video_patch_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "video_patch_proj.bias",   DType::F32, weight_arena, stage, streamer, &video_patch_b_, loaded_tensors_, stream, err)) return false;
 
     if (st.has("audio_patch_proj.weight")) {
         dims_.audio_patch_dim = static_cast<int32_t>(st.at("audio_patch_proj.weight").shape[1]);
         dims_.audio_channels = 2;
-        if (!copy_typed_tensor(st, "audio_patch_proj.weight", DType::F32, weight_arena, stage, &audio_patch_w_, loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, "audio_patch_proj.bias",   DType::F32, weight_arena, stage, &audio_patch_b_, loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, "audio_patch_proj.weight", DType::F32, weight_arena, stage, streamer, &audio_patch_w_, loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, "audio_patch_proj.bias",   DType::F32, weight_arena, stage, streamer, &audio_patch_b_, loaded_tensors_, stream, err)) return false;
     }
 
     // 4. RoPE inv_freq (1 F32 tensor)
@@ -154,7 +170,7 @@ bool H3NonBlockModules::load_weights(
         return false;
     }
     dims_.rope_inv_freq_len = static_cast<int32_t>(st.at("rope.inv_freq").shape[0]);
-    if (!copy_typed_tensor(st, "rope.inv_freq", DType::F32, weight_arena, stage, &rope_inv_freq_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "rope.inv_freq", DType::F32, weight_arena, stage, streamer, &rope_inv_freq_, loaded_tensors_, stream, err)) return false;
 
     // 5. FinalLayer (3 BF16 + 4 F32 = 7 tensors -> total 35 non-block tensors)
     if (!st.has("final_layer.adaln_proj.linear.weight")) {
@@ -165,20 +181,22 @@ bool H3NonBlockModules::load_weights(
         const int32_t out_f = static_cast<int32_t>(st.at("final_layer.adaln_proj.linear.weight").shape[0]);
         dims_.final_modalities = out_f / (2 * dims_.hidden_size);
     }
-    if (!copy_typed_tensor(st, "final_layer.norm.weight",              DType::BF16, weight_arena, stage, &final_norm_w_,  loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "final_layer.adaln_proj.linear.weight", DType::BF16, weight_arena, stage, &final_adaln_w_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "final_layer.adaln_proj.linear.bias",   DType::BF16, weight_arena, stage, &final_adaln_b_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "final_layer.video_out.weight",         DType::F32,  weight_arena, stage, &final_video_w_, loaded_tensors_, stream, err)) return false;
-    if (!copy_typed_tensor(st, "final_layer.video_out.bias",           DType::F32,  weight_arena, stage, &final_video_b_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "final_layer.norm.weight",              DType::BF16, weight_arena, stage, streamer, &final_norm_w_,  loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "final_layer.adaln_proj.linear.weight", DType::BF16, weight_arena, stage, streamer, &final_adaln_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "final_layer.adaln_proj.linear.bias",   DType::BF16, weight_arena, stage, streamer, &final_adaln_b_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "final_layer.video_out.weight",         DType::F32,  weight_arena, stage, streamer, &final_video_w_, loaded_tensors_, stream, err)) return false;
+    if (!copy_typed_tensor(st, "final_layer.video_out.bias",           DType::F32,  weight_arena, stage, streamer, &final_video_b_, loaded_tensors_, stream, err)) return false;
     if (st.has("final_layer.audio_out.weight")) {
-        if (!copy_typed_tensor(st, "final_layer.audio_out.weight", DType::F32, weight_arena, stage, &final_audio_w_, loaded_tensors_, stream, err)) return false;
-        if (!copy_typed_tensor(st, "final_layer.audio_out.bias",   DType::F32, weight_arena, stage, &final_audio_b_, loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, "final_layer.audio_out.weight", DType::F32, weight_arena, stage, streamer, &final_audio_w_, loaded_tensors_, stream, err)) return false;
+        if (!copy_typed_tensor(st, "final_layer.audio_out.bias",   DType::F32, weight_arena, stage, streamer, &final_audio_b_, loaded_tensors_, stream, err)) return false;
     }
 
-    hipError_t herr = hipStreamSynchronize(stream);
-    if (herr != hipSuccess) {
-        if (err) *err = std::string("hipStreamSynchronize failed in H3NonBlockModules::load_weights: ") + hipGetErrorString(herr);
-        return false;
+    if (streamer == nullptr) {
+        hipError_t herr = hipStreamSynchronize(stream);
+        if (herr != hipSuccess) {
+            if (err) *err = std::string("hipStreamSynchronize failed in H3NonBlockModules::load_weights: ") + hipGetErrorString(herr);
+            return false;
+        }
     }
     return true;
 }
@@ -190,7 +208,8 @@ bool H3NonBlockModules::allocate_workspace(
     int32_t max_video_tokens,
     int32_t max_audio_tokens,
     H3ModulesWorkspace& out_ws,
-    std::string* err) const
+    std::string* err,
+    bool alloc_legacy_proj_scratch) const
 {
     out_ws = H3ModulesWorkspace{};
     out_ws.max_m = max_m;
@@ -201,7 +220,7 @@ bool H3NonBlockModules::allocate_workspace(
     const int32_t inner = dims_.num_heads * dims_.head_dim;
     const int32_t max_patch_tok = std::max(max_video_tokens, max_audio_tokens);
     const int32_t proj_chunk = std::max<int32_t>(1, std::min<int32_t>(max_patch_tok, kMaxProjChunkTokens));
-    out_ws.max_proj_chunk = proj_chunk;
+    out_ws.max_proj_chunk = alloc_legacy_proj_scratch ? proj_chunk : 0;
 
     out_ws.te_sinusoid_f32 = static_cast<float*>(act_arena.alloc(static_cast<size_t>(max_m) * dims_.time_freq_dim * sizeof(float), 256));
     out_ws.te_hidden_f32   = static_cast<float*>(act_arena.alloc(static_cast<size_t>(max_m) * dims_.time_hidden_dim * sizeof(float), 256));
@@ -214,18 +233,21 @@ bool H3NonBlockModules::allocate_workspace(
     out_ws.ref_mlp_in_bf16 = static_cast<__hip_bfloat16*>(act_arena.alloc(static_cast<size_t>(max_l_txt) * dims_.ffn_size * sizeof(__hip_bfloat16), 256));
     out_ws.ref_proj_bf16   = static_cast<__hip_bfloat16*>(act_arena.alloc(static_cast<size_t>(max_l_txt) * dims_.hidden_size * sizeof(__hip_bfloat16), 256));
 
-    const size_t patch_elems = std::max(
-        static_cast<size_t>(max_video_tokens) * dims_.video_patch_dim,
-        static_cast<size_t>(max_audio_tokens) * std::max(1, dims_.audio_patch_dim));
-    out_ws.patch_buf_f32    = static_cast<float*>(act_arena.alloc(patch_elems * sizeof(float), 256));
-    out_ws.proj_f32         = static_cast<float*>(act_arena.alloc(static_cast<size_t>(proj_chunk) * dims_.hidden_size * sizeof(float), 256));
+    if (alloc_legacy_proj_scratch) {
+        const size_t patch_elems = std::max(
+            static_cast<size_t>(max_video_tokens) * dims_.video_patch_dim,
+            static_cast<size_t>(max_audio_tokens) * std::max(1, dims_.audio_patch_dim));
+        out_ws.patch_buf_f32 = static_cast<float*>(act_arena.alloc(patch_elems * sizeof(float), 256));
+        out_ws.proj_f32      = static_cast<float*>(act_arena.alloc(static_cast<size_t>(proj_chunk) * dims_.hidden_size * sizeof(float), 256));
+    }
     out_ws.final_tsilu_bf16 = static_cast<__hip_bfloat16*>(act_arena.alloc(static_cast<size_t>(max_m) * dims_.time_embed_dim * sizeof(__hip_bfloat16), 256));
     out_ws.final_adaln_bf16 = static_cast<__hip_bfloat16*>(act_arena.alloc(static_cast<size_t>(max_m) * dims_.final_modalities * 2 * dims_.hidden_size * sizeof(__hip_bfloat16), 256));
 
+    const bool legacy_ok = !alloc_legacy_proj_scratch || (out_ws.patch_buf_f32 && out_ws.proj_f32);
     if (!out_ws.te_sinusoid_f32 || !out_ws.te_hidden_f32 || !out_ws.te_out_f32 ||
         !out_ws.ref_norm_bf16 || !out_ws.ref_qkv_bf16 || !out_ws.ref_attn_bf16 ||
         !out_ws.ref_fc1_bf16 || !out_ws.ref_mlp_in_bf16 || !out_ws.ref_proj_bf16 ||
-        !out_ws.patch_buf_f32 || !out_ws.proj_f32 ||
+        !legacy_ok ||
         !out_ws.final_tsilu_bf16 || !out_ws.final_adaln_bf16)
     {
         if (err) *err = "StaticArena OOM in H3NonBlockModules::allocate_workspace";
@@ -543,6 +565,139 @@ bool H3NonBlockModules::forward_final_layer(
                     return false;
                 }
             }
+        }
+    }
+    return true;
+}
+
+bool H3NonBlockModules::precompute_final_adaln_table(
+    const kernels::BlasLtContext& blas,
+    const __hip_bfloat16* t_emb_bf16,
+    int32_t M,
+    __hip_bfloat16* out_final_adaln_bf16,
+    __hip_bfloat16* scratch_tsilu_bf16,
+    hipStream_t stream,
+    std::string* err) const
+{
+    if (M <= 0 || !t_emb_bf16 || !out_final_adaln_bf16 || !scratch_tsilu_bf16) {
+        if (err) *err = "Invalid arguments in precompute_final_adaln_table";
+        return false;
+    }
+    if (!final_adaln_w_) {
+        if (err) *err = "FinalLayer AdaLN weights not loaded";
+        return false;
+    }
+    const int32_t adaln_out = dims_.final_modalities * 2 * dims_.hidden_size;
+    launch_silu_bf16(t_emb_bf16, scratch_tsilu_bf16, static_cast<int64_t>(M) * dims_.time_embed_dim, stream);
+    return blas.linear_bf16(
+        scratch_tsilu_bf16, final_adaln_w_, final_adaln_b_, out_final_adaln_bf16,
+        M, adaln_out, dims_.time_embed_dim, stream, err);
+}
+
+bool H3NonBlockModules::forward_video_patch_embed_fused_bf16(
+    const float* video_ncthw_f32,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    __hip_bfloat16* out_tokens_bf16,
+    hipStream_t stream,
+    std::string* err) const
+{
+    if (!video_ncthw_f32 || !out_tokens_bf16 || !video_patch_w_ || T <= 0 || H <= 0 || W <= 0) {
+        if (err) *err = "Invalid arguments in forward_video_patch_embed_fused_bf16";
+        return false;
+    }
+    const int32_t pt = dims_.patch_t;
+    const int32_t ph = dims_.patch_h;
+    const int32_t pw = dims_.patch_w;
+    const int32_t t_tok = (T + pt - 1) / pt;
+    const int32_t h_tok = (H + ph - 1) / ph;
+    const int32_t w_tok = (W + pw - 1) / pw;
+    if (t_tok <= 0 || h_tok <= 0 || w_tok <= 0) {
+        if (err) *err = "Invalid token grid in forward_video_patch_embed_fused_bf16";
+        return false;
+    }
+    launch_video_patch_embed_fused_bf16(
+        video_ncthw_f32, video_patch_w_, video_patch_b_, out_tokens_bf16,
+        dims_.video_channels, T, H, W, t_tok, h_tok, w_tok, pt, ph, pw,
+        dims_.hidden_size, stream);
+    return true;
+}
+
+bool H3NonBlockModules::forward_audio_patch_embed_fused_bf16(
+    const float* audio_f32,
+    int32_t Ta,
+    __hip_bfloat16* out_tokens_bf16,
+    hipStream_t stream,
+    std::string* err) const
+{
+    if (!audio_f32 || !out_tokens_bf16 || !audio_patch_w_ || Ta <= 0) {
+        if (err) *err = "Invalid arguments in forward_audio_patch_embed_fused_bf16";
+        return false;
+    }
+    launch_audio_patch_embed_fused_bf16(
+        audio_f32, audio_patch_w_, audio_patch_b_, out_tokens_bf16,
+        dims_.audio_patch_dim, dims_.audio_channels, Ta, dims_.hidden_size, stream);
+    return true;
+}
+
+bool H3NonBlockModules::forward_final_layer_fused_unpatchify(
+    const __hip_bfloat16* x_bf16,
+    const __hip_bfloat16* precomp_final_adaln_bf16,
+    ModSegment video_seg,
+    int32_t vid_t,
+    int32_t vid_h,
+    int32_t vid_w,
+    int32_t vid_h_pad,
+    int32_t vid_w_pad,
+    float* out_video_vpred_f32,
+    const ModSegment* audio_seg_opt,
+    int32_t aud_t,
+    float* out_audio_vpred_f32_opt,
+    hipStream_t stream,
+    std::string* err,
+    const int32_t* d_vid_mod_row_opt,
+    const int32_t* d_aud_mod_row_opt) const
+{
+    if (!x_bf16 || !precomp_final_adaln_bf16 || !final_norm_w_) {
+        if (err) *err = "Invalid arguments in forward_final_layer_fused_unpatchify";
+        return false;
+    }
+    const int32_t hidden = dims_.hidden_size;
+    const int32_t v_len = video_seg.stop - video_seg.start;
+    if (v_len > 0 && out_video_vpred_f32) {
+        if (!final_video_w_) {
+            if (err) *err = "FinalLayer video_out weights not loaded";
+            return false;
+        }
+        const int32_t pt = dims_.patch_t;
+        const int32_t ph = dims_.patch_h;
+        const int32_t pw = dims_.patch_w;
+        const int32_t h_tok = vid_h_pad / ph;
+        const int32_t w_tok = vid_w_pad / pw;
+        if (h_tok <= 0 || w_tok <= 0 || vid_t <= 0 || vid_h <= 0 || vid_w <= 0) {
+            if (err) *err = "Invalid video shape in forward_final_layer_fused_unpatchify";
+            return false;
+        }
+        launch_final_modulate_linear_unpatchify_video(
+            x_bf16, final_norm_w_, precomp_final_adaln_bf16,
+            final_video_w_, final_video_b_, out_video_vpred_f32,
+            video_seg.start, v_len, video_seg.mod_row, d_vid_mod_row_opt,
+            hidden, dims_.final_norm_eps,
+            dims_.video_channels, h_tok, w_tok, pt, ph, pw,
+            vid_t, vid_h, vid_w, /*negate_output=*/true, stream);
+    }
+
+    if (audio_seg_opt && out_audio_vpred_f32_opt && aud_t > 0 && final_audio_w_) {
+        const int32_t a_len = audio_seg_opt->stop - audio_seg_opt->start;
+        if (a_len > 0) {
+            launch_final_modulate_linear_unpack_audio(
+                x_bf16, final_norm_w_, precomp_final_adaln_bf16,
+                final_audio_w_, final_audio_b_, out_audio_vpred_f32_opt,
+                audio_seg_opt->start, a_len, audio_seg_opt->mod_row, d_aud_mod_row_opt,
+                hidden, dims_.final_norm_eps,
+                dims_.audio_patch_dim, dims_.audio_channels, aud_t,
+                /*negate_output=*/true, stream);
         }
     }
     return true;

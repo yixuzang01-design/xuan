@@ -62,12 +62,20 @@ __device__ __forceinline__ float wave32_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ float block256_sum(float v, float* s_red, int32_t wave_id, int32_t lane) {
     v = wave32_sum(v);
     if (lane == 0) {
         s_red[wave_id] = v;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
     float wv = (lane < 8) ? s_red[lane] : 0.0f;
     wv += lane_xor1(wv);
     wv += lane_xor2(wv);
@@ -84,7 +92,7 @@ __device__ __forceinline__ float block256_max(float v, float* s_red, int32_t wav
     if (lane == 0) {
         s_red[wave_id] = v;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
     float wv = (lane < 8) ? s_red[lane] : 0.0f;
     wv = fmaxf(wv, lane_xor1(wv));
     wv = fmaxf(wv, lane_xor2(wv));
@@ -551,7 +559,7 @@ void qk_rmsnorm_mrope_d128_kernel(
         s_cos[tid] = cos_f32[static_cast<int64_t>(s) * HALF_D + tid];
         s_sin[tid] = sin_f32[static_cast<int64_t>(s) * HALF_D + tid];
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     const int32_t hw_id = tid >> 4;   // 0..15 (16 half-waves per CTA)
     const int32_t sub   = tid & 15;   // 0..15
@@ -713,7 +721,7 @@ void gqa_causal_attn_wmma_d128_kernel(
         }
         *reinterpret_cast<f16x8*>(&smem_k[load_r][load_c]) = k_vec;
         *reinterpret_cast<f16x8*>(&smem_v[load_r][load_c]) = v_vec;
-        __syncthreads();
+        lds_barrier_gfx12();
 
         if (valid_head) {
             // 1. Score S = K_tile[16, 128] @ Q_tile[16, 128]^T
@@ -775,7 +783,7 @@ void gqa_causal_attn_wmma_d128_kernel(
                     v_frag, p_f16, o_acc[dt]);
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
     }
 
     if (valid_head && q_pos < S) {
@@ -1113,7 +1121,7 @@ void layernorm_bf16_kernel(
         sum += __bfloat162float(x_row[col]);
     }
     const float mean = block256_sum(sum, s_red, wave_id, lane) / static_cast<float>(D);
-    __syncthreads();
+    lds_barrier_gfx12();
 
     float var_sum = 0.0f;
     for (int32_t col = tid; col < D; col += 256) {
@@ -1211,7 +1219,7 @@ void layernorm_f32_kernel(
         sum += x_row[col];
     }
     const float mean = block256_sum(sum, s_red, wave_id, lane) / static_cast<float>(D);
-    __syncthreads();
+    lds_barrier_gfx12();
 
     float var_sum = 0.0f;
     for (int32_t col = tid; col < D; col += 256) {
@@ -1423,7 +1431,7 @@ void vis_varlen_attn_wmma_f16_to_f32_kernel(
                 smem_v[load_r][load_c + i] = static_cast<_Float16>(0.0f);
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
 
         if (q_macro_base + wave_id * 16 < seq_len) {
             f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1481,7 +1489,7 @@ void vis_varlen_attn_wmma_f16_to_f32_kernel(
                 o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v_frag, p_f16, o_acc[dt]);
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
     }
 
     if (valid_q) {
@@ -1593,7 +1601,7 @@ void vis_varlen_attn_wmma_kernel(
                 smem_v[load_r][load_c + i] = static_cast<__bf16>(0.0f);
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
 
         if (q_macro_base + wave_id * 16 < seq_len) {
             f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1656,7 +1664,7 @@ void vis_varlen_attn_wmma_kernel(
                 }
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
     }
 
     if (valid_q) {
@@ -2140,7 +2148,7 @@ void ab_find_max_scale_kernel(const float* __restrict__ row_scales, float* __res
     m = fmaxf(m, lane_xor8(m));
     m = fmaxf(m, lane_xor16(m));
     if (lane == 0) s_red[wave_id] = m;
-    __syncthreads();
+    lds_barrier_gfx12();
     float wm = (lane < 8) ? s_red[lane] : 1e-30f;
     wm = fmaxf(wm, lane_xor1(wm));
     wm = fmaxf(wm, lane_xor2(wm));

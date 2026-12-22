@@ -3,11 +3,16 @@
 #include "models/h3/h3_config.hpp"
 #include "codecs/qwen3vl/qwen3vl_config.hpp"
 
+#include <fcntl.h>
 #include <hip/hip_version.h>
 #include <sys/statvfs.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +24,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -76,14 +82,82 @@ bool read_u64_sysfs(const fs::path& p, uint64_t& out) {
     return true;
 }
 
-std::string run_version_cmd_cpu(const char* cmd) {
-    std::string full = std::string("HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= ") + cmd + " 2>/dev/null";
-    FILE* fp = ::popen(full.c_str(), "r");
-    if (!fp) return "";
+std::string resolve_executable_doctor(const std::string& exe_or_name) {
+    if (exe_or_name.empty()) return "";
+    if (exe_or_name.find('/') != std::string::npos) {
+        return (::access(exe_or_name.c_str(), X_OK) == 0) ? exe_or_name : "";
+    }
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return "";
+    std::string_view pv(path_env);
+    size_t start = 0;
+    while (start <= pv.size()) {
+        const size_t colon = pv.find(':', start);
+        const std::string_view dir = (colon == std::string_view::npos) ? pv.substr(start) : pv.substr(start, colon - start);
+        if (!dir.empty()) {
+            std::string cand(dir);
+            if (cand.back() != '/') cand.push_back('/');
+            cand += exe_or_name;
+            if (::access(cand.c_str(), X_OK) == 0) return cand;
+        }
+        if (colon == std::string_view::npos) break;
+        start = colon + 1;
+    }
+    return "";
+}
+
+std::string run_version_cmd_cpu(const std::string& exe_or_name, const std::vector<std::string>& args) {
+    const std::string exe_path = resolve_executable_doctor(exe_or_name);
+    if (exe_path.empty()) return "";
+    int pfd[2] = {-1, -1};
+    if (::pipe2(pfd, O_CLOEXEC) != 0) return "";
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 2);
+    argv.push_back(const_cast<char*>(exe_path.c_str()));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pfd[0]);
+        ::close(pfd[1]);
+        return "";
+    }
+    if (pid == 0) {
+        ::close(pfd[0]);
+        ::setenv("HIP_VISIBLE_DEVICES", "", 1);
+        ::setenv("ROCR_VISIBLE_DEVICES", "", 1);
+        ::setenv("CUDA_VISIBLE_DEVICES", "", 1);
+        while (::dup2(pfd[1], STDOUT_FILENO) < 0 && errno == EINTR) {}
+        ::close(pfd[1]);
+        const int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            while (::dup2(devnull, STDIN_FILENO) < 0 && errno == EINTR) {}
+            while (::dup2(devnull, STDERR_FILENO) < 0 && errno == EINTR) {}
+            if (devnull > STDERR_FILENO) ::close(devnull);
+        }
+        ::execv(exe_path.c_str(), argv.data());
+        ::_exit(127);
+    }
+    ::close(pfd[1]);
+    std::string out;
     char buf[256];
-    std::string line = std::fgets(buf, sizeof(buf), fp) ? trim(buf) : "";
-    ::pclose(fp);
-    return line;
+    for (;;) {
+        const ssize_t n = ::read(pfd[0], buf, sizeof(buf));
+        if (n > 0) {
+            out.append(buf, static_cast<size_t>(n));
+            if (out.find('\n') != std::string::npos || out.size() >= 1024) break;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(pfd[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    const size_t nl = out.find('\n');
+    if (nl != std::string::npos) out.resize(nl);
+    return trim(out);
 }
 
 struct SysfsGpuInfo {
@@ -243,6 +317,24 @@ ModelCheckResult check_single_model(const std::string& id, const fs::path& path,
             return r;
         }
         r.detail = "LatentUpscaler3D BF16 lossless";
+    } else if (kind == 5) {
+        bool is_curves = false;
+        if (auto it = st.metadata().find("minimax_h3_fun_controlnet"); it != st.metadata().end()) {
+            if (it->second.find("adaln_basis") != std::string::npos || it->second.find("curve") != std::string::npos) is_curves = true;
+        }
+        if (is_curves || !st.has("control_proj_in.weight") || !st.has("control_blocks.0.before_proj.weight") ||
+            !st.has("control_blocks.0.adaln_proj.linear.weight") || !st.has("control_blocks.9.after_proj.weight")) {
+            r.detail = is_curves ? "pruned adaln_basis ControlNet rejected" : "invalid Fun-ControlNet Union 2.0 schema";
+            return r;
+        }
+        const auto& pin = st.at("control_proj_in.weight");
+        const auto& ada = st.at("control_blocks.0.adaln_proj.linear.weight");
+        if (pin.dtype != r9700::DType::F32 || pin.shape.size() != 2 || pin.shape[0] != 5376 || pin.shape[1] != 196 ||
+            ada.shape.size() != 2 || ada.shape[0] != 96768 || ada.shape[1] != 2688) {
+            r.detail = "Fun-ControlNet Union 2.0 shape/dtype mismatch (expected F32 [5376,196] & AdaLN [96768,2688])";
+            return r;
+        }
+        r.detail = "Fun-ControlNet Union 2.0 BF16 lossless (10 blocks, unpruned AdaLN 2688)";
     }
     r.ok = true;
     return r;
@@ -300,13 +392,13 @@ int main(int argc, char** argv) {
     const std::string hip_hdr_ver = std::to_string(HIP_VERSION_MAJOR) + "." +
                                     std::to_string(HIP_VERSION_MINOR) + "." +
                                     std::to_string(HIP_VERSION_PATCH);
-    std::string clang_ver = run_version_cmd_cpu(((rocm_dir / "llvm/bin/clang++").string() + " --version").c_str());
-    if (clang_ver.empty()) clang_ver = run_version_cmd_cpu("clang++ --version");
+    std::string clang_ver = run_version_cmd_cpu((rocm_dir / "llvm/bin/clang++").string(), {"--version"});
+    if (clang_ver.empty()) clang_ver = run_version_cmd_cpu("clang++", {"--version"});
     if (clang_ver.empty()) clang_ver = __VERSION__;
-    std::string hipcc_ver = run_version_cmd_cpu(((rocm_dir / "bin/hipcc").string() + " --version").c_str());
-    if (hipcc_ver.empty()) hipcc_ver = run_version_cmd_cpu("hipcc --version");
-    const std::string ffmpeg_ver = run_version_cmd_cpu("ffmpeg -version");
-    const std::string ffprobe_ver = run_version_cmd_cpu("ffprobe -version");
+    std::string hipcc_ver = run_version_cmd_cpu((rocm_dir / "bin/hipcc").string(), {"--version"});
+    if (hipcc_ver.empty()) hipcc_ver = run_version_cmd_cpu("hipcc", {"--version"});
+    const std::string ffmpeg_ver = run_version_cmd_cpu("ffmpeg", {"-version"});
+    const std::string ffprobe_ver = run_version_cmd_cpu("ffprobe", {"-version"});
     const bool ffmpeg_ok = !ffmpeg_ver.empty() && !ffprobe_ver.empty();
     const bool rocm_ok = has_hip_hdr && !hipcc_ver.empty();
 
@@ -336,6 +428,12 @@ int main(int argc, char** argv) {
     }
     models.push_back(check_single_model("audio_vae_fp32", models_dir / "vae/minimax_h3_audio_vae_fp32.safetensors", 550000000ULL, 3));
     models.push_back(check_single_model("upscaler_3d_bf16", models_dir / "latent_upscale_models/minimax_h3_latent_upscaler_3d_bf16.safetensors", 600000000ULL, 4));
+    const fs::path cn_path = models_dir / "model_patches/MiniMax-H3-Fun-Controlnet-Union-2.0-comfy.safetensors";
+    const bool cn_present = fs::exists(cn_path, ec) && !ec;
+    ModelCheckResult cn_res = cn_present
+        ? check_single_model("controlnet_union20_bf16", cn_path, 12000000000ULL, 5)
+        : ModelCheckResult{"controlnet_union20_bf16", cn_path.string(), true, 0, 0, "optional (not installed)"};
+    models.push_back(cn_res);
 
     bool all_models_ok = true;
     for (const auto& m : models) if (!m.ok) all_models_ok = false;

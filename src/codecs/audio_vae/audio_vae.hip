@@ -6,7 +6,15 @@ namespace r9700::audio_vae {
 
 namespace {
 
-// Pure gfx1201 Wave32 kernels: zero ds_bpermute, zero register spill, zero scratch.
+// Pure gfx1201 Wave32 kernels: zero ds_bpermute, zero register spill, zero scratch, zero global_inv.
+
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
 
 __global__ __launch_bounds__(256, 4)
 void denorm_stereo_f32_kernel(
@@ -107,14 +115,14 @@ void conv1d_tiled_f32_kernel(
                 smem_w[w_co_local][w_ci_local] = w_val;
             }
 
-            __syncthreads();
+            lds_barrier_gfx12();
 
             #pragma unroll
             for (int32_t c = 0; c < TILE_CI; ++c) {
                 acc = fmaf(smem_w[wave_co][c], smem_x[c][lane_t], acc);
             }
 
-            __syncthreads();
+            lds_barrier_gfx12();
         }
     }
 
@@ -193,14 +201,14 @@ void conv_transpose1d_tiled_f32_kernel(
                 smem_w[w_co_local][w_ci_local] = w_val;
             }
 
-            __syncthreads();
+            lds_barrier_gfx12();
 
             #pragma unroll
             for (int32_t c = 0; c < TILE_CI; ++c) {
                 acc = fmaf(smem_w[wave_co][c], smem_x[c][lane_t], acc);
             }
 
-            __syncthreads();
+            lds_barrier_gfx12();
         }
     }
 
@@ -224,7 +232,7 @@ void upsample1d_kaiser_f32_kernel(
     if (tid < kernel_size && tid < 64) {
         s_filter[tid] = filter[tid];
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     const int32_t L_out = L_in * ratio;
     const int32_t t_out = static_cast<int32_t>(blockIdx.x) * 256 + tid;
@@ -294,7 +302,7 @@ void downsample1d_kaiser_f32_kernel(
     if (tid < kernel_size && tid < 64) {
         s_filter[tid] = filter[tid];
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     const int32_t t_out = static_cast<int32_t>(blockIdx.x) * 256 + tid;
     const int32_t bc = static_cast<int32_t>(blockIdx.y);
@@ -339,6 +347,48 @@ void clamp_f32_kernel(float* __restrict__ dst, float lo, float hi, int64_t n) {
         v = fminf(fmaxf(v, lo), hi);
         dst[idx] = v;
     }
+}
+
+template <bool HasSrc>
+__global__ __launch_bounds__(256, 4)
+void add_scale_inplace_f32_vec4_kernel(
+    float4* __restrict__ dst,
+    const float4* __restrict__ src,
+    float scale,
+    int64_t n_vec)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= n_vec) return;
+    float4 d = dst[idx];
+    if constexpr (HasSrc) {
+        const float4 s = src[idx];
+        d.x += s.x;
+        d.y += s.y;
+        d.z += s.z;
+        d.w += s.w;
+    }
+    d.x *= scale;
+    d.y *= scale;
+    d.z *= scale;
+    d.w *= scale;
+    dst[idx] = d;
+}
+
+template <bool HasSrc>
+__global__ __launch_bounds__(256, 4)
+void add_scale_inplace_f32_kernel(
+    float* __restrict__ dst,
+    const float* __restrict__ src,
+    float scale,
+    int64_t n)
+{
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= n) return;
+    float v = dst[idx];
+    if constexpr (HasSrc) {
+        v += src[idx];
+    }
+    dst[idx] = v * scale;
 }
 
 } // namespace
@@ -457,6 +507,40 @@ void launch_scale_inplace_f32(float* dst, float scale, int64_t n, hipStream_t st
     if (n <= 0) return;
     const uint32_t gx = static_cast<uint32_t>((n + 255) / 256);
     hipLaunchKernelGGL(scale_inplace_f32_kernel, dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream, dst, scale, n);
+}
+
+void launch_add_scale_inplace_f32(float* dst, const float* src_opt, float scale, int64_t n, hipStream_t stream) {
+    if (n <= 0) return;
+    const bool dst_aligned = (reinterpret_cast<uintptr_t>(dst) & 15ULL) == 0ULL;
+    const bool src_aligned = (src_opt == nullptr) || ((reinterpret_cast<uintptr_t>(src_opt) & 15ULL) == 0ULL);
+    if (((n & 3LL) == 0LL) && dst_aligned && src_aligned) {
+        const int64_t n_vec = n >> 2;
+        const uint32_t gx = static_cast<uint32_t>((n_vec + 255) / 256);
+        if (src_opt != nullptr) {
+            hipLaunchKernelGGL(
+                add_scale_inplace_f32_vec4_kernel<true>,
+                dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream,
+                reinterpret_cast<float4*>(dst), reinterpret_cast<const float4*>(src_opt), scale, n_vec);
+        } else {
+            hipLaunchKernelGGL(
+                add_scale_inplace_f32_vec4_kernel<false>,
+                dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream,
+                reinterpret_cast<float4*>(dst), nullptr, scale, n_vec);
+        }
+        return;
+    }
+    const uint32_t gx = static_cast<uint32_t>((n + 255) / 256);
+    if (src_opt != nullptr) {
+        hipLaunchKernelGGL(
+            add_scale_inplace_f32_kernel<true>,
+            dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream,
+            dst, src_opt, scale, n);
+    } else {
+        hipLaunchKernelGGL(
+            add_scale_inplace_f32_kernel<false>,
+            dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream,
+            dst, nullptr, scale, n);
+    }
 }
 
 void launch_clamp_f32(float* dst, float lo, float hi, int64_t n, hipStream_t stream) {

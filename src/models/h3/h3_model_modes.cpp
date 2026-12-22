@@ -105,6 +105,18 @@ void fill_mod_segments_from_spans(
 } // namespace
 
 void H3Model::release_uncond_branch() {
+    uncond_.graph_dense.reset();
+    uncond_.graph_spark.reset();
+    uncond_.graph_ctrl_dense.reset();
+    uncond_.graph_ctrl_spark.reset();
+    for (auto& g : uncond_.chunked_graphs_dense) {
+        g.reset();
+    }
+    uncond_.chunked_graphs_dense.clear();
+    for (auto& g : uncond_.chunked_graphs_spark) {
+        g.reset();
+    }
+    uncond_.chunked_graphs_spark.clear();
     if (uncond_.h_mod_segments_pinned != nullptr) {
         (void)hipHostFree(uncond_.h_mod_segments_pinned);
         uncond_.h_mod_segments_pinned = nullptr;
@@ -163,20 +175,25 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
         if (kind == H3SegmentKind::Audio || kind == H3SegmentKind::Video) break;
         uncond_.static_end_row = s.stop;
     }
+    const int32_t uncond_h_static_rows = (opts_.lock_audio && uncond_.has_audio_seg)
+                                             ? std::max(uncond_.static_end_row, uncond_.audio_seg.stop)
+                                             : uncond_.static_end_row;
 
     const int32_t shared_max_s = block_ws_.empty() ? 0 : block_ws_[0].max_s;
     uncond_.use_custom_bws = (uncond_.seq_len > shared_max_s);
     const size_t n_mod_segs = uncond_.expanded_spans.size();
+    const bool preserve_spark_mask = (spark_layer_mask_reuse_ >= 2);
 
     size_t arena_cap =
         2ull * align256_modes(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float)) +
-        align256_modes(static_cast<size_t>(std::max<int32_t>(uncond_.static_end_row, 1)) * hidden * sizeof(__hip_bfloat16)) +
+        align256_modes(static_cast<size_t>(std::max<int32_t>(uncond_h_static_rows, 1)) * hidden * sizeof(__hip_bfloat16)) +
         align256_modes(n_mod_segs * sizeof(ModSegment)) +
         (4ull * 1024ull * 1024ull);
 
     if (uncond_.use_custom_bws) {
         arena_cap += align256_modes(static_cast<size_t>(uncond_.seq_len) * hidden * sizeof(__hip_bfloat16)) +
-                     blocks_[0].workspace_bytes(uncond_.seq_len, unique_t_count_, opts_.mlp_chunk_tokens, /*alloc_adaln_ws=*/false) +
+                     blocks_[0].workspace_bytes(uncond_.seq_len, unique_t_count_, opts_.mlp_chunk_tokens,
+                                                /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask) +
                      (8ull * 1024ull * 1024ull);
     }
 
@@ -187,97 +204,117 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     uncond_.d_cos = static_cast<float*>(uncond_.arena.alloc(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float), 256));
     uncond_.d_sin = static_cast<float*>(uncond_.arena.alloc(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float), 256));
     uncond_.d_h_static = static_cast<__hip_bfloat16*>(
-        uncond_.arena.alloc(static_cast<size_t>(std::max<int32_t>(uncond_.static_end_row, 1)) * hidden * sizeof(__hip_bfloat16), 256));
+        uncond_.arena.alloc(static_cast<size_t>(std::max<int32_t>(uncond_h_static_rows, 1)) * hidden * sizeof(__hip_bfloat16), 256));
     uncond_.d_mod_segments = static_cast<ModSegment*>(uncond_.arena.alloc(n_mod_segs * sizeof(ModSegment), 256));
     if (uncond_.use_custom_bws) {
         uncond_.d_h_work = static_cast<__hip_bfloat16*>(
             uncond_.arena.alloc(static_cast<size_t>(uncond_.seq_len) * hidden * sizeof(__hip_bfloat16), 256));
-        if (!blocks_[0].allocate_workspace(uncond_.arena, uncond_.seq_len, unique_t_count_, uncond_.custom_bws, err,
-                                           opts_.mlp_chunk_tokens, /*alloc_adaln_ws=*/false)) {
+        if (!blocks_[0].allocate_workspace(
+                uncond_.arena, uncond_.seq_len, unique_t_count_, uncond_.custom_bws, err,
+                opts_.mlp_chunk_tokens, /*alloc_adaln_ws=*/false,
+                spark_exact_stride_cap_, preserve_spark_mask)) {
+            release_uncond_branch();
             return false;
         }
     } else {
         uncond_.d_h_work = d_h_work_;
     }
     if (!uncond_.d_cos || !uncond_.d_sin || !uncond_.d_h_static || !uncond_.d_mod_segments || !uncond_.d_h_work) {
-        if (err) *err = "uncond_.arena OOM carving persistent buffers";
+        release_uncond_branch();
+        if (err) *err = "uncond_.arena OOM carving uncond session buffers";
         return false;
     }
     if (hipHostMalloc(reinterpret_cast<void**>(&uncond_.h_mod_segments_pinned),
-                      n_mod_segs * sizeof(ModSegment)) != hipSuccess) {
-        if (err) *err = "hipHostMalloc failed for uncond_.h_mod_segments_pinned";
+                      kStepCtrlRingSlots * n_mod_segs * sizeof(ModSegment)) != hipSuccess) {
+        release_uncond_branch();
+        if (err) *err = "hipHostMalloc failed for uncond h_mod_segments_pinned";
         return false;
     }
 
-    // Transient staging arena for RoPE + TokenRefiner + CondVideo/RefAudio PatchEmbed
-    int32_t max_vid_tok = vid_tokens_;
+    // Temporary staging arena for one-time uncond RoPE + static prefix population (freed before return)
+    const int32_t u_txt_alloc = std::max<int32_t>(uncond_.text_len, 1);
+    int32_t u_max_vtok = 1;
+    size_t u_max_stage = align256_modes(static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double));
+    u_max_stage = std::max(u_max_stage, align256_modes(static_cast<size_t>(u_txt_alloc) * std::max(dims.text_dim, hidden) * sizeof(__hip_bfloat16)));
     for (const auto& cv : uncond_pkg.cond_videos) {
+        const int32_t tc = static_cast<int32_t>(cv.shape[2]);
         const int32_t hc = ((static_cast<int32_t>(cv.shape[3]) + dims.patch_h - 1) / dims.patch_h) * dims.patch_h;
         const int32_t wc = ((static_cast<int32_t>(cv.shape[4]) + dims.patch_w - 1) / dims.patch_w) * dims.patch_w;
-        max_vid_tok = std::max(max_vid_tok, (static_cast<int32_t>(cv.shape[2]) / dims.patch_t) * (hc / dims.patch_h) * (wc / dims.patch_w));
+        u_max_vtok = std::max(u_max_vtok, (tc / dims.patch_t) * (hc / dims.patch_h) * (wc / dims.patch_w));
+        u_max_stage = std::max(u_max_stage, align256_modes(cv.numel * sizeof(float)));
     }
-    int32_t max_aud_tok = std::max<int32_t>(aud_tokens_, 1);
+    int32_t u_max_atok = 1;
     for (const auto& ca : uncond_pkg.cond_audios) {
-        max_aud_tok = std::max<int32_t>(max_aud_tok, dims.audio_channels * static_cast<int32_t>(ca.shape[3]));
+        u_max_atok = std::max(u_max_atok, dims.audio_channels * static_cast<int32_t>(ca.shape[3]));
+        u_max_stage = std::max(u_max_stage, align256_modes(ca.numel * sizeof(float)));
     }
-    const size_t l_txt_sz = static_cast<size_t>(std::max<int32_t>(uncond_.text_len, 1));
     const size_t inner = static_cast<size_t>(cfg_.num_heads) * cfg_.head_dim;
     const size_t ffn = static_cast<size_t>(cfg_.ffn_size);
-    const size_t max_ptok = static_cast<size_t>(std::max(max_vid_tok, max_aud_tok));
-    size_t max_stage = std::max(
-        align256_modes(static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double)),
-        align256_modes(l_txt_sz * static_cast<size_t>(std::max(dims.text_dim, dims.hidden_size)) * sizeof(__hip_bfloat16)));
-    for (const auto& cv : uncond_pkg.cond_videos) max_stage = std::max(max_stage, align256_modes(cv.numel * sizeof(float)));
-    for (const auto& ca : uncond_pkg.cond_audios) max_stage = std::max(max_stage, align256_modes(ca.numel * sizeof(float)));
-
     const size_t tmp_cap =
         align256_modes(static_cast<size_t>(unique_t_count_) * (dims.time_freq_dim + dims.time_hidden_dim + dims.time_embed_dim) * sizeof(float)) +
-        align256_modes(l_txt_sz * (2 * hidden + 4 * inner + 3 * ffn) * sizeof(__hip_bfloat16)) +
-        align256_modes(max_ptok * static_cast<size_t>(std::max(dims.video_patch_dim, dims.audio_patch_dim)) * sizeof(float)) +
-        align256_modes(std::min<size_t>(max_ptok, static_cast<size_t>(H3NonBlockModules::kMaxProjChunkTokens)) * hidden * sizeof(float)) +
+        align256_modes(static_cast<size_t>(u_txt_alloc) * (2 * hidden + 4 * inner + 3 * ffn) * sizeof(__hip_bfloat16)) +
         align256_modes(static_cast<size_t>(unique_t_count_) * (dims.time_embed_dim + dims.final_modalities * 2 * hidden) * sizeof(__hip_bfloat16)) +
-        max_stage + (16ull * 1024ull * 1024ull);
+        u_max_stage + (16ull * 1024ull * 1024ull);
 
     StaticArena tmp_arena;
     if (!tmp_arena.init(tmp_cap)) {
-        if (err) *err = "Failed allocating transient tmp_arena in init_uncond_branch";
+        release_uncond_branch();
+        if (err) *err = "Failed allocating temporary staging arena for uncond branch";
         return false;
     }
     H3ModulesWorkspace tmp_mws{};
-    if (!non_block_.allocate_workspace(tmp_arena, unique_t_count_, std::max<int32_t>(uncond_.text_len, 1),
-                                       max_vid_tok, max_aud_tok, tmp_mws, err)) {
+    if (!non_block_.allocate_workspace(
+            tmp_arena, unique_t_count_, u_txt_alloc, u_max_vtok, u_max_atok, tmp_mws, err,
+            /*alloc_legacy_proj_scratch=*/false)) {
+        release_uncond_branch();
         return false;
     }
-    const size_t stage_mark = tmp_arena.mark();
+    const size_t tmp_mark = tmp_arena.mark();
+
+    // 1. Uncond RoPE
     {
         auto* d_pos = static_cast<double*>(tmp_arena.alloc(static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double), 256));
         if (!d_pos || !io_stage_.h2d(d_pos, uncond_pkg.position_ids, static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double), stream_) ||
             !non_block_.forward_rope_from_f64(d_pos, uncond_.seq_len, uncond_.d_cos, uncond_.d_sin, stream_) ||
             hipStreamSynchronize(stream_) != hipSuccess) {
-            if (err) *err = "Failed precomputing uncond 3-axis RoPE";
+            release_uncond_branch();
+            if (err) *err = "Uncond RoPE computation failed";
             return false;
         }
     }
+
+    // 2. Uncond static prefix (Text + optional CondVideo + RefAudio via fused Wave32 PatchEmbed)
     for (const auto& s : uncond_pkg.segments) {
         const auto kind = static_cast<H3SegmentKind>(s.kind_code);
         if (kind == H3SegmentKind::Audio || kind == H3SegmentKind::Video) continue;
         __hip_bfloat16* dst_seg = uncond_.d_h_static + static_cast<size_t>(s.start) * hidden;
-        tmp_arena.reset(stage_mark);
+        tmp_arena.reset(tmp_mark);
         if (kind == H3SegmentKind::Text) {
             const int32_t seg_len = s.stop - s.start;
             if (uncond_pkg.text_dim == dims.text_dim) {
                 auto* d_txt = static_cast<__hip_bfloat16*>(tmp_arena.alloc(static_cast<size_t>(seg_len) * dims.text_dim * sizeof(__hip_bfloat16), 256));
                 if (!d_txt || !io_stage_.h2d(d_txt, uncond_pkg.text_embeds, static_cast<size_t>(seg_len) * dims.text_dim * sizeof(__hip_bfloat16), stream_) ||
-                    !non_block_.forward_token_refiner(blas_, d_txt, seg_len, dst_seg, tmp_mws, stream_, err)) return false;
+                    !non_block_.forward_token_refiner(blas_, d_txt, seg_len, dst_seg, tmp_mws, stream_, err)) {
+                    release_uncond_branch();
+                    return false;
+                }
             } else if (uncond_pkg.text_dim == hidden) {
-                if (!io_stage_.h2d(dst_seg, uncond_pkg.text_embeds, static_cast<size_t>(seg_len) * hidden * sizeof(__hip_bfloat16), stream_)) return false;
+                if (!io_stage_.h2d(dst_seg, uncond_pkg.text_embeds, static_cast<size_t>(seg_len) * hidden * sizeof(__hip_bfloat16), stream_)) {
+                    release_uncond_branch();
+                    return false;
+                }
             } else {
+                release_uncond_branch();
                 if (err) *err = "Unsupported uncond text_dim";
                 return false;
             }
-            if (hipStreamSynchronize(stream_) != hipSuccess) return false;
+            if (hipStreamSynchronize(stream_) != hipSuccess) {
+                release_uncond_branch();
+                return false;
+            }
         } else if (kind == H3SegmentKind::CondVideo) {
             if (s.sub_index < 0 || static_cast<size_t>(s.sub_index) >= uncond_pkg.cond_videos.size()) {
+                release_uncond_branch();
                 if (err) *err = "Uncond CondVideo sub_index out of range";
                 return false;
             }
@@ -292,30 +329,36 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
             }
             auto* d_cv = static_cast<float*>(tmp_arena.alloc(cv.numel * sizeof(float), 256));
             if (!d_cv || !io_stage_.h2d(d_cv, aug_cv.data(), cv.numel * sizeof(float), stream_) ||
-                !non_block_.forward_video_patch_embed(blas_, d_cv, static_cast<int32_t>(cv.shape[2]),
+                !non_block_.forward_video_patch_embed_fused_bf16(
+                    d_cv, static_cast<int32_t>(cv.shape[2]),
                     static_cast<int32_t>(cv.shape[3]), static_cast<int32_t>(cv.shape[4]),
-                    dst_seg, nullptr, nullptr, tmp_mws, stream_, err) ||
-                hipStreamSynchronize(stream_) != hipSuccess) return false;
+                    dst_seg, stream_, err) ||
+                hipStreamSynchronize(stream_) != hipSuccess) {
+                release_uncond_branch();
+                return false;
+            }
         } else if (kind == H3SegmentKind::RefAudio) {
             if (s.sub_index < 0 || static_cast<size_t>(s.sub_index) >= uncond_pkg.cond_audios.size()) {
+                release_uncond_branch();
                 if (err) *err = "Uncond RefAudio sub_index out of range";
                 return false;
             }
             const auto& ca = uncond_pkg.cond_audios[static_cast<size_t>(s.sub_index)];
             auto* d_ca = static_cast<float*>(tmp_arena.alloc(ca.numel * sizeof(float), 256));
             if (!d_ca || !io_stage_.h2d(d_ca, ca.data, ca.numel * sizeof(float), stream_) ||
-                !non_block_.forward_audio_patch_embed(blas_, d_ca, static_cast<int32_t>(ca.shape[3]),
-                    dst_seg, nullptr, nullptr, tmp_mws, stream_, err) ||
-                hipStreamSynchronize(stream_) != hipSuccess) return false;
+                !non_block_.forward_audio_patch_embed_fused_bf16(
+                    d_ca, static_cast<int32_t>(ca.shape[3]), dst_seg, stream_, err) ||
+                hipStreamSynchronize(stream_) != hipSuccess) {
+                release_uncond_branch();
+                return false;
+            }
         }
     }
     // Experimental approximate KV reuse is incompatible with CFG > 1 dual-pass sampling.
     if (reuse_rows_ > 0) {
         reuse_rows_ = 0;
         kv_cache_valid_ = false;
-        graph_dense_.reset();
-        graph_spark_.reset();
-        captured_spark_topk_ = -1.0f;
+        reset_all_graphs();
     }
     update_peak_vram();
     uncond_.ready = true;
@@ -335,86 +378,53 @@ bool H3Model::run_step_branch(
         return run_step(ctx, video_x_host, audio_x_host, v_pred_video_host, v_pred_audio_host, err);
     }
     if (!session_ready_ || !uncond_.ready) {
-        if (err) *err = "run_step_branch(uncond) called before init_uncond_branch()";
+        if (err) *err = "run_step_branch(is_uncond=true) requires init_uncond_branch()";
         return false;
     }
-    const auto& dims = non_block_.dims();
-    const int32_t hidden = dims.hidden_size;
-    const size_t n_mod_segs = uncond_.expanded_spans.size();
+    const bool need_audio_in = uncond_.has_audio_seg && audio_numel_ > 0 &&
+                               audio_x_host != nullptr && !uncond_.locked_audio_embedded;
+    const bool need_audio_vel = uncond_.has_audio_seg && !ctx.lock_audio &&
+                                v_pred_audio_host != nullptr && audio_numel_ > 0;
 
-    if (uncond_.static_end_row > 0) {
-        if (hipMemcpyAsync(uncond_.d_h_work, uncond_.d_h_static,
-                           static_cast<size_t>(uncond_.static_end_row) * hidden * sizeof(__hip_bfloat16),
-                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-            if (err) *err = "Uncond static prefix D2D copy failed";
+    if (need_audio_in) {
+        if (!io_stage_.h2d(d_audio_in_, audio_x_host, audio_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned H2D uncond audio_x failed";
             return false;
         }
     }
-    if (uncond_.has_audio_seg && audio_numel_ > 0 && audio_x_host != nullptr) {
-        if (!io_stage_.h2d(d_audio_in_, audio_x_host, audio_numel_ * sizeof(float), stream_)) return false;
-        __hip_bfloat16* dst_aud = uncond_.d_h_work + static_cast<size_t>(uncond_.audio_seg.start) * hidden;
-        if (!non_block_.forward_audio_patch_embed(blas_, d_audio_in_, aud_t_, dst_aud, nullptr, nullptr, mod_ws_, stream_, err)) return false;
-    }
-    if (!io_stage_.h2d(d_video_in_, video_x_host, video_numel_ * sizeof(float), stream_)) return false;
-    __hip_bfloat16* dst_vid = uncond_.d_h_work + static_cast<size_t>(uncond_.video_seg.start) * hidden;
-    if (!non_block_.forward_video_patch_embed(blas_, d_video_in_, vid_t_, vid_h_, vid_w_, dst_vid, nullptr, nullptr, mod_ws_, stream_, err)) return false;
-
-    for (size_t i = 0; i < n_mod_segs; ++i) {
-        const auto& sp = uncond_.expanded_spans[i];
-        int32_t t_idx = ctx.tmap.idx_v;
-        switch (sp.kind) {
-            case H3SegmentKind::Text:      t_idx = ctx.tmap.idx_v; break;
-            case H3SegmentKind::Video:     t_idx = ctx.tmap.idx_v; break;
-            case H3SegmentKind::Audio:     t_idx = ctx.tmap.idx_a; break;
-            case H3SegmentKind::CondVideo: t_idx = (ctx.tmap.idx_vcond >= 0) ? ctx.tmap.idx_vcond : ctx.tmap.idx_v; break;
-            case H3SegmentKind::RefAudio:  t_idx = (ctx.tmap.idx_acond >= 0) ? ctx.tmap.idx_acond : ctx.tmap.idx_a; break;
-        }
-        uncond_.h_mod_segments_pinned[i] = ModSegment{sp.start, sp.stop, t_idx * 3 + sp.tag};
-    }
-    if (hipMemcpyAsync(uncond_.d_mod_segments, uncond_.h_mod_segments_pinned,
-                       n_mod_segs * sizeof(ModSegment), hipMemcpyHostToDevice, stream_) != hipSuccess) {
-        if (err) *err = "Uncond ModSegment H2D failed";
-        return false;
-    }
-
-    const int32_t spark_sink_kv1 = uncond_.has_video_seg ? ((uncond_.video_seg.start + 63) / 64) : 0;
-    const int32_t n_segs_i32 = static_cast<int32_t>(n_mod_segs);
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        H3BlockWorkspace bws = uncond_.use_custom_bws ? uncond_.custom_bws : block_ws_[static_cast<size_t>(l)];
-        if (uncond_.use_custom_bws) adaln_table_.bind_layer_to_workspace(l, bws);
-        if (!blocks_[static_cast<size_t>(l)].forward_body(
-                uncond_.d_h_work, uncond_.d_mod_segments, n_segs_i32,
-                uncond_.d_cos, uncond_.d_sin, uncond_.seq_len, bws,
-                ctx.use_spark, ctx.spark_topk, stream_, /*q_row_start=*/0,
-                /*spark_sink_kv0=*/0, spark_sink_kv1)) {
-            if (err) *err = "Uncond forward_body failed at layer " + std::to_string(l);
+    if (video_numel_ > 0) {
+        if (!io_stage_.h2d(d_video_in_, video_x_host, video_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned H2D uncond video_x failed";
             return false;
         }
     }
 
-    const ModSegment final_vid_seg{uncond_.video_seg.start, uncond_.video_seg.stop, ctx.tmap.idx_v};
-    const bool need_audio_vel = uncond_.has_audio_seg && !ctx.lock_audio && v_pred_audio_host != nullptr && audio_numel_ > 0;
-    const ModSegment final_aud_seg{uncond_.audio_seg.start, uncond_.audio_seg.stop, ctx.tmap.idx_a};
-    if (!non_block_.forward_final_layer(blas_, uncond_.d_h_work, d_t_emb_all_, unique_t_count_,
-            final_vid_seg, d_video_rows_out_,
-            need_audio_vel ? &final_aud_seg : nullptr,
-            need_audio_vel ? d_audio_rows_out_ : nullptr, mod_ws_, stream_, err)) return false;
+    if (!run_step_branch_device(
+            ctx, /*is_uncond=*/true,
+            d_video_in_, need_audio_in ? d_audio_in_ : nullptr,
+            d_video_out_, need_audio_vel ? d_audio_out_ : nullptr,
+            /*embed_audio_dynamic=*/need_audio_in,
+            /*compute_audio_vel=*/need_audio_vel,
+            err)) {
+        return false;
+    }
 
-    launch_unpatchify_video_f32(
-        d_video_rows_out_, d_video_out_, dims.video_channels,
-        vid_t_ / dims.patch_t, vid_h_pad_ / dims.patch_h, vid_w_pad_ / dims.patch_w,
-        dims.patch_t, dims.patch_h, dims.patch_w, vid_t_, vid_h_, vid_w_, true, stream_);
-    if (!io_stage_.d2h(v_pred_video_host, d_video_out_, video_numel_ * sizeof(float), stream_)) return false;
-
+    if (video_numel_ > 0) {
+        if (!io_stage_.d2h(v_pred_video_host, d_video_out_, video_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned D2H uncond v_pred_video failed";
+            return false;
+        }
+    }
     if (need_audio_vel) {
-        launch_unpack_audio_f32(d_audio_rows_out_, d_audio_out_, dims.audio_patch_dim, dims.audio_channels, aud_t_, true, stream_);
-        if (!io_stage_.d2h(v_pred_audio_host, d_audio_out_, audio_numel_ * sizeof(float), stream_)) return false;
+        if (!io_stage_.d2h(v_pred_audio_host, d_audio_out_, audio_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned D2H uncond v_pred_audio failed";
+            return false;
+        }
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) {
-        if (err) *err = "hipStreamSynchronize failed at end of run_step_branch(uncond)";
+        if (err) *err = "hipStreamSynchronize failed at end of uncond run_step_branch";
         return false;
     }
-    update_peak_vram();
     return true;
 }
 
@@ -433,47 +443,448 @@ bool H3Model::sample_mode_runtime(
     int32_t* out_uncond_evals,
     std::string* err)
 {
+    if (!session_ready_) {
+        if (err) *err = "sample_mode_runtime requires H3Model::init() first";
+        return false;
+    }
     H3DualPassScheduleConfig sample_cfg = sched_cfg;
     if (sample_cfg.cfg_scale > 1.0f) {
         sample_cfg.reuse_kv = false;
-    }
-    if (static_cast<int32_t>(t_sched.step_maps.size()) != sample_cfg.steps) {
-        if (err) *err = "sample_mode_runtime: t_sched.step_maps size mismatch vs sched_cfg.steps";
-        return false;
-    }
-    if (sample_cfg.cfg_scale > 1.0f && !uncond_.ready) {
-        if (err) *err = "sample_mode_runtime: cfg_scale > 1.0 requires init_uncond_branch()";
-        return false;
-    }
-    int32_t cond_n = 0;
-    int32_t uncond_n = 0;
-    auto vel_cb = [&](const H3DualPassStepPlan& sp, bool is_uncond,
-                      const float* vx, const float* ax,
-                      float* out_vv, float* out_va, std::string* cb_err) -> bool {
-        if (sp.step < 0 || sp.step >= static_cast<int32_t>(t_sched.step_maps.size())) {
-            if (cb_err) *cb_err = "Step index out of range in sample_mode_runtime";
+        if (!uncond_.ready) {
+            if (err) *err = "CFG > 1.0 requested in sample_mode_runtime without init_uncond_branch()";
             return false;
         }
+    }
+    if (video_numel_ > 0 && (video_noise == nullptr || video_out == nullptr)) {
+        if (err) *err = "sample_mode_runtime: video_noise / video_out must be non-null";
+        return false;
+    }
+    if (audio_numel_ > 0 && audio_out == nullptr) {
+        if (err) *err = "sample_mode_runtime: audio_out must be non-null";
+        return false;
+    }
+
+    H3DualPassScheduleTable sched;
+    if (!H3DualPassScheduler::build_schedule(sample_cfg, sched, err)) {
+        return false;
+    }
+    const float sigma_v0 = sched.sigmas_v.front();
+    const float sigma_a0 = sched.sigmas_a.front();
+    const bool partial_denoise = (sample_cfg.denoise < 0.9999f);
+
+    if (partial_denoise && video_numel_ > 0 && video_init == nullptr) {
+        if (err) *err = "sample_mode_runtime: denoise < 1.0 requires non-null video_init";
+        return false;
+    }
+    if ((partial_denoise || sample_cfg.lock_audio) && audio_numel_ > 0 && audio_init == nullptr) {
+        if (err) *err = "sample_mode_runtime: denoise < 1.0 or lock_audio=true requires non-null audio_init";
+        return false;
+    }
+    if (!sample_cfg.lock_audio && audio_numel_ > 0 && audio_noise == nullptr) {
+        if (err) *err = "sample_mode_runtime: unlocked audio requires non-null audio_noise";
+        return false;
+    }
+
+    // Track B spark_layer_mask_reuse override check (requires preserve_spark_mask allocated in init_session)
+    const int32_t prev_mask_reuse = spark_layer_mask_reuse_;
+    if (sample_cfg.spark_layer_mask_reuse >= 2) {
+        if (block_ws_.empty() || !block_ws_[0].preserve_spark_mask) {
+            if (err) *err = "spark_layer_mask_reuse >= 2 requires H3ModelLoadOptions::spark_layer_mask_reuse >= 2 in init_session";
+            return false;
+        }
+        if (spark_layer_mask_reuse_ != sample_cfg.spark_layer_mask_reuse) {
+            spark_layer_mask_reuse_ = sample_cfg.spark_layer_mask_reuse;
+            reset_all_graphs();
+        }
+    }
+
+    const bool has_vid_reinject = (reinject_engine != nullptr && reinject_engine->has_video_guides() && video_numel_ > 0);
+    const bool has_aud_reinject = (reinject_engine != nullptr && reinject_engine->has_audio_guides() && audio_numel_ > 0);
+    const bool use_locked_audio_preembed = sample_cfg.lock_audio && has_audio_seg_ &&
+                                           audio_numel_ > 0 && audio_init != nullptr &&
+                                           !has_aud_reinject;
+    const bool cfg_active = (sample_cfg.cfg_scale > 1.0f);
+
+    // RAII guard ensures locked_audio_embedded_ & spark_layer_mask_reuse_ are restored on every exit path
+    struct SamplingScopeGuard {
+        H3Model& self;
+        int32_t saved_mask_reuse;
+        bool changed_locked_audio = false;
+        ~SamplingScopeGuard() {
+            if (changed_locked_audio) {
+                self.locked_audio_embedded_ = false;
+                self.uncond_.locked_audio_embedded = false;
+                self.reset_all_graphs();
+            }
+            if (self.spark_layer_mask_reuse_ != saved_mask_reuse) {
+                self.spark_layer_mask_reuse_ = saved_mask_reuse;
+                self.reset_all_graphs();
+            }
+        }
+    } scope_guard{*this, prev_mask_reuse, false};
+
+    // Stage B2 fast path: pre-embed locked audio once into d_h_static_ (and uncond_.d_h_static)
+    if (use_locked_audio_preembed) {
+        const int32_t hidden = non_block_.dims().hidden_size;
+        std::memcpy(audio_out, audio_init, audio_numel_ * sizeof(float));
+        if (!io_stage_.h2d(d_audio_in_, audio_init, audio_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned H2D locked audio_init failed";
+            return false;
+        }
+        // Verify d_h_static_ was sized to hold audio_seg (opts_.lock_audio == true in init_session)
+        if (opts_.lock_audio) {
+            if (!non_block_.forward_audio_patch_embed_fused_bf16(
+                    d_audio_in_, aud_t_,
+                    d_h_static_ + static_cast<size_t>(audio_seg_desc_.start) * hidden,
+                    stream_, err)) {
+                return false;
+            }
+            if (uncond_.ready && uncond_.has_audio_seg) {
+                if (!non_block_.forward_audio_patch_embed_fused_bf16(
+                        d_audio_in_, aud_t_,
+                        uncond_.d_h_static + static_cast<size_t>(uncond_.audio_seg.start) * hidden,
+                        stream_, err)) {
+                    return false;
+                }
+            }
+            if (hipStreamSynchronize(stream_) != hipSuccess) {
+                if (err) *err = "hipStreamSynchronize after locked audio pre-embed failed";
+                return false;
+            }
+            reset_all_graphs();
+            locked_audio_embedded_ = true;
+            if (uncond_.ready && uncond_.has_audio_seg) {
+                uncond_.locked_audio_embedded = true;
+            }
+            scope_guard.changed_locked_audio = true;
+        }
+    }
+    const bool audio_preembedded = locked_audio_embedded_;
+
+    // Compute exact device-resident sampling arena capacity (zero per-step H2D/D2H)
+    size_t sample_arena_cap = 0;
+    const size_t vid_bytes = align256_modes(std::max<size_t>(video_numel_, 1) * sizeof(float));
+    const size_t aud_bytes = align256_modes(std::max<size_t>(audio_numel_, 1) * sizeof(float));
+
+    if (video_numel_ > 0) {
+        sample_arena_cap += vid_bytes; // d_video_x
+        if (cfg_active) sample_arena_cap += vid_bytes; // d_v_cond_video
+        if (has_vid_reinject) {
+            sample_arena_cap += 3ull * vid_bytes; // d_video_model_in, d_video_clean, d_video_noise
+            sample_arena_cap += align256_modes(reinject_engine->video_temporal_mask().size() * sizeof(float));
+        }
+    }
+    if (audio_numel_ > 0 && !audio_preembedded) {
+        sample_arena_cap += aud_bytes; // d_audio_x
+        if (cfg_active && !sample_cfg.lock_audio) sample_arena_cap += aud_bytes; // d_v_cond_audio
+        if (has_aud_reinject) {
+            sample_arena_cap += 3ull * aud_bytes; // d_audio_model_in, d_audio_clean, d_audio_noise
+            sample_arena_cap += align256_modes(reinject_engine->audio_temporal_mask().size() * sizeof(float));
+        }
+    }
+    sample_arena_cap += 4096ull;
+
+    StaticArena sample_arena;
+    if (!sample_arena.init(sample_arena_cap)) {
+        if (err) *err = "Failed allocating device-resident sample_arena";
+        return false;
+    }
+
+    float* d_video_x = nullptr;
+    float* d_v_cond_video = nullptr;
+    float* d_video_model_in = nullptr;
+    float* d_video_clean = nullptr;
+    float* d_video_noise = nullptr;
+    float* d_video_mask_t = nullptr;
+
+    if (video_numel_ > 0) {
+        d_video_x = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+        if (cfg_active) d_v_cond_video = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+        if (!d_video_x || (cfg_active && !d_v_cond_video)) {
+            if (err) *err = "sample_arena OOM carving video sampling buffers";
+            return false;
+        }
+        if (has_vid_reinject) {
+            if (reinject_engine->video_clean_canvas().size() != video_numel_) {
+                if (err) *err = "Video reinject clean canvas size mismatch against video_numel_";
+                return false;
+            }
+            d_video_model_in = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+            d_video_clean = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+            d_video_noise = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+            const auto& vmask = reinject_engine->video_temporal_mask();
+            d_video_mask_t = static_cast<float*>(sample_arena.alloc(vmask.size() * sizeof(float), 256));
+            if (!d_video_model_in || !d_video_clean || !d_video_noise || !d_video_mask_t) {
+                if (err) *err = "sample_arena OOM carving video reinject buffers";
+                return false;
+            }
+            if (!io_stage_.h2d(d_video_clean, reinject_engine->video_clean_canvas().data(),
+                               video_numel_ * sizeof(float), stream_) ||
+                !io_stage_.h2d(d_video_noise, video_noise, video_numel_ * sizeof(float), stream_) ||
+                !io_stage_.h2d(d_video_mask_t, vmask.data(), vmask.size() * sizeof(float), stream_)) {
+                if (err) *err = "Pinned H2D failed for video reinject buffers";
+                return false;
+            }
+        }
+        // Initialize d_video_x on device with FP64-acc mixing
+        if (partial_denoise && video_init != nullptr) {
+            const float* noise_src = d_video_noise;
+            if (noise_src == nullptr) {
+                if (!io_stage_.h2d(d_video_in_, video_noise, video_numel_ * sizeof(float), stream_)) {
+                    if (err) *err = "Pinned H2D video_noise failed";
+                    return false;
+                }
+                noise_src = d_video_in_;
+            }
+            if (!io_stage_.h2d(d_video_out_, video_init, video_numel_ * sizeof(float), stream_)) {
+                if (err) *err = "Pinned H2D video_init failed";
+                return false;
+            }
+            launch_init_euler_state_f64acc(noise_src, d_video_out_, d_video_x, video_numel_, sigma_v0, true, stream_);
+        } else {
+            if (d_video_noise != nullptr) {
+                if (hipMemcpyAsync(d_video_x, d_video_noise, video_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "D2D video_noise -> d_video_x failed";
+                    return false;
+                }
+            } else {
+                if (!io_stage_.h2d(d_video_x, video_noise, video_numel_ * sizeof(float), stream_)) {
+                    if (err) *err = "Pinned H2D video_noise -> d_video_x failed";
+                    return false;
+                }
+            }
+        }
+    }
+
+    float* d_audio_x = nullptr;
+    float* d_v_cond_audio = nullptr;
+    float* d_audio_model_in = nullptr;
+    float* d_audio_clean = nullptr;
+    float* d_audio_noise = nullptr;
+    float* d_audio_mask_l = nullptr;
+
+    if (audio_numel_ > 0 && !audio_preembedded) {
+        d_audio_x = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+        if (cfg_active && !sample_cfg.lock_audio) {
+            d_v_cond_audio = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+        }
+        if (!d_audio_x || (cfg_active && !sample_cfg.lock_audio && !d_v_cond_audio)) {
+            if (err) *err = "sample_arena OOM carving audio sampling buffers";
+            return false;
+        }
+        if (has_aud_reinject) {
+            if (reinject_engine->audio_clean_canvas().size() != audio_numel_) {
+                if (err) *err = "Audio reinject clean canvas size mismatch against audio_numel_";
+                return false;
+            }
+            d_audio_model_in = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+            d_audio_clean = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+            d_audio_noise = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+            const auto& amask = reinject_engine->audio_temporal_mask();
+            d_audio_mask_l = static_cast<float*>(sample_arena.alloc(amask.size() * sizeof(float), 256));
+            if (!d_audio_model_in || !d_audio_clean || !d_audio_noise || !d_audio_mask_l) {
+                if (err) *err = "sample_arena OOM carving audio reinject buffers";
+                return false;
+            }
+            if (!io_stage_.h2d(d_audio_clean, reinject_engine->audio_clean_canvas().data(),
+                               audio_numel_ * sizeof(float), stream_) ||
+                !io_stage_.h2d(d_audio_mask_l, amask.data(), amask.size() * sizeof(float), stream_)) {
+                if (err) *err = "Pinned H2D failed for audio reinject buffers";
+                return false;
+            }
+            if (audio_noise != nullptr) {
+                if (!io_stage_.h2d(d_audio_noise, audio_noise, audio_numel_ * sizeof(float), stream_)) {
+                    if (err) *err = "Pinned H2D failed for audio_noise";
+                    return false;
+                }
+            } else {
+                (void)hipMemsetAsync(d_audio_noise, 0, audio_numel_ * sizeof(float), stream_);
+            }
+        }
+        if (sample_cfg.lock_audio) {
+            if (!io_stage_.h2d(d_audio_x, audio_init, audio_numel_ * sizeof(float), stream_)) {
+                if (err) *err = "Pinned H2D locked audio_init -> d_audio_x failed";
+                return false;
+            }
+        } else if (partial_denoise && audio_init != nullptr) {
+            const float* a_noise_src = d_audio_noise;
+            if (a_noise_src == nullptr) {
+                if (!io_stage_.h2d(d_audio_in_, audio_noise, audio_numel_ * sizeof(float), stream_)) {
+                    if (err) *err = "Pinned H2D audio_noise failed";
+                    return false;
+                }
+                a_noise_src = d_audio_in_;
+            }
+            if (!io_stage_.h2d(d_audio_out_, audio_init, audio_numel_ * sizeof(float), stream_)) {
+                if (err) *err = "Pinned H2D audio_init failed";
+                return false;
+            }
+            launch_init_euler_state_f64acc(a_noise_src, d_audio_out_, d_audio_x, audio_numel_, sigma_a0, true, stream_);
+        } else {
+            if (d_audio_noise != nullptr) {
+                if (hipMemcpyAsync(d_audio_x, d_audio_noise, audio_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "D2D audio_noise -> d_audio_x failed";
+                    return false;
+                }
+            } else {
+                if (!io_stage_.h2d(d_audio_x, audio_noise, audio_numel_ * sizeof(float), stream_)) {
+                    if (err) *err = "Pinned H2D audio_noise -> d_audio_x failed";
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Clear non-finite sentinel once before sampling loop
+    if (hipMemsetAsync(d_nan_flag_, 0, sizeof(uint32_t), stream_) != hipSuccess) {
+        if (err) *err = "hipMemsetAsync d_nan_flag_ failed";
+        return false;
+    }
+
+    int32_t cond_n = 0;
+    int32_t uncond_n = 0;
+    int32_t total_evals = 0;
+
+    // -------------------------------------------------------------------------
+    // Device-resident Flow-Matching Euler + CFG + KeyframeReinject loop
+    // Zero per-step host syncs, zero per-step latent H2D/D2H, zero hipMemGetInfo
+    // -------------------------------------------------------------------------
+    for (const auto& sp : sched.steps) {
+        if (sp.step < 0 || sp.step >= static_cast<int32_t>(t_sched.step_maps.size())) {
+            if (err) *err = "Step index out of range in sample_mode_runtime";
+            return false;
+        }
+
+        const float* d_vx_in = d_video_x;
+        if (has_vid_reinject) {
+            launch_reinject_video_forward_f64acc(
+                d_video_x, d_video_clean, d_video_noise, d_video_mask_t, d_video_model_in,
+                reinject_engine->video_channels(), reinject_engine->video_frames(),
+                reinject_engine->video_height(), reinject_engine->video_width(),
+                sp.sigma_v, stream_);
+            d_vx_in = d_video_model_in;
+        }
+
+        const float* d_ax_in = audio_preembedded ? nullptr : d_audio_x;
+        if (has_aud_reinject) {
+            launch_reinject_audio_forward_f64acc(
+                d_audio_x, d_audio_clean, d_audio_noise, d_audio_mask_l, d_audio_model_in,
+                reinject_engine->audio_channels() * reinject_engine->audio_stereo_channels(),
+                reinject_engine->audio_length(), sp.sigma_a, sp.lock_audio, stream_);
+            d_ax_in = d_audio_model_in;
+        }
+
         H3StepContext sctx{};
         sctx.step = sp.step;
         sctx.total_steps = sp.total_steps;
         sctx.use_spark = sp.use_spark;
-        sctx.spark_topk = sample_cfg.spark_topk;
+        sctx.spark_topk = sp.spark_topk;
         sctx.lock_audio = sp.lock_audio;
-        sctx.reuse_kv = (!is_uncond) && sample_cfg.reuse_kv;
+        sctx.reuse_kv = sample_cfg.reuse_kv;
         sctx.tmap = t_sched.step_maps[static_cast<size_t>(sp.step)];
-        if (is_uncond) ++uncond_n;
-        else ++cond_n;
-        return run_step_branch(sctx, is_uncond, vx, ax, out_vv, out_va, cb_err);
-    };
-    const bool ok = H3DualPassScheduler::run_euler_loop(
-        sample_cfg,
-        video_noise, video_init, video_out, video_numel_,
-        audio_noise, audio_init, audio_out, audio_numel_,
-        vel_cb, reinject_engine, out_model_evals, err);
+
+        const bool want_aud_vel = !sp.lock_audio && has_audio_seg_ && audio_numel_ > 0;
+        float* d_vc_v = sp.need_uncond_pass ? d_v_cond_video : d_video_out_;
+        float* d_vc_a = want_aud_vel ? (sp.need_uncond_pass ? d_v_cond_audio : d_audio_out_) : nullptr;
+
+        ++cond_n;
+        ++total_evals;
+        if (!run_step_branch_device(
+                sctx, /*is_uncond=*/false,
+                d_vx_in, d_ax_in,
+                d_vc_v, d_vc_a,
+                /*embed_audio_dynamic=*/!audio_preembedded,
+                /*compute_audio_vel=*/want_aud_vel,
+                err)) {
+            return false;
+        }
+
+        if (sp.need_uncond_pass) {
+            H3StepContext uctx = sctx;
+            uctx.reuse_kv = false;
+            ++uncond_n;
+            ++total_evals;
+            if (!run_step_branch_device(
+                    uctx, /*is_uncond=*/true,
+                    d_vx_in, d_ax_in,
+                    d_video_out_, want_aud_vel ? d_audio_out_ : nullptr,
+                    /*embed_audio_dynamic=*/!audio_preembedded,
+                    /*compute_audio_vel=*/want_aud_vel,
+                    err)) {
+                return false;
+            }
+        }
+
+        if (video_numel_ > 0) {
+            launch_cfg_euler_step_f64acc(
+                d_video_x,
+                has_vid_reinject ? d_video_model_in : nullptr,
+                d_vc_v,
+                sp.need_uncond_pass ? d_video_out_ : nullptr,
+                video_numel_,
+                sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                sp.sigma_v, sp.sigma_v_next,
+                d_nan_flag_, stream_);
+        }
+        if (want_aud_vel) {
+            launch_cfg_euler_step_f64acc(
+                d_audio_x,
+                has_aud_reinject ? d_audio_model_in : nullptr,
+                d_vc_a,
+                sp.need_uncond_pass ? d_audio_out_ : nullptr,
+                audio_numel_,
+                sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                sp.sigma_a, sp.sigma_a_next,
+                d_nan_flag_, stream_);
+        }
+
+        if (has_vid_reinject) {
+            launch_writeback_video_post_step_f64acc(
+                d_video_x, d_video_clean, d_video_mask_t,
+                reinject_engine->video_channels(), reinject_engine->video_frames(),
+                reinject_engine->video_height(), reinject_engine->video_width(),
+                stream_);
+        }
+        if (has_aud_reinject) {
+            launch_writeback_audio_post_step_f64acc(
+                d_audio_x, d_audio_clean, d_audio_mask_l,
+                reinject_engine->audio_channels() * reinject_engine->audio_stereo_channels(),
+                reinject_engine->audio_length(), sp.lock_audio, stream_);
+        }
+    }
+
+    // Single end-of-loop non-finite check + one-shot pinned D2H
+    if (hipMemcpyAsync(h_nan_flag_pinned_, d_nan_flag_, sizeof(uint32_t),
+                       hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        if (err) *err = "hipStreamSynchronize failed at end of device-resident sampling loop";
+        return false;
+    }
+    if (*h_nan_flag_pinned_ != 0u) {
+        if (err) *err = "Non-finite value detected in device-resident CFG/Euler update";
+        return false;
+    }
+
+    if (video_numel_ > 0) {
+        if (!io_stage_.d2h(video_out, d_video_x, video_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned D2H final video_out failed";
+            return false;
+        }
+    }
+    if (audio_numel_ > 0 && !audio_preembedded) {
+        if (!io_stage_.d2h(audio_out, d_audio_x, audio_numel_ * sizeof(float), stream_)) {
+            if (err) *err = "Pinned D2H final audio_out failed";
+            return false;
+        }
+    }
+
+    update_peak_vram();
+    if (out_model_evals) *out_model_evals = total_evals;
     if (out_cond_evals) *out_cond_evals = cond_n;
     if (out_uncond_evals) *out_uncond_evals = uncond_n;
-    return ok;
+    return true;
 }
 
 } // namespace r9700::models::h3

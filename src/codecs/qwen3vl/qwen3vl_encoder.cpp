@@ -1,10 +1,12 @@
 #include "codecs/qwen3vl/qwen3vl_encoder.hpp"
+#include "r9700/pinned_copy.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>
 
 namespace r9700::codecs::qwen3vl {
 #ifndef R9700_QWEN3VL_CPU_ONLY
@@ -44,7 +46,9 @@ bool Qwen3VLEncoder::open_and_probe(
     if (!st_.open(safetensors_path, err) || !probe_and_validate_qwen3vl(st_, cfg_, err)) return false;
     if (is_forbidden_quant(cfg_.quant)) { if (err) *err = "INT4 / non-int8_tensorwise ConvRot forbidden"; return false; }
     if (!plan_stage_a_ledger(st_, cfg_, limits_, ledger_, err)) return false;
-    h_vis_pos_embed_bf16_ = static_cast<const uint16_t*>(st_.at(global_keys().visual_pos_embed_weight).host_ptr);
+    h_vis_pos_embed_bf16_ = (limits_.max_vision_patches > 0)
+        ? static_cast<const uint16_t*>(st_.at(global_keys().visual_pos_embed_weight).host_ptr)
+        : nullptr;
     return (probed_ = true);
 }
 
@@ -53,7 +57,7 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     Qwen3VLStageALedger& out_ledger, std::string* err) {
     out_ledger = Qwen3VLStageALedger{};
     if (is_forbidden_quant(cfg.quant)) { if (err) *err = "Rejected forbidden quant format: " + cfg.quant.format; return false; }
-    if (limits.max_seq_len <= 0 || limits.max_vision_patches <= 0 || (limits.max_vision_patches % 4) != 0) {
+    if (limits.max_seq_len <= 0 || limits.max_vision_patches < 0 || (limits.max_vision_patches % 4) != 0) {
         if (err) *err = "Invalid Qwen3VLEncoderLimits"; return false;
     }
     const auto gk = global_keys();
@@ -62,18 +66,20 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     out_ledger.embed_tokens_bytes = align_up_sz(st.at(gk.embed_tokens_weight).nbytes(), 256);
     int32_t bound_cnt = 1;
 
-    auto add_vis = [&](const std::string& key) { out_ledger.vision_weight_bytes += align_up_sz(st.at(key).nbytes(), 256); ++bound_cnt; };
-    add_vis(gk.visual_patch_embed_proj_weight); add_vis(gk.visual_patch_embed_proj_bias); add_vis(gk.visual_pos_embed_weight);
-    auto add_merger = [&](const Qwen3VLMergerKeySet& mk) {
-        for (const auto* k : {&mk.norm_weight, &mk.norm_bias, &mk.linear_fc1_weight, &mk.linear_fc1_bias, &mk.linear_fc2_weight, &mk.linear_fc2_bias}) add_vis(*k);
-    };
-    add_merger(gk.visual_merger);
-    for (int32_t b = 0; b < cfg.vision.depth; ++b) {
-        const auto vk = vision_block_keys(b);
-        for (const auto* k : {&vk.norm1_weight, &vk.norm1_bias, &vk.norm2_weight, &vk.norm2_bias, &vk.attn_qkv_weight, &vk.attn_qkv_bias,
-                              &vk.attn_proj_weight, &vk.attn_proj_bias, &vk.mlp_fc1_weight, &vk.mlp_fc1_bias, &vk.mlp_fc2_weight, &vk.mlp_fc2_bias}) add_vis(*k);
+    if (limits.max_vision_patches > 0) {
+        auto add_vis = [&](const std::string& key) { out_ledger.vision_weight_bytes += align_up_sz(st.at(key).nbytes(), 256); ++bound_cnt; };
+        add_vis(gk.visual_patch_embed_proj_weight); add_vis(gk.visual_patch_embed_proj_bias); add_vis(gk.visual_pos_embed_weight);
+        auto add_merger = [&](const Qwen3VLMergerKeySet& mk) {
+            for (const auto* k : {&mk.norm_weight, &mk.norm_bias, &mk.linear_fc1_weight, &mk.linear_fc1_bias, &mk.linear_fc2_weight, &mk.linear_fc2_bias}) add_vis(*k);
+        };
+        add_merger(gk.visual_merger);
+        for (int32_t b = 0; b < cfg.vision.depth; ++b) {
+            const auto vk = vision_block_keys(b);
+            for (const auto* k : {&vk.norm1_weight, &vk.norm1_bias, &vk.norm2_weight, &vk.norm2_bias, &vk.attn_qkv_weight, &vk.attn_qkv_bias,
+                                  &vk.attn_proj_weight, &vk.attn_proj_bias, &vk.mlp_fc1_weight, &vk.mlp_fc1_bias, &vk.mlp_fc2_weight, &vk.mlp_fc2_bias}) add_vis(*k);
+        }
+        for (int32_t m = 0; m < cfg.vision.num_deepstack_mergers; ++m) add_merger(deepstack_merger_keys(m));
     }
-    for (int32_t m = 0; m < cfg.vision.num_deepstack_mergers; ++m) add_merger(deepstack_merger_keys(m));
 
     for (int32_t i = 0; i < cfg.num_hidden_layers; ++i) {
         const auto lk = lm_layer_keys(i);
@@ -107,26 +113,33 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     const size_t max_vis_b_elems = std::max({3 * vis_vh, vis_vi, vis_md, vis_oh});
     auto sum256 = [](std::initializer_list<size_t> xs) { size_t s = 0; for (size_t x : xs) s += align_up_sz(x, 256); return s; };
 
-    out_ledger.lm_activation_bytes = std::max(out_ledger.repack_staging_bytes, sum256({
+    const size_t min_repack_stage_bytes = limits.tile_int8_weights
+        ? std::max<size_t>(out_ledger.repack_staging_bytes, static_cast<size_t>(2) * align_up_sz(64ULL << 20, 256))
+        : out_ledger.repack_staging_bytes;
+    out_ledger.lm_activation_bytes = std::max(min_repack_stage_bytes, sum256({
         S * cfg.hidden_size * 4, S * cfg.hidden_size * 2, M_pad * max_k, M_pad * 4,
         S * cfg.q_dim * 2, S * cfg.kv_dim * 2, S * cfg.kv_dim * 2, S * cfg.q_dim * 2, S * cfg.hidden_size * 2,
         S * cfg.intermediate_size * 2, S * cfg.intermediate_size * 2, S * cfg.intermediate_size * 2,
         S * 4, S * 4, 3 * S * 8, S * (cfg.head_dim / 2) * 4, S * (cfg.head_dim / 2) * 4}));
     out_ledger.lm_attn_workspace_bytes = align_up_sz(S * static_cast<size_t>(cfg.num_heads) * 8, 256);
-    out_ledger.vision_activation_bytes = sum256({
-        max_vis_w_elems * 4,
-        max_vis_b_elems * 4,
-        P * patch_dim * 4,
-        P * vis_vh * 4,
-        std::max(P * vis_vh, P_merged * vis_md) * 4,
-        std::max(P * 3 * vis_vh, P_merged * vis_oh) * 4,
-        std::max({P * vis_vi, P_merged * vis_md, (P * 3 * vis_vh + 1) / 2}) * 4,
-        P * vis_vh * 2,
-        P_merged * vis_oh * 4,
-        P * static_cast<size_t>(cfg.vision.head_dim / 2) * 4,
-        P * static_cast<size_t>(cfg.vision.head_dim / 2) * 4,
-        (S + 1) * 4})
-        + static_cast<size_t>(cfg.vision.num_deepstack_mergers) * align_up_sz(P_merged * vis_oh * 4, 256);
+    if (limits.max_vision_patches > 0) {
+        out_ledger.vision_activation_bytes = sum256({
+            max_vis_w_elems * 4,
+            max_vis_b_elems * 4,
+            P * patch_dim * 4,
+            P * vis_vh * 4,
+            std::max(P * vis_vh, P_merged * vis_md) * 4,
+            std::max(P * 3 * vis_vh, P_merged * vis_oh) * 4,
+            std::max({P * vis_vi, P_merged * vis_md, (P * 3 * vis_vh + 1) / 2}) * 4,
+            P * vis_vh * 2,
+            P_merged * vis_oh * 4,
+            P * static_cast<size_t>(cfg.vision.head_dim / 2) * 4,
+            P * static_cast<size_t>(cfg.vision.head_dim / 2) * 4,
+            (S + 1) * 4})
+            + static_cast<size_t>(cfg.vision.num_deepstack_mergers) * align_up_sz(P_merged * vis_oh * 4, 256);
+    } else {
+        out_ledger.vision_activation_bytes = 0;
+    }
     out_ledger.blas_workspace_bytes = align_up_sz(limits.blas_workspace_bytes, 256);
 
     size_t cursor = 0;
@@ -146,7 +159,12 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     return out_ledger.within_budget;
 }
 
+void Qwen3VLEncoder::advise_drop_pagecache() noexcept {
+    st_.advise(POSIX_MADV_DONTNEED);
+}
+
 void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
+    const bool was_loaded = stage_loaded_;
 #ifndef R9700_QWEN3VL_CPU_ONLY
     blas_.release();
     pool.release_stage();
@@ -162,6 +180,9 @@ void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
     d_vis_w_f32_ = d_vis_b_f32_ = d_vis_in_f32_ = d_vis_x_f32_ = d_vis_norm_f32_ = d_vis_qkv_f32_ = d_vis_mlp_mid_f32_ = d_vis_merged_ = nullptr;
     d_vis_qkv_bf16_ = d_vis_attn_out_ = nullptr;
     stage_loaded_ = false;
+    if (was_loaded && drop_pagecache_on_release_) {
+        advise_drop_pagecache();
+    }
 }
 
 bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string* err) {
@@ -171,34 +192,29 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
 #else
     if (!probed_) { if (err) *err = "open_and_probe must succeed before load_stage_a"; return false; }
     release_stage_a(pool);
+    st_.advise(POSIX_MADV_WILLNEED);
     if (!pool.allocate_stage(ledger_.total_requested_bytes, err)) return false;
     auto sub_raw = [&](size_t nb) -> void* { return pool.sub_alloc(align_up_sz(nb, 256), 256); };
-    constexpr size_t kH2DChunk = 32ULL << 20;
-    void* h2d_pinned = nullptr;
-    if (hipHostMalloc(&h2d_pinned, kH2DChunk, hipHostMallocDefault) != hipSuccess || !h2d_pinned) {
-        if (err) *err = "hipHostMalloc 32MiB H2D staging failed";
-        return false;
-    }
-    struct H2DPinnedGuard { void* p; ~H2DPinnedGuard() { if (p) (void)hipHostFree(p); } } h2d_guard{h2d_pinned};
-    auto h2d_copy = [&](void* dst, const void* src, size_t nb) -> bool {
-        const auto* s = static_cast<const uint8_t*>(src);
-        auto* d = static_cast<uint8_t*>(dst);
-        for (size_t off = 0; off < nb; off += kH2DChunk) {
-            const size_t n = std::min(kH2DChunk, nb - off);
-            std::memcpy(h2d_pinned, s + off, n);
-            if (!hip_ok(hipMemcpyAsync(d + off, h2d_pinned, n, hipMemcpyHostToDevice, stream), "h2d_pinned", err)) return false;
-            if (!hip_ok(hipStreamSynchronize(stream), "h2d_pinned sync", err)) return false;
-        }
-        return true;
+
+    std::vector<WeightStreamItem> raw_items;
+    raw_items.reserve(static_cast<size_t>(ledger_.bound_tensor_count));
+    bool alloc_ok = true;
+    auto alloc_raw = [&](const std::string& k) -> const void* {
+        const auto& e = st_.at(k);
+        void* d = sub_raw(e.nbytes());
+        if (!d) { alloc_ok = false; return nullptr; }
+        WeightStreamItem item{};
+        item.src_host = e.host_ptr;
+        item.dst_dev = d;
+        item.nbytes = e.nbytes();
+        item.repack_i8_btiled = false;
+        raw_items.push_back(item);
+        return d;
     };
-    auto up_raw = [&](const std::string& k) -> const void* {
-        const auto& e = st_.at(k); void* d = sub_raw(e.nbytes());
-        return (d && h2d_copy(d, e.host_ptr, e.nbytes())) ? d : nullptr;
-    };
-    auto up_bf16 = [&](const std::string& k) { return static_cast<const __hip_bfloat16*>(up_raw(k)); };
-    auto up_f32 = [&](const std::string& k) { return static_cast<const float*>(up_raw(k)); };
+    auto up_bf16 = [&](const std::string& k) { return static_cast<const __hip_bfloat16*>(alloc_raw(k)); };
+    auto up_f32 = [&](const std::string& k) { return static_cast<const float*>(alloc_raw(k)); };
     const auto gk = global_keys();
-    if (!(d_embed_tokens_ = up_bf16(gk.embed_tokens_weight))) return false;
+    if (!(d_embed_tokens_ = up_bf16(gk.embed_tokens_weight))) { if (err) *err = "Stage A sub_alloc failed for embed_tokens"; return false; }
     d_lm_layers_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
     struct PendingRepack { std::string w_key; int8_t* d_dst; int32_t N; int32_t K; };
     std::vector<PendingRepack> repacks;
@@ -210,6 +226,7 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
             qv.N = static_cast<int32_t>(we.shape[0]); qv.K = static_cast<int32_t>(we.shape[1]);
             qv.convrot_group = static_cast<int16_t>(cfg_.quant.convrot_groupsize); qv.weight_tiled = limits_.tile_int8_weights;
             qv.qdata = static_cast<int8_t*>(sub_raw(calc_tiled_i8_bytes(qv.N, qv.K, qv.weight_tiled)));
+            if (!qv.qdata) { alloc_ok = false; }
             repacks.push_back({ql.weight, const_cast<int8_t*>(qv.qdata), qv.N, qv.K});
         };
         alloc_qw(lk.q_proj, ly.q_proj); alloc_qw(lk.k_proj, ly.k_proj); alloc_qw(lk.v_proj, ly.v_proj);
@@ -222,21 +239,24 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
         ly.q_proj.scale = up_f32(lk.q_proj.weight_scale); ly.k_proj.scale = up_f32(lk.k_proj.weight_scale); ly.v_proj.scale = up_f32(lk.v_proj.weight_scale);
         ly.o_proj.scale = up_f32(lk.o_proj.weight_scale); ly.gate_proj.scale = up_f32(lk.gate_proj.weight_scale); ly.up_proj.scale = up_f32(lk.up_proj.weight_scale); ly.down_proj.scale = up_f32(lk.down_proj.weight_scale);
     }
-    d_vis_patch_w_ = up_bf16(gk.visual_patch_embed_proj_weight); d_vis_patch_b_ = up_bf16(gk.visual_patch_embed_proj_bias); d_vis_pos_w_ = up_bf16(gk.visual_pos_embed_weight);
-    auto load_merger = [&](const Qwen3VLMergerKeySet& mk, Qwen3VLMergerDeviceViews& mv) {
-        mv.norm_w = up_bf16(mk.norm_weight); mv.norm_b = up_bf16(mk.norm_bias); mv.fc1_w = up_bf16(mk.linear_fc1_weight);
-        mv.fc1_b = up_bf16(mk.linear_fc1_bias); mv.fc2_w = up_bf16(mk.linear_fc2_weight); mv.fc2_b = up_bf16(mk.linear_fc2_bias);
-    };
-    load_merger(gk.visual_merger, d_vis_merger_);
-    d_vis_blocks_.resize(static_cast<size_t>(cfg_.vision.depth));
-    for (int32_t b = 0; b < cfg_.vision.depth; ++b) {
-        const auto vk = vision_block_keys(b); auto& vb = d_vis_blocks_[b];
-        vb.norm1_w = up_bf16(vk.norm1_weight); vb.norm1_b = up_bf16(vk.norm1_bias); vb.norm2_w = up_bf16(vk.norm2_weight); vb.norm2_b = up_bf16(vk.norm2_bias);
-        vb.attn_qkv_w = up_bf16(vk.attn_qkv_weight); vb.attn_qkv_b = up_bf16(vk.attn_qkv_bias); vb.attn_proj_w = up_bf16(vk.attn_proj_weight); vb.attn_proj_b = up_bf16(vk.attn_proj_bias);
-        vb.mlp_fc1_w = up_bf16(vk.mlp_fc1_weight); vb.mlp_fc1_b = up_bf16(vk.mlp_fc1_bias); vb.mlp_fc2_w = up_bf16(vk.mlp_fc2_weight); vb.mlp_fc2_b = up_bf16(vk.mlp_fc2_bias);
+    if (limits_.max_vision_patches > 0) {
+        d_vis_patch_w_ = up_bf16(gk.visual_patch_embed_proj_weight); d_vis_patch_b_ = up_bf16(gk.visual_patch_embed_proj_bias); d_vis_pos_w_ = up_bf16(gk.visual_pos_embed_weight);
+        auto load_merger = [&](const Qwen3VLMergerKeySet& mk, Qwen3VLMergerDeviceViews& mv) {
+            mv.norm_w = up_bf16(mk.norm_weight); mv.norm_b = up_bf16(mk.norm_bias); mv.fc1_w = up_bf16(mk.linear_fc1_weight);
+            mv.fc1_b = up_bf16(mk.linear_fc1_bias); mv.fc2_w = up_bf16(mk.linear_fc2_weight); mv.fc2_b = up_bf16(mk.linear_fc2_bias);
+        };
+        load_merger(gk.visual_merger, d_vis_merger_);
+        d_vis_blocks_.resize(static_cast<size_t>(cfg_.vision.depth));
+        for (int32_t b = 0; b < cfg_.vision.depth; ++b) {
+            const auto vk = vision_block_keys(b); auto& vb = d_vis_blocks_[b];
+            vb.norm1_w = up_bf16(vk.norm1_weight); vb.norm1_b = up_bf16(vk.norm1_bias); vb.norm2_w = up_bf16(vk.norm2_weight); vb.norm2_b = up_bf16(vk.norm2_bias);
+            vb.attn_qkv_w = up_bf16(vk.attn_qkv_weight); vb.attn_qkv_b = up_bf16(vk.attn_qkv_bias); vb.attn_proj_w = up_bf16(vk.attn_proj_weight); vb.attn_proj_b = up_bf16(vk.attn_proj_bias);
+            vb.mlp_fc1_w = up_bf16(vk.mlp_fc1_weight); vb.mlp_fc1_b = up_bf16(vk.mlp_fc1_bias); vb.mlp_fc2_w = up_bf16(vk.mlp_fc2_weight); vb.mlp_fc2_b = up_bf16(vk.mlp_fc2_bias);
+        }
+        d_deepstack_mergers_.resize(static_cast<size_t>(cfg_.vision.num_deepstack_mergers));
+        for (int32_t m = 0; m < cfg_.vision.num_deepstack_mergers; ++m) load_merger(deepstack_merger_keys(m), d_deepstack_mergers_[m]);
     }
-    d_deepstack_mergers_.resize(static_cast<size_t>(cfg_.vision.num_deepstack_mergers));
-    for (int32_t m = 0; m < cfg_.vision.num_deepstack_mergers; ++m) load_merger(deepstack_merger_keys(m), d_deepstack_mergers_[m]);
+    if (!alloc_ok) { if (err) *err = "Stage A weight sub_alloc failed"; return false; }
 
     const size_t S = static_cast<size_t>(limits_.max_seq_len), M_pad = align_up_sz(S, 128);
     const size_t max_k = static_cast<size_t>(std::max({cfg_.hidden_size, cfg_.q_dim, cfg_.intermediate_size}));
@@ -249,6 +269,7 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     const size_t max_vis_b_elems = std::max({3 * vis_vh, vis_vi, vis_md, vis_oh});
 
     uint8_t* act_base = static_cast<uint8_t*>(sub_raw(ledger_.lm_activation_bytes));
+    if (!act_base) { if (err) *err = "Stage A activation sub_alloc failed"; return false; }
     size_t ac = 0;
     auto bump = [&](size_t nb) -> void* { ac = align_up_sz(ac, 256); void* p = act_base + ac; ac += nb; return p; };
     d_hidden_f32_ = static_cast<float*>(bump(S * cfg_.hidden_size * 4)); d_norm_buf_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.hidden_size * 2));
@@ -260,32 +281,64 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     d_rope_cos_ = static_cast<float*>(bump(S * (cfg_.head_dim / 2) * 4)); d_rope_sin_ = static_cast<float*>(bump(S * (cfg_.head_dim / 2) * 4));
 
     d_attn_workspace_ = sub_raw(ledger_.lm_attn_workspace_bytes);
-    d_vis_w_f32_ = static_cast<float*>(sub_raw(max_vis_w_elems * 4));
-    d_vis_b_f32_ = static_cast<float*>(sub_raw(max_vis_b_elems * 4));
-    d_vis_in_f32_ = static_cast<float*>(sub_raw(P * patch_dim * 4));
-    d_vis_x_f32_ = static_cast<float*>(sub_raw(P * vis_vh * 4));
-    d_vis_norm_f32_ = static_cast<float*>(sub_raw(std::max(P * vis_vh, P_merged * vis_md) * 4));
-    d_vis_qkv_f32_ = static_cast<float*>(sub_raw(std::max(P * 3 * vis_vh, P_merged * vis_oh) * 4));
-    d_vis_mlp_mid_f32_ = static_cast<float*>(sub_raw(std::max({P * vis_vi, P_merged * vis_md, (P * 3 * vis_vh + 1) / 2}) * 4));
-    d_vis_qkv_bf16_ = reinterpret_cast<__hip_bfloat16*>(d_vis_mlp_mid_f32_);
-    d_vis_attn_out_ = static_cast<__hip_bfloat16*>(sub_raw(P * vis_vh * 2));
-    d_vis_merged_ = static_cast<float*>(sub_raw(P_merged * vis_oh * 4));
-    d_vis_cos_ = static_cast<float*>(sub_raw(P * static_cast<size_t>(cfg_.vision.head_dim / 2) * 4));
-    d_vis_sin_ = static_cast<float*>(sub_raw(P * static_cast<size_t>(cfg_.vision.head_dim / 2) * 4));
-    d_vis_cu_seqlens_ = static_cast<int32_t*>(sub_raw((S + 1) * 4));
-    d_deepstack_feats_.resize(static_cast<size_t>(cfg_.vision.num_deepstack_mergers));
-    for (int32_t m = 0; m < cfg_.vision.num_deepstack_mergers; ++m) d_deepstack_feats_[m] = static_cast<float*>(sub_raw(P_merged * vis_oh * 4));
+    if (limits_.max_vision_patches > 0) {
+        d_vis_w_f32_ = static_cast<float*>(sub_raw(max_vis_w_elems * 4));
+        d_vis_b_f32_ = static_cast<float*>(sub_raw(max_vis_b_elems * 4));
+        d_vis_in_f32_ = static_cast<float*>(sub_raw(P * patch_dim * 4));
+        d_vis_x_f32_ = static_cast<float*>(sub_raw(P * vis_vh * 4));
+        d_vis_norm_f32_ = static_cast<float*>(sub_raw(std::max(P * vis_vh, P_merged * vis_md) * 4));
+        d_vis_qkv_f32_ = static_cast<float*>(sub_raw(std::max(P * 3 * vis_vh, P_merged * vis_oh) * 4));
+        d_vis_mlp_mid_f32_ = static_cast<float*>(sub_raw(std::max({P * vis_vi, P_merged * vis_md, (P * 3 * vis_vh + 1) / 2}) * 4));
+        d_vis_qkv_bf16_ = reinterpret_cast<__hip_bfloat16*>(d_vis_mlp_mid_f32_);
+        d_vis_attn_out_ = static_cast<__hip_bfloat16*>(sub_raw(P * vis_vh * 2));
+        d_vis_merged_ = static_cast<float*>(sub_raw(P_merged * vis_oh * 4));
+        d_vis_cos_ = static_cast<float*>(sub_raw(P * static_cast<size_t>(cfg_.vision.head_dim / 2) * 4));
+        d_vis_sin_ = static_cast<float*>(sub_raw(P * static_cast<size_t>(cfg_.vision.head_dim / 2) * 4));
+        d_vis_cu_seqlens_ = static_cast<int32_t*>(sub_raw((S + 1) * 4));
+        d_deepstack_feats_.resize(static_cast<size_t>(cfg_.vision.num_deepstack_mergers));
+        for (int32_t m = 0; m < cfg_.vision.num_deepstack_mergers; ++m) d_deepstack_feats_[m] = static_cast<float*>(sub_raw(P_merged * vis_oh * 4));
+    }
     if (!blas_.init(ledger_.blas_workspace_bytes, ledger_.blas_workspace_bytes ? sub_raw(ledger_.blas_workspace_bytes) : nullptr, err)) return false;
 
-    int8_t* stage_buf = reinterpret_cast<int8_t*>(act_base);
+    // Use caller's single stream for both H2D and repack to avoid spawning an extra
+    // concurrent HSA stream (~30 MiB retained pool per extra stream on ROCm 10.2).
+    // Multi-threaded CPU copy still overlaps with GPU H2D+repack via ping-pong slots.
+    constexpr size_t kStageSlotBytes = 32ULL << 20; // 32 MiB ping-pong slots
+    const size_t stage_slot_aligned = align_up_sz(kStageSlotBytes, 256);
+    void* d_stage0 = limits_.tile_int8_weights ? static_cast<void*>(act_base) : nullptr;
+    void* d_stage1 = limits_.tile_int8_weights ? static_cast<void*>(act_base + stage_slot_aligned) : nullptr;
+    const size_t d_stage_cap = limits_.tile_int8_weights ? kStageSlotBytes : 0;
+
+    PipelinedWeightStreamer streamer;
+    if (!streamer.init(
+            kStageSlotBytes,
+            d_stage0,
+            d_stage1,
+            d_stage_cap,
+            stream,
+            stream,
+            /*cpu_threads=*/0,
+            err,
+            &kernels::launch_repack_weight_i8_tiled)) {
+        return false;
+    }
+    for (const WeightStreamItem& item : raw_items) {
+        if (!streamer.enqueue(item, err)) return false;
+    }
     for (const auto& rp : repacks) {
         const auto& we = st_.at(rp.w_key);
-        if (limits_.tile_int8_weights) {
-            if (!h2d_copy(stage_buf, we.host_ptr, we.nbytes())) return false;
-            kernels::launch_repack_weight_i8_tiled(stage_buf, rp.d_dst, rp.N, rp.K, stream);
-        } else if (!h2d_copy(rp.d_dst, we.host_ptr, we.nbytes())) return false;
+        WeightStreamItem item{};
+        item.src_host = we.host_ptr;
+        item.dst_dev = rp.d_dst;
+        item.nbytes = we.nbytes();
+        item.repack_i8_btiled = limits_.tile_int8_weights;
+        item.N = rp.N;
+        item.K = rp.K;
+        item.repack_preswizzle = false;
+        if (!streamer.enqueue(item, err)) return false;
     }
-    if (!hip_ok(hipStreamSynchronize(stream), "load_stage_a sync", err)) return false;
+    if (!streamer.flush(err)) return false;
+    streamer.release();
     return (stage_loaded_ = true);
 #endif
 }
@@ -407,13 +460,17 @@ bool Qwen3VLEncoder::run_vision_tower_gpu(
 }
 
 bool Qwen3VLEncoder::encode(
-    const H3EncodedPrompt& prompt, Qwen3VLEncoderOutput& out, hipStream_t stream, std::string* err) {
+    const H3EncodedPrompt& prompt, Qwen3VLEncoderOutput& out, hipStream_t stream, std::string* err, bool populate_hidden_f32) {
 #ifdef R9700_QWEN3VL_CPU_ONLY
-    (void)lm_rope_theta_; if (err) *err = "encode unavailable in R9700_QWEN3VL_CPU_ONLY build"; return false;
+    (void)lm_rope_theta_; (void)populate_hidden_f32; if (err) *err = "encode unavailable in R9700_QWEN3VL_CPU_ONLY build"; return false;
 #else
     if (!stage_loaded_) { if (err) *err = "Stage A not loaded"; return false; }
     const int32_t S = static_cast<int32_t>(prompt.expanded_token_ids.size());
     if (S <= 0 || S > limits_.max_seq_len) { if (err) *err = "Sequence length out of Stage A bounds"; return false; }
+    if (!prompt.vision_spans.empty() && limits_.max_vision_patches == 0) {
+        if (err) *err = "Vision spans provided to text-only Qwen3VLEncoder (max_vision_patches == 0)";
+        return false;
+    }
     const bool do_prof = (std::getenv("R9700_QWEN_PROFILE") != nullptr);
     enum ProfCat : int { kProfVis = 0, kProfGemm = 1, kProfConvRot = 2, kProfAttn = 3, kProfNormRope = 4, kProfOther = 5, kProfCount = 6 };
     struct ProfSpan { hipEvent_t e0; hipEvent_t e1; ProfCat cat; };
@@ -591,7 +648,10 @@ bool Qwen3VLEncoder::encode(
     out.hidden_bf16.resize(total_out);
     prof_begin(kProfOther);
     kernels_qwen3vl::launch_f32_to_bf16(d_hidden_f32_, d_proj_out_, static_cast<int64_t>(total_out), stream);
-    if (!hip_ok(hipMemcpyAsync(out.hidden_bf16.data(), d_proj_out_, total_out * 2, hipMemcpyDeviceToHost, stream), "out_d2h", err)) return false;
+    if (!hip_ok(hipMemcpyAsync(out.hidden_bf16.data(), d_proj_out_, total_out * 2, hipMemcpyDeviceToHost, stream),
+                "out_d2h", err)) {
+        return false;
+    }
     prof_end();
     if (!hip_ok(hipStreamSynchronize(stream), "encode sync", err)) return false;
     if (do_prof) {
@@ -605,9 +665,13 @@ bool Qwen3VLEncoder::encode(
                     t_ms[kProfNormRope] + t_ms[kProfOther], t_ms[kProfNormRope]);
         std::fflush(stdout);
     }
-    out.hidden_f32.resize(total_out);
-    const auto* u16 = reinterpret_cast<const uint16_t*>(out.hidden_bf16.data());
-    for (size_t i = 0; i < total_out; ++i) out.hidden_f32[i] = cpu_ref::bf16_bits_to_f32(u16[i]);
+    if (populate_hidden_f32) {
+        out.hidden_f32.resize(total_out);
+        const auto* u16 = reinterpret_cast<const uint16_t*>(out.hidden_bf16.data());
+        for (size_t i = 0; i < total_out; ++i) out.hidden_f32[i] = cpu_ref::bf16_bits_to_f32(u16[i]);
+    } else {
+        out.hidden_f32.clear();
+    }
     out.token_tags = prompt.token_tags.empty() ? build_minimax_token_tags(S, prompt.vision_spans) : prompt.token_tags;
     out.seq_len = S; out.hidden_size = cfg_.hidden_size;
     return true;

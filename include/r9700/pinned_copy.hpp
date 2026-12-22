@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <hip/hip_runtime.h>
 
 namespace r9700 {
@@ -113,5 +114,175 @@ inline bool pinned_d2h_once(void* dst_host, const void* src_dev, size_t nbytes, 
     PinnedStagingBuffer stage;
     return stage.d2h(dst_host, src_dev, nbytes, stream);
 }
+
+// Double-buffered pinned staging ring (default 2 x 32 MiB) using event synchronization
+// per slot so CPU memcpy into slot (s ^ 1) overlaps PCIe Gen5 DMA on slot s without
+// per-chunk hipStreamSynchronize bubbles or pageable KFD PTE leaks.
+class DoublePinnedStagingBuffer {
+public:
+    static constexpr size_t kDefaultSlotBytes = 32ULL << 20; // 32 MiB per slot
+
+    DoublePinnedStagingBuffer() = default;
+    ~DoublePinnedStagingBuffer() { release(); }
+
+    DoublePinnedStagingBuffer(const DoublePinnedStagingBuffer&) = delete;
+    DoublePinnedStagingBuffer& operator=(const DoublePinnedStagingBuffer&) = delete;
+
+    bool init(size_t slot_bytes = kDefaultSlotBytes) {
+        if (ptr_[0] && ptr_[1] && ev_[0] && ev_[1] && cap_ >= slot_bytes) {
+            return true;
+        }
+        release();
+        const size_t alloc_bytes = std::max<size_t>(slot_bytes, 4096ULL);
+        for (int i = 0; i < 2; ++i) {
+            if (hipHostMalloc(&ptr_[i], alloc_bytes, hipHostMallocDefault) != hipSuccess || !ptr_[i]) {
+                release();
+                return false;
+            }
+            if (hipEventCreateWithFlags(&ev_[i], hipEventDisableTiming) != hipSuccess || !ev_[i]) {
+                release();
+                return false;
+            }
+            in_flight_[i] = false;
+        }
+        cap_ = alloc_bytes;
+        cur_ = 0;
+        return true;
+    }
+
+    bool h2d_async(void* dst_dev, const void* src_host, size_t nbytes, hipStream_t stream) {
+        if (nbytes == 0) {
+            return true;
+        }
+        if (!dst_dev || !src_host) {
+            return false;
+        }
+        if ((!ptr_[0] || !ptr_[1]) &&
+            !init(std::min<size_t>(kDefaultSlotBytes, std::max<size_t>(nbytes, 64ULL << 10)))) {
+            return false;
+        }
+        const auto* s = static_cast<const uint8_t*>(src_host);
+        auto* d = static_cast<uint8_t*>(dst_dev);
+        for (size_t off = 0; off < nbytes; off += cap_) {
+            const size_t chunk = std::min(cap_, nbytes - off);
+            const int slot = cur_;
+            cur_ ^= 1;
+            if (in_flight_[slot]) {
+                if (hipEventSynchronize(ev_[slot]) != hipSuccess) {
+                    return false;
+                }
+                in_flight_[slot] = false;
+            }
+            std::memcpy(ptr_[slot], s + off, chunk);
+            if (hipMemcpyAsync(d + off, ptr_[slot], chunk, hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return false;
+            }
+            if (hipEventRecord(ev_[slot], stream) != hipSuccess) {
+                return false;
+            }
+            in_flight_[slot] = true;
+        }
+        return true;
+    }
+
+    bool flush() {
+        for (int i = 0; i < 2; ++i) {
+            if (in_flight_[i]) {
+                if (hipEventSynchronize(ev_[i]) != hipSuccess) {
+                    return false;
+                }
+                in_flight_[i] = false;
+            }
+        }
+        return true;
+    }
+
+    bool h2d(void* dst_dev, const void* src_host, size_t nbytes, hipStream_t stream) {
+        return h2d_async(dst_dev, src_host, nbytes, stream) && flush();
+    }
+
+    void release() noexcept {
+        (void)flush();
+        for (int i = 0; i < 2; ++i) {
+            if (ev_[i]) {
+                (void)hipEventDestroy(ev_[i]);
+                ev_[i] = nullptr;
+            }
+            if (ptr_[i]) {
+                (void)hipHostFree(ptr_[i]);
+                ptr_[i] = nullptr;
+            }
+            in_flight_[i] = false;
+        }
+        cap_ = 0;
+        cur_ = 0;
+    }
+
+    size_t slot_capacity() const noexcept { return cap_; }
+
+private:
+    void* ptr_[2] = {nullptr, nullptr};
+    hipEvent_t ev_[2] = {nullptr, nullptr};
+    bool in_flight_[2] = {false, false};
+    size_t cap_ = 0;
+    int cur_ = 0;
+};
+
+// Descriptor for model-agnostic multi-threaded pinned DMA + optional async INT8 B-tile repack.
+struct WeightStreamItem {
+    const void* src_host = nullptr;
+    void* dst_dev = nullptr;
+    size_t nbytes = 0;
+    bool repack_i8_btiled = false;
+    int32_t N = 0;
+    int32_t K = 0;
+    bool repack_preswizzle = false;
+};
+
+using WeightRepackFn = void (*)(
+    const int8_t* w_rowmajor,
+    int8_t* w_tiled,
+    int32_t N,
+    int32_t K,
+    hipStream_t stream,
+    bool preswizzle);
+
+// 3-stage overlapped weight loader (implemented in src/runtime/pinned_copy.cpp):
+//   Stage 0: multi-threaded CPU memcpy from mmap into 2 x host_slot_bytes hipHostMalloc ring
+//            (never calls hipMemcpyAsync on pageable mmap pointers).
+//   Stage 1: async PCIe Gen5 H2D on dma_stream (coalescing small raw tensors into super-packets).
+//   Stage 2: cross-stream event handoff to compute_stream for async INT8 B-tile repack.
+class PipelinedWeightStreamer {
+public:
+    static constexpr size_t kDefaultHostSlotBytes = 64ULL << 20; // 64 MiB per slot
+
+    PipelinedWeightStreamer() = default;
+    ~PipelinedWeightStreamer() noexcept;
+
+    PipelinedWeightStreamer(const PipelinedWeightStreamer&) = delete;
+    PipelinedWeightStreamer& operator=(const PipelinedWeightStreamer&) = delete;
+
+    bool init(
+        size_t host_slot_bytes,
+        void* d_stage0,
+        void* d_stage1,
+        size_t d_stage_cap,
+        hipStream_t dma_stream,
+        hipStream_t compute_stream,
+        int cpu_threads = 0,
+        std::string* err = nullptr,
+        WeightRepackFn repack_fn = nullptr);
+
+    void set_repack_fn(WeightRepackFn fn) noexcept { repack_fn_ = fn; }
+
+    bool enqueue(const WeightStreamItem& item, std::string* err = nullptr);
+    bool flush(std::string* err = nullptr);
+    void release() noexcept;
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+    WeightRepackFn repack_fn_ = nullptr;
+};
 
 } // namespace r9700

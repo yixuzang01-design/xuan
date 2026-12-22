@@ -3,6 +3,52 @@
 
 namespace r9700::kernels {
 
+// Host-precomputed unsigned integer fast division/modulo (exact for all n < 2^31 and all power-of-2 d).
+struct FastDivmod {
+    uint32_t d = 1;
+    uint32_t mul = 0;
+    uint32_t shift = 0;
+
+    __host__ __device__ static inline FastDivmod make(uint32_t div) noexcept {
+        FastDivmod fd{};
+        fd.d = (div == 0u) ? 1u : div;
+        if (fd.d == 1u) {
+            fd.mul = 0u;
+            fd.shift = 0u;
+            return fd;
+        }
+        uint32_t l = 0u;
+        uint32_t tmp = fd.d - 1u;
+        while (tmp != 0u) {
+            ++l;
+            tmp >>= 1u;
+        }
+        if ((fd.d & (fd.d - 1u)) == 0u) {
+            fd.mul = 0x80000000u;
+            fd.shift = l - 1u;
+        } else {
+            const uint64_t num = 1ULL << (31u + l);
+            fd.mul = static_cast<uint32_t>((num / fd.d) + 1ULL);
+            fd.shift = l - 1u;
+        }
+        return fd;
+    }
+
+    __host__ __device__ __forceinline__ void divmod(uint32_t n, uint32_t& q, uint32_t& r) const noexcept {
+        if (d == 1u) {
+            q = n;
+            r = 0u;
+            return;
+        }
+#if defined(__HIP_DEVICE_COMPILE__)
+        q = __umulhi(n, mul) >> shift;
+#else
+        q = static_cast<uint32_t>((static_cast<uint64_t>(n) * mul) >> 32u) >> shift;
+#endif
+        r = n - q * d;
+    }
+};
+
 // --- 1. Regular Hadamard ConvRot + Fused Epilogue/Prologue Quantization ---
 // out_q_i8: [M_pad, K] (if tiled_a=true and K % 64 == 0, M_pad is 128-row tile-aligned; otherwise M_pad == S)
 // out_scale_f32: [S]
@@ -18,7 +64,8 @@ void launch_fused_rmsnorm_mod_convrot_quant_i8(
     float* out_scale_f32,
     int32_t S, int32_t K, int32_t group_size,
     float eps, bool tiled_a, hipStream_t stream,
-    int32_t row_offset = 0);
+    int32_t row_offset = 0,
+    bool preswizzle_a = false);
 
 // fc1_bf16: [S, 2 * K_out], gate = first half, up = second half -> silu(gate) * up -> ConvRot -> INT8
 void launch_fused_swiglu_convrot_quant_i8(
@@ -26,7 +73,9 @@ void launch_fused_swiglu_convrot_quant_i8(
     int8_t* out_q_i8,
     float* out_scale_f32,
     int32_t S, int32_t K_out, int32_t group_size,
-    bool tiled_a, hipStream_t stream);
+    bool tiled_a, hipStream_t stream,
+    int64_t in_row_stride_elems = 0,
+    bool preswizzle_a = false);
 
 // General ConvRot + Rowwise INT8 quantization (optional fused SiLU, used by adaln_proj and out_proj)
 void launch_convrot_quant_i8(
@@ -34,7 +83,9 @@ void launch_convrot_quant_i8(
     int8_t* out_q_i8,
     float* out_scale_f32,
     int32_t M, int32_t K, int32_t group_size,
-    bool apply_silu, bool tiled_a, hipStream_t stream);
+    bool apply_silu, bool tiled_a, hipStream_t stream,
+    int64_t in_row_stride_elems = 0,
+    bool preswizzle_a = false);
 
 // --- 2. Native gfx1201 Wave32 WMMA INT8 GEMM / GEMV ---
 // Returns byte capacity required for pre-tiled INT8 weights (matching 128x64 tile geometry).
@@ -44,7 +95,8 @@ int32_t tiled_a_padded_rows(int32_t M);
 void launch_repack_weight_i8_tiled(
     const int8_t* w_rowmajor,
     int8_t* w_tiled,
-    int32_t N, int32_t K, hipStream_t stream);
+    int32_t N, int32_t K, hipStream_t stream,
+    bool preswizzle = false);
 
 // Computes out_bf16[M, N] = (a_i8 @ b_i8^T) * a_scale[m] * b_scale[n] + bias[n].
 // Automatically dispatches high-bandwidth GEMV for M <= 8 (when layout-compatible)
@@ -63,7 +115,20 @@ void launch_gemm_i8_bf16(
     const float* a_scale_f32,
     __hip_bfloat16* out_bf16,
     int32_t M, bool a_tiled, hipStream_t stream,
-    const GemmFusedGatedResidualDesc* fused_res = nullptr);
+    const GemmFusedGatedResidualDesc* fused_res = nullptr,
+    bool a_preswizzled = false,
+    int64_t out_row_stride_elems = 0);
+
+// R1-3b: Paired Gate+Up INT8 WMMA 128x64x64 GEMM + fused SwiGLU -> BF16 [M, F]
+// Requires w_gate_up.N == 2 * F, F % 128 == 0, w_gate_up.K % 64 == 0.
+void launch_gemm_i8_paired_swiglu_bf16(
+    const int8_t* a_i8,
+    const QuantWeightView& w_gate_up,
+    const float* a_scale_f32,
+    __hip_bfloat16* out_mid_bf16,
+    int32_t M, bool a_tiled, hipStream_t stream,
+    bool a_preswizzled = false,
+    int64_t out_row_stride_elems = 0);
 
 // --- 3. Fused QK RMSNorm + Partial Split-Half RoPE & Segmented Gated Residual ---
 // qkv_bf16: [S, 3 * H * D] (updates Q and K in-place across the first 2*H*D columns; V is untouched)
@@ -88,6 +153,39 @@ void launch_single_rmsnorm_rope_split_half_inplace(
     int32_t S, int32_t H, int32_t D, int32_t rot_dim,
     float eps, hipStream_t stream);
 
+// R2-3: 1-pass fused QK-RMSNorm + Split-Half RoPE + Q INT8 quant (+ optional q_blk_mean) + K/V partial stats
+void launch_qk_rmsnorm_rope_quant_stats(
+    __hip_bfloat16* qkv_bf16,
+    const __hip_bfloat16* q_norm_w,
+    const __hip_bfloat16* k_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    void* attn_workspace,
+    int32_t S, int32_t H, int32_t D, int32_t rot_dim,
+    float eps, bool write_q_blk_mean, hipStream_t stream,
+    int32_t q_row_start = 0);
+
+void launch_single_q_rmsnorm_rope_quant(
+    const __hip_bfloat16* q_bf16,
+    int64_t row_stride_elems,
+    const __hip_bfloat16* q_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    void* q_workspace,
+    int32_t S_q, int32_t S_kv, int32_t H, int32_t D, int32_t rot_dim,
+    float eps, bool write_q_blk_mean, hipStream_t stream);
+
+void launch_single_k_rmsnorm_rope_stats_chunk(
+    __hip_bfloat16* k_bf16,
+    int64_t row_stride_elems,
+    const __hip_bfloat16* k_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    void* kv_workspace,
+    int32_t chunk_rows, int32_t H, int32_t D, int32_t rot_dim,
+    float eps, int32_t stat_slot_base, int32_t stat_slots_per_chunk,
+    hipStream_t stream);
+
 // x[a:b] += delta[a:b] * gate_table[mod_row]
 void launch_segmented_gated_residual_inplace(
     __hip_bfloat16* x,
@@ -107,9 +205,17 @@ struct AttnQKVDesc {
     int64_t row_stride_elems; // e.g. 3 * H * D for packed QKV, or H * D for standalone buffers
 };
 
-size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse);
+struct SparkExecOpts {
+    const float* d_topk_ratio = nullptr; // non-null -> read dynamic ratio on GPU (0 Graph recapture)
+    int32_t exact_stride_cap  = 0;       // 0 -> NK; >0 -> compact [H, NQ, exact_stride_cap]
+    bool reuse_exact_mask     = false;   // odd layer 2l+1: skip proxy+histogram, reuse exact_idx/cnt
+    bool q_already_quantized  = false;   // true when R2-3 fused kernel already populated q_i8/q_scale
+    bool kv_stats_ready       = false;   // true when R2-3 fused kernel already populated partial_ksum/vmax
+};
+
+size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
 size_t attn_kv_workspace_bytes(int32_t S_kv, int32_t H, int32_t D, bool sparse);
-size_t attn_q_chunk_workspace_bytes(int32_t max_q_rows, int32_t S_kv, int32_t H, int32_t D, bool sparse);
+size_t attn_q_chunk_workspace_bytes(int32_t max_q_rows, int32_t S_kv, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
 
 // Computes full-KV attention for query rows [q_row_start, S); rows [0, q_row_start) in out_bf16 are preserved.
 void launch_attn_dense_wmma(
@@ -118,7 +224,8 @@ void launch_attn_dense_wmma(
     void* workspace,
     int32_t S, int32_t H, int32_t D,
     float scale, hipStream_t stream,
-    int32_t q_row_start = 0);
+    int32_t q_row_start = 0,
+    const SparkExecOpts* exec_opts = nullptr);
 
 // Computes Spark sparse + pooled-tail attention for query rows [q_row_start, S) (preserving out_bf16[0..q_row_start));
 // supports NK = ceil(S / 64) up to 65535 (S <= 4,194,240) natively on gfx1201 Wave32 WMMA.
@@ -130,7 +237,8 @@ void launch_attn_spark_wmma(
     float scale, float topk_ratio,
     int32_t sink_kv0, int32_t sink_kv1,
     bool include_tail, hipStream_t stream,
-    int32_t q_row_start = 0);
+    int32_t q_row_start = 0,
+    const SparkExecOpts* exec_opts = nullptr);
 
 // Chunked KV + Q-chunked Dense/Spark Attention entrypoints for ultra-long sequences (zero full-QKV bloat)
 void launch_attn_kv_stats_chunk(
@@ -164,7 +272,8 @@ void launch_attn_dense_wmma_qchunk(
     void* q_workspace,
     __hip_bfloat16* out_chunk_bf16, // [S_q, H * D] contiguous
     int32_t S_q, int32_t S_kv, int32_t H, int32_t D,
-    float scale, hipStream_t stream);
+    float scale, hipStream_t stream,
+    const SparkExecOpts* exec_opts = nullptr);
 
 void launch_attn_spark_wmma_qchunk(
     const __hip_bfloat16* q_bf16,
@@ -176,6 +285,7 @@ void launch_attn_spark_wmma_qchunk(
     float scale, float topk_ratio,
     int32_t sink_kv0, int32_t sink_kv1,
     bool include_tail, int32_t qb_diag_offset,
-    hipStream_t stream);
+    hipStream_t stream,
+    const SparkExecOpts* exec_opts = nullptr);
 
 } // namespace r9700::kernels

@@ -252,6 +252,7 @@ __attribute__((weak)) void launch_downsample1d_kaiser_f32(
     const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, hipStream_t) {}
 __attribute__((weak)) void launch_add_inplace_f32(float*, const float*, int64_t, hipStream_t) {}
 __attribute__((weak)) void launch_scale_inplace_f32(float*, float, int64_t, hipStream_t) {}
+__attribute__((weak)) void launch_add_scale_inplace_f32(float*, const float*, float, int64_t, hipStream_t) {}
 __attribute__((weak)) void launch_clamp_f32(float*, float, float, int64_t, hipStream_t) {}
 
 std::vector<float> compute_kaiser_sinc_filter1d(double cutoff, double half_width, int32_t kernel_size) {
@@ -750,7 +751,7 @@ bool MiniMaxAudioVAE::upload_weights(void* external_weight_buf,
         base = static_cast<uint8_t*>(ptr);
     }
 
-    PinnedStagingBuffer h2d_stage;
+    DoublePinnedStagingBuffer h2d_stage;
     if (!h2d_stage.init()) {
         release_device();
         if (err) *err = "hipHostMalloc failed in MiniMaxAudioVAE::upload_weights";
@@ -764,7 +765,7 @@ bool MiniMaxAudioVAE::upload_weights(void* external_weight_buf,
         cursor = align_up_sz(cursor, 256);
         float* dst = reinterpret_cast<float*>(base + cursor);
         cursor += elems * sizeof(float);
-        if (!h2d_stage.h2d(dst, src, elems * sizeof(float), stream)) {
+        if (!h2d_stage.h2d_async(dst, src, elems * sizeof(float), stream)) {
             copy_ok = false;
             return nullptr;
         }
@@ -842,7 +843,7 @@ bool MiniMaxAudioVAE::upload_weights(void* external_weight_buf,
     upload_act1d(activation_post_, d_act_post_);
     upload_conv1d(conv_post_, d_conv_post_);
 
-    if (!copy_ok || hipStreamSynchronize(stream) != hipSuccess) {
+    if (!copy_ok || !h2d_stage.flush() || hipStreamSynchronize(stream) != hipSuccess) {
         release_device();
         if (err) *err = "Failed to upload Audio VAE weights to device";
         return false;
@@ -1012,10 +1013,17 @@ bool MiniMaxAudioVAE::decode_gpu(const float* d_latents,
             }
 
             if (j > 0) {
-                launch_add_inplace_f32(buf_a, rb_state, stage_elems, stream);
+                if (j == schema_.num_kernels - 1) {
+                    launch_add_scale_inplace_f32(
+                        buf_a, rb_state, 1.0f / static_cast<float>(schema_.num_kernels), stage_elems, stream);
+                } else {
+                    launch_add_inplace_f32(buf_a, rb_state, stage_elems, stream);
+                }
             }
         }
-        launch_scale_inplace_f32(buf_a, 1.0f / static_cast<float>(schema_.num_kernels), stage_elems, stream);
+        if (schema_.num_kernels == 1) {
+            launch_add_scale_inplace_f32(buf_a, nullptr, 1.0f, stage_elems, stream);
+        }
     }
 
     // 5. activation_post + conv_post + clamp[-1, 1] -> d_waveform_out [B, S, L_out]

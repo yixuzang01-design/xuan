@@ -4,17 +4,21 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <mutex>
 #include <poll.h>
 #include <pthread.h>
 #include <string>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -481,6 +485,693 @@ bool mux_rgb24_and_planar_f32_audio_mp4(
         std::filesystem::remove(tmp_pcm_path, ec);
     }
     return mux_ok;
+}
+
+struct StreamingMp4Muxer::Impl {
+    enum class SlotState { Free = 0, Queued = 1 };
+
+    bool open_ = false;
+    bool has_audio_ = false;
+    int32_t total_frames_ = 0;
+    int32_t submitted_frames_ = 0;
+    int32_t height_ = 0;
+    int32_t width_ = 0;
+    size_t frame_bytes_ = 0;
+    size_t slot_cap_bytes_ = 0;
+    int next_slot_ = 0;
+
+    std::string out_mp4_path_;
+    std::string tmp_pcm_path_;
+    StreamingChunkHostCallback on_host_chunk_;
+
+    hipStream_t d2h_stream_ = nullptr;
+    hipStream_t owned_d2h_stream_ = nullptr;
+    uint8_t* pinned_[2] = {nullptr, nullptr};
+    hipEvent_t compute_ready_ev_[2] = {nullptr, nullptr};
+    hipEvent_t d2h_done_ev_[2] = {nullptr, nullptr};
+    bool d2h_recorded_[2] = {false, false};
+
+    pid_t child_pid_ = -1;
+    int in_fd_ = -1;
+    int err_fd_ = -1;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    SlotState slot_state_[2] = {SlotState::Free, SlotState::Free};
+    int32_t slot_frame_start_[2] = {0, 0};
+    int32_t slot_frames_[2] = {0, 0};
+    size_t slot_nbytes_[2] = {0, 0};
+    std::deque<int> work_queue_;
+    bool eof_requested_ = false;
+    bool abort_requested_ = false;
+    bool worker_failed_ = false;
+    std::string worker_err_;
+    std::string stderr_msg_;
+    std::thread worker_;
+
+    void drain_stderr_nonblocking(int& err_fd, bool& err_open) {
+        if (!err_open || err_fd < 0) return;
+        std::array<char, 8192> ebuf{};
+        for (;;) {
+            const ssize_t nr = ::read(err_fd, ebuf.data(), ebuf.size());
+            if (nr > 0) {
+                if (stderr_msg_.size() < 65536) {
+                    stderr_msg_.append(ebuf.data(), static_cast<size_t>(nr));
+                }
+            } else if (nr == 0) {
+                ::close(err_fd);
+                err_fd = -1;
+                err_open = false;
+                break;
+            } else if (errno == EINTR) {
+                continue;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                break;
+            } else {
+                ::close(err_fd);
+                err_fd = -1;
+                err_open = false;
+                break;
+            }
+        }
+    }
+
+    void worker_loop() {
+        ThreadSigpipeGuard sigpipe_guard;
+        int in_fd = in_fd_;
+        int err_fd = err_fd_;
+        in_fd_ = -1;
+        err_fd_ = -1;
+        bool in_open = (in_fd >= 0);
+        bool err_open = (err_fd >= 0);
+
+        auto set_failure = [&](const std::string& msg) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!worker_failed_) {
+                worker_failed_ = true;
+                worker_err_ = msg;
+            }
+            cv_.notify_all();
+        };
+
+        for (;;) {
+            int slot = -1;
+            int32_t f_start = 0;
+            int32_t f_cnt = 0;
+            size_t nbytes = 0;
+            bool do_eof = false;
+            bool do_abort = false;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    return !work_queue_.empty() || eof_requested_ || abort_requested_;
+                });
+                if (abort_requested_) {
+                    do_abort = true;
+                } else if (!work_queue_.empty()) {
+                    slot = work_queue_.front();
+                    work_queue_.pop_front();
+                    f_start = slot_frame_start_[slot];
+                    f_cnt = slot_frames_[slot];
+                    nbytes = slot_nbytes_[slot];
+                } else if (eof_requested_) {
+                    do_eof = true;
+                }
+            }
+
+            if (do_abort) {
+                break;
+            }
+            if (do_eof) {
+                if (in_open) {
+                    ::close(in_fd);
+                    in_fd = -1;
+                    in_open = false;
+                }
+                while (err_open) {
+                    pollfd pfd{};
+                    pfd.fd = err_fd;
+                    pfd.events = POLLIN;
+                    const int pr = ::poll(&pfd, 1, 50);
+                    if (pr < 0 && errno == EINTR) continue;
+                    if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
+                        drain_stderr_nonblocking(err_fd, err_open);
+                    }
+                    bool ab = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        ab = abort_requested_;
+                    }
+                    if (ab) break;
+                }
+                break;
+            }
+
+            // Wait for async D2H into pinned_[slot] before reading host bytes.
+            const hipError_t st = hipEventSynchronize(d2h_done_ev_[slot]);
+            if (st != hipSuccess) {
+                const char* hs = hipGetErrorString(st);
+                set_failure(std::string("StreamingMp4Muxer D2H event sync failed: ") + (hs ? hs : "hipError"));
+                std::lock_guard<std::mutex> lk(mu_);
+                slot_state_[slot] = SlotState::Free;
+                cv_.notify_all();
+                break;
+            }
+
+            if (on_host_chunk_) {
+                on_host_chunk_(pinned_[slot], f_start, f_cnt, height_, width_);
+            }
+
+            size_t written = 0;
+            bool chunk_ok = in_open;
+            int write_errno = in_open ? 0 : EPIPE;
+            const uint8_t* src = pinned_[slot];
+            while (chunk_ok && written < nbytes) {
+                std::array<pollfd, 2> pfds{{{
+                    in_open ? in_fd : -1,
+                    static_cast<short>(in_open ? POLLOUT : 0),
+                    0
+                }, {
+                    err_open ? err_fd : -1,
+                    static_cast<short>(err_open ? POLLIN : 0),
+                    0
+                }}};
+                const int pr = ::poll(pfds.data(), pfds.size(), 50);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    chunk_ok = false;
+                    write_errno = errno;
+                    break;
+                }
+                if (err_open && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    drain_stderr_nonblocking(err_fd, err_open);
+                }
+                if (in_open && (pfds[0].revents & (POLLOUT | POLLERR | POLLHUP))) {
+                    for (;;) {
+                        const size_t rem = nbytes - written;
+                        if (rem == 0) break;
+                        const size_t step = std::min<size_t>(rem, 1ULL << 20);
+                        const ssize_t nw = ::write(in_fd, src + written, step);
+                        if (nw > 0) {
+                            written += static_cast<size_t>(nw);
+                        } else if (nw < 0 && errno == EINTR) {
+                            continue;
+                        } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            break;
+                        } else {
+                            chunk_ok = false;
+                            write_errno = (nw < 0) ? errno : EIO;
+                            ::close(in_fd);
+                            in_fd = -1;
+                            in_open = false;
+                            break;
+                        }
+                    }
+                }
+                bool ab = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    ab = abort_requested_;
+                }
+                if (ab) {
+                    chunk_ok = false;
+                    break;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                slot_state_[slot] = SlotState::Free;
+                cv_.notify_all();
+            }
+
+            if (!chunk_ok) {
+                set_failure(std::string("StreamingMp4Muxer pipe write failed: ") + std::strerror(write_errno));
+                // Drain remaining stderr if child wrote an error message.
+                if (in_open) {
+                    ::close(in_fd);
+                    in_fd = -1;
+                    in_open = false;
+                }
+                while (err_open) {
+                    pollfd pfd{err_fd, POLLIN, 0};
+                    const int pr = ::poll(&pfd, 1, 50);
+                    if (pr <= 0) break;
+                    drain_stderr_nonblocking(err_fd, err_open);
+                }
+                break;
+            }
+        }
+
+        if (in_open) ::close(in_fd);
+        if (err_open) ::close(err_fd);
+    }
+
+    void release_hip_and_files() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            if (d2h_done_ev_[i]) { (void)hipEventDestroy(d2h_done_ev_[i]); d2h_done_ev_[i] = nullptr; }
+            if (compute_ready_ev_[i]) { (void)hipEventDestroy(compute_ready_ev_[i]); compute_ready_ev_[i] = nullptr; }
+            if (pinned_[i]) { (void)hipHostFree(pinned_[i]); pinned_[i] = nullptr; }
+            d2h_recorded_[i] = false;
+            slot_state_[i] = SlotState::Free;
+        }
+        if (owned_d2h_stream_) {
+            (void)hipStreamDestroy(owned_d2h_stream_);
+            owned_d2h_stream_ = nullptr;
+        }
+        d2h_stream_ = nullptr;
+        if (!tmp_pcm_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_pcm_path_, ec);
+            tmp_pcm_path_.clear();
+        }
+        open_ = false;
+    }
+};
+
+StreamingMp4Muxer::StreamingMp4Muxer() : impl_(std::make_unique<Impl>()) {}
+
+StreamingMp4Muxer::~StreamingMp4Muxer() { abort(); }
+
+bool StreamingMp4Muxer::is_open() const { return impl_ && impl_->open_; }
+
+int StreamingMp4Muxer::current_slot() const { return impl_ ? impl_->next_slot_ : 0; }
+
+bool StreamingMp4Muxer::open(
+    int32_t total_frames,
+    int32_t height,
+    int32_t width,
+    int32_t fps,
+    const float* planar_stereo_f32,
+    int32_t stereo_channels,
+    int32_t audio_samples_per_ch,
+    int32_t audio_sample_rate,
+    const std::string& out_mp4_path,
+    int32_t max_chunk_frames,
+    hipStream_t d2h_stream,
+    StreamingChunkHostCallback on_host_chunk,
+    std::string* err)
+{
+    abort();
+    if (total_frames <= 0 || height <= 0 || width <= 0 || fps <= 0 || max_chunk_frames <= 0) {
+        if (err) *err = "invalid video parameters for StreamingMp4Muxer::open";
+        return false;
+    }
+    const bool has_audio = (planar_stereo_f32 != nullptr && stereo_channels > 0 && audio_samples_per_ch > 0);
+    if (has_audio && (stereo_channels != 2 || audio_sample_rate <= 0)) {
+        if (err) *err = "invalid stereo audio parameters for StreamingMp4Muxer::open";
+        return false;
+    }
+    if (!ensure_parent_dir(out_mp4_path, err)) return false;
+
+    auto& st = *impl_;
+    st.total_frames_ = total_frames;
+    st.submitted_frames_ = 0;
+    st.height_ = height;
+    st.width_ = width;
+    st.frame_bytes_ = static_cast<size_t>(height) * static_cast<size_t>(width) * 3ULL;
+    const size_t max_chunk_bytes = static_cast<size_t>(max_chunk_frames) * st.frame_bytes_;
+    st.slot_cap_bytes_ = std::max<size_t>(120ULL << 20, max_chunk_bytes);
+    st.next_slot_ = 0;
+    st.has_audio_ = has_audio;
+    st.out_mp4_path_ = out_mp4_path;
+    st.on_host_chunk_ = std::move(on_host_chunk);
+    st.work_queue_.clear();
+    st.eof_requested_ = false;
+    st.abort_requested_ = false;
+    st.worker_failed_ = false;
+    st.worker_err_.clear();
+    st.stderr_msg_.clear();
+
+    if (has_audio) {
+        const int32_t target_samples = std::max<int32_t>(
+            1,
+            static_cast<int32_t>(
+                std::llround(static_cast<double>(total_frames) * static_cast<double>(audio_sample_rate) /
+                             static_cast<double>(fps))));
+        const int32_t copy_samples = std::min(audio_samples_per_ch, target_samples);
+        std::vector<float> interleaved(static_cast<size_t>(target_samples) * 2ULL, 0.0f);
+        const float* ch0 = planar_stereo_f32;
+        const float* ch1 = planar_stereo_f32 + audio_samples_per_ch;
+        for (int32_t s = 0; s < copy_samples; ++s) {
+            interleaved[static_cast<size_t>(s) * 2ULL + 0ULL] = std::clamp(ch0[s], -1.0f, 1.0f);
+            interleaved[static_cast<size_t>(s) * 2ULL + 1ULL] = std::clamp(ch1[s], -1.0f, 1.0f);
+        }
+        st.tmp_pcm_path_ =
+            out_mp4_path + ".tmp_audio_" + std::to_string(::getpid()) + "_stream_s2.f32le";
+        const int pcm_fd = ::open(st.tmp_pcm_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (pcm_fd < 0) {
+            st.tmp_pcm_path_.clear();
+            if (err) *err = "failed to open temp PCM file for StreamingMp4Muxer";
+            return false;
+        }
+        const auto* pcm_bytes = reinterpret_cast<const uint8_t*>(interleaved.data());
+        const size_t total_pcm_bytes = interleaved.size() * sizeof(float);
+        size_t off = 0;
+        bool pcm_ok = true;
+        while (off < total_pcm_bytes) {
+            const ssize_t nw = ::write(pcm_fd, pcm_bytes + off, total_pcm_bytes - off);
+            if (nw > 0) {
+                off += static_cast<size_t>(nw);
+            } else if (nw < 0 && errno == EINTR) {
+                continue;
+            } else {
+                pcm_ok = false;
+                break;
+            }
+        }
+        ::close(pcm_fd);
+        if (!pcm_ok) {
+            st.release_hip_and_files();
+            if (err) *err = "short write on temp PCM file for StreamingMp4Muxer";
+            return false;
+        }
+    }
+
+    if (d2h_stream != nullptr) {
+        st.d2h_stream_ = d2h_stream;
+    } else {
+        if (hipStreamCreateWithFlags(&st.owned_d2h_stream_, hipStreamNonBlocking) != hipSuccess || !st.owned_d2h_stream_) {
+            st.release_hip_and_files();
+            if (err) *err = "StreamingMp4Muxer failed to create D2H hipStream";
+            return false;
+        }
+        st.d2h_stream_ = st.owned_d2h_stream_;
+    }
+
+    for (int i = 0; i < 2; ++i) {
+        if (hipHostMalloc(reinterpret_cast<void**>(&st.pinned_[i]), st.slot_cap_bytes_, hipHostMallocDefault) != hipSuccess ||
+            !st.pinned_[i] ||
+            hipEventCreateWithFlags(&st.compute_ready_ev_[i], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&st.d2h_done_ev_[i], hipEventDisableTiming) != hipSuccess) {
+            st.release_hip_and_files();
+            if (err) *err = "StreamingMp4Muxer failed to allocate 2x pinned ring or HIP events";
+            return false;
+        }
+        st.d2h_recorded_[i] = false;
+        st.slot_state_[i] = Impl::SlotState::Free;
+    }
+
+    const std::string size_arg = std::to_string(width) + "x" + std::to_string(height);
+    const std::string fps_arg = std::to_string(fps);
+    const std::string frames_arg = std::to_string(total_frames);
+    const std::string out_file_arg = "file:" + out_mp4_path;
+
+    std::vector<std::string> args = {
+        kFfmpegBin,
+        "-y",
+        "-loglevel", "error",
+        "-threads", "12",
+        "-f", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", size_arg,
+        "-r", fps_arg,
+        "-i", "pipe:0"
+    };
+    if (has_audio) {
+        const std::string ar_arg = std::to_string(audio_sample_rate);
+        const std::string in_pcm_arg = "file:" + st.tmp_pcm_path_;
+        args.insert(args.end(), {
+            "-f", "f32le",
+            "-ar", ar_arg,
+            "-ac", "2",
+            "-i", in_pcm_arg,
+            "-map", "0:v:0",
+            "-map", "1:a:0"
+        });
+    } else {
+        args.insert(args.end(), {"-map", "0:v:0"});
+    }
+    args.insert(args.end(), {
+        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "16",
+        "-pix_fmt", "yuv420p",
+        "-color_range", "tv",
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off"
+    });
+    if (has_audio) {
+        const std::string ar_arg = std::to_string(audio_sample_rate);
+        args.insert(args.end(), {
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", ar_arg,
+            "-ac", "2"
+        });
+    }
+    args.insert(args.end(), {
+        "-frames:v", frames_arg,
+        "-f", "mp4",
+        "-movflags", "+faststart",
+        out_file_arg
+    });
+
+    for (const auto& a : args) {
+        if (a.find('\0') != std::string::npos) {
+            st.release_hip_and_files();
+            if (err) *err = "NUL byte in StreamingMp4Muxer ffmpeg argument";
+            return false;
+        }
+    }
+
+    int in_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    if (pipe2(in_pipe, O_CLOEXEC) != 0) {
+        st.release_hip_and_files();
+        if (err) *err = std::string("pipe2(stdin) failed in StreamingMp4Muxer: ") + std::strerror(errno);
+        return false;
+    }
+    if (pipe2(err_pipe, O_CLOEXEC) != 0) {
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        st.release_hip_and_files();
+        if (err) *err = std::string("pipe2(stderr) failed in StreamingMp4Muxer: ") + std::strerror(errno);
+        return false;
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        const int saved_err = errno;
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(err_pipe[0]); ::close(err_pipe[1]);
+        st.release_hip_and_files();
+        if (err) *err = std::string("fork() failed in StreamingMp4Muxer: ") + std::strerror(saved_err);
+        return false;
+    }
+
+    if (pid == 0) {
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        (void)pthread_sigmask(SIG_SETMASK, &empty_mask, nullptr);
+        (void)std::signal(SIGPIPE, SIG_DFL);
+
+        if (::dup2(in_pipe[0], STDIN_FILENO) < 0) _exit(126);
+        if (const int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC); dn >= 0) {
+            (void)::dup2(dn, STDOUT_FILENO);
+            ::close(dn);
+        }
+        if (::dup2(err_pipe[1], STDERR_FILENO) < 0) _exit(126);
+        ::close(in_pipe[0]); ::close(in_pipe[1]);
+        ::close(err_pipe[0]); ::close(err_pipe[1]);
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (auto& s : args) argv.push_back(s.data());
+        argv.push_back(nullptr);
+        ::execv(kFfmpegBin, argv.data());
+        _exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(err_pipe[1]);
+    set_nonblocking(in_pipe[1]);
+    set_nonblocking(err_pipe[0]);
+
+    st.child_pid_ = pid;
+    st.in_fd_ = in_pipe[1];
+    st.err_fd_ = err_pipe[0];
+    st.open_ = true;
+    st.worker_ = std::thread(&Impl::worker_loop, impl_.get());
+    return true;
+}
+
+bool StreamingMp4Muxer::wait_slot_d2h_on_stream(hipStream_t compute_stream, std::string* err) {
+    if (!impl_ || !impl_->open_) {
+        if (err) *err = "StreamingMp4Muxer::wait_slot_d2h_on_stream called when closed";
+        return false;
+    }
+    auto& st = *impl_;
+    const int slot = st.next_slot_;
+    if (st.d2h_recorded_[slot]) {
+        const hipError_t hst = hipStreamWaitEvent(compute_stream, st.d2h_done_ev_[slot], 0);
+        if (hst != hipSuccess) {
+            const char* hs = hipGetErrorString(hst);
+            if (err) *err = std::string("StreamingMp4Muxer hipStreamWaitEvent failed: ") + (hs ? hs : "hipError");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool StreamingMp4Muxer::submit_gpu_chunk_u8(
+    const uint8_t* d_chunk_u8,
+    int32_t chunk_frames,
+    hipStream_t compute_stream,
+    std::string* err)
+{
+    if (!impl_ || !impl_->open_) {
+        if (err) *err = "StreamingMp4Muxer::submit_gpu_chunk_u8 called when closed";
+        return false;
+    }
+    if (!d_chunk_u8 || chunk_frames <= 0) {
+        if (err) *err = "invalid chunk args in StreamingMp4Muxer::submit_gpu_chunk_u8";
+        return false;
+    }
+    auto& st = *impl_;
+    const size_t nbytes = static_cast<size_t>(chunk_frames) * st.frame_bytes_;
+    if (nbytes > st.slot_cap_bytes_) {
+        if (err) *err = "StreamingMp4Muxer chunk exceeds pinned slot capacity";
+        return false;
+    }
+
+    const int slot = st.next_slot_;
+    {
+        std::unique_lock<std::mutex> lk(st.mu_);
+        st.cv_.wait(lk, [&]() {
+            return st.slot_state_[slot] == Impl::SlotState::Free || st.worker_failed_ || st.abort_requested_;
+        });
+        if (st.worker_failed_) {
+            if (err) *err = st.worker_err_;
+            return false;
+        }
+        if (st.abort_requested_) {
+            if (err) *err = "StreamingMp4Muxer aborted";
+            return false;
+        }
+    }
+
+    if (hipEventRecord(st.compute_ready_ev_[slot], compute_stream) != hipSuccess ||
+        hipStreamWaitEvent(st.d2h_stream_, st.compute_ready_ev_[slot], 0) != hipSuccess ||
+        hipMemcpyAsync(st.pinned_[slot], d_chunk_u8, nbytes, hipMemcpyDeviceToHost, st.d2h_stream_) != hipSuccess ||
+        hipEventRecord(st.d2h_done_ev_[slot], st.d2h_stream_) != hipSuccess) {
+        if (err) *err = "StreamingMp4Muxer async D2H enqueue failed";
+        return false;
+    }
+    st.d2h_recorded_[slot] = true;
+
+    {
+        std::lock_guard<std::mutex> lk(st.mu_);
+        st.slot_frame_start_[slot] = st.submitted_frames_;
+        st.slot_frames_[slot] = chunk_frames;
+        st.slot_nbytes_[slot] = nbytes;
+        st.slot_state_[slot] = Impl::SlotState::Queued;
+        st.work_queue_.push_back(slot);
+        st.submitted_frames_ += chunk_frames;
+        st.next_slot_ = slot ^ 1;
+    }
+    st.cv_.notify_one();
+    return true;
+}
+
+bool StreamingMp4Muxer::wait_all_d2h(std::string* err) {
+    if (!impl_ || !impl_->open_) return true;
+    auto& st = *impl_;
+    for (int i = 0; i < 2; ++i) {
+        if (st.d2h_recorded_[i] && st.d2h_done_ev_[i]) {
+            const hipError_t hst = hipEventSynchronize(st.d2h_done_ev_[i]);
+            if (hst != hipSuccess) {
+                const char* hs = hipGetErrorString(hst);
+                if (err) *err = std::string("StreamingMp4Muxer wait_all_d2h failed: ") + (hs ? hs : "hipError");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool StreamingMp4Muxer::finish(std::string* err) {
+    if (!impl_ || !impl_->open_) {
+        if (err) *err = "StreamingMp4Muxer::finish called when not open";
+        return false;
+    }
+    auto& st = *impl_;
+    {
+        std::lock_guard<std::mutex> lk(st.mu_);
+        st.eof_requested_ = true;
+    }
+    st.cv_.notify_all();
+    if (st.worker_.joinable()) {
+        st.worker_.join();
+    }
+
+    int status = 0;
+    bool wait_ok = true;
+    int wait_errno = 0;
+    if (st.child_pid_ > 0) {
+        while (::waitpid(st.child_pid_, &status, 0) < 0) {
+            if (errno != EINTR) {
+                wait_ok = false;
+                wait_errno = errno;
+                break;
+            }
+        }
+        st.child_pid_ = -1;
+    }
+
+    std::string stderr_msg = st.stderr_msg_;
+    while (!stderr_msg.empty() && (stderr_msg.back() == '\n' || stderr_msg.back() == '\r')) {
+        stderr_msg.pop_back();
+    }
+    const bool worker_failed = st.worker_failed_;
+    const std::string worker_err = st.worker_err_;
+    const std::string out_path = st.out_mp4_path_;
+
+    st.release_hip_and_files();
+
+    if (!wait_ok) {
+        if (err) *err = std::string("waitpid() failed for StreamingMp4Muxer: ") + std::strerror(wait_errno);
+        return false;
+    }
+    const int rc = WIFEXITED(status) ? WEXITSTATUS(status)
+                 : (WIFSIGNALED(status) ? (128 + WTERMSIG(status)) : -1);
+    if (worker_failed || rc != 0) {
+        if (err) {
+            std::string msg = "StreamingMp4Muxer ffmpeg failed for " + out_path + " (rc=" + std::to_string(rc) + ")";
+            if (worker_failed && !worker_err.empty()) msg += ": " + worker_err;
+            if (!stderr_msg.empty()) msg += ": " + stderr_msg;
+            *err = std::move(msg);
+        }
+        return false;
+    }
+    return true;
+}
+
+void StreamingMp4Muxer::abort() noexcept {
+    if (!impl_) return;
+    auto& st = *impl_;
+    if (st.open_ || st.worker_.joinable() || st.child_pid_ > 0) {
+        {
+            std::lock_guard<std::mutex> lk(st.mu_);
+            st.abort_requested_ = true;
+        }
+        st.cv_.notify_all();
+        if (st.worker_.joinable()) {
+            st.worker_.join();
+        }
+        if (st.in_fd_ >= 0) { ::close(st.in_fd_); st.in_fd_ = -1; }
+        if (st.err_fd_ >= 0) { ::close(st.err_fd_); st.err_fd_ = -1; }
+        if (st.child_pid_ > 0) {
+            (void)::kill(st.child_pid_, SIGTERM);
+            int status = 0;
+            while (::waitpid(st.child_pid_, &status, 0) < 0 && errno == EINTR) {}
+            st.child_pid_ = -1;
+        }
+    }
+    st.release_hip_and_files();
 }
 
 } // namespace r9700::video_vae

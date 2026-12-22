@@ -81,6 +81,39 @@ struct QuantWeightView {
     int32_t K = 0;
     int16_t convrot_group = 0;            // 0 = no rotation, 64 or 256
     bool    weight_tiled = false;
+    bool    weight_preswizzled = false;   // true => (c16 ^ ((r>>2)&3)) + swap_lo baked into B-tiles
 };
+
+// Zero-copy 128-row-aligned tile slice (for weight_tiled == true && (row_offset % 128 == 0))
+// or contiguous row-major slice (when weight_tiled == false).
+inline QuantWeightView slice_quant_weight_rows(
+    const QuantWeightView& w,
+    int32_t row_offset,
+    int32_t row_count) noexcept
+{
+    if (!w.qdata || row_offset < 0 || row_count <= 0 || row_offset + row_count > w.N) {
+        return QuantWeightView{};
+    }
+    int64_t byte_off = 0;
+    if (w.weight_tiled) {
+        if ((row_offset & 127) != 0) {
+            return QuantWeightView{};
+        }
+        const int64_t num_k_tiles = (static_cast<int64_t>(w.K) + 63) / 64;
+        byte_off = (static_cast<int64_t>(row_offset) / 128) * num_k_tiles * (128LL * 64LL);
+    } else {
+        byte_off = static_cast<int64_t>(row_offset) * static_cast<int64_t>(w.K);
+    }
+    return QuantWeightView{
+        w.qdata + byte_off,
+        w.scale ? (w.scale + row_offset) : nullptr,
+        w.bias ? (w.bias + row_offset) : nullptr,
+        row_count,
+        w.K,
+        w.convrot_group,
+        w.weight_tiled,
+        w.weight_preswizzled
+    };
+}
 
 } // namespace r9700

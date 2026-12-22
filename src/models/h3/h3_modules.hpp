@@ -230,6 +230,151 @@ void launch_final_modulate_to_f32(
     float eps,
     hipStream_t stream);
 
+// R3-5a Wave32 0-spill fused Video PatchEmbed: circular-pad + linear_f32 + BF16 RNE in 1 pass
+void launch_video_patch_embed_fused_bf16(
+    const float* video_ncthw_f32,     // [1, C, T, H, W]
+    const float* weight_f32,          // [hidden, C*pt*ph*pw]
+    const float* bias_f32,            // [hidden] (optional, may be nullptr)
+    __hip_bfloat16* out_tokens_bf16,  // [t_tok * h_tok * w_tok, hidden]
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t pt,
+    int32_t ph,
+    int32_t pw,
+    int32_t hidden,
+    hipStream_t stream);
+
+// R3-5a Wave32 0-spill fused Audio PatchEmbed: [1, C, ch, Ta] -> [ch * Ta, hidden] BF16 in 1 pass
+void launch_audio_patch_embed_fused_bf16(
+    const float* audio_f32,           // [1, C, ch, Ta]
+    const float* weight_f32,          // [hidden, C]
+    const float* bias_f32,            // [hidden] (optional, may be nullptr)
+    __hip_bfloat16* out_tokens_bf16,  // [ch * Ta, hidden]
+    int32_t C,
+    int32_t ch,
+    int32_t Ta,
+    int32_t hidden,
+    hipStream_t stream);
+
+// R3-5a Wave32 0-spill fused FinalLayer Video: exact BF16 modulate + FP32 linear + unpatchify/crop (-out)
+// When d_mod_row_opt != nullptr, reads mod_row from GPU memory for zero-recapture HIP Graphs.
+void launch_final_modulate_linear_unpatchify_video(
+    const __hip_bfloat16* x_bf16,
+    const __hip_bfloat16* norm_w_bf16,
+    const __hip_bfloat16* adaln_bf16, // [M * final_modalities, 2 * hidden]
+    const float* weight_f32,          // [C*pt*ph*pw, hidden]
+    const float* bias_f32,            // [C*pt*ph*pw] (optional, may be nullptr)
+    float* out_video_ncthw_f32,       // [1, C, T_orig, H_orig, W_orig]
+    int32_t seg_start,
+    int32_t seg_len,
+    int32_t mod_row,
+    const int32_t* d_mod_row_opt,
+    int32_t hidden,
+    float eps,
+    int32_t C,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t pt,
+    int32_t ph,
+    int32_t pw,
+    int32_t T_orig,
+    int32_t H_orig,
+    int32_t W_orig,
+    bool negate_output,
+    hipStream_t stream);
+
+// R3-5a Wave32 0-spill fused FinalLayer Audio: exact BF16 modulate + FP32 linear + unpack (-out)
+// When d_mod_row_opt != nullptr, reads mod_row from GPU memory for zero-recapture HIP Graphs.
+void launch_final_modulate_linear_unpack_audio(
+    const __hip_bfloat16* x_bf16,
+    const __hip_bfloat16* norm_w_bf16,
+    const __hip_bfloat16* adaln_bf16, // [M * final_modalities, 2 * hidden]
+    const float* weight_f32,          // [C, hidden]
+    const float* bias_f32,            // [C] (optional, may be nullptr)
+    float* out_audio_f32,             // [1, C, ch, Ta]
+    int32_t seg_start,
+    int32_t seg_len,
+    int32_t mod_row,
+    const int32_t* d_mod_row_opt,
+    int32_t hidden,
+    float eps,
+    int32_t C,
+    int32_t ch,
+    int32_t Ta,
+    bool negate_output,
+    hipStream_t stream);
+
+// Device-resident FP64-accumulating Euler / CFG / Keyframe Reinject kernels (compiled with -ffp-contract=off)
+void launch_init_euler_state_f64acc(
+    const float* d_noise,
+    const float* d_init,
+    float* d_x_out,
+    size_t n,
+    float sigma0,
+    bool partial_denoise,
+    hipStream_t stream);
+
+void launch_cfg_euler_step_f64acc(
+    float* d_x_inout,
+    const float* d_x_model_in,
+    const float* d_v_cond,
+    const float* d_v_uncond,
+    size_t n,
+    float cfg_scale,
+    float sigma_cur,
+    float sigma_next,
+    uint32_t* d_nan_flag,
+    hipStream_t stream);
+
+void launch_reinject_video_forward_f64acc(
+    const float* d_x_t,
+    const float* d_video_clean,
+    const float* d_noise,
+    const float* d_mask_t,
+    float* d_x_in_out,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    float sigma,
+    hipStream_t stream);
+
+void launch_writeback_video_post_step_f64acc(
+    float* d_x_next_inplace,
+    const float* d_video_clean,
+    const float* d_mask_t,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    hipStream_t stream);
+
+void launch_reinject_audio_forward_f64acc(
+    const float* d_x_t,
+    const float* d_audio_clean,
+    const float* d_noise,
+    const float* d_mask_l,
+    float* d_x_in_out,
+    int32_t planes,
+    int32_t L,
+    float sigma,
+    bool lock_audio,
+    hipStream_t stream);
+
+void launch_writeback_audio_post_step_f64acc(
+    float* d_x_next_inplace,
+    const float* d_audio_clean,
+    const float* d_mask_l,
+    int32_t planes,
+    int32_t L,
+    bool lock_audio,
+    hipStream_t stream);
+
 class H3NonBlockModules {
 public:
     // Chunk size for F32 patch projection / FinalLayer modulation to bound proj_f32 VRAM (~336 MiB max)
@@ -244,7 +389,8 @@ public:
         StaticArena& weight_arena,
         hipStream_t stream,
         std::string* err = nullptr,
-        PinnedStagingBuffer* h2d_stage = nullptr);
+        PinnedStagingBuffer* h2d_stage = nullptr,
+        PipelinedWeightStreamer* streamer = nullptr);
 
     bool allocate_workspace(
         StaticArena& act_arena,
@@ -253,7 +399,8 @@ public:
         int32_t max_video_tokens,
         int32_t max_audio_tokens,
         H3ModulesWorkspace& out_ws,
-        std::string* err = nullptr) const;
+        std::string* err = nullptr,
+        bool alloc_legacy_proj_scratch = true) const;
 
     const H3NonBlockDims& dims() const { return dims_; }
     int32_t loaded_tensor_count() const { return loaded_tensors_; }
@@ -334,6 +481,54 @@ public:
         const H3ModulesWorkspace& ws,
         hipStream_t stream,
         std::string* err = nullptr) const;
+
+    // 5a. Precompute FinalLayer AdaLN modulation table [M * final_modalities, 2 * hidden] BF16
+    bool precompute_final_adaln_table(
+        const kernels::BlasLtContext& blas,
+        const __hip_bfloat16* t_emb_bf16,
+        int32_t M,
+        __hip_bfloat16* out_final_adaln_bf16,
+        __hip_bfloat16* scratch_tsilu_bf16,
+        hipStream_t stream,
+        std::string* err = nullptr) const;
+
+    // 3a-fused. Wave32 0-spill fused Video PatchEmbed (zero proj_f32 / patch_buf_f32 scratch)
+    bool forward_video_patch_embed_fused_bf16(
+        const float* video_ncthw_f32,
+        int32_t T,
+        int32_t H,
+        int32_t W,
+        __hip_bfloat16* out_tokens_bf16,
+        hipStream_t stream,
+        std::string* err = nullptr) const;
+
+    // 3b-fused. Wave32 0-spill fused Audio PatchEmbed (zero proj_f32 / patch_buf_f32 scratch)
+    bool forward_audio_patch_embed_fused_bf16(
+        const float* audio_f32,
+        int32_t Ta,
+        __hip_bfloat16* out_tokens_bf16,
+        hipStream_t stream,
+        std::string* err = nullptr) const;
+
+    // 5b-fused. Wave32 0-spill fused FinalLayer modulate + linear + unpatchify/unpack (-out velocity).
+    // Optional GPU mod_row pointers enable zero-recapture full-step HIP Graph capture.
+    bool forward_final_layer_fused_unpatchify(
+        const __hip_bfloat16* x_bf16,
+        const __hip_bfloat16* precomp_final_adaln_bf16,
+        ModSegment video_seg,
+        int32_t vid_t,
+        int32_t vid_h,
+        int32_t vid_w,
+        int32_t vid_h_pad,
+        int32_t vid_w_pad,
+        float* out_video_vpred_f32,
+        const ModSegment* audio_seg_opt,
+        int32_t aud_t,
+        float* out_audio_vpred_f32_opt,
+        hipStream_t stream,
+        std::string* err = nullptr,
+        const int32_t* d_vid_mod_row_opt = nullptr,
+        const int32_t* d_aud_mod_row_opt = nullptr) const;
 
 private:
     H3NonBlockDims dims_{};

@@ -125,6 +125,14 @@ public:
     bool has_audio_guides() const noexcept { return audio_configured_ && audio_active_; }
     bool lock_audio() const noexcept { return lock_audio_; }
 
+    int32_t video_channels() const noexcept { return c_v_; }
+    int32_t video_frames() const noexcept { return t_v_; }
+    int32_t video_height() const noexcept { return h_v_; }
+    int32_t video_width() const noexcept { return w_v_; }
+    int32_t audio_channels() const noexcept { return c_a_; }
+    int32_t audio_stereo_channels() const noexcept { return s_a_; }
+    int32_t audio_length() const noexcept { return l_a_; }
+
     const std::vector<float>& video_temporal_mask() const noexcept { return video_mask_t_; }
     const std::vector<float>& audio_temporal_mask() const noexcept { return audio_mask_l_; }
     const std::vector<float>& video_clean_canvas() const noexcept { return video_clean_; }
@@ -357,6 +365,10 @@ struct H3DualPassScheduleConfig {
     float spark_topk = 0.20f;
     bool lock_audio = false;      // true in Stage B2 1088p upscale refine
     bool reuse_kv = false;        // Experimental approximate KV reuse (off by default; forced false when cfg_scale > 1.0f)
+    // Track B opt-in Spark acceleration (default OFF -> 100% lossless Track A)
+    std::string spark_topk_schedule = {};        // Optional schedule string (e.g. "0.20->0.10" or CSV); empty = flat spark_topk
+    std::vector<float> spark_topk_per_step = {}; // Optional pre-expanded per-step Top-K ratios (overrides schedule when non-empty)
+    int32_t spark_layer_mask_reuse = 1;          // 1 = OFF (default lossless); >= 2 = adjacent-layer exact-mask reuse
 };
 
 struct H3DualPassStepPlan {
@@ -369,6 +381,7 @@ struct H3DualPassStepPlan {
     bool need_uncond_pass = false;
     bool use_spark = false;
     bool lock_audio = false;
+    float spark_topk = 0.20f;
 };
 
 struct H3DualPassScheduleTable {

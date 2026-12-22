@@ -261,7 +261,8 @@ bool fold_opened_loras_targets_inplace(
     hipStream_t compute_stream,
     std::span<const std::string> extra_known_prefixes,
     H3LoRAFoldStats& stats,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena = nullptr)
 {
     stats = H3LoRAFoldStats{};
     if (targets.empty() || loras.empty()) {
@@ -364,23 +365,51 @@ bool fold_opened_loras_targets_inplace(
     hipEvent_t slot_free[2] = {nullptr, nullptr};
     hipEvent_t ev_gpu_start = nullptr;
     hipEvent_t ev_gpu_stop = nullptr;
+    bool use_scratch = false;
+    size_t scratch_mark = 0;
+
+    const size_t total_scratch_needed = align256(max_w_f32_bytes) + 2ull * align256(max_lora_packet_bytes);
+    if (scratch_arena != nullptr) {
+        const size_t aligned_used = align256(scratch_arena->used());
+        if (scratch_arena->capacity() >= aligned_used &&
+            (scratch_arena->capacity() - aligned_used) >= total_scratch_needed) {
+            use_scratch = true;
+            scratch_mark = scratch_arena->mark();
+        }
+    }
 
     auto cleanup = [&]() {
+        if (dma_stream) (void)hipStreamSynchronize(dma_stream);
         if (ev_gpu_start) (void)hipEventDestroy(ev_gpu_start);
         if (ev_gpu_stop)  (void)hipEventDestroy(ev_gpu_stop);
         for (int s = 0; s < 2; ++s) {
             if (h2d_ready[s]) (void)hipEventDestroy(h2d_ready[s]);
             if (slot_free[s]) (void)hipEventDestroy(slot_free[s]);
             if (h_pinned_slots[s]) (void)hipHostFree(h_pinned_slots[s]);
-            if (d_lora_slots[s])   (void)hipFree(d_lora_slots[s]);
+            if (!use_scratch && d_lora_slots[s]) (void)hipFree(d_lora_slots[s]);
         }
         if (dma_stream) (void)hipStreamDestroy(dma_stream);
-        if (d_w_f32)    (void)hipFree(d_w_f32);
+        if (!use_scratch) {
+            if (d_w_f32) (void)hipFree(d_w_f32);
+        } else if (scratch_arena != nullptr) {
+            scratch_arena->reset(scratch_mark);
+        }
     };
 
-    if (hipMalloc(&d_w_f32, max_w_f32_bytes) != hipSuccess ||
-        hipMalloc(&d_lora_slots[0], max_lora_packet_bytes) != hipSuccess ||
-        hipMalloc(&d_lora_slots[1], max_lora_packet_bytes) != hipSuccess ||
+    if (use_scratch) {
+        d_w_f32 = static_cast<float*>(scratch_arena->alloc(max_w_f32_bytes, 256));
+        d_lora_slots[0] = static_cast<uint8_t*>(scratch_arena->alloc(max_lora_packet_bytes, 256));
+        d_lora_slots[1] = static_cast<uint8_t*>(scratch_arena->alloc(max_lora_packet_bytes, 256));
+        if (!d_w_f32 || !d_lora_slots[0] || !d_lora_slots[1]) {
+            cleanup();
+            if (err) *err = "scratch_arena OOM in H3LoRAFolder";
+            return false;
+        }
+    }
+
+    if ((!use_scratch && hipMalloc(&d_w_f32, max_w_f32_bytes) != hipSuccess) ||
+        (!use_scratch && hipMalloc(&d_lora_slots[0], max_lora_packet_bytes) != hipSuccess) ||
+        (!use_scratch && hipMalloc(&d_lora_slots[1], max_lora_packet_bytes) != hipSuccess) ||
         hipHostMalloc(reinterpret_cast<void**>(&h_pinned_slots[0]), max_lora_packet_bytes, hipHostMallocDefault) != hipSuccess ||
         hipHostMalloc(reinterpret_cast<void**>(&h_pinned_slots[1]), max_lora_packet_bytes, hipHostMallocDefault) != hipSuccess ||
         hipStreamCreateWithFlags(&dma_stream, hipStreamNonBlocking) != hipSuccess ||
@@ -396,7 +425,7 @@ bool fold_opened_loras_targets_inplace(
         return false;
     }
 
-    stats.temp_device_bytes = max_w_f32_bytes + 2 * max_lora_packet_bytes;
+    stats.temp_device_bytes = use_scratch ? 0ull : (max_w_f32_bytes + 2 * max_lora_packet_bytes);
     stats.temp_pinned_bytes = 2 * max_lora_packet_bytes;
 
     auto stage_h2d = [&](size_t step_idx, int slot) -> bool {
@@ -430,7 +459,7 @@ bool fold_opened_loras_targets_inplace(
         // 1. Dequantize old B-tiled INT8 + inverse Regular Hadamard -> d_w_f32 ONCE per target
         launch_dequant_inv_convrot_to_f32(
             t.qdata_btiled, t.weight_scale, d_w_f32,
-            t.N, t.K, t.convrot_group, /*src_btiled=*/true, compute_stream);
+            t.N, t.K, t.convrot_group, /*src_btiled=*/true, compute_stream, t.weight_preswizzled);
 
         // 2. Accumulate all matching LoRA deltas in FP32
         for (size_t k = 0; k < plan.step_count; ++k) {
@@ -471,7 +500,7 @@ bool fold_opened_loras_targets_inplace(
         const uint32_t sr_seed = (raw_crc != 0u) ? raw_crc : 1u;
         launch_convrot_requant_pack_btiled(
             d_w_f32, t.qdata_btiled, t.weight_scale, /*out_rowmajor_i8_opt=*/nullptr,
-            t.N, t.K, t.convrot_group, compute_stream, sr_seed);
+            t.N, t.K, t.convrot_group, compute_stream, sr_seed, t.weight_preswizzled);
 
         ++stats.folded_matrices;
     }
@@ -502,7 +531,8 @@ bool fold_opened_loras_bf16_inplace(
     int32_t N,
     int32_t K,
     hipStream_t stream,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena = nullptr)
 {
     struct MatchedBF16 {
         LoRAKeyMatch match{};
@@ -532,9 +562,29 @@ bool fold_opened_loras_bf16_inplace(
     __hip_bfloat16* d_b = nullptr;
     float* d_delta = nullptr;
     const size_t delta_bytes = static_cast<size_t>(N) * K * sizeof(float);
-    if (hipMalloc(&d_a, max_a_bytes) != hipSuccess ||
-        hipMalloc(&d_b, max_b_bytes) != hipSuccess ||
-        hipMalloc(&d_delta, delta_bytes) != hipSuccess)
+    bool use_scratch = false;
+    size_t scratch_mark = 0;
+    const size_t scratch_needed = align256(max_a_bytes) + align256(max_b_bytes) + align256(delta_bytes);
+    if (scratch_arena != nullptr) {
+        const size_t aligned_used = align256(scratch_arena->used());
+        if (scratch_arena->capacity() >= aligned_used &&
+            (scratch_arena->capacity() - aligned_used) >= scratch_needed) {
+            use_scratch = true;
+            scratch_mark = scratch_arena->mark();
+            d_a = static_cast<__hip_bfloat16*>(scratch_arena->alloc(max_a_bytes, 256));
+            d_b = static_cast<__hip_bfloat16*>(scratch_arena->alloc(max_b_bytes, 256));
+            d_delta = static_cast<float*>(scratch_arena->alloc(delta_bytes, 256));
+            if (!d_a || !d_b || !d_delta) {
+                scratch_arena->reset(scratch_mark);
+                if (err) *err = "scratch_arena OOM in fold_bf16_weight_inplace";
+                return false;
+            }
+        }
+    }
+    if (!use_scratch &&
+        (hipMalloc(&d_a, max_a_bytes) != hipSuccess ||
+         hipMalloc(&d_b, max_b_bytes) != hipSuccess ||
+         hipMalloc(&d_delta, delta_bytes) != hipSuccess))
     {
         if (d_a) (void)hipFree(d_a);
         if (d_b) (void)hipFree(d_b);
@@ -562,9 +612,13 @@ bool fold_opened_loras_bf16_inplace(
         if (!ok && err) *err = "hipStreamSynchronize failed in fold_bf16_weight_inplace";
     }
 
-    (void)hipFree(d_delta);
-    (void)hipFree(d_b);
-    (void)hipFree(d_a);
+    if (use_scratch) {
+        scratch_arena->reset(scratch_mark);
+    } else {
+        (void)hipFree(d_delta);
+        (void)hipFree(d_b);
+        (void)hipFree(d_a);
+    }
     return ok;
 }
 
@@ -577,7 +631,8 @@ bool H3LoRAFolder::resolve_block_arena_targets(
     void* block_arena_begin,
     size_t block_arena_bytes,
     H3BlockFoldTargets& out_targets,
-    std::string* err)
+    std::string* err,
+    bool preswizzled)
 {
     if (!block_arena_begin) {
         if (err) *err = "Null block_arena_begin in resolve_block_arena_targets";
@@ -632,6 +687,7 @@ bool H3LoRAFolder::resolve_block_arena_targets(
         dst.N = N;
         dst.K = K;
         dst.convrot_group = detect_convrot_group(model_st, qk, 256);
+        dst.weight_preswizzled = preswizzled;
         return true;
     };
 
@@ -654,13 +710,40 @@ bool H3LoRAFolder::resolve_block_arena_targets(
     return true;
 }
 
+bool H3LoRAFolder::collect_touched_module_prefixes(
+    std::span<const H3LoRASpec> loras,
+    std::vector<std::string>& out_prefixes,
+    std::string* err)
+{
+    out_prefixes.clear();
+    std::unordered_set<std::string> seen;
+    for (const auto& spec : loras) {
+        if (spec.path.empty() || spec.strength == 0.0f) continue;
+        SafetensorsMmap st;
+        if (!st.open(spec.path, err)) {
+            return false;
+        }
+        if (!check_lora_lossless_quant_policy(st, err)) {
+            return false;
+        }
+        for (const auto& k : st.keys()) {
+            std::string mod = strip_lora_key_to_module_prefix(k);
+            if (!mod.empty() && seen.insert(mod).second) {
+                out_prefixes.push_back(std::move(mod));
+            }
+        }
+    }
+    return true;
+}
+
 bool H3LoRAFolder::fold_targets_inplace(
     const SafetensorsMmap& lora_st,
     const kernels::BlasLtContext& blas,
     const std::vector<H3QuantLinearFoldTarget>& targets,
     float strength,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena)
 {
     if (strength == 0.0f || targets.empty()) {
         stats_ = H3LoRAFoldStats{};
@@ -670,7 +753,7 @@ bool H3LoRAFolder::fold_targets_inplace(
     const OpenedLoRAView view{&lora_st, strength, ""};
     return fold_opened_loras_targets_inplace(
         std::span<const OpenedLoRAView>(&view, 1),
-        blas, targets, compute_stream, {}, stats_, err);
+        blas, targets, compute_stream, {}, stats_, err, scratch_arena);
 }
 
 bool H3LoRAFolder::fold_targets_inplace(
@@ -679,7 +762,8 @@ bool H3LoRAFolder::fold_targets_inplace(
     const std::vector<H3QuantLinearFoldTarget>& targets,
     hipStream_t compute_stream,
     std::string* err,
-    std::span<const std::string> extra_known_prefixes)
+    std::span<const std::string> extra_known_prefixes,
+    StaticArena* scratch_arena)
 {
     stats_ = H3LoRAFoldStats{};
     if (targets.empty() || loras.empty()) {
@@ -707,7 +791,7 @@ bool H3LoRAFolder::fold_targets_inplace(
         return true;
     }
     return fold_opened_loras_targets_inplace(
-        views, blas, targets, compute_stream, extra_known_prefixes, stats_, err);
+        views, blas, targets, compute_stream, extra_known_prefixes, stats_, err, scratch_arena);
 }
 
 bool H3LoRAFolder::fold_single_block_inplace(
@@ -717,10 +801,11 @@ bool H3LoRAFolder::fold_single_block_inplace(
     float strength,
     const std::array<int8_t*, 4>* debug_rowmajor_out,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena)
 {
     std::vector<H3QuantLinearFoldTarget> vec(block_targets.linears.begin(), block_targets.linears.end());
-    if (!fold_targets_inplace(lora_st, blas, vec, strength, compute_stream, err)) {
+    if (!fold_targets_inplace(lora_st, blas, vec, strength, compute_stream, err, scratch_arena)) {
         return false;
     }
     if (debug_rowmajor_out != nullptr) {
@@ -728,7 +813,7 @@ bool H3LoRAFolder::fold_single_block_inplace(
             int8_t* dst = (*debug_rowmajor_out)[i];
             if (dst != nullptr) {
                 const auto& t = block_targets.linears[i];
-                launch_unpack_btiled_i8_to_rowmajor(t.qdata_btiled, dst, t.N, t.K, compute_stream);
+                launch_unpack_btiled_i8_to_rowmajor(t.qdata_btiled, dst, t.N, t.K, compute_stream, t.weight_preswizzled);
             }
         }
         if (hipStreamSynchronize(compute_stream) != hipSuccess) {
@@ -748,13 +833,14 @@ bool H3LoRAFolder::fold_bf16_weight_inplace(
     int32_t K,
     float strength,
     hipStream_t stream,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena)
 {
     if (strength == 0.0f) return true;
     const OpenedLoRAView view{&lora_st, strength, ""};
     return fold_opened_loras_bf16_inplace(
         std::span<const OpenedLoRAView>(&view, 1),
-        blas, model_prefix, weight_bf16_dev, N, K, stream, err);
+        blas, model_prefix, weight_bf16_dev, N, K, stream, err, scratch_arena);
 }
 
 bool H3LoRAFolder::fold_bf16_weight_inplace(
@@ -765,7 +851,8 @@ bool H3LoRAFolder::fold_bf16_weight_inplace(
     int32_t N,
     int32_t K,
     hipStream_t stream,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena)
 {
     if (loras.empty()) return true;
     std::vector<std::unique_ptr<SafetensorsMmap>> mmaps;
@@ -786,7 +873,7 @@ bool H3LoRAFolder::fold_bf16_weight_inplace(
     }
     if (views.empty()) return true;
     return fold_opened_loras_bf16_inplace(
-        views, blas, model_prefix, weight_bf16_dev, N, K, stream, err);
+        views, blas, model_prefix, weight_bf16_dev, N, K, stream, err, scratch_arena);
 }
 
 } // namespace r9700::models::h3

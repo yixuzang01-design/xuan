@@ -403,12 +403,49 @@ bool build_h3_packed_layout(
 // 4. Unified Full-Mode Request Validation & Complete Two-Pass Plan
 // ============================================================================
 
+enum class H3ControlNetMode : uint8_t {
+    Depth = 0,
+    Canny = 1,
+    Pose = 2,
+    Tile = 3,
+    Inpaint = 4,
+};
+
+const char* to_string(H3ControlNetMode mode);
+bool parse_h3_controlnet_mode(
+    std::string_view text,
+    H3ControlNetMode& out_mode,
+    std::string* err = nullptr);
+
+float percent_to_h3_sigma(float pct, float shift) noexcept;
+
+std::vector<uint8_t> compute_controlnet_active_steps(
+    std::span<const float> sigmas_v,
+    float shift_v,
+    float start_pct,
+    float end_pct,
+    float strength);
+
+bool build_spark_topk_schedule(
+    std::string_view spec,
+    int32_t steps,
+    int32_t dense_steps,
+    float default_topk,
+    std::vector<float>& out_ratios,
+    std::string* err = nullptr);
+
 struct H3ControlNetRequestSpec {
     bool enabled = false;
     std::string model_patch_path;
+    H3ControlNetMode mode = H3ControlNetMode::Depth;
+    std::string control_video_path;
+    std::string control_image_path;
+    std::string inpaint_mask_path;
+    std::string source_video_path;
     float strength = 1.0f;
     float start_percent = 0.0f;
     float end_percent = 1.0f;
+    bool pass2_enabled = false;
     bool has_control_video = false;
     bool has_mask = false;
     bool has_source_video = false;
@@ -432,6 +469,8 @@ struct H3TwoPassSpec {
     std::vector<H3LoraSpec> stage2_loras; // e.g. 4-step Turbo LoRA + style LoRA
     std::string upscaler_3d_path;
     double vram_budget_mib = 32768.0;
+    std::string stage2_spark_topk_schedule;
+    int32_t stage2_spark_layer_mask_reuse = 1;
 };
 
 enum class H3PipelineStageId : uint8_t {
@@ -484,6 +523,9 @@ struct H3TwoPassPlan {
     r9700::app::Stage2HandoffConfig handoff_cfg{};
     std::vector<H3VramStagePlan> vram_stages;
     double max_peak_vram_mib = 0.0;
+    std::vector<uint8_t> stage2_controlnet_active_steps;
+    std::vector<float> stage2_spark_topk_per_step;
+    int32_t stage2_spark_layer_mask_reuse = 1;
 };
 
 struct H3FullModeSpec {
@@ -509,6 +551,8 @@ struct H3FullModeSpec {
     float shift_a = 3.0f;
     int32_t dense_steps = 4;
     float spark_topk = 0.20f;
+    std::string spark_topk_schedule;
+    int32_t spark_layer_mask_reuse = 1;
     bool reuse_kv = false; // Experimental approximate KV reuse (off by default; forced false when cfg > 1.0f)
     bool lock_audio = false;
 
@@ -565,6 +609,9 @@ struct H3ValidatedModePlan {
     bool controlnet_active = false;
     float controlnet_sigma_start = 0.0f;
     float controlnet_sigma_end = 0.0f;
+    std::vector<uint8_t> controlnet_active_steps;
+    std::vector<float> spark_topk_per_step;
+    int32_t spark_layer_mask_reuse = 1;
 
     std::optional<H3TwoPassPlan> twopass_plan = std::nullopt;
 };
@@ -644,6 +691,8 @@ struct H3FunControlNetSchema {
     bool inpaint_post_norm = false;
     bool fc1_swiglu_swapped = false;
     DType weight_dtype = DType::BF16;
+    DType control_proj_in_dtype = DType::F32;
+    std::vector<int64_t> control_proj_in_shape;
 
     int32_t hidden_size = 0;
     int32_t patch_dim = 0;
@@ -652,8 +701,10 @@ struct H3FunControlNetSchema {
     int32_t attention_head_dim = 0;
     int32_t ffn_hidden_size = 0;
     int32_t time_embed_dim = 0;
+    int32_t adaln_in_dim = 0;
     int32_t adaln_out_features = 0;
     std::string converted_from;
+    std::string minimax_h3_fun_controlnet_tag;
 };
 
 struct H3ImageVaeSchema {
@@ -686,6 +737,11 @@ bool probe_h3_dit_variant(
     std::string* err = nullptr);
 
 bool probe_h3_fun_controlnet(
+    const std::string& safetensors_path,
+    H3FunControlNetSchema& out_schema,
+    std::string* err = nullptr);
+
+bool validate_h3_fun_controlnet_union20(
     const std::string& safetensors_path,
     H3FunControlNetSchema& out_schema,
     std::string* err = nullptr);

@@ -1,0 +1,467 @@
+#pragma once
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP_PLATFORM_NVIDIA__)
+#define __HIP_PLATFORM_AMD__ 1
+#endif
+
+#include "r9700/arena.hpp"
+#include "r9700/bf16_gemm.hpp"
+#include "r9700/kernels.hpp"
+#include "r9700/pinned_copy.hpp"
+#include "r9700/safetensors.hpp"
+#include "r9700/types.hpp"
+#include "models/h3/h3_adaln_precompute.hpp"
+#include "models/h3/h3_block.hpp"
+#include "models/h3/h3_cond_io.hpp"
+#include "models/h3/h3_full_modes.hpp"
+#include "models/h3/h3_sampler.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace r9700::models::h3 {
+
+// Contiguous 256B-aligned packet layout for one ControlNet block's streamed BF16 weights
+// (qkv_proj, out_proj, mlp.fc1, mlp.fc2, after_proj.{weight,bias} ~= 790.14 MiB/block).
+struct H3ControlNetBlockPacketLayout {
+    size_t qkv_off     = 0;
+    size_t qkv_bytes   = 0;
+    size_t out_off     = 0;
+    size_t out_bytes   = 0;
+    size_t fc1_off     = 0;
+    size_t fc1_bytes   = 0;
+    size_t fc2_off     = 0;
+    size_t fc2_bytes   = 0;
+    size_t after_w_off = 0;
+    size_t after_w_bytes = 0;
+    size_t after_b_off = 0;
+    size_t after_b_bytes = 0;
+    size_t total_bytes = 0;
+};
+
+struct H3ControlNetRowSpan {
+    int32_t start = 0;
+    int32_t stop  = 0;
+};
+
+// Per-branch (cond or uncond) GPU session state for Fun-ControlNet Union 2.0.
+// Owns d_ctrl_stream [S, hidden], d_non_audio_mask [S], d_row_kind [S], and d_mod_segments.
+struct H3ControlNetBranchState {
+    H3ControlNetBranchState() = default;
+    ~H3ControlNetBranchState() { release(); }
+
+    H3ControlNetBranchState(const H3ControlNetBranchState&) = delete;
+    H3ControlNetBranchState& operator=(const H3ControlNetBranchState&) = delete;
+    H3ControlNetBranchState(H3ControlNetBranchState&& other) noexcept;
+    H3ControlNetBranchState& operator=(H3ControlNetBranchState&& other) noexcept;
+
+    void release() noexcept;
+
+    bool ready = false;
+    int32_t seq_len = 0;
+    int32_t num_mod_segments = 0;
+    int32_t video_start = 0;
+    int32_t video_stop  = 0;
+    std::vector<H3ControlNetRowSpan> zero_cond_img_spans;
+
+    static constexpr size_t kModSegRingSlots = 64;
+
+    StaticArena arena;
+    __hip_bfloat16* d_ctrl_stream = nullptr;    // [seq_len, hidden]
+    uint8_t*        d_non_audio_mask = nullptr; // [seq_len]: 0 on RefAudio/Audio, 1 on Text/CondVideo/Video
+    uint8_t*        d_row_kind = nullptr;       // [seq_len]: 0=copy h_in, 1=zero_bias, 2=ctrl_embed
+    ModSegment*     d_mod_segments = nullptr;   // [num_mod_segments]
+    ModSegment*     h_mod_segments_pinned = nullptr; // [kModSegRingSlots * num_mod_segments]
+    hipEvent_t      mod_seg_ring_events[kModSegRingSlots]{};
+    bool            mod_seg_ring_in_flight[kModSegRingSlots]{};
+    size_t          mod_seg_ring_cursor = 0;
+};
+
+struct H3ControlNetGpuStats {
+    double adaln_precomp_ms = 0.0;
+    double weight_stage_ms  = 0.0;
+    double embed_precomp_ms = 0.0;
+    size_t adaln_table_bytes     = 0;
+    size_t resident_weight_bytes = 0;
+    size_t slot_vram_bytes       = 0;
+    size_t pinned_host_bytes     = 0;
+    size_t embed_vram_bytes      = 0;
+    int32_t active_step_count     = 0;
+    int32_t unique_active_t_count = 0;
+    bool pinned_blocks_mode = false;
+};
+
+// --- Wave32 gfx1201 device kernels (implemented in h3_controlnet_gpu.hip) ---
+
+// Gather selected rows from src [M_all, K] into dst [M_sel, K].
+void launch_ctrl_gather_rows_bf16(
+    const __hip_bfloat16* src_bf16,
+    const int32_t* indices_dev,
+    __hip_bfloat16* dst_bf16,
+    int32_t M_sel,
+    int32_t K,
+    hipStream_t stream);
+
+// Circular-pad (pt, ph, pw) + patchify nctrhpwq->nthwcrpq with right-zero-padding to out_patch_dim (196).
+void launch_patchify_control_latent_f32(
+    const float* control_ncthw_f32,
+    float* out_patches_f32,
+    int32_t C_ctrl,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    int32_t H_pad,
+    int32_t W_pad,
+    int32_t pt,
+    int32_t ph,
+    int32_t pw,
+    int32_t out_patch_dim,
+    hipStream_t stream);
+
+// Scatter initial ControlNet input rows into c_init [c_len, hidden]:
+//   row_kind == 0 -> copy d_h_work[global_row]
+//   row_kind == 1 -> copy d_ctrl_zero_bias (cond / ref_img rows)
+//   row_kind == 2 -> copy d_ctrl_embed[global_row - video_start] (target video rows)
+void launch_ctrl_scatter_init_stream_bf16(
+    const __hip_bfloat16* d_h_work,
+    const __hip_bfloat16* d_ctrl_embed,
+    const __hip_bfloat16* d_ctrl_zero_bias,
+    const uint8_t* d_row_kind,
+    __hip_bfloat16* out_c_init,
+    int32_t c_len,
+    int32_t hidden,
+    int32_t row_offset,
+    int32_t video_start,
+    hipStream_t stream);
+
+// Segmented RMSNorm + AdaLN modulation: out[r] = rmsnorm(x[r], norm_w, eps) * (1 + scale[m]) + shift[m].
+void launch_ctrl_rmsnorm_mod_bf16(
+    const __hip_bfloat16* x_bf16,
+    const __hip_bfloat16* norm_w_bf16,
+    const __hip_bfloat16* shift_table_bf16,
+    const __hip_bfloat16* scale_table_bf16,
+    const ModSegment* segments_dev,
+    int32_t n_segments,
+    __hip_bfloat16* out_bf16,
+    int32_t S,
+    int32_t K,
+    float eps,
+    int32_t row_offset,
+    hipStream_t stream);
+
+// Audio-masked scaled residual injection: dst[r, c] += strength * skip[r, c] iff non_audio_mask[r] != 0.
+void launch_ctrl_masked_scale_add_bf16(
+    __hip_bfloat16* dst_bf16,
+    const __hip_bfloat16* skip_bf16,
+    const uint8_t* non_audio_mask,
+    float strength,
+    int32_t S,
+    int32_t K,
+    hipStream_t stream);
+
+// Native RDNA4 (gfx1201) Fun-ControlNet Union 2.0 GPU Engine (Design A: 2-slot async pinned BF16 streaming).
+class H3ControlNetGpu {
+public:
+    H3ControlNetGpu() = default;
+    ~H3ControlNetGpu() { release(); }
+
+    H3ControlNetGpu(const H3ControlNetGpu&) = delete;
+    H3ControlNetGpu& operator=(const H3ControlNetGpu&) = delete;
+
+    void release() noexcept;
+
+    static H3ControlNetBlockPacketLayout compute_block_packet_layout(
+        int32_t hidden,
+        int32_t inner,
+        int32_t ffn) noexcept;
+
+    // Stage 1 (call BEFORE H3Model::act_arena_.init()):
+    //   1) Validate Union 2.0 safetensors header via validate_h3_fun_controlnet_union20().
+    //   2) Short-circuit (enabled_ = false, 0 allocations) if strength == 0.0f or zero active steps.
+    //   3) Gather unique active t_idx rows from d_t_emb_all_bf16, stream 10x adaln_proj through
+    //      temporary DoublePinnedStagingBuffer + temporary device buffer (~496.3 MiB, freed before return),
+    //      and populate ctrl_adaln_table_ (~40.6 MiB).
+    //   4) Stage resident weights (control_proj_in F32, before_proj BF16, 10x norm/qk_norm BF16),
+    //      allocate 2x 790.14 MiB device BF16 block slots, stage 10 blocks into pinned host RAM
+    //      (falling back to DoublePinnedStagingBuffer chunked H2D if host MemAvailable < 12 GiB),
+    //      and create non-blocking ctrl_dma_stream_ + per-slot events.
+    bool load_and_precompute_adaln(
+        const std::string& safetensors_path,
+        float strength,
+        const H3TimestepSchedule& sched,
+        std::span<const uint8_t> active_steps,
+        const __hip_bfloat16* d_t_emb_all_bf16,
+        int32_t M_all,
+        const kernels::BlasLtContext& blas,
+        hipStream_t compute_stream,
+        std::string* err = nullptr,
+        int32_t rot_dim = 96,
+        float norm_eps = 1e-6f,
+        float qk_norm_eps = 1e-6f);
+
+    // Stage 2a: Precompute shared step-invariant d_ctrl_embed_ [N_vid, hidden] BF16 +
+    // d_ctrl_zero_bias_ [hidden] BF16 ONCE per pass from control_latent [1, C_ctrl, T, H, W] F32 (C_ctrl in {24, 49}).
+    bool init_control_embed(
+        const kernels::BlasLtContext& blas,
+        const float* control_latent_host_f32,
+        int32_t c_ctrl,
+        int32_t t_lat,
+        int32_t h_lat,
+        int32_t w_lat,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    // Stage 2b: Allocate per-branch state (d_ctrl_stream, d_non_audio_mask, d_row_kind, d_mod_segments)
+    // and preload control_blocks[0] into slot[0].
+    bool init_branch(
+        H3ControlNetBranchState& branch,
+        int32_t seq_len,
+        std::span<const H3SegmentDesc> segments,
+        int32_t num_mod_segments,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    // Convenience overload managing internal cond/uncond branch state (optionally precomputing shared embed).
+    bool init_branch(
+        bool is_uncond,
+        int32_t seq_len,
+        std::span<const H3SegmentDesc> segments,
+        int32_t num_mod_segments,
+        const kernels::BlasLtContext* blas_opt,
+        const float* control_latent_host_f32_opt,
+        int32_t c_ctrl,
+        int32_t t_lat,
+        int32_t h_lat,
+        int32_t w_lat,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    // Eagerly preload control_blocks[0] into device slot[0] and synchronize ctrl_dma_stream_.
+    bool preload_block0(hipStream_t compute_stream, std::string* err = nullptr);
+
+    // Stage 3a: Remap base ModSegments (base t_idx -> active ctrl_t_idx) and async-upload before graph launch.
+    bool prepare_step_segments(
+        H3ControlNetBranchState& branch,
+        const ModSegment* base_mod_segments_host,
+        int32_t num_segments,
+        hipStream_t compute_stream,
+        std::string* err = nullptr) const;
+
+    bool prepare_step_segments(
+        bool is_uncond,
+        const ModSegment* base_mod_segments_host,
+        int32_t num_segments,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    // Stage 3b: Build branch.d_ctrl_stream = BF16(before_proj(c_init)) + d_h_work BEFORE base.blocks[0] mutates d_h_work.
+    bool before_block0(
+        H3ControlNetBranchState& branch,
+        const __hip_bfloat16* d_h_work,
+        const H3BlockWorkspace& shared_block_ws,
+        const kernels::BlasLtContext& blas,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    bool before_block0(
+        bool is_uncond,
+        const __hip_bfloat16* d_h_work,
+        const H3BlockWorkspace& shared_block_ws,
+        const kernels::BlasLtContext& blas,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    // Stage 3c: Run ControlDiTBlock(ctrl_idx), prefetch (ctrl_idx + 1) % num_blocks into slot ^ 1,
+    // compute skip = after_proj(d_ctrl_stream), and inject d_h_work += strength * mask_non_audio(skip).
+    bool after_block(
+        int32_t ctrl_idx,
+        H3ControlNetBranchState& branch,
+        __hip_bfloat16* d_h_work,
+        const float* d_cos,
+        const float* d_sin,
+        const H3BlockWorkspace& shared_block_ws,
+        const kernels::BlasLtContext& blas,
+        bool use_spark,
+        float spark_topk,
+        int32_t spark_sink_kv0,
+        int32_t spark_sink_kv1,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    bool after_block(
+        int32_t ctrl_idx,
+        bool is_uncond,
+        __hip_bfloat16* d_h_work,
+        const float* d_cos,
+        const float* d_sin,
+        const H3BlockWorkspace& shared_block_ws,
+        const kernels::BlasLtContext& blas,
+        bool use_spark,
+        float spark_topk,
+        int32_t spark_sink_kv0,
+        int32_t spark_sink_kv1,
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    // Stage 3d: Rejoin forked ctrl_dma_stream_ wrap-around prefetch onto compute_stream after base.blocks[49]
+    // and BEFORE hipStreamEndCapture (prevents hipErrorStreamCaptureUnjoined).
+    bool join_dma_on_compute_stream(
+        hipStream_t compute_stream,
+        std::string* err = nullptr);
+
+    bool enabled() const noexcept { return enabled_; }
+    bool embed_ready() const noexcept { return embed_ready_; }
+    bool supports_graph_capture() const noexcept { return enabled_ && pinned_blocks_mode_; }
+    bool is_step_active(int32_t step) const noexcept;
+    int32_t control_index_for_base_layer(int32_t base_layer) const noexcept;
+
+    float strength() const noexcept { return strength_; }
+    void set_strength(float s) noexcept { strength_ = s; }
+    int32_t num_blocks() const noexcept { return num_blocks_; }
+    int32_t hidden_size() const noexcept { return hidden_; }
+    int32_t num_heads() const noexcept { return num_heads_; }
+    int32_t head_dim() const noexcept { return head_dim_; }
+    int32_t ffn_size() const noexcept { return ffn_; }
+    int32_t rot_dim() const noexcept { return rot_dim_; }
+    int32_t video_tokens() const noexcept { return n_vid_tokens_; }
+
+    const H3FunControlNetSchema& schema() const noexcept { return schema_; }
+    const H3ControlNetGpuStats& stats() const noexcept { return stats_; }
+    const H3AdalnTable& adaln_table() const noexcept { return ctrl_adaln_table_; }
+    const H3ControlNetBlockPacketLayout& block_layout() const noexcept { return block_layout_; }
+    hipStream_t dma_stream() const noexcept { return ctrl_dma_stream_; }
+
+    H3ControlNetBranchState& branch(bool is_uncond) noexcept {
+        return is_uncond ? uncond_branch_ : cond_branch_;
+    }
+    const H3ControlNetBranchState& branch(bool is_uncond) const noexcept {
+        return is_uncond ? uncond_branch_ : cond_branch_;
+    }
+
+private:
+    struct ResidentBlockNorms {
+        const __hip_bfloat16* norm1_w  = nullptr;
+        const __hip_bfloat16* norm2_w  = nullptr;
+        const __hip_bfloat16* q_norm_w = nullptr;
+        const __hip_bfloat16* k_norm_w = nullptr;
+    };
+
+    struct StreamedBlockView {
+        const __hip_bfloat16* qkv_w   = nullptr;
+        const __hip_bfloat16* out_w   = nullptr;
+        const __hip_bfloat16* fc1_w   = nullptr;
+        const __hip_bfloat16* fc2_w   = nullptr;
+        const __hip_bfloat16* after_w = nullptr;
+        const __hip_bfloat16* after_b = nullptr;
+    };
+
+    StreamedBlockView slot_view(int slot) const noexcept;
+    const uint8_t* pinned_block_ptr(int32_t ctrl_idx) const noexcept;
+    bool stage_block_to_slot_fallback(int32_t ctrl_idx, int slot, hipStream_t stream, std::string* err);
+
+    bool forward_block_body_standard(
+        int32_t ctrl_idx,
+        const StreamedBlockView& bw,
+        H3ControlNetBranchState& branch,
+        const float* d_cos,
+        const float* d_sin,
+        const H3BlockWorkspace& ws,
+        const kernels::BlasLtContext& blas,
+        bool use_spark,
+        float spark_topk,
+        int32_t spark_sink_kv0,
+        int32_t spark_sink_kv1,
+        hipStream_t compute_stream,
+        std::string* err) const;
+
+    bool forward_block_body_chunked(
+        int32_t ctrl_idx,
+        const StreamedBlockView& bw,
+        H3ControlNetBranchState& branch,
+        const float* d_cos,
+        const float* d_sin,
+        const H3BlockWorkspace& ws,
+        const kernels::BlasLtContext& blas,
+        bool use_spark,
+        float spark_topk,
+        int32_t spark_sink_kv0,
+        int32_t spark_sink_kv1,
+        hipStream_t compute_stream,
+        std::string* err) const;
+
+    bool enabled_ = false;
+    bool embed_ready_ = false;
+    bool pinned_blocks_mode_ = false;
+    bool block0_preloaded_ = false;
+    bool dma_forked_in_step_ = false;
+    int  last_prefetched_slot_ = 0;
+
+    float strength_ = 0.0f;
+    int32_t num_blocks_ = 0;
+    int32_t hidden_ = 0;
+    int32_t num_heads_ = 0;
+    int32_t head_dim_ = 0;
+    int32_t inner_ = 0;
+    int32_t ffn_ = 0;
+    int32_t control_in_dim_ = 0;
+    int32_t adaln_in_dim_ = 0;
+    int32_t adaln_out_features_ = 0;
+    int32_t n_modalities_ = 3;
+    int32_t rot_dim_ = 96;
+    float norm_eps_ = 1e-6f;
+    float qk_norm_eps_ = 1e-6f;
+
+    int32_t M_all_ = 0;
+    int32_t M_ctrl_ = 0;
+    int32_t n_vid_tokens_ = 0;
+
+    H3FunControlNetSchema schema_{};
+    H3ControlNetGpuStats stats_{};
+    H3ControlNetBlockPacketLayout block_layout_{};
+
+    std::vector<uint8_t> active_steps_;
+    std::vector<int32_t> active_base_t_indices_;
+    std::vector<int32_t> base_to_ctrl_t_idx_;
+
+    // Active-step AdaLN table (~40.6 MiB @ M_ctrl=22)
+    StaticArena ctrl_adaln_arena_;
+    H3AdalnTable ctrl_adaln_table_{};
+
+    // Resident weights (~59.39 MiB)
+    StaticArena resident_arena_;
+    const float* d_control_proj_in_w_ = nullptr; // F32 [5376, 196]
+    const float* d_control_proj_in_b_ = nullptr; // F32 [5376]
+    const __hip_bfloat16* d_before_proj_w_ = nullptr; // BF16 [5376, 5376]
+    const __hip_bfloat16* d_before_proj_b_ = nullptr; // BF16 [5376]
+    std::vector<ResidentBlockNorms> resident_norms_;
+
+    // 2-slot BF16 device weight streamer (~1,580.3 MiB)
+    StaticArena slot_arena_;
+    uint8_t* d_slot_[2] = {nullptr, nullptr};
+
+    // Host backing: 10 contiguous blocks in hipHostMalloc (default) OR mmap + DoublePinnedStagingBuffer fallback
+    uint8_t* h_blocks_pinned_ = nullptr;
+    size_t h_blocks_pinned_bytes_ = 0;
+    SafetensorsMmap fallback_st_;
+    DoublePinnedStagingBuffer fallback_stage_;
+
+    // Shared step-invariant stem embeddings (~214.1 MiB @ 544p 124f)
+    StaticArena embed_arena_;
+    __hip_bfloat16* d_ctrl_embed_ = nullptr;     // [N_vid, 5376]
+    __hip_bfloat16* d_ctrl_zero_bias_ = nullptr; // [5376]
+
+    // Async DMA stream & cross-stream events
+    hipStream_t ctrl_dma_stream_ = nullptr;
+    hipEvent_t  dma_fork_ev_ = nullptr;
+    hipEvent_t  slot_ready_ev_[2] = {nullptr, nullptr};
+    hipEvent_t  slot_done_ev_[2]  = {nullptr, nullptr};
+
+    // Managed cond & uncond branches
+    H3ControlNetBranchState cond_branch_{};
+    H3ControlNetBranchState uncond_branch_{};
+};
+
+} // namespace r9700::models::h3

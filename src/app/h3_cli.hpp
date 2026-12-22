@@ -63,9 +63,15 @@ struct RenderCliOptions {
     bool has_dense_steps = false;
     int32_t dense_steps = 4;
     float spark_topk = 0.20f;
+    std::string spark_topk_schedule;
+    std::string pass2_spark_topk_schedule;
+    int32_t spark_layer_mask_reuse = 1;
     bool reuse_kv = false;
     VideoVaeMode video_vae_mode = VideoVaeMode::Fp16;
     std::string models_dir = r9700::default_models_dir();
+    std::string prompt_cache_dir;
+    bool no_prompt_cache = false;
+    bool keep_qwen_pagecache = false;
     bool plan_only = false;
     bool dry_run = false;
     bool json = false;
@@ -77,6 +83,9 @@ struct ServeCliOptions {
     uint16_t port = 8799;
     std::string out_dir = "build/renders";
     std::string models_dir = r9700::default_models_dir();
+    std::string prompt_cache_dir;
+    bool no_prompt_cache = false;
+    bool resident_dit = false;
     bool mock_worker = false;
 };
 

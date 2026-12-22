@@ -30,7 +30,12 @@ struct H3BlockWorkspace {
     int32_t max_s = 0;
     int32_t max_m = 0;
     int32_t mlp_chunk_tokens = 0;
+    int32_t attn_chunk_tokens = 0;        // Balanced Q/KV chunk rows when chunked_attn == true
+    int32_t fc1_row_stride = 0;           // R1-3a padded FC1 row stride in BF16 elements (e.g. 28800)
+    int32_t exact_stride_cap = 0;         // R2-4/R2-6 compact Spark exact_idx stride (0 -> NK)
     bool    chunked_attn = false;
+    bool    preserve_spark_mask = false;  // R2-6 keep spark_exact_idx/cnt live across MLP boundary
+    bool    use_paired_swiglu = false;    // R1-3b opt-in paired Gate+Up WMMA SwiGLU
 
     int8_t*         t_q_i8         = nullptr; // [max_m, adaln_in_dim]
     float*          t_scale_f32    = nullptr; // [max_m]
@@ -45,13 +50,19 @@ struct H3BlockWorkspace {
     int8_t*         act_q_i8       = nullptr; // [tiled_a_padded_rows(max_s), max(hidden, inner, ffn)]
     float*          act_scale_f32  = nullptr; // [max_s]
 
-    __hip_bfloat16* qkv_bf16       = nullptr; // [max_s, 3 * inner] (aliased with fc1_bf16)
-    void*           attn_workspace = nullptr; // attn_workspace_bytes(max_s, H, D, true)
-    __hip_bfloat16* fc1_bf16       = nullptr; // [max_s, 2 * ffn]
+    __hip_bfloat16* qkv_bf16       = nullptr; // [max_s, 3 * inner] (or chunked stage after kv_ws)
+    void*           attn_workspace = nullptr; // attn_workspace_bytes(max_s, H, D, true, exact_stride_cap)
+    __hip_bfloat16* fc1_bf16       = nullptr; // [chunk_s, fc1_row_stride]
     __hip_bfloat16* proj_out_bf16  = nullptr; // [max_s, hidden]
 
-    __hip_bfloat16* attn_out_bf16  = nullptr; // [max_s, max(inner, hidden)]
+    __hip_bfloat16* attn_out_bf16  = nullptr; // [max_s or attn_chunk_tokens, max(inner, hidden)]
     __hip_bfloat16* mlp_out_bf16   = nullptr; // aliases attn_out_bf16
+
+    // Optional chunked-path helpers (non-null only when enabled in layout)
+    __hip_bfloat16* stage_k_bf16             = nullptr; // [max_s, inner] rotated K stage for 1.33x QKV
+    uint16_t*       chunked_spark_exact_idx  = nullptr; // [H, NQ_total, chunked_spark_stride] mask cache
+    int32_t*        chunked_spark_exact_cnt  = nullptr; // [H, NQ_total] mask count cache
+    int32_t         chunked_spark_stride     = 0;
 };
 
 // Pure compute BF16 6-way AdaLN split (replaces 6x hipMemcpy2DAsync to eliminate SDMA contention)
@@ -85,11 +96,13 @@ void launch_unpack_kv_prefix_bf16(
 class H3DiTBlock {
 public:
     static constexpr int32_t kLongSeqAttnThreshold = 96000;
-    static constexpr int32_t kLongSeqAttnChunkRows = 16384;
+    static constexpr int32_t kLongSeqAttnChunkRows = 16384;    // Legacy/ControlNet ABI floor
+    static constexpr int32_t kLongSeqBalancedChunkMax = 32768; // R2-1 balanced chunk ceiling
 
     H3DiTBlock() = default;
 
     static int32_t resolve_mlp_chunk_tokens(int32_t max_s, int32_t mlp_chunk_tokens) noexcept;
+    static int32_t resolve_attn_chunk_tokens(int32_t seq_len) noexcept;
 
     static size_t workspace_bytes(
         const H3Config& cfg,
@@ -97,13 +110,17 @@ public:
         int32_t max_m,
         int32_t mlp_chunk_tokens = 0,
         bool alloc_adaln_ws = true,
-        int32_t n_modalities = 3);
+        int32_t n_modalities = 3,
+        int32_t exact_stride_cap = 0,
+        bool preserve_spark_mask = false);
 
     size_t workspace_bytes(
         int32_t max_s,
         int32_t max_m,
         int32_t mlp_chunk_tokens = 0,
-        bool alloc_adaln_ws = true) const;
+        bool alloc_adaln_ws = true,
+        int32_t exact_stride_cap = 0,
+        bool preserve_spark_mask = false) const;
 
     static H3AdaLNPacketLayout compute_adaln_packet_layout(const H3Config& cfg);
 
@@ -138,7 +155,9 @@ public:
         hipStream_t init_stream,
         std::string* err,
         bool alloc_adaln_slots,
-        PinnedStagingBuffer* h2d_stage = nullptr);
+        PinnedStagingBuffer* h2d_stage = nullptr,
+        PipelinedWeightStreamer* streamer = nullptr,
+        bool preswizzle = true);
 
     // Allocate reusable activation workspace for up to (max_s, max_m) inside act_arena.
     bool allocate_workspace(
@@ -158,7 +177,9 @@ public:
         H3BlockWorkspace& out_ws,
         std::string* err,
         int32_t mlp_chunk_tokens,
-        bool alloc_adaln_ws) const;
+        bool alloc_adaln_ws,
+        int32_t exact_stride_cap = 0,
+        bool preserve_spark_mask = false) const;
 
     bool init_workspace(
         StaticArena& act_arena,
@@ -167,8 +188,12 @@ public:
         H3BlockWorkspace& out_ws,
         std::string* err = nullptr,
         int32_t mlp_chunk_tokens = 0,
-        bool alloc_adaln_ws = true) const {
-        return allocate_workspace(act_arena, max_s, max_m, out_ws, err, mlp_chunk_tokens, alloc_adaln_ws);
+        bool alloc_adaln_ws = true,
+        int32_t exact_stride_cap = 0,
+        bool preserve_spark_mask = false) const {
+        return allocate_workspace(
+            act_arena, max_s, max_m, out_ws, err, mlp_chunk_tokens,
+            alloc_adaln_ws, exact_stride_cap, preserve_spark_mask);
     }
 
     // Async H2D prefetch of a packed pinned AdaLN host buffer into device slot (0 or 1).
@@ -188,6 +213,9 @@ public:
     const QuantWeightView& out_weight() const { return out_w_; }
     const QuantWeightView& fc1_weight() const { return fc1_w_; }
     const QuantWeightView& fc2_weight() const { return fc2_w_; }
+    bool preswizzled() const noexcept { return qkv_w_.weight_preswizzled; }
+    void set_paired_swiglu(bool enable) noexcept { use_paired_swiglu_ = enable; }
+    bool paired_swiglu() const noexcept { return use_paired_swiglu_; }
 
     // Stage 1: Unpruned AdaLN projection + 6-way BF16 split into ws modulation tables.
     // Reads active_adaln_slot_ only; once complete, active_adaln_slot_ can be immediately overwritten by async H2D DMA.
@@ -221,7 +249,8 @@ public:
         hipStream_t compute_stream,
         int32_t q_row_start = 0,
         int32_t spark_sink_kv0 = 0,
-        int32_t spark_sink_kv1 = 0) const;
+        int32_t spark_sink_kv1 = 0,
+        const kernels::SparkExecOpts* spark_opts = nullptr) const;
 
     // Stage 2: Main DiTBlock body (Norm1 -> QKV -> QK-RoPE -> Dense/Spark Attn -> Out -> Res1 -> Norm2 -> FC1 -> SwiGLU -> FC2 -> Res2).
     // Consumes ws modulation tables; independent of adaln_slots_.
@@ -238,7 +267,8 @@ public:
         hipStream_t compute_stream,
         int32_t q_row_start = 0,
         int32_t spark_sink_kv0 = 0,
-        int32_t spark_sink_kv1 = 0) const;
+        int32_t spark_sink_kv1 = 0,
+        const kernels::SparkExecOpts* spark_opts = nullptr) const;
 
     // Execute full unpruned DiTBlock forward in-place on x_inout_bf16 [S, hidden].
     // Zero allocations and zero host synchronizations (100% HIP-Graph-capturable).
@@ -254,7 +284,8 @@ public:
         const H3BlockWorkspace& ws,
         bool use_spark,
         float spark_topk,
-        hipStream_t compute_stream) const;
+        hipStream_t compute_stream,
+        const kernels::SparkExecOpts* spark_opts = nullptr) const;
 
 private:
     bool forward_body_chunked(
@@ -270,11 +301,13 @@ private:
         hipStream_t compute_stream,
         int32_t q_row_start,
         int32_t spark_sink_kv0,
-        int32_t spark_sink_kv1) const;
+        int32_t spark_sink_kv1,
+        const kernels::SparkExecOpts* spark_opts) const;
 
     H3Config cfg_{};
     int layer_idx_ = 0;
     int32_t n_modalities_ = 3;
+    bool use_paired_swiglu_ = false;
 
     const __hip_bfloat16* norm1_w_  = nullptr;
     const __hip_bfloat16* norm2_w_  = nullptr;

@@ -10,6 +10,14 @@ namespace r9700::video_vae::gpu_enc_kernels {
 
 namespace {
 
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 // Pure gfx1201 Wave32 butterfly reduction using DPP + permlane16 + permlanex16 (zero ds_bpermute!).
 __device__ __forceinline__ float wave32_sum(float v) {
     v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
@@ -181,7 +189,7 @@ void k_video_enc_temporal_gn_partial_ndhwc(
         lds_sum[tid >> 5] = sum;
         lds_sq[tid >> 5] = sq;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (tid == 0) {
         float b_sum = 0.0f;
@@ -226,7 +234,7 @@ void k_video_enc_temporal_gn_finalize(
         lds_s[tid >> 5] = s;
         lds_q[tid >> 5] = q;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (tid == 0) {
         const double total_s = static_cast<double>(lds_s[0]) + static_cast<double>(lds_s[1]);

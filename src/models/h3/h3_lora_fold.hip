@@ -11,6 +11,14 @@ struct alignas(8) I8x8 {
     int8_t v[8];
 };
 
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 __device__ __forceinline__ void hadamard4_inplace(float& x0, float& x1, float& x2, float& x3) {
     float a0 = x0, a1 = x1, a2 = x2, a3 = x3;
     float s = a0 + a1 + a2 + a3;
@@ -59,7 +67,7 @@ __device__ __forceinline__ float wave32_max(float v) {
 __device__ __forceinline__ float block256_max(float v, float* s_red, int32_t wave_id, int32_t lane) {
     v = wave32_max(v);
     if (lane == 0) s_red[wave_id] = v;
-    __syncthreads();
+    lds_barrier_gfx12();
     float wv = (lane < 8) ? s_red[lane] : 0.0f;
     wv = fmaxf(wv, lane_xor1(wv));
     wv = fmaxf(wv, lane_xor2(wv));
@@ -113,14 +121,18 @@ __device__ __forceinline__ void wave32_convrot_256(float (&x)[8], int32_t group_
 __device__ __forceinline__ int64_t btiled_offset(
     int32_t row,
     int32_t col,
-    int32_t num_k_tiles)
+    int32_t num_k_tiles,
+    bool preswizzled = false)
 {
     const int32_t n_blk = row / kTileN;
     const int32_t n_in  = row % kTileN;
     const int32_t k_blk = col / kTileK;
-    const int32_t k_in  = col % kTileK;
+    const int32_t k_in  = col & 63;
+    const int32_t phys_k_in = preswizzled
+        ? ((((k_in >> 3) ^ ((row >> 1) & 7)) << 3) | (k_in & 7))
+        : k_in;
     return (static_cast<int64_t>(n_blk) * num_k_tiles + k_blk) * (kTileN * kTileK) +
-           n_in * kTileK + k_in;
+           n_in * kTileK + phys_k_in;
 }
 
 // 8 Wave32s per CTA -> 8 groups of 256 elements.
@@ -135,7 +147,8 @@ void dequant_inv_convrot_to_f32_kernel(
     int32_t num_groups_per_row,
     int32_t num_k_tiles,
     int32_t group_size,
-    bool src_btiled)
+    bool src_btiled,
+    bool src_preswizzled)
 {
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t wave_id = tid >> 5;
@@ -153,7 +166,7 @@ void dequant_inv_convrot_to_f32_kernel(
     if (col + 8 <= K) {
         I8x8 qpack;
         if (src_btiled) {
-            qpack = *reinterpret_cast<const I8x8*>(qdata + btiled_offset(row, col, num_k_tiles));
+            qpack = *reinterpret_cast<const I8x8*>(qdata + btiled_offset(row, col, num_k_tiles, src_preswizzled));
         } else {
             qpack = *reinterpret_cast<const I8x8*>(qdata + static_cast<int64_t>(row) * K + col);
         }
@@ -203,7 +216,8 @@ void convrot_requant_pack_btiled_kernel(
     int32_t K_pad,
     int32_t num_k_tiles,
     int32_t group_size,
-    uint32_t sr_seed)
+    uint32_t sr_seed,
+    bool dst_preswizzled)
 {
     __shared__ float s_red_max[8];
 
@@ -216,7 +230,7 @@ void convrot_requant_pack_btiled_kernel(
     if (row >= N) {
         I8x8 z{};
         for (int32_t col = tid * 8; col < K_pad; col += 2048) {
-            *reinterpret_cast<I8x8*>(out_btiled_i8 + btiled_offset(row, col, num_k_tiles)) = z;
+            *reinterpret_cast<I8x8*>(out_btiled_i8 + btiled_offset(row, col, num_k_tiles, dst_preswizzled)) = z;
         }
         return;
     }
@@ -276,7 +290,7 @@ void convrot_requant_pack_btiled_kernel(
                 *reinterpret_cast<I8x8*>(out_rowmajor_i8_opt + static_cast<int64_t>(row) * K + col) = qpack;
             }
         }
-        *reinterpret_cast<I8x8*>(out_btiled_i8 + btiled_offset(row, col, num_k_tiles)) = qpack;
+        *reinterpret_cast<I8x8*>(out_btiled_i8 + btiled_offset(row, col, num_k_tiles, dst_preswizzled)) = qpack;
     }
 }
 
@@ -286,7 +300,8 @@ void unpack_btiled_i8_to_rowmajor_kernel(
     int8_t* __restrict__ out_rowmajor_i8,
     int32_t N,
     int32_t K,
-    int32_t num_k_tiles)
+    int32_t num_k_tiles,
+    bool src_preswizzled)
 {
     const int64_t total_vec8 = (static_cast<int64_t>(N) * K) >> 3;
     const int64_t idx8 = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -294,7 +309,7 @@ void unpack_btiled_i8_to_rowmajor_kernel(
     const int64_t elem = idx8 << 3;
     const int32_t row = static_cast<int32_t>(elem / K);
     const int32_t col = static_cast<int32_t>(elem - static_cast<int64_t>(row) * K);
-    const I8x8 pack = *reinterpret_cast<const I8x8*>(btiled_i8 + btiled_offset(row, col, num_k_tiles));
+    const I8x8 pack = *reinterpret_cast<const I8x8*>(btiled_i8 + btiled_offset(row, col, num_k_tiles, src_preswizzled));
     *reinterpret_cast<I8x8*>(out_rowmajor_i8 + elem) = pack;
 }
 
@@ -321,7 +336,8 @@ void launch_dequant_inv_convrot_to_f32(
     int32_t K,
     int32_t group_size,
     bool src_btiled,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool src_preswizzled)
 {
     if (N <= 0 || K <= 0) return;
     const int32_t num_groups_per_row = (K + 255) / 256;
@@ -329,7 +345,42 @@ void launch_dequant_inv_convrot_to_f32(
     const int64_t total_groups = static_cast<int64_t>(N) * num_groups_per_row;
     const uint32_t blocks = static_cast<uint32_t>((total_groups + 7) / 8);
     dequant_inv_convrot_to_f32_kernel<<<blocks, 256, 0, stream>>>(
-        qdata, scale, out_w_f32, N, K, num_groups_per_row, num_k_tiles, group_size, src_btiled);
+        qdata, scale, out_w_f32, N, K, num_groups_per_row, num_k_tiles, group_size, src_btiled, src_preswizzled);
+}
+
+void launch_dequant_inv_convrot_to_f32(
+    const int8_t* qdata,
+    const float* scale,
+    float* out_w_f32,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    bool src_btiled,
+    hipStream_t stream)
+{
+    launch_dequant_inv_convrot_to_f32(
+        qdata, scale, out_w_f32, N, K, group_size, src_btiled, stream, false);
+}
+
+void launch_convrot_requant_pack_btiled(
+    float* w_f32_scratch,
+    int8_t* out_btiled_i8,
+    float* out_scale_f32,
+    int8_t* out_rowmajor_i8_opt,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    hipStream_t stream,
+    uint32_t sr_seed,
+    bool dst_preswizzled)
+{
+    if (N <= 0 || K <= 0) return;
+    const int32_t N_pad = ((N + kTileN - 1) / kTileN) * kTileN;
+    const int32_t K_pad = ((K + kTileK - 1) / kTileK) * kTileK;
+    const int32_t num_k_tiles = K_pad / kTileK;
+    convrot_requant_pack_btiled_kernel<<<static_cast<uint32_t>(N_pad), 256, 0, stream>>>(
+        w_f32_scratch, out_btiled_i8, out_scale_f32, out_rowmajor_i8_opt,
+        N, K, K_pad, num_k_tiles, group_size, sr_seed, dst_preswizzled);
 }
 
 void launch_convrot_requant_pack_btiled(
@@ -343,13 +394,25 @@ void launch_convrot_requant_pack_btiled(
     hipStream_t stream,
     uint32_t sr_seed)
 {
-    if (N <= 0 || K <= 0) return;
-    const int32_t N_pad = ((N + kTileN - 1) / kTileN) * kTileN;
-    const int32_t K_pad = ((K + kTileK - 1) / kTileK) * kTileK;
-    const int32_t num_k_tiles = K_pad / kTileK;
-    convrot_requant_pack_btiled_kernel<<<static_cast<uint32_t>(N_pad), 256, 0, stream>>>(
+    launch_convrot_requant_pack_btiled(
         w_f32_scratch, out_btiled_i8, out_scale_f32, out_rowmajor_i8_opt,
-        N, K, K_pad, num_k_tiles, group_size, sr_seed);
+        N, K, group_size, stream, sr_seed, false);
+}
+
+void launch_unpack_btiled_i8_to_rowmajor(
+    const int8_t* btiled_i8,
+    int8_t* out_rowmajor_i8,
+    int32_t N,
+    int32_t K,
+    hipStream_t stream,
+    bool src_preswizzled)
+{
+    const int64_t total_vec8 = (static_cast<int64_t>(N) * K) >> 3;
+    if (total_vec8 <= 0) return;
+    const uint32_t blocks = static_cast<uint32_t>((total_vec8 + 255) / 256);
+    const int32_t num_k_tiles = (K + kTileK - 1) / kTileK;
+    unpack_btiled_i8_to_rowmajor_kernel<<<blocks, 256, 0, stream>>>(
+        btiled_i8, out_rowmajor_i8, N, K, num_k_tiles, src_preswizzled);
 }
 
 void launch_unpack_btiled_i8_to_rowmajor(
@@ -359,12 +422,8 @@ void launch_unpack_btiled_i8_to_rowmajor(
     int32_t K,
     hipStream_t stream)
 {
-    const int64_t total_vec8 = (static_cast<int64_t>(N) * K) >> 3;
-    if (total_vec8 <= 0) return;
-    const uint32_t blocks = static_cast<uint32_t>((total_vec8 + 255) / 256);
-    const int32_t num_k_tiles = (K + kTileK - 1) / kTileK;
-    unpack_btiled_i8_to_rowmajor_kernel<<<blocks, 256, 0, stream>>>(
-        btiled_i8, out_rowmajor_i8, N, K, num_k_tiles);
+    launch_unpack_btiled_i8_to_rowmajor(
+        btiled_i8, out_rowmajor_i8, N, K, stream, false);
 }
 
 void launch_f32_add_to_bf16_inplace(

@@ -72,6 +72,7 @@ add_library(r9700_runtime STATIC
     src/runtime/safetensors_writer.cpp
     src/runtime/arena.cpp
     src/runtime/vmm_pool.cpp
+    src/runtime/pinned_copy.cpp
 )
 target_include_directories(r9700_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -79,9 +80,10 @@ target_include_directories(r9700_runtime PUBLIC
     "${ROCM_PATH}/include"
 )
 target_compile_options(r9700_runtime PRIVATE
-    -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+    -O3 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
     ${R9700_CXX_LTO_COMPILE_FLAGS}
 )
+target_link_options(r9700_runtime PUBLIC -pthread)
 target_link_libraries(r9700_runtime PUBLIC ${R9700_AMDHIP64_LIB})
 
 # Tier 1 pure-CPU parity library
@@ -97,6 +99,7 @@ add_library(r9700_tier1_parity STATIC
     src/models/h3/h3_full_modes_plan.cpp
     src/models/h3/h3_full_modes_probe.cpp
     src/models/h3/h3_mode_runtime.cpp
+    src/models/h3/h3_controlnet_prep.cpp
     src/app/h3_twopass_handoff.cpp
     src/app/h3_release_manifest.cpp
     src/app/h3_parity_cli_args.cpp
@@ -218,6 +221,7 @@ r9700_add_hip_executable(bench_fused_ops
 # T2: Native gfx1201 Wave32 WMMA INT8 GEMM + GEMV
 r9700_add_hip_executable(bench_gemm_i8
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     benches/bench_gemm_i8.hip
 )
 if(TARGET bench_gemm_i8 AND R9700_HIPBLASLT_LIB)
@@ -238,6 +242,7 @@ r9700_add_hip_executable(bench_phase0_block
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
     src/models/h3/h3_adaln_split.hip
@@ -251,6 +256,7 @@ r9700_add_hip_executable(bench_adaln_precompute
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
     src/models/h3/h3_adaln_split.hip
@@ -267,6 +273,7 @@ r9700_add_hip_executable(test_p1_modules
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
     src/models/h3/h3_adaln_split.hip
@@ -308,12 +315,15 @@ r9700_add_hip_executable(test_50layer_parity
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_adaln_precompute.cpp
     src/models/h3/h3_block.cpp
+    src/models/h3/h3_controlnet_gpu.hip
+    src/models/h3/h3_controlnet_gpu.cpp
     src/models/h3/h3_modules.hip
     src/models/h3/h3_modules.cpp
     src/models/h3/h3_lora_fold.hip
@@ -326,6 +336,29 @@ if(TARGET test_50layer_parity AND R9700_HIPBLASLT_LIB)
     target_link_libraries(test_50layer_parity PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
 endif()
 
+# R5: Native GPU H3 Fun ControlNet Union 2.0 Benchmark
+r9700_add_hip_executable(bench_controlnet_gpu
+    src/kernels/bf16_gemm.hip
+    src/kernels/convrot_quant.hip
+    src/kernels/rmsnorm_rope.hip
+    src/kernels/residual.hip
+    src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
+    src/kernels/attn_dense_wmma.hip
+    src/kernels/attn_spark_wmma.hip
+    src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
+    src/models/h3/h3_adaln_precompute.cpp
+    src/models/h3/h3_modules.hip
+    src/models/h3/h3_controlnet_gpu.hip
+    src/models/h3/h3_block.cpp
+    src/models/h3/h3_controlnet_gpu.cpp
+    benches/bench_controlnet_gpu.hip
+)
+if(TARGET bench_controlnet_gpu AND R9700_HIPBLASLT_LIB)
+    target_link_libraries(bench_controlnet_gpu PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
+endif()
+
 # P1-D: Full End-to-End Bare-Metal H3 DiT Runner (50L + Dual-Clock Euler + LoRA Fold + HIP Graph)
 r9700_add_hip_executable(h3_dit_run
     src/kernels/bf16_gemm.hip
@@ -333,12 +366,15 @@ r9700_add_hip_executable(h3_dit_run
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_adaln_precompute.cpp
     src/models/h3/h3_block.cpp
+    src/models/h3/h3_controlnet_gpu.hip
+    src/models/h3/h3_controlnet_gpu.cpp
     src/models/h3/h3_modules.hip
     src/models/h3/h3_modules.cpp
     src/models/h3/h3_lora_fold.hip
@@ -600,6 +636,14 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_server_parity_api_cpu.cpp")
     r9700_add_cpu_exe(test_h3_server_parity_api_cpu tests/test_h3_server_parity_api_cpu.cpp)
     target_link_libraries(test_h3_server_parity_api_cpu PRIVATE r9700_tier1_parity)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_controlnet_plan_cpu.cpp")
+    r9700_add_cpu_exe(test_h3_controlnet_plan_cpu tests/test_h3_controlnet_plan_cpu.cpp)
+    target_link_libraries(test_h3_controlnet_plan_cpu PRIVATE r9700_tier1_parity)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_controlnet_prep_cpu.cpp")
+    r9700_add_cpu_exe(test_h3_controlnet_prep_cpu tests/test_h3_controlnet_prep_cpu.cpp)
+    target_link_libraries(test_h3_controlnet_prep_cpu PRIVATE r9700_tier1_parity)
+endif()
 
 # 5) Single-binary CLI & Single-Queue HTTP Server with full GPU + Tier-1 parity backend
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HIPBLASLT_LIB)
@@ -609,10 +653,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/kernels/rmsnorm_rope.hip
         src/kernels/residual.hip
         src/kernels/gemm_i8_wmma.hip
+        src/kernels/gemm_i8_paired_swiglu.hip
         src/kernels/attn_dense_wmma.hip
         src/kernels/attn_spark_wmma.hip
         src/models/h3/h3_adaln_split.hip
         src/models/h3/h3_adaln_precompute.hip
+        src/models/h3/h3_controlnet_gpu.hip
         src/models/h3/h3_modules.hip
         src/models/h3/h3_lora_fold.hip
         src/codecs/video_vae/video_vae.hip
@@ -629,6 +675,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/app/h3_pipeline_runner.cpp
         src/app/h3_stage_a_frontend.cpp
         src/models/h3/h3_block.cpp
+        src/models/h3/h3_controlnet_gpu.cpp
         src/models/h3/h3_model.cpp
         src/models/h3/h3_model_modes.cpp
         src/models/h3/h3_modules.cpp

@@ -41,6 +41,9 @@ struct L3Conv3dTilePlan {
     size_t weight_bytes = 0;      // N * K * sizeof(bf16)
 };
 
+inline constexpr size_t kUpscalerGpuStageColCapBytes = 288ULL * 1024ULL * 1024ULL; // 288 MiB -> tile_m = 10880
+inline constexpr size_t kUpscalerGpuStageAccCapBytes = 64ULL * 1024ULL * 1024ULL;  // 64 MiB -> >= 32768 rows
+
 L3Conv3dTilePlan plan_l3_conv3d_tiling(
     int32_t t_slab,
     int32_t height,

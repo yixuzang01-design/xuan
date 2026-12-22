@@ -7,12 +7,44 @@ namespace {
 using i32x2 = int __attribute__((ext_vector_type(2)));
 using i32x8 = int __attribute__((ext_vector_type(8)));
 
+struct alignas(16) BF16x8 {
+    __hip_bfloat16 v[8];
+};
+
+struct FfnCtaSwizzle {
+    r9700::kernels::FastDivmod fd_group;
+    r9700::kernels::FastDivmod fd_gm;
+    r9700::kernels::FastDivmod fd_tail_gm;
+    uint32_t group_m = 8;
+};
+
+struct FfnFrag6 {
+    i32x2 a0, a1;
+    i32x2 bg0, bg1;
+    i32x2 bu0, bu1;
+};
+
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
 #else
     __syncthreads();
 #endif
+}
+
+__device__ __forceinline__ void wave_lds_fence_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#else
+    __threadfence_block();
+#endif
+}
+
+__device__ __forceinline__ __hip_bfloat16 fast_f32_to_bf16_rne(float f) {
+    const uint32_t u = __float_as_uint(f);
+    const uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+    __hip_bfloat16_raw raw{static_cast<uint16_t>(r >> 16)};
+    return __hip_bfloat16(raw);
 }
 
 __device__ __forceinline__ float fast_silu_exact(float g) {
@@ -37,17 +69,20 @@ __device__ __forceinline__ void smem_store_swizzled16(
 
 union FfnSwigluShared {
     struct {
-        alignas(16) uint64_t sA[2][128][8];
-        alignas(16) uint64_t sBg[2][64][8];
-        alignas(16) uint64_t sBu[2][64][8];
-    } main;
-    alignas(16) __hip_bfloat16 sOut[128][72];
+        alignas(16) uint64_t sA[128][8];  // 8,192 B
+        alignas(16) uint64_t sBg[64][8];  // 4,096 B
+        alignas(16) uint64_t sBu[64][8];  // 4,096 B
+    } main;                               // = 16,384 B
+    alignas(16) BF16x8 epilogue[8][16][4]; // 8 waves * [16 rows][32 BF16] = 8,192 B
 };
+static_assert(sizeof(FfnSwigluShared) == 16384, "FfnSwigluShared must stay exactly 16384 B");
 
 // Fused ViT3D FF1 (Gate + Up INT8 WMMA) + SwiGLU -> BF16 [M, F]
+// Single-stage 16 KiB LDS (4 CTAs/WGP = 8 waves/SIMD32 on gfx1201), 24-VGPR ping-pong ds_load,
+// kk=3 WMMA overlap across ds_store_b128, FastDivmod L3 swizzle, and wave-private BF16x8 epilogue.
 // Macro-tile: BM=128, BN=64 (64 gate + 64 up), BK=64. 256 threads (4x2 Wave32s).
 template <bool A_TILED, bool B_TILED>
-__global__ __launch_bounds__(256, 2)
+__global__ __launch_bounds__(256, 4)
 void vit3d_ff1_swiglu_128x64x64_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -59,41 +94,42 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
     int32_t F,
     int32_t K,
     int32_t grid_m,
-    int32_t grid_n,
-    int32_t num_k_tiles)
+    int32_t num_k_tiles,
+    FfnCtaSwizzle swizzle)
 {
     (void)K;
     __shared__ FfnSwigluShared sh;
 
-    constexpr int32_t kGroupM = 8;
-    const int32_t pid = static_cast<int32_t>(blockIdx.x);
-    const int32_t num_pid_in_group = kGroupM * grid_n;
-    const int32_t group_id = pid / num_pid_in_group;
-    const int32_t first_pid_m = group_id * kGroupM;
-    const int32_t rem_m = grid_m - first_pid_m;
-    const int32_t group_size_m = rem_m < kGroupM ? rem_m : kGroupM;
-    const int32_t pid_in_group = pid - group_id * num_pid_in_group;
-    const int32_t pid_m = first_pid_m + (pid_in_group % group_size_m);
-    const int32_t pid_n = pid_in_group / group_size_m;
+    // Zero-division FastDivmod CTA tile coordinates with adaptive 2D L3 swizzle
+    const uint32_t pid = static_cast<uint32_t>(blockIdx.x);
+    uint32_t group_id = 0u, pid_in_group = 0u;
+    swizzle.fd_group.divmod(pid, group_id, pid_in_group);
+    const uint32_t first_pid_m = group_id * swizzle.group_m;
+    const uint32_t rem_m = static_cast<uint32_t>(grid_m) - first_pid_m;
+    const r9700::kernels::FastDivmod fd_m =
+        (rem_m < swizzle.group_m) ? swizzle.fd_tail_gm : swizzle.fd_gm;
+    uint32_t pid_n_u = 0u, local_m_u = 0u;
+    fd_m.divmod(pid_in_group, pid_n_u, local_m_u);
+    const int32_t pid_m = static_cast<int32_t>(first_pid_m + local_m_u);
+    const int32_t pid_n = static_cast<int32_t>(pid_n_u);
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-    const int32_t wave_id = tid >> 5;
-    const int32_t lane = tid & 31;
-    const int32_t wave_m_base = (wave_id >> 1) * 32;
-    const int32_t wave_n_base = (wave_id & 1) * 32;
-    const int32_t half = lane >> 4;
-    const int32_t idx16 = lane & 15;
-
+    const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
     const int32_t r0 = tid >> 2;
     const int32_t r1 = r0 + 64;
     const int32_t c0 = tid & 3;
 
-    auto fetch_a = [&](int32_t kt, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
+    const int8_t* a_tile_kt = a_i8 + static_cast<int64_t>(pid_m) * num_k_tiles * 8192;
+    const int32_t gate_n_blk = pid_n >> 1;
+    const int32_t up_n_blk   = (F >> 7) + gate_n_blk;
+    const int64_t half_n_off = static_cast<int64_t>(pid_n & 1) * 4096;
+    const int8_t* bg_tile_kt = b_i8 + static_cast<int64_t>(gate_n_blk) * num_k_tiles * 8192 + half_n_off;
+    const int8_t* bu_tile_kt = b_i8 + static_cast<int64_t>(up_n_blk)   * num_k_tiles * 8192 + half_n_off;
+
+    auto fetch_a = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
         if constexpr (A_TILED) {
-            const int64_t base = (static_cast<int64_t>(pid_m) * num_k_tiles + kt) * 8192;
-            const ulong2* p16 = reinterpret_cast<const ulong2*>(a_i8 + base);
-            v0 = p16[tid];
-            v1 = p16[tid + 256];
+            v0 = *reinterpret_cast<const ulong2*>(p_tile + v_off);
+            v1 = *reinterpret_cast<const ulong2*>(p_tile + v_off + 4096u);
         } else {
             const int32_t gm0 = pid_m * 128 + r0;
             const int32_t gm1 = pid_m * 128 + r1;
@@ -105,15 +141,10 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         }
     };
 
-    auto fetch_b_gu = [&](int32_t kt, ulong2& vg, ulong2& vu) __attribute__((always_inline)) {
+    auto fetch_b_gu = [&](int32_t kt, const int8_t* pg_tile, const int8_t* pu_tile, ulong2& vg, ulong2& vu) __attribute__((always_inline)) {
         if constexpr (B_TILED) {
-            const int32_t gate_n_blk = pid_n >> 1;
-            const int32_t up_n_blk   = (F >> 7) + gate_n_blk;
-            const int64_t half_n_off = static_cast<int64_t>(pid_n & 1) * 4096;
-            const int64_t bg_base = (static_cast<int64_t>(gate_n_blk) * num_k_tiles + kt) * 8192 + half_n_off;
-            const int64_t bu_base = (static_cast<int64_t>(up_n_blk)   * num_k_tiles + kt) * 8192 + half_n_off;
-            vg = reinterpret_cast<const ulong2*>(b_i8 + bg_base)[tid];
-            vu = reinterpret_cast<const ulong2*>(b_i8 + bu_base)[tid];
+            vg = *reinterpret_cast<const ulong2*>(pg_tile + v_off);
+            vu = *reinterpret_cast<const ulong2*>(pu_tile + v_off);
         } else {
             const int32_t gng = pid_n * 64 + r0;
             const int32_t gnu = F + gng;
@@ -134,115 +165,227 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         }
     }
 
+    // Prologue: load kt = 0 into 16 KiB LDS
     {
         ulong2 a0, a1, bg, bu;
-        fetch_a(0, a0, a1);
-        fetch_b_gu(0, bg, bu);
-        smem_store_swizzled16<128>(sh.main.sA[0], r0, c0, a0);
-        smem_store_swizzled16<128>(sh.main.sA[0], r1, c0, a1);
-        smem_store_swizzled16<64>(sh.main.sBg[0], r0, c0, bg);
-        smem_store_swizzled16<64>(sh.main.sBu[0], r0, c0, bu);
+        fetch_a(0, a_tile_kt, a0, a1);
+        __builtin_amdgcn_sched_barrier(0);
+        fetch_b_gu(0, bg_tile_kt, bu_tile_kt, bg, bu);
+        __builtin_amdgcn_sched_barrier(0);
+        smem_store_swizzled16<128>(sh.main.sA, r0, c0, a0);
+        smem_store_swizzled16<128>(sh.main.sA, r1, c0, a1);
+        smem_store_swizzled16<64>(sh.main.sBg, r0, c0, bg);
+        smem_store_swizzled16<64>(sh.main.sBu, r0, c0, bu);
     }
     lds_barrier_gfx12();
 
-    const int32_t rA0 = wave_m_base + 0 + idx16;
-    const int32_t rA1 = wave_m_base + 16 + idx16;
-    const int32_t swA0 = (rA0 >> 1) & 7;
-    const int32_t swA1 = (rA1 >> 1) & 7;
-
-    const int32_t rB0 = wave_n_base + 0 + idx16;
-    const int32_t rB1 = wave_n_base + 16 + idx16;
-    const int32_t swB0 = (rB0 >> 1) & 7;
-    const int32_t swB1 = (rB1 >> 1) & 7;
-
-    for (int32_t kt = 0; kt < num_k_tiles; ++kt) {
-        const int cur = kt & 1;
-        const int nxt = cur ^ 1;
-
-        ulong2 ga0{0ULL, 0ULL}, ga1{0ULL, 0ULL}, gbg{0ULL, 0ULL}, gbu{0ULL, 0ULL};
-        const bool has_next = (kt + 1 < num_k_tiles);
-        if (has_next) {
-            fetch_a(kt + 1, ga0, ga1);
-            fetch_b_gu(kt + 1, gbg, gbu);
-        }
-
-        #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const int32_t base_chunk = kk * 2 + half;
-            const i32x2 af0 = *reinterpret_cast<const i32x2*>(&sh.main.sA[cur][rA0][base_chunk ^ swA0]);
-            const i32x2 af1 = *reinterpret_cast<const i32x2*>(&sh.main.sA[cur][rA1][base_chunk ^ swA1]);
-            {
-                const i32x2 bf0 = *reinterpret_cast<const i32x2*>(&sh.main.sBg[cur][rB0][base_chunk ^ swB0]);
-                const i32x2 bf1 = *reinterpret_cast<const i32x2*>(&sh.main.sBg[cur][rB1][base_chunk ^ swB1]);
-                acc_g[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf0, acc_g[0][0], false);
-                acc_g[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, bf1, acc_g[0][1], false);
-                acc_g[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf0, acc_g[1][0], false);
-                acc_g[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, bf1, acc_g[1][1], false);
-            }
-            {
-                const i32x2 uf0 = *reinterpret_cast<const i32x2*>(&sh.main.sBu[cur][rB0][base_chunk ^ swB0]);
-                const i32x2 uf1 = *reinterpret_cast<const i32x2*>(&sh.main.sBu[cur][rB1][base_chunk ^ swB1]);
-                acc_u[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, uf0, acc_u[0][0], false);
-                acc_u[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af0, true, uf1, acc_u[0][1], false);
-                acc_u[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, uf0, acc_u[1][0], false);
-                acc_u[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, af1, true, uf1, acc_u[1][1], false);
-            }
-        }
-
-        if (has_next) {
-            smem_store_swizzled16<128>(sh.main.sA[nxt], r0, c0, ga0);
-            smem_store_swizzled16<128>(sh.main.sA[nxt], r1, c0, ga1);
-            smem_store_swizzled16<64>(sh.main.sBg[nxt], r0, c0, gbg);
-            smem_store_swizzled16<64>(sh.main.sBu[nxt], r0, c0, gbu);
-            lds_barrier_gfx12();
-        }
+    // Persistent byte base offsets for swizzled LDS reads (only 2 VGPRs across K-loop)
+    uint32_t sA_base, sB_base;
+    {
+        const int32_t k_wave  = tid >> 5;
+        const int32_t k_half  = (tid >> 4) & 1;
+        const int32_t k_idx16 = tid & 15;
+        const int32_t rA0 = (k_wave >> 1) * 32 + k_idx16;
+        const int32_t rB0 = (k_wave & 1) * 32 + k_idx16;
+        sA_base = static_cast<uint32_t>(rA0 * 64 + ((k_half ^ ((rA0 >> 1) & 7)) << 3));
+        sB_base = static_cast<uint32_t>(rB0 * 64 + ((k_half ^ ((rB0 >> 1) & 7)) << 3));
     }
 
+    auto load_frag = [&](uint32_t kk, FfnFrag6& f) __attribute__((always_inline)) {
+        const uint8_t* smemA  = reinterpret_cast<const uint8_t*>(sh.main.sA);
+        const uint8_t* smemBg = reinterpret_cast<const uint8_t*>(sh.main.sBg);
+        const uint8_t* smemBu = reinterpret_cast<const uint8_t*>(sh.main.sBu);
+        const uint32_t offA = sA_base ^ (kk << 4);
+        const uint32_t offB = sB_base ^ (kk << 4);
+        f.a0  = *reinterpret_cast<const i32x2*>(smemA  + offA);
+        f.a1  = *reinterpret_cast<const i32x2*>(smemA  + offA + 1024u);
+        f.bg0 = *reinterpret_cast<const i32x2*>(smemBg + offB);
+        f.bg1 = *reinterpret_cast<const i32x2*>(smemBg + offB + 1024u);
+        f.bu0 = *reinterpret_cast<const i32x2*>(smemBu + offB);
+        f.bu1 = *reinterpret_cast<const i32x2*>(smemBu + offB + 1024u);
+    };
+
+    auto mma_step = [&](const FfnFrag6& f) __attribute__((always_inline)) {
+        acc_g[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.bg0, acc_g[0][0], false);
+        acc_g[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.bg1, acc_g[0][1], false);
+        acc_g[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.bg0, acc_g[1][0], false);
+        acc_g[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.bg1, acc_g[1][1], false);
+        acc_u[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.bu0, acc_u[0][0], false);
+        acc_u[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.bu1, acc_u[0][1], false);
+        acc_u[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.bu0, acc_u[1][0], false);
+        acc_u[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.bu1, acc_u[1][1], false);
+    };
+
+    // Main pipelined K-loop (kt = 0 .. num_k_tiles - 2): branchless VMEM prefetch, 24-VGPR ping-pong ds_load,
+    // kk=3 8x WMMA overlapped between barrier #1 + 4x ds_store_b128 and barrier #2.
+    for (int32_t kt = 0; kt + 1 < num_k_tiles; ++kt) {
+        ulong2 ga0, ga1, gbg, gbu;
+        if constexpr (A_TILED) {
+            a_tile_kt += 8192;
+        }
+        if constexpr (B_TILED) {
+            bg_tile_kt += 8192;
+            bu_tile_kt += 8192;
+        }
+        const int32_t next_kt = kt + 1;
+        fetch_a(next_kt, a_tile_kt, ga0, ga1);
+        __builtin_amdgcn_sched_barrier(0);
+        fetch_b_gu(next_kt, bg_tile_kt, bu_tile_kt, gbg, gbu);
+        __builtin_amdgcn_sched_barrier(0);
+
+        FfnFrag6 f0, f1;
+        load_frag(0u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+
+        load_frag(1u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+
+        load_frag(2u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
+        __builtin_amdgcn_sched_barrier(0);
+
+        load_frag(3u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+
+        // Barrier #1: ensure all waves finished kk=3 ds_load into f1 before overwriting LDS
+        lds_barrier_gfx12();
+        smem_store_swizzled16<128>(sh.main.sA, r0, c0, ga0);
+        smem_store_swizzled16<128>(sh.main.sA, r1, c0, ga1);
+        smem_store_swizzled16<64>(sh.main.sBg, r0, c0, gbg);
+        smem_store_swizzled16<64>(sh.main.sBu, r0, c0, gbu);
+        __builtin_amdgcn_sched_barrier(0);
+        // Overlap kk=3's 8 WMMAs with 4x ds_store_b128 latency
+        mma_step(f1);
+        __builtin_amdgcn_sched_barrier(0);
+        // Barrier #2: next_kt LDS tile ready
+        lds_barrier_gfx12();
+    }
+
+    // Final K-tile (kt = num_k_tiles - 1), already staged in LDS.
+    if (num_k_tiles > 0) {
+        FfnFrag6 f0, f1;
+        load_frag(0u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(1u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(2u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(3u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
+    }
+
+    // Ensure all waves finish reading sh.main before reusing LDS for wave-private BF16x8 epilogue.
     lds_barrier_gfx12();
 
-    float as[2][8];
+    int32_t ep_tid = tid;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("" : "+v"(ep_tid));
+#endif
+    const int32_t wave_id     = ep_tid >> 5;
+    const int32_t lane        = ep_tid & 31;
+    const int32_t wave_m_base = (wave_id >> 1) * 32;
+    const int32_t wave_n_base = (wave_id & 1) * 32;
+    const int32_t half        = lane >> 4;
+    const int32_t idx16       = lane & 15;
+
+    // Preload wave-coalesced a_scale + both wn gate/up scales & biases upfront (1 s_wait_loadcnt)
+    const int32_t cta_m0 = pid_m * 128;
+    const int32_t gm_as  = cta_m0 + wave_m_base + lane;
+    const float raw_as   = a_scale[(gm_as < M) ? gm_as : (M - 1)];
+    const float my_as    = (gm_as < M) ? raw_as : 0.0f;
+
+    const int32_t gn0 = pid_n * 64 + wave_n_base + idx16;
+    const int32_t gn1 = gn0 + 16;
+    const float bsg0 = b_scale[gn0];
+    const float bsu0 = b_scale[F + gn0];
+    const float bsg1 = b_scale[gn1];
+    const float bsu1 = b_scale[F + gn1];
+    uint16_t raw_bg0 = 0u, raw_bu0 = 0u, raw_bg1 = 0u, raw_bu1 = 0u;
+    if (bias != nullptr) {
+        const uint16_t* b_u16 = reinterpret_cast<const uint16_t*>(bias);
+        raw_bg0 = b_u16[gn0];
+        raw_bu0 = b_u16[F + gn0];
+        raw_bg1 = b_u16[gn1];
+        raw_bu1 = b_u16[F + gn1];
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+    const float bsg[2] = {bsg0, bsg1};
+    const float bsu[2] = {bsu0, bsu1};
+    const float bzg[2] = {
+        __uint_as_float(static_cast<uint32_t>(raw_bg0) << 16),
+        __uint_as_float(static_cast<uint32_t>(raw_bg1) << 16)
+    };
+    const float bzu[2] = {
+        __uint_as_float(static_cast<uint32_t>(raw_bu0) << 16),
+        __uint_as_float(static_cast<uint32_t>(raw_bu1) << 16)
+    };
+
+    BF16x8 (&wave_lds)[16][4] = sh.epilogue[wave_id];
+    float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
+    lds_as[lane] = my_as;
+    wave_lds_fence_gfx12();
+    const float4 a00 = *reinterpret_cast<const float4*>(lds_as + half * 8);
+    const float4 a01 = *reinterpret_cast<const float4*>(lds_as + half * 8 + 4);
+    const float4 a10 = *reinterpret_cast<const float4*>(lds_as + 16 + half * 8);
+    const float4 a11 = *reinterpret_cast<const float4*>(lds_as + 16 + half * 8 + 4);
+    wave_lds_fence_gfx12();
+    const float as[2][8] = {
+        {a00.x, a00.y, a00.z, a00.w, a01.x, a01.y, a01.z, a01.w},
+        {a10.x, a10.y, a10.z, a10.w, a11.x, a11.y, a11.z, a11.w}
+    };
+
+    const int32_t elem_in_v8 = idx16 & 7;
+    const int32_t base_v8    = (idx16 >> 3) ^ (half << 1);
+    const int32_t read_r8    = lane >> 2; // 0..7
+    const int32_t read_c4    = lane & 3;  // 0..3
+    const int32_t gn_store   = pid_n * 64 + wave_n_base + read_c4 * 8;
+
     #pragma unroll
     for (int wm = 0; wm < 2; ++wm) {
-        const int32_t m_base = pid_m * 128 + wave_m_base + wm * 16 + half * 8;
         #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int32_t gm = m_base + r;
-            as[wm][r] = (gm < M) ? a_scale[gm] : 0.0f;
-        }
-    }
-
-    #pragma unroll
-    for (int wn = 0; wn < 2; ++wn) {
-        const int32_t local_n = wave_n_base + wn * 16 + idx16;
-        const int32_t gn = pid_n * 64 + local_n;
-        const float bsg = b_scale[gn];
-        const float bsu = b_scale[F + gn];
-        const float bzg = (bias != nullptr) ? __bfloat162float(bias[gn]) : 0.0f;
-        const float bzu = (bias != nullptr) ? __bfloat162float(bias[F + gn]) : 0.0f;
-        #pragma unroll
-        for (int wm = 0; wm < 2; ++wm) {
-            const int32_t local_m = wave_m_base + wm * 16 + half * 8;
+        for (int wn = 0; wn < 2; ++wn) {
+            const int32_t slot_base = base_v8 ^ (wn << 1);
+            const float sg = bsg[wn];
+            const float su = bsu[wn];
+            const float zg = bzg[wn];
+            const float zu = bzu[wn];
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const float sm = as[wm][r];
-                const float g = static_cast<float>(acc_g[wm][wn][r]) * (sm * bsg) + bzg;
-                const float u = static_cast<float>(acc_u[wm][wn][r]) * (sm * bsu) + bzu;
-                sh.sOut[local_m + r][local_n] = __float2bfloat16(fast_silu_exact(g) * u);
+                const float g = static_cast<float>(acc_g[wm][wn][r]) * (sm * sg) + zg;
+                const float u = static_cast<float>(acc_u[wm][wn][r]) * (sm * su) + zu;
+                wave_lds[half * 8 + r][slot_base ^ (r & 3)].v[elem_in_v8] =
+                    fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
             }
         }
-    }
+        wave_lds_fence_gfx12();
 
-    lds_barrier_gfx12();
-
-    #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const int32_t lin = tid + p * 256;
-        const int32_t lm = lin >> 3;
-        const int32_t ln = (lin & 7) * 8;
-        const int32_t gm = pid_m * 128 + lm;
-        if (gm < M) {
-            const uint4 v = *reinterpret_cast<const uint4*>(&sh.sOut[lm][ln]);
-            *reinterpret_cast<uint4*>(out_mid_bf16 + static_cast<int64_t>(gm) * F + pid_n * 64 + ln) = v;
+        const int32_t tile_m_base = cta_m0 + wave_m_base + wm * 16;
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int32_t row16 = p * 8 + read_r8;
+            const int32_t gm = tile_m_base + row16;
+            if (gm < M) {
+                const int32_t sw = (row16 & 3) ^ ((row16 >> 2) & 2);
+                const uint4 pak = *reinterpret_cast<const uint4*>(&wave_lds[row16][read_c4 ^ sw]);
+                *reinterpret_cast<uint4*>(out_mid_bf16 + static_cast<int64_t>(gm) * F + gn_store) = pak;
+            }
+        }
+        if (wm == 0) {
+            wave_lds_fence_gfx12();
         }
     }
 }
@@ -343,24 +486,37 @@ void launch_vit3d_ff1_swiglu_bf16(
         const int32_t grid_m = (M + 127) / 128;
         const int32_t grid_n = F / 64;
         const int32_t num_k_tiles = K / 64;
+        int32_t group_m = (grid_m >= 32 && grid_n >= 64) ? 32 : 8;
+        if (group_m > grid_m) {
+            group_m = grid_m;
+        }
+        const int32_t rem_m_raw = grid_m % group_m;
+        const int32_t tail_group_m = (rem_m_raw == 0) ? group_m : rem_m_raw;
+
+        FfnCtaSwizzle swizzle{};
+        swizzle.fd_group   = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(group_m * grid_n));
+        swizzle.fd_gm      = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(group_m));
+        swizzle.fd_tail_gm = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(tail_group_m));
+        swizzle.group_m    = static_cast<uint32_t>(group_m);
+
         const dim3 grid(static_cast<uint32_t>(grid_m * grid_n));
         const dim3 block(256);
         if (a_tiled && w_ff1.weight_tiled) {
             hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true>), grid, block, 0, stream,
                 a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, grid_n, num_k_tiles);
+                M, F, K, grid_m, num_k_tiles, swizzle);
         } else if (!a_tiled && w_ff1.weight_tiled) {
             hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<false, true>), grid, block, 0, stream,
                 a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, grid_n, num_k_tiles);
+                M, F, K, grid_m, num_k_tiles, swizzle);
         } else if (a_tiled && !w_ff1.weight_tiled) {
             hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, false>), grid, block, 0, stream,
                 a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, grid_n, num_k_tiles);
+                M, F, K, grid_m, num_k_tiles, swizzle);
         } else {
             hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<false, false>), grid, block, 0, stream,
                 a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, grid_n, num_k_tiles);
+                M, F, K, grid_m, num_k_tiles, swizzle);
         }
         return;
     }

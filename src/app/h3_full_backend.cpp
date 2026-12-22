@@ -14,16 +14,22 @@
 #include "r9700/pinned_copy.hpp"
 #include "r9700/safetensors_writer.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <hip/hip_runtime.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 namespace r9700::app {
 namespace {
@@ -54,11 +60,90 @@ uint64_t read_vram_used_bytes() {
     return 0;
 }
 
+bool line_has_gpu_fault_marker(const std::string& line) {
+    std::string low(line.size(), '\0');
+    for (size_t i = 0; i < line.size(); ++i) {
+        low[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(line[i])));
+    }
+    if (low.find("page fault") != std::string::npos || low.find("vm fault") != std::string::npos) {
+        return true;
+    }
+    const size_t amdgpu_pos = low.find("amdgpu");
+    if (amdgpu_pos != std::string::npos && low.find("fault", amdgpu_pos) != std::string::npos) {
+        return true;
+    }
+    const size_t kfd_pos = low.find("kfd");
+    if (kfd_pos != std::string::npos && low.find("fault", kfd_pos) != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool count_faults_via_exec(const char* bin, const std::vector<const char*>& argv_const, int64_t& out_count) {
+    out_count = 0;
+    if (!bin || ::access(bin, X_OK) != 0) return false;
+    int out_pipe[2] = {-1, -1};
+    if (::pipe2(out_pipe, O_CLOEXEC) != 0) return false;
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        return false;
+    }
+    if (pid == 0) {
+        if (::dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(126);
+        if (const int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC); dn >= 0) {
+            (void)::dup2(dn, STDERR_FILENO);
+            ::close(dn);
+        }
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        std::vector<char*> argv;
+        argv.reserve(argv_const.size() + 1);
+        for (const char* s : argv_const) argv.push_back(const_cast<char*>(s));
+        argv.push_back(nullptr);
+        ::execv(bin, argv.data());
+        _exit(127);
+    }
+    ::close(out_pipe[1]);
+    std::array<char, 8192> buf{};
+    std::string cur_line;
+    int64_t count = 0;
+    for (;;) {
+        const ssize_t nr = ::read(out_pipe[0], buf.data(), buf.size());
+        if (nr > 0) {
+            for (ssize_t i = 0; i < nr; ++i) {
+                if (buf[static_cast<size_t>(i)] == '\n') {
+                    if (line_has_gpu_fault_marker(cur_line)) ++count;
+                    cur_line.clear();
+                } else if (cur_line.size() < 4096) {
+                    cur_line.push_back(buf[static_cast<size_t>(i)]);
+                }
+            }
+        } else if (nr == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (!cur_line.empty() && line_has_gpu_fault_marker(cur_line)) ++count;
+    ::close(out_pipe[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return false;
+    out_count = count;
+    return true;
+}
+
 int64_t read_pf_count() {
-    FILE* fp = ::popen("(dmesg 2>/dev/null || journalctl -k -n 500 --no-pager 2>/dev/null) | grep -icE 'amdgpu.*fault|kfd.*fault|page fault|vm fault'", "r");
-    if (!fp) return 0;
-    char b[128] = {}; int64_t n = std::fgets(b, sizeof(b), fp) ? std::strtoll(b, nullptr, 10) : 0;
-    ::pclose(fp); return n;
+    int64_t n = 0;
+    if (count_faults_via_exec("/usr/bin/dmesg", {"/usr/bin/dmesg"}, n)) return n;
+    if (count_faults_via_exec("/bin/dmesg", {"/bin/dmesg"}, n)) return n;
+    if (count_faults_via_exec("/usr/bin/journalctl", {"/usr/bin/journalctl", "-k", "-n", "500", "--no-pager"}, n)) return n;
+    if (count_faults_via_exec("/bin/journalctl", {"/bin/journalctl", "-k", "-n", "500", "--no-pager"}, n)) return n;
+    return 0;
 }
 
 struct PersistentBackendStreams {
@@ -102,6 +187,7 @@ struct E2EState {
 VmmPool g_pool;
 PersistentBackendStreams g_streams;
 uint64_t g_vram_base = 0;
+uint64_t g_retained_vram_bytes = 0;
 bool g_warmed = false;
 
 __attribute__((constructor(101))) void force_eager_hip_module_loading() {
@@ -218,7 +304,7 @@ bool ensure_gpu_baseline(std::string* err) {
     wblas.release(); (void)hipHostFree(hpin); (void)hipFree(ws); (void)hipFree(warm);
     (void)hipDeviceSynchronize(); (void)hipDeviceGraphMemTrim(0);
     hipMemPool_t dp = nullptr; if (hipDeviceGetDefaultMemPool(&dp, 0) == hipSuccess && dp) (void)hipMemPoolTrimTo(dp, 0);
-    (void)hipDeviceSynchronize(); std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    (void)hipDeviceSynchronize();
     g_vram_base = read_vram_used_bytes();
     std::fprintf(stderr, "[VRAM-BASELINE] eager_warmed=%d g_vram_base=%.2f MiB (%llu B)\n",
                  ok ? 1 : 0, static_cast<double>(g_vram_base) / (1024.0 * 1024.0),
@@ -235,14 +321,17 @@ bool release_stage_vmm(const PipelineStagePlan& st, std::string*) {
 }
 
 uint64_t query_vram_delta_mib(const PipelineStagePlan& st) {
+    const uint64_t expected_base = g_vram_base + g_retained_vram_bytes;
     uint64_t u = read_vram_used_bytes();
-    for (int r = 0; r < 20 && u > g_vram_base && ((u - g_vram_base) >> 20) > 16; ++r) {
+    for (int r = 0; r < 20 && u > expected_base && ((u - expected_base) >> 20) > 16; ++r) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100)); u = read_vram_used_bytes();
     }
-    const uint64_t d = (g_vram_base > 0 && u > g_vram_base) ? ((u - g_vram_base) >> 20) : 0ULL;
-    std::fprintf(stderr, "[VRAM-GATE] stage=%s (idx=%u) g_vram_base=%.2f MiB (%llu B) post_free_used=%.2f MiB (%llu B) delta_mib=%llu MiB\n",
-                 st.stage_id.c_str(), static_cast<unsigned>(st.stage_index), static_cast<double>(g_vram_base) / (1024.0 * 1024.0),
-                 static_cast<unsigned long long>(g_vram_base), static_cast<double>(u) / (1024.0 * 1024.0),
+    const uint64_t d = (expected_base > 0 && u > expected_base) ? ((u - expected_base) >> 20) : 0ULL;
+    std::fprintf(stderr, "[VRAM-GATE] stage=%s (idx=%u) g_vram_base=%.2f MiB retained=%.2f MiB post_free_used=%.2f MiB (%llu B) delta_mib=%llu MiB\n",
+                 st.stage_id.c_str(), static_cast<unsigned>(st.stage_index),
+                 static_cast<double>(g_vram_base) / (1024.0 * 1024.0),
+                 static_cast<double>(g_retained_vram_bytes) / (1024.0 * 1024.0),
+                 static_cast<double>(u) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(u), static_cast<unsigned long long>(d));
     if (st.stage_index < 4) g_st.metrics[st.stage_index].vmm_post_free_mib = d;
     return d;
@@ -380,6 +469,9 @@ hipStream_t gpu_backend_compute_stream() { return g_streams.compute; }
 hipStream_t gpu_backend_dma_stream_0() { return g_streams.dma_0; }
 hipStream_t gpu_backend_dma_stream_1() { return g_streams.dma_1; }
 uint64_t gpu_backend_read_vram_bytes() { return read_vram_used_bytes(); }
+uint64_t gpu_backend_vram_base_bytes() { return g_vram_base; }
+void gpu_backend_set_retained_vram_bytes(uint64_t bytes) { g_retained_vram_bytes = bytes; }
+uint64_t gpu_backend_retained_vram_bytes() { return g_retained_vram_bytes; }
 int64_t gpu_backend_read_pf_count() { return read_pf_count(); }
 uint64_t gpu_backend_release_and_measure_delta_mib(const std::string& stage_code) {
     PipelineStagePlan st{};

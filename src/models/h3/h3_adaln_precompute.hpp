@@ -85,10 +85,11 @@ public:
         StaticArena& table_arena,
         H3AdalnTable& out_table,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        StaticArena* scratch_arena = nullptr);
 
 private:
-    int pack_threads_ = 4;
+    int pack_threads_ = 12;
     H3AdalnPrecomputeStats stats_{};
 };
 

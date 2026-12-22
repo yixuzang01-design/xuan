@@ -275,6 +275,16 @@ struct SpatialTileGpuDesc {
     int32_t w_offset;
 };
 
+struct VaeTileGatherDesc {
+    int32_t ly0;
+    int32_t lx0;
+};
+
+struct VaeChunkBatchCursor {
+    int32_t t0;
+    int32_t tile_offset;
+};
+
 namespace kernels {
 
 void launch_denorm_post_quant_to_tokens_bf16(
@@ -403,6 +413,21 @@ void launch_vit3d_flash_attn_d64_q8_fp8_batched(
     float scale,
     hipStream_t stream);
 
+void launch_vit3d_qk_rope_q8_fp8_attn_d64(
+    __hip_bfloat16* qkv_bf16,       // [B_tiles * S, 3 * H * 64]
+    const float* rope_cos,          // [S, rot_dim / 2]
+    const float* rope_sin,          // [S, rot_dim / 2]
+    __hip_bfloat16* out_bf16,       // [B_tiles * S, H * 64]
+    void* workspace,
+    size_t ws_bytes,
+    int32_t B_tiles,
+    int32_t S,
+    int32_t H,
+    int32_t rot_dim,
+    float norm_eps,
+    float scale,
+    hipStream_t stream);
+
 void launch_vit3d_rmsnorm_convrot_quant_i8(
     __hip_bfloat16* x_inout,
     const __hip_bfloat16* res_delta,
@@ -413,6 +438,13 @@ void launch_vit3d_rmsnorm_convrot_quant_i8(
     float* out_scale_f32,
     int32_t M, int32_t D, int32_t group_size,
     float eps, bool tiled_a, hipStream_t stream);
+
+void launch_vit3d_convrot_quant_d2048_i8(
+    const __hip_bfloat16* x,
+    int8_t* out_q_i8,
+    float* out_scale_f32,
+    int32_t M, int32_t D, int32_t group_size,
+    bool tiled_a, hipStream_t stream);
 
 void launch_scaled_residual_vec8_bf16(
     __hip_bfloat16* residual_inout,
@@ -441,6 +473,29 @@ void launch_finalize_chunk_rgb_f32(
     const float* prev_tail,
     float* dst_rgb,
     int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames,
+    hipStream_t stream);
+
+void launch_finalize_chunk_rgb_u8(
+    const float* chunk_acc,
+    const float* prev_tail,
+    uint8_t* dst_rgb_u8,
+    int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames,
+    hipStream_t stream);
+
+void launch_gather_denorm_post_quant_to_tokens_bf16(
+    const float* d_z_full_ncthw,
+    const VaeTileGatherDesc* d_tile_descs,
+    const VaeChunkBatchCursor* d_cursor,
+    int32_t h_t0_fallback,
+    int32_t h_tile_offset_fallback,
+    const float* latents_mean,
+    const float* latents_std,
+    const float* post_quant_w_f32,
+    const float* post_quant_b_f32,
+    __hip_bfloat16* out_tokens_bf16,
+    int32_t b_cur, int32_t c_in, int32_t c_out,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    int32_t clip_t, int32_t ly_len, int32_t lx_len,
     hipStream_t stream);
 
 void launch_vit3d_ff1_swiglu_bf16(
@@ -531,7 +586,17 @@ public:
         const int32_t F = cfg_.decoder_ffn_inner;
         const int32_t M_total = batch_tiles * seq_len;
         const bool is_i8 = (cfg_.format == VideoVaeWeightFormat::INT8_CONVROT);
-        const bool prof = (std::getenv("R9700_VAE_PROFILE") != nullptr);
+        static const bool prof = (std::getenv("R9700_VAE_PROFILE") != nullptr);
+        static const bool use_bf16_override = []() {
+            const char* env_bf16 = std::getenv("R9700_VAE_ATTN_BF16");
+            return (env_bf16 != nullptr && env_bf16[0] != '\0');
+        }();
+        static const int32_t ffn_sub_m_env = []() -> int32_t {
+            const char* env_sub = std::getenv("R9700_VAE_FFN_SUBM");
+            if (!env_sub) return 0;
+            const int v = std::atoi(env_sub);
+            return (v <= 0) ? 0 : (((v + 127) / 128) * 128);
+        }();
         static double s_t_qkv = 0, s_t_rope = 0, s_t_attn = 0, s_t_out = 0, s_t_ff1 = 0, s_t_ff2 = 0;
         static int64_t s_calls = 0, s_tile_layers = 0;
         auto sync_now = [&]() {
@@ -556,15 +621,15 @@ public:
         }
 
         auto p1 = sync_now();
-        // 2. Per-head unit-scale QK RMSNorm + 3D Split-Half RoPE
-        kernels::launch_vit3d_qk_norm_rope_d64_fast_bf16(
-            qkv_buf, rope_cos, rope_sin, batch_tiles, seq_len, H, Dh, cfg_.rope_rot_dim, cfg_.norm_eps, stream);
+        // 2 & 3. QK RMSNorm + 3D Split-Half RoPE + Attention
+        const float attn_scale = 1.0f / __builtin_sqrtf(static_cast<float>(Dh));
+        const bool use_fused_qk_q8_attn = (is_i8 && Dh == 64 && !use_bf16_override && cfg_.rope_rot_dim == 48);
+        if (!use_fused_qk_q8_attn) {
+            kernels::launch_vit3d_qk_norm_rope_d64_fast_bf16(
+                qkv_buf, rope_cos, rope_sin, batch_tiles, seq_len, H, Dh, cfg_.rope_rot_dim, cfg_.norm_eps, stream);
+        }
         auto p2 = sync_now();
 
-        // 3. Attention: dispatch to shared launch_attn_dense_wmma when Dh == 128, or ViT3D Dh == 64 Batched Wave32 WMMA
-        const float attn_scale = 1.0f / __builtin_sqrtf(static_cast<float>(Dh));
-        const char* env_bf16 = std::getenv("R9700_VAE_ATTN_BF16");
-        const bool use_bf16_override = (env_bf16 != nullptr && env_bf16[0] != '\0');
         if (Dh == 128 && attn_workspace != nullptr) {
             for (int32_t b = 0; b < batch_tiles; ++b) {
                 const __hip_bfloat16* qb = qkv_buf + static_cast<int64_t>(b) * seq_len * 3 * H * Dh;
@@ -578,6 +643,13 @@ public:
                 r9700::kernels::launch_attn_dense_wmma(
                     qkv_desc, ob, attn_workspace, seq_len, H, Dh, attn_scale, stream);
             }
+        } else if (use_fused_qk_q8_attn) {
+            const size_t ff1_ws_bytes = (ff1_buf != nullptr)
+                ? (static_cast<size_t>(M_total) * 2ULL * static_cast<size_t>(F) * sizeof(__hip_bfloat16))
+                : 0ULL;
+            kernels::launch_vit3d_qk_rope_q8_fp8_attn_d64(
+                qkv_buf, rope_cos, rope_sin, attn_out_buf, ff1_buf, ff1_ws_bytes,
+                batch_tiles, seq_len, H, cfg_.rope_rot_dim, cfg_.norm_eps, attn_scale, stream);
         } else if (is_i8 && Dh == 64 && !use_bf16_override) {
             const size_t ff1_ws_bytes = (ff1_buf != nullptr)
                 ? (static_cast<size_t>(M_total) * 2ULL * static_cast<size_t>(F) * sizeof(__hip_bfloat16))
@@ -593,9 +665,15 @@ public:
 
         // 4. Out projection + scale1 residual + 5. Pre-FFN RMSNorm + SwiGLU FFN + scale2 residual
         if (is_i8) {
-            r9700::kernels::launch_convrot_quant_i8(
-                attn_out_buf, act_q_i8_scratch, act_scale_scratch,
-                M_total, D, cfg_.convrot_groupsize, false, true, stream);
+            if (D == 2048) {
+                kernels::launch_vit3d_convrot_quant_d2048_i8(
+                    attn_out_buf, act_q_i8_scratch, act_scale_scratch,
+                    M_total, D, cfg_.convrot_groupsize, true, stream);
+            } else {
+                r9700::kernels::launch_convrot_quant_i8(
+                    attn_out_buf, act_q_i8_scratch, act_scale_scratch,
+                    M_total, D, cfg_.convrot_groupsize, false, true, stream);
+            }
             r9700::kernels::launch_gemm_i8_bf16(
                 act_q_i8_scratch, bind.out_i8, act_scale_scratch, proj_out_buf, M_total, true, stream);
             auto p4 = sync_now();
@@ -607,12 +685,7 @@ public:
                 M_total, D, cfg_.convrot_groupsize, cfg_.norm_eps, true, stream);
 
             auto p4_pre_ffn = sync_now();
-            int32_t ffn_sub_m = M_total;
-            if (const char* env_sub = std::getenv("R9700_VAE_FFN_SUBM")) {
-                int v = std::atoi(env_sub);
-                if (v <= 0) ffn_sub_m = M_total;
-                else ffn_sub_m = ((v + 127) / 128) * 128;
-            }
+            const int32_t ffn_sub_m = (ffn_sub_m_env > 0) ? ffn_sub_m_env : M_total;
             if (ffn_sub_m >= M_total) {
                 __hip_bfloat16* mid_dst = (ff_mid_buf != nullptr) ? ff_mid_buf : ff1_buf;
                 kernels::launch_vit3d_ff1_swiglu_bf16(

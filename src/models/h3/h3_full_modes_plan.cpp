@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace r9700::models::h3 {
 namespace {
@@ -435,6 +436,119 @@ bool build_h3_packed_layout(int32_t tl, std::span<const std::array<int32_t, 3>> 
     out = std::move(mm.packed); return true;
 }
 
+const char* to_string(H3ControlNetMode mode) {
+    switch (mode) {
+        case H3ControlNetMode::Depth: return "depth";
+        case H3ControlNetMode::Canny: return "canny";
+        case H3ControlNetMode::Pose: return "pose";
+        case H3ControlNetMode::Tile: return "tile";
+        case H3ControlNetMode::Inpaint: return "inpaint";
+    }
+    return "depth";
+}
+
+bool parse_h3_controlnet_mode(std::string_view text, H3ControlNetMode& out_mode, std::string* err) {
+    const std::string low = lower_trim(text);
+    if (low == "depth") { out_mode = H3ControlNetMode::Depth; return true; }
+    if (low == "canny") { out_mode = H3ControlNetMode::Canny; return true; }
+    if (low == "pose") { out_mode = H3ControlNetMode::Pose; return true; }
+    if (low == "tile") { out_mode = H3ControlNetMode::Tile; return true; }
+    if (low == "inpaint") { out_mode = H3ControlNetMode::Inpaint; return true; }
+    set_err(err, "invalid control_mode '" + std::string(text) + "' (expected depth|canny|pose|tile|inpaint)");
+    return false;
+}
+
+float percent_to_h3_sigma(float pct, float shift) noexcept {
+    if (pct <= 0.0f) return 1.0f;
+    if (pct >= 1.0f) return 0.0f;
+    const double t = 1.0 - static_cast<double>(pct);
+    const double s = static_cast<double>(shift);
+    if (s == 1.0) return static_cast<float>(t);
+    return static_cast<float>((s * t) / (1.0 + (s - 1.0) * t));
+}
+
+std::vector<uint8_t> compute_controlnet_active_steps(
+    std::span<const float> sigmas_v,
+    float shift_v,
+    float start_pct,
+    float end_pct,
+    float strength) {
+    const size_t steps = sigmas_v.size() > 1 ? (sigmas_v.size() - 1) : 0;
+    std::vector<uint8_t> mask(steps, 0);
+    if (steps == 0 || !(strength > 0.0f) || start_pct >= end_pct) {
+        return mask;
+    }
+    const float sigma_start = percent_to_h3_sigma(start_pct, shift_v);
+    const float sigma_end = percent_to_h3_sigma(end_pct, shift_v);
+    for (size_t s = 0; s < steps; ++s) {
+        const float sv = sigmas_v[s];
+        if (sigma_end <= sv && sv <= sigma_start) {
+            mask[s] = 1;
+        }
+    }
+    return mask;
+}
+
+bool build_spark_topk_schedule(
+    std::string_view spec,
+    int32_t steps,
+    int32_t dense_steps,
+    float default_topk,
+    std::vector<float>& out_ratios,
+    std::string* err) {
+    if (steps <= 0) {
+        set_err(err, "spark_topk_schedule requires steps > 0");
+        return false;
+    }
+    if (!std::isfinite(default_topk) || default_topk <= 0.0f || default_topk > 1.0f) {
+        set_err(err, "invalid default spark_topk (expected (0, 1])");
+        return false;
+    }
+    const std::string low = lower_trim(spec);
+    out_ratios.assign(static_cast<size_t>(steps), default_topk);
+    if (low.empty() || low == "off" || low == "none" || low == "flat") {
+        return true;
+    }
+    if (low.rfind("cosine:", 0) == 0) {
+        const std::string rest = low.substr(7);
+        const size_t sep = rest.find(':');
+        if (sep == std::string::npos || sep == 0 || sep + 1 >= rest.size()) {
+            set_err(err, "invalid cosine spark_topk_schedule (expected cosine:<rho_max>:<rho_min>)");
+            return false;
+        }
+        auto parse_ratio = [](const std::string& tok, float& out_v) -> bool {
+            char* ep = nullptr;
+            float v = std::strtof(tok.c_str(), &ep);
+            if (ep == tok.c_str() || *ep != '\0' || !std::isfinite(v)) return false;
+            out_v = v;
+            return true;
+        };
+        float rho_max = 0.0f, rho_min = 0.0f;
+        if (!parse_ratio(rest.substr(0, sep), rho_max) || !parse_ratio(rest.substr(sep + 1), rho_min) ||
+            rho_min <= 0.0f || rho_max > 1.0f || rho_min > rho_max) {
+            set_err(err, "invalid cosine spark_topk_schedule bounds (require 0 < rho_min <= rho_max <= 1.0)");
+            return false;
+        }
+        const int32_t clamped_dense = std::clamp<int32_t>(dense_steps, 0, steps);
+        const int32_t n_spark = steps - clamped_dense;
+        const double denom = static_cast<double>(std::max<int32_t>(1, n_spark - 1));
+        constexpr double kPi = 3.14159265358979323846;
+        for (int32_t step = 0; step < steps; ++step) {
+            if (step < clamped_dense) {
+                out_ratios[static_cast<size_t>(step)] = rho_max;
+            } else {
+                const int32_t s = step - clamped_dense;
+                const double angle = kPi * static_cast<double>(s) / denom;
+                out_ratios[static_cast<size_t>(step)] =
+                    static_cast<float>(rho_min + 0.5 * (rho_max - rho_min) * (1.0 + std::cos(angle)));
+            }
+        }
+        return true;
+    }
+    set_err(err, "unsupported spark_topk_schedule '" + std::string(spec) + "' (expected '', 'off', or 'cosine:<rho_max>:<rho_min>')");
+    return false;
+}
+
 bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& s1, H3TwoPassPlan& out, std::string* err) {
     const auto& tp = bs.twopass;
     int32_t w2 = tp.stage2_width > 0 ? tp.stage2_width : 2 * s1.aligned_width, h2 = tp.stage2_height > 0 ? tp.stage2_height : 2 * s1.aligned_height;
@@ -466,11 +580,36 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
         : (1024.0 + s2_tokens * 0.08);
     out.vram_stages = {
         {H3PipelineStageId::StageA_EncodeCond, "StageA_EncodeCond", {"qwen3_vl", "vae_enc"}, {"qwen3_vl", "vae_enc"}, {"qwen3_vl", "vae_enc"}, 9200.0, 2200.0, 11400.0},
-        {H3PipelineStageId::StageB1_Pass1DiT, "StageB1_Pass1DiT", {"h3_dit_int8"}, {"h3_dit_int8"}, {"h3_dit_int8"}, 20500.0, 2400.0, 22900.0},
-        {H3PipelineStageId::StageC_LatentUpscale3D, "StageC_LatentUpscale3D", {"upscaler_3d"}, {"upscaler_3d"}, {"upscaler_3d"}, 1600.0, 1800.0, 3400.0},
-        {H3PipelineStageId::StageB2_Pass2DiT, "StageB2_Pass2DiT", {"h3_dit_int8"}, {"h3_dit_int8"}, {"h3_dit_int8"}, 20500.0, b2_act, 20500.0 + b2_act},
+        {H3PipelineStageId::StageB1_Pass1DiT, "StageB1_Pass1DiT", {"h3_dit_int8"}, {"h3_dit_int8"}, {}, 20500.0, 2400.0, 22900.0},
+        {H3PipelineStageId::StageC_LatentUpscale3D, "StageC_LatentUpscale3D", {"upscaler_3d"}, {"h3_dit_int8", "upscaler_3d"}, {"upscaler_3d"}, 22100.0, 1800.0, 23900.0},
+        {H3PipelineStageId::StageB2_Pass2DiT, "StageB2_Pass2DiT", {}, {"h3_dit_int8"}, {"h3_dit_int8"}, 20500.0, b2_act, 20500.0 + b2_act},
         {H3PipelineStageId::StageD_DecodeMux, "StageD_DecodeMux", {"vit3d_vae_dec", "bigvgan"}, {"vit3d_vae_dec", "bigvgan"}, {"vit3d_vae_dec", "bigvgan"}, 2600.0, 4800.0, 7400.0},
     };
+    if (tp.stage2_spark_layer_mask_reuse != 1 && tp.stage2_spark_layer_mask_reuse != 2) {
+        set_err(err, "stage2_spark_layer_mask_reuse must be 1 or 2");
+        return false;
+    }
+    out.stage2_spark_layer_mask_reuse = tp.stage2_spark_layer_mask_reuse;
+    if (!build_spark_topk_schedule(
+            tp.stage2_spark_topk_schedule,
+            tp.stage2_steps,
+            tp.stage2_dense_steps,
+            tp.stage2_spark_topk,
+            out.stage2_spark_topk_per_step,
+            err)) {
+        return false;
+    }
+    const size_t s2_steps = out.stage2_sigmas_v.size() > 1 ? (out.stage2_sigmas_v.size() - 1) : 0;
+    if (bs.controlnet.enabled && bs.controlnet.pass2_enabled && bs.controlnet.strength > 0.0f) {
+        out.stage2_controlnet_active_steps = compute_controlnet_active_steps(
+            out.stage2_sigmas_v,
+            tp.stage2_shift_v,
+            bs.controlnet.start_percent,
+            bs.controlnet.end_percent,
+            bs.controlnet.strength);
+    } else {
+        out.stage2_controlnet_active_steps.assign(s2_steps, 0);
+    }
     for (const auto& st : out.vram_stages) out.max_peak_vram_mib = std::max(out.max_peak_vram_mib, st.estimated_peak_mib);
     if (out.max_peak_vram_mib > tp.vram_budget_mib) { set_err(err, "twopass exceeds VRAM budget"); return false; }
     return true;
@@ -517,11 +656,65 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
     out.sigmas_v = plan_sigmas(sp.steps, sp.denoise, sp.shift_v);
     out.schedule = calc_sched(out.sigmas_v, sp.shift_v, sp.shift_a, lock_a, !out.keyframes.empty() || !out.ref_blocks.empty(), out.temporal.audio_latent_t > 0);
     out.sigmas_a = out.schedule.sigmas_a;
+    if (sp.spark_layer_mask_reuse != 1 && sp.spark_layer_mask_reuse != 2) {
+        set_err(err, "spark_layer_mask_reuse must be 1 or 2");
+        return false;
+    }
+    out.spark_layer_mask_reuse = sp.spark_layer_mask_reuse;
+    if (!build_spark_topk_schedule(
+            sp.spark_topk_schedule,
+            sp.steps,
+            sp.dense_steps,
+            sp.spark_topk,
+            out.spark_topk_per_step,
+            err)) {
+        return false;
+    }
+    const size_t n_steps = out.sigmas_v.size() > 1 ? (out.sigmas_v.size() - 1) : 0;
+    out.controlnet_active_steps.assign(n_steps, 0);
     if (sp.controlnet.enabled) {
-        if (sp.controlnet.start_percent < 0.0f || sp.controlnet.end_percent > 1.0f || sp.controlnet.start_percent >= sp.controlnet.end_percent) { set_err(err, "bad controlnet range"); return false; }
-        out.controlnet_active = true;
-        out.controlnet_sigma_start = static_cast<float>(shift_sig(1.0 - sp.controlnet.start_percent, 1.0, sp.shift_v));
-        out.controlnet_sigma_end = static_cast<float>(shift_sig(1.0 - sp.controlnet.end_percent, 1.0, sp.shift_v));
+        if (!std::isfinite(sp.controlnet.strength) || sp.controlnet.strength < 0.0f || sp.controlnet.strength > 10.0f) {
+            set_err(err, "controlnet strength must be in [0.0, 10.0]");
+            return false;
+        }
+        if (!std::isfinite(sp.controlnet.start_percent) || !std::isfinite(sp.controlnet.end_percent) ||
+            sp.controlnet.start_percent < 0.0f || sp.controlnet.end_percent > 1.0f) {
+            set_err(err, "bad controlnet range");
+            return false;
+        }
+        if (sp.controlnet.strength == 0.0f) {
+            if (sp.controlnet.start_percent > sp.controlnet.end_percent) {
+                set_err(err, "bad controlnet range");
+                return false;
+            }
+            out.controlnet_active = false;
+            out.controlnet_sigma_start = 0.0f;
+            out.controlnet_sigma_end = 0.0f;
+            out.controlnet_active_steps.assign(n_steps, 0);
+        } else {
+            if (sp.controlnet.start_percent >= sp.controlnet.end_percent) {
+                set_err(err, "bad controlnet range");
+                return false;
+            }
+            if (!sp.controlnet.model_patch_path.empty()) {
+                std::error_code ec;
+                if (std::filesystem::exists(sp.controlnet.model_patch_path, ec) && !ec) {
+                    H3FunControlNetSchema cn_schema{};
+                    if (!validate_h3_fun_controlnet_union20(sp.controlnet.model_patch_path, cn_schema, err)) {
+                        return false;
+                    }
+                }
+            }
+            out.controlnet_active = true;
+            out.controlnet_sigma_start = percent_to_h3_sigma(sp.controlnet.start_percent, sp.shift_v);
+            out.controlnet_sigma_end = percent_to_h3_sigma(sp.controlnet.end_percent, sp.shift_v);
+            out.controlnet_active_steps = compute_controlnet_active_steps(
+                out.sigmas_v,
+                sp.shift_v,
+                sp.controlnet.start_percent,
+                sp.controlnet.end_percent,
+                sp.controlnet.strength);
+        }
     }
     if (sp.twopass.enabled) { H3TwoPassPlan tp; if (!build_h3_twopass_plan(sp, out, tp, err)) return false; out.twopass_plan = std::move(tp); }
     return true;

@@ -10,6 +10,7 @@
 #include "models/h3/h3_block.hpp"
 #include "models/h3/h3_cond_io.hpp"
 #include "models/h3/h3_config.hpp"
+#include "models/h3/h3_controlnet_gpu.hpp"
 #include "models/h3/h3_lora_fold.hpp"
 #include "models/h3/h3_mode_runtime.hpp"
 #include "models/h3/h3_modules.hpp"
@@ -17,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -32,6 +34,9 @@ struct H3ModelLoadOptions {
     std::vector<H3LoraSpec> loras = {};
     int32_t max_seq_len_hint = 0;
     int32_t max_text_len_hint = 0;
+    // Track B opt-in Spark acceleration (default OFF -> 100% lossless Track A)
+    int32_t spark_layer_mask_reuse = 1; // 1 = OFF; >= 2 = adjacent-layer exact-mask reuse
+    float spark_topk_max_hint = 0.0f;   // Optional max Spark Top-K ratio for compact exact_stride_cap (0 = auto)
 };
 
 struct H3OracleStepInputs {
@@ -82,12 +87,45 @@ public:
     H3Model(const H3Model&) = delete;
     H3Model& operator=(const H3Model&) = delete;
 
-    // Full initialization for end-to-end sampling (used by h3_dit_run).
+    // 3-tier residency lifecycle (Two-Pass B1->C->B2 & warm server reuse without reloading 20 GiB DiT).
+    // Tier 1: Load persistent model weights into weight_arena_ (with optional initial LoRA fold).
+    // If already loaded from model_path, delegates LoRA delta switching to reconfigure_loras().
+    bool load_persistent_weights(
+        const std::string& model_path,
+        std::span<const H3LoraSpec> initial_loras = {},
+        std::string* err = nullptr);
+
+    // Tier 1b: In-place LoRA reconfiguration on resident weight_arena_.
+    // No-op when target_loras == applied_loras_; selectively restores only previously touched base
+    // matrices from model_mmap_ into fixed weight_arena_ pointers (0 reallocs) before folding new LoRAs.
+    bool reconfigure_loras(
+        std::span<const H3LoraSpec> target_loras,
+        std::string* err = nullptr,
+        StaticArena* scratch_arena = nullptr);
+
+    // Tier 2: Initialize per-pass session state (adaln_arena_, act_arena_, RoPE, static conditioning,
+    // precomputed FinalLayer AdaLN table) reusing already-loaded persistent weights.
+    bool init_session(
+        const H3ModelLoadOptions& opts,
+        const H3CondPackage& pkg,
+        const H3TimestepSchedule& sched,
+        std::string* err = nullptr);
+
+    // Tier 2 teardown: Frees session arenas (act_arena_, adaln_arena_, uncond_, HIP graphs) while
+    // keeping persistent weight_arena_, model_mmap_, stream_, and blas_ resident.
+    void release_session() noexcept;
+
+    // Full initialization for end-to-end sampling (delegates to load_persistent_weights + reconfigure_loras + init_session).
     bool init(
         const H3ModelLoadOptions& opts,
         const H3CondPackage& pkg,
         const H3TimestepSchedule& sched,
         std::string* err = nullptr);
+
+    // Optional Fun-ControlNet Union 2.0 GPU hook (non-owning pointer; zero overhead when null/inactive).
+    void attach_controlnet(H3ControlNetGpu* ctrl) noexcept;
+    void detach_controlnet() noexcept;
+    H3ControlNetGpu* attached_controlnet() const noexcept { return ctrl_; }
 
     // Execute one Dual-Clock DiT forward step predicting (-out) velocities on host buffers.
     bool run_step(
@@ -179,6 +217,21 @@ public:
     const H3NonBlockDims& non_block_dims() const { return non_block_.dims(); }
     const H3DitProbeReport& dit_probe() const { return dit_probe_; }
 
+    bool weights_loaded() const noexcept { return weights_loaded_; }
+    bool session_ready() const noexcept { return session_ready_; }
+    const std::string& loaded_model_path() const noexcept { return loaded_model_path_; }
+    const std::vector<H3LoraSpec>& applied_loras() const noexcept { return applied_loras_; }
+    size_t weight_arena_bytes() const noexcept { return weight_arena_.capacity(); }
+
+    hipStream_t compute_stream() const noexcept { return stream_; }
+    const kernels::BlasLtContext& blas_context() const noexcept { return blas_; }
+    const __hip_bfloat16* t_emb_all_dev() const noexcept { return d_t_emb_all_; }
+    int32_t unique_t_count() const noexcept { return unique_t_count_; }
+    int32_t seq_len() const noexcept { return seq_len_; }
+    int32_t uncond_seq_len() const noexcept { return uncond_.seq_len; }
+    int32_t cond_mod_segment_count() const noexcept { return static_cast<int32_t>(expanded_spans_.size()); }
+    int32_t uncond_mod_segment_count() const noexcept { return static_cast<int32_t>(uncond_.expanded_spans.size()); }
+
 private:
     struct ExpandedModSpan {
         int32_t start = 0;
@@ -190,6 +243,15 @@ private:
     bool load_all_weights(
         const H3ModelLoadOptions& opts,
         std::string* err);
+
+    bool restore_base_matrices_from_mmap(
+        std::span<const std::string> prefixes,
+        std::string* err);
+
+    bool apply_loras_inplace(
+        std::span<const H3LoraSpec> loras,
+        std::string* err,
+        StaticArena* scratch_arena = nullptr);
 
     bool build_expanded_mod_spans(
         const std::vector<H3SegmentDesc>& segs,
@@ -209,9 +271,30 @@ private:
         GraphRunner& runner,
         bool use_spark,
         float spark_topk,
+        bool with_controlnet,
+        std::string* err);
+
+    bool capture_chunked_layer_graphs(
+        std::vector<GraphRunner>& runners,
+        bool is_uncond,
+        bool use_spark,
+        float spark_topk,
+        std::string* err);
+
+    bool run_step_branch_device(
+        const H3StepContext& ctx,
+        bool is_uncond,
+        const float* d_video_x,
+        const float* d_audio_x,
+        float* d_v_pred_video,
+        float* d_v_pred_audio,
+        bool embed_audio_dynamic,
+        bool compute_audio_vel,
         std::string* err);
 
     void update_peak_vram();
+    void reset_all_graphs() noexcept;
+    void release_controlnet_graphs() noexcept;
     void release_uncond_branch();
 
     struct UncondSessionState {
@@ -233,9 +316,22 @@ private:
         ModSegment* d_mod_segments = nullptr;
         H3BlockWorkspace custom_bws{};
         bool use_custom_bws = false;
+        bool locked_audio_embedded = false;
+        GraphRunner graph_dense;
+        GraphRunner graph_spark;
+        GraphRunner graph_ctrl_dense;
+        GraphRunner graph_ctrl_spark;
+        std::vector<GraphRunner> chunked_graphs_dense;
+        std::vector<GraphRunner> chunked_graphs_spark;
+        float captured_spark_topk = -1.0f;
+        int32_t captured_spark_mask_reuse = 1;
+        bool captured_full_step = false;
+        bool captured_include_audio = false;
     };
 
     SafetensorsMmap model_mmap_;
+    std::string loaded_model_path_;
+    std::vector<H3LoraSpec> applied_loras_;
     H3Config cfg_{};
     H3DitProbeReport dit_probe_{};
     H3ModelLoadOptions opts_{};
@@ -272,18 +368,32 @@ private:
     bool has_audio_seg_ = false;
     H3SegmentDesc video_seg_desc_{};
     bool has_video_seg_ = false;
+    int32_t static_end_row_ = 0;
+    bool locked_audio_embedded_ = false;
+
+    static constexpr size_t kStepCtrlRingSlots = 64;
 
     std::vector<ExpandedModSpan> expanded_spans_;
     ModSegment* h_mod_segments_pinned_ = nullptr;
+    float* h_spark_topk_ratio_pinned_ = nullptr;
+    int32_t* h_final_mod_rows_pinned_ = nullptr;
+    hipEvent_t ctrl_ring_events_[kStepCtrlRingSlots]{};
+    bool ctrl_ring_in_flight_[kStepCtrlRingSlots]{};
+    size_t ctrl_ring_cursor_ = 0;
+    uint32_t* h_nan_flag_pinned_ = nullptr;
     PinnedStagingBuffer io_stage_;
 
     // Persistent device buffers inside act_arena_
-    __hip_bfloat16* d_t_emb_all_ = nullptr;   // [M_all, time_embed_dim]
-    float* d_cos_ = nullptr;                  // [S, rot_dim / 2]
-    float* d_sin_ = nullptr;                  // [S, rot_dim / 2]
-    __hip_bfloat16* d_h_static_ = nullptr;    // [static_end_row, hidden_size] pre-populated static conditioning prefix
-    __hip_bfloat16* d_h_work_ = nullptr;      // [S, hidden_size] in-place 50-block buffer
-    ModSegment* d_mod_segments_ = nullptr;    // [num_mod_segments]
+    __hip_bfloat16* d_t_emb_all_ = nullptr;         // [M_all, time_embed_dim]
+    __hip_bfloat16* d_final_adaln_table_ = nullptr; // [M_all * final_modalities, 2 * hidden]
+    float* d_cos_ = nullptr;                        // [S, rot_dim / 2]
+    float* d_sin_ = nullptr;                        // [S, rot_dim / 2]
+    __hip_bfloat16* d_h_static_ = nullptr;          // [static_end_row (or +audio), hidden_size]
+    __hip_bfloat16* d_h_work_ = nullptr;            // [S, hidden_size] in-place 50-block buffer
+    ModSegment* d_mod_segments_ = nullptr;          // [num_mod_segments]
+    float* d_spark_topk_ratio_ = nullptr;           // [1] 256B-aligned dynamic Spark Top-K scalar
+    int32_t* d_final_mod_rows_ = nullptr;           // [2] {vid_mod_row, aud_mod_row}
+    uint32_t* d_nan_flag_ = nullptr;                // [1] atomic non-finite sentinel
 
     float* d_video_in_ = nullptr;             // [1, 24, T, H, W]
     float* d_audio_in_ = nullptr;             // [1, 32, 2, Ta]
@@ -294,7 +404,21 @@ private:
 
     GraphRunner graph_dense_;
     GraphRunner graph_spark_;
+    GraphRunner graph_ctrl_dense_;
+    GraphRunner graph_ctrl_spark_;
+    std::vector<GraphRunner> chunked_graphs_dense_;
+    std::vector<GraphRunner> chunked_graphs_spark_;
     float captured_spark_topk_ = -1.0f;
+    int32_t captured_spark_mask_reuse_ = 1;
+    bool captured_graph_full_step_ = false;
+    bool captured_graph_include_audio_ = false;
+
+    // Track B opt-in Spark configuration (default OFF)
+    int32_t spark_layer_mask_reuse_ = 1;
+    int32_t spark_exact_stride_cap_ = 0;
+
+    // Non-owning Fun-ControlNet Union 2.0 GPU hook (zero overhead when null/inactive)
+    H3ControlNetGpu* ctrl_ = nullptr;
 
     // P1-E static-prefix KV reuse (50-layer pinned host cache + dual-buffer async DMA)
     int32_t reuse_rows_ = 0;

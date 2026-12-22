@@ -1,4 +1,5 @@
 #include "codecs/video_vae/video_vae.hpp"
+#include "kernels/attn_common.hpp"
 #include <cmath>
 
 namespace r9700::video_vae::kernels {
@@ -7,9 +8,18 @@ namespace {
 
 using s16x8 = short __attribute__((ext_vector_type(8)));
 using f32x8 = float __attribute__((ext_vector_type(8)));
+struct alignas(16) BF16x8 { __hip_bfloat16 v[8]; };
 
 constexpr float kTwoPi = 6.28318530717958647692f;
 constexpr float kLog2E = 1.44269504088896340736f;
+
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
 
 // Pure gfx1201 Wave32 butterfly sum using DPP + permlane16 + permlanex16 (zero ds_bpermute!).
 __device__ __forceinline__ float wave32_sum(float v) {
@@ -143,7 +153,97 @@ void k_build_3d_rope_cos_sin(
     out_sin[idx] = sinf(angle);
 }
 
-// 1 CTA (256 threads = 8 Wave32s) per row M.
+// Vectorized BF16x8 RMSNorm (when (D & 7) == 0, 1 CTA per row, 0 global_inv).
+__global__ __launch_bounds__(256)
+void k_rmsnorm_bf16_vec8(
+    const __hip_bfloat16* __restrict__ x,
+    const __hip_bfloat16* __restrict__ weight,
+    __hip_bfloat16* __restrict__ y,
+    int32_t M, int32_t d_vec8, float inv_D, float eps)
+{
+    __shared__ float lds_sq[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= M) return;
+
+    const int32_t tid  = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wid  = tid >> 5;
+
+    const BF16x8* x_row = reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * (d_vec8 << 3));
+    BF16x8* y_row       = reinterpret_cast<BF16x8*>(y + static_cast<int64_t>(row) * (d_vec8 << 3));
+    const BF16x8* w_row = reinterpret_cast<const BF16x8*>(weight);
+
+    float sq = 0.0f;
+    if (d_vec8 <= 256) {
+        float vx[8];
+        if (tid < d_vec8) {
+            const BF16x8 px = x_row[tid];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                vx[i] = __bfloat162float(px.v[i]);
+                sq = fmaf(vx[i], vx[i], sq);
+            }
+        }
+        sq = wave32_sum(sq);
+        if (lane == 0) lds_sq[wid] = sq;
+        lds_barrier_gfx12();
+        if (wid == 0) {
+            float wsq = (lane < 8) ? lds_sq[lane] : 0.0f;
+            wsq = wave32_sum(wsq);
+            if (lane == 0) lds_sq[0] = rsqrtf(wsq * inv_D + eps);
+        }
+        lds_barrier_gfx12();
+        if (tid < d_vec8) {
+            const float rstd = lds_sq[0];
+            if (w_row != nullptr) {
+                const BF16x8 pw = w_row[tid];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) vx[i] = (vx[i] * rstd) * __bfloat162float(pw.v[i]);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) vx[i] *= rstd;
+            }
+            *reinterpret_cast<uint4*>(y_row + tid) = r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+                vx[0], vx[1], vx[2], vx[3], vx[4], vx[5], vx[6], vx[7]);
+        }
+        return;
+    }
+
+    for (int32_t d8 = tid; d8 < d_vec8; d8 += 256) {
+        const BF16x8 px = x_row[d8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = __bfloat162float(px.v[i]);
+            sq = fmaf(v, v, sq);
+        }
+    }
+    sq = wave32_sum(sq);
+    if (lane == 0) lds_sq[wid] = sq;
+    lds_barrier_gfx12();
+    if (wid == 0) {
+        float wsq = (lane < 8) ? lds_sq[lane] : 0.0f;
+        wsq = wave32_sum(wsq);
+        if (lane == 0) lds_sq[0] = rsqrtf(wsq * inv_D + eps);
+    }
+    lds_barrier_gfx12();
+    const float rstd = lds_sq[0];
+    for (int32_t d8 = tid; d8 < d_vec8; d8 += 256) {
+        const BF16x8 px = x_row[d8];
+        float vx[8];
+        if (w_row != nullptr) {
+            const BF16x8 pw = w_row[d8];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) vx[i] = (__bfloat162float(px.v[i]) * rstd) * __bfloat162float(pw.v[i]);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) vx[i] = __bfloat162float(px.v[i]) * rstd;
+        }
+        *reinterpret_cast<uint4*>(y_row + d8) = r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+            vx[0], vx[1], vx[2], vx[3], vx[4], vx[5], vx[6], vx[7]);
+    }
+}
+
+// 1 CTA (256 threads = 8 Wave32s) per row M (general fallback for unaligned/odd D, 0 global_inv).
 __global__ __launch_bounds__(256)
 void k_rmsnorm_bf16(
     const __hip_bfloat16* __restrict__ x,
@@ -171,7 +271,7 @@ void k_rmsnorm_bf16(
     if (lane == 0) {
         lds_sq[wid] = sq;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (wid == 0) {
         float wsq = (lane < 8) ? lds_sq[lane] : 0.0f;
@@ -180,7 +280,7 @@ void k_rmsnorm_bf16(
             lds_sq[0] = rsqrtf(wsq / static_cast<float>(D) + eps);
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     float rstd = lds_sq[0];
     for (int32_t d = tid; d < D; d += 256) {
@@ -192,7 +292,129 @@ void k_rmsnorm_bf16(
     }
 }
 
-// 1 CTA (256 threads = 8 Wave32s) per row M for decoder.norm_out LayerNorm.
+// Vectorized BF16x8 LayerNorm (when (D & 7) == 0, 1 CTA per row, 0 global_inv).
+__global__ __launch_bounds__(256)
+void k_layernorm_bf16_vec8(
+    const __hip_bfloat16* __restrict__ x,
+    const __hip_bfloat16* __restrict__ weight,
+    const __hip_bfloat16* __restrict__ bias,
+    __hip_bfloat16* __restrict__ y,
+    int32_t M, int32_t d_vec8, float inv_D, float eps)
+{
+    __shared__ float lds_sum[8];
+    __shared__ float lds_sq[8];
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    if (row >= M) return;
+
+    const int32_t tid  = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wid  = tid >> 5;
+
+    const BF16x8* x_row = reinterpret_cast<const BF16x8*>(x + static_cast<int64_t>(row) * (d_vec8 << 3));
+    BF16x8* y_row       = reinterpret_cast<BF16x8*>(y + static_cast<int64_t>(row) * (d_vec8 << 3));
+    const BF16x8* w_row = reinterpret_cast<const BF16x8*>(weight);
+    const BF16x8* b_row = reinterpret_cast<const BF16x8*>(bias);
+
+    float sum = 0.0f;
+    float sq  = 0.0f;
+    if (d_vec8 <= 256) {
+        float vx[8];
+        if (tid < d_vec8) {
+            const BF16x8 px = x_row[tid];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                vx[i] = __bfloat162float(px.v[i]);
+                sum += vx[i];
+                sq = fmaf(vx[i], vx[i], sq);
+            }
+        }
+        sum = wave32_sum(sum);
+        sq  = wave32_sum(sq);
+        if (lane == 0) {
+            lds_sum[wid] = sum;
+            lds_sq[wid]  = sq;
+        }
+        lds_barrier_gfx12();
+        if (wid == 0) {
+            float ws  = (lane < 8) ? lds_sum[lane] : 0.0f;
+            float wsq = (lane < 8) ? lds_sq[lane]  : 0.0f;
+            ws  = wave32_sum(ws);
+            wsq = wave32_sum(wsq);
+            if (lane == 0) {
+                const float mean = ws * inv_D;
+                const float var  = fmaxf(0.0f, wsq * inv_D - mean * mean);
+                lds_sum[0] = mean;
+                lds_sq[0]  = rsqrtf(var + eps);
+            }
+        }
+        lds_barrier_gfx12();
+        if (tid < d_vec8) {
+            const float mean = lds_sum[0];
+            const float rstd = lds_sq[0];
+            const BF16x8 pw = w_row ? w_row[tid] : BF16x8{};
+            const BF16x8 pb = b_row ? b_row[tid] : BF16x8{};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float gn = (vx[i] - mean) * rstd;
+                const float w  = w_row ? __bfloat162float(pw.v[i]) : 1.0f;
+                const float b  = b_row ? __bfloat162float(pb.v[i]) : 0.0f;
+                vx[i] = fmaf(gn, w, b);
+            }
+            *reinterpret_cast<uint4*>(y_row + tid) = r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+                vx[0], vx[1], vx[2], vx[3], vx[4], vx[5], vx[6], vx[7]);
+        }
+        return;
+    }
+
+    for (int32_t d8 = tid; d8 < d_vec8; d8 += 256) {
+        const BF16x8 px = x_row[d8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = __bfloat162float(px.v[i]);
+            sum += v;
+            sq = fmaf(v, v, sq);
+        }
+    }
+    sum = wave32_sum(sum);
+    sq  = wave32_sum(sq);
+    if (lane == 0) {
+        lds_sum[wid] = sum;
+        lds_sq[wid]  = sq;
+    }
+    lds_barrier_gfx12();
+    if (wid == 0) {
+        float ws  = (lane < 8) ? lds_sum[lane] : 0.0f;
+        float wsq = (lane < 8) ? lds_sq[lane]  : 0.0f;
+        ws  = wave32_sum(ws);
+        wsq = wave32_sum(wsq);
+        if (lane == 0) {
+            const float mean = ws * inv_D;
+            const float var  = fmaxf(0.0f, wsq * inv_D - mean * mean);
+            lds_sum[0] = mean;
+            lds_sq[0]  = rsqrtf(var + eps);
+        }
+    }
+    lds_barrier_gfx12();
+    const float mean = lds_sum[0];
+    const float rstd = lds_sq[0];
+    for (int32_t d8 = tid; d8 < d_vec8; d8 += 256) {
+        const BF16x8 px = x_row[d8];
+        const BF16x8 pw = w_row ? w_row[d8] : BF16x8{};
+        const BF16x8 pb = b_row ? b_row[d8] : BF16x8{};
+        float vx[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float gn = (__bfloat162float(px.v[i]) - mean) * rstd;
+            const float w  = w_row ? __bfloat162float(pw.v[i]) : 1.0f;
+            const float b  = b_row ? __bfloat162float(pb.v[i]) : 0.0f;
+            vx[i] = fmaf(gn, w, b);
+        }
+        *reinterpret_cast<uint4*>(y_row + d8) = r9700::kernels::attn_detail::pack_8xf32_to_bf16_u4(
+            vx[0], vx[1], vx[2], vx[3], vx[4], vx[5], vx[6], vx[7]);
+    }
+}
+
+// 1 CTA (256 threads = 8 Wave32s) per row M for decoder.norm_out LayerNorm (general fallback, 0 global_inv).
 __global__ __launch_bounds__(256)
 void k_layernorm_bf16(
     const __hip_bfloat16* __restrict__ x,
@@ -226,7 +448,7 @@ void k_layernorm_bf16(
         lds_sum[wid] = sum;
         lds_sq[wid] = sq;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (wid == 0) {
         float ws = (lane < 8) ? lds_sum[lane] : 0.0f;
@@ -241,7 +463,7 @@ void k_layernorm_bf16(
             lds_sq[0] = rsqrtf(var + eps);
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     float mean = lds_sum[0];
     float rstd = lds_sq[0];
@@ -308,7 +530,7 @@ void k_qk_unit_rmsnorm_3d_rope_bf16(
             }
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (active && rot_dim <= 128) {
         for (int32_t p = lane; p < half_rot; p += 32) {
@@ -367,6 +589,57 @@ void k_scaled_residual_add_bf16(
     float d = __bfloat162float(delta[idx]);
     float s = scale_vec ? __bfloat162float(scale_vec[col]) : 1.0f;
     residual_inout[idx] = __float2bfloat16(fmaf(d, s, r));
+}
+
+// Bitwise-shift zero-division fast path for patch_size==16, patch_size_t==4, out_channels==3.
+// Grid: (latent_w, latent_h, batch * latent_t), Block: 256 (16x16 spatial pixels per patch).
+__global__ __launch_bounds__(256)
+void k_unpatchify_finalize_rgb_thwc_p16t4(
+    const __hip_bfloat16* __restrict__ proj_tokens,
+    float* __restrict__ out_rgb_bthwc,
+    int32_t seq_stride,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    r9700::kernels::FastDivmod fd_lt,
+    bool finalize_imagenet_rgb)
+{
+    const int32_t lw = static_cast<int32_t>(blockIdx.x);
+    const int32_t lh = static_cast<int32_t>(blockIdx.y);
+    uint32_t b_u = 0u, lt_u = 0u;
+    fd_lt.divmod(static_cast<uint32_t>(blockIdx.z), b_u, lt_u);
+    const int32_t b  = static_cast<int32_t>(b_u);
+    const int32_t lt = static_cast<int32_t>(lt_u);
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t dh  = tid >> 4;
+    const int32_t dw  = tid & 15;
+
+    const int64_t pidx = (static_cast<int64_t>(lt) * latent_h + lh) * latent_w + lw;
+    const __hip_bfloat16* tok = proj_tokens + (static_cast<int64_t>(b) * seq_stride + pidx) * 3072;
+
+    const int32_t out_t = latent_t << 2;
+    const int32_t out_h = latent_h << 4;
+    const int32_t out_w = latent_w << 4;
+    const int32_t fh = (lh << 4) + dh;
+    const int32_t fw = (lw << 4) + dw;
+    const int64_t frame_stride3 = static_cast<int64_t>(out_h) * out_w * 3;
+    float* out_base = out_rgb_bthwc + ((((static_cast<int64_t>(b) * out_t + (lt << 2)) * out_h + fh) * out_w + fw) * 3);
+
+    #pragma unroll
+    for (int32_t dt = 0; dt < 4; ++dt) {
+        const int32_t sub0 = (dt << 8) + tid;
+        float vr = __bfloat162float(tok[sub0]);
+        float vg = __bfloat162float(tok[sub0 + 1024]);
+        float vb = __bfloat162float(tok[sub0 + 2048]);
+        if (finalize_imagenet_rgb) {
+            vr = fminf(fmaxf(fmaf(vr, 0.229f, 0.485f), 0.0f), 1.0f);
+            vg = fminf(fmaxf(fmaf(vg, 0.224f, 0.456f), 0.0f), 1.0f);
+            vb = fminf(fmaxf(fmaf(vb, 0.225f, 0.406f), 0.0f), 1.0f);
+        }
+        float* dst = out_base + static_cast<int64_t>(dt) * frame_stride3;
+        dst[0] = vr;
+        dst[1] = vg;
+        dst[2] = vb;
+    }
 }
 
 __global__ __launch_bounds__(256)
@@ -548,7 +821,7 @@ void k_vit3d_flash_attn_d64_wmma_bf16(
             smem_k[r][d] = kv;
             smem_vt[d][r] = vv;
         }
-        __syncthreads();
+        lds_barrier_gfx12();
 
         // Process the two 16-key sub-tiles (ks = 0, 1)
         #pragma unroll
@@ -599,7 +872,7 @@ void k_vit3d_flash_attn_d64_wmma_bf16(
                 }
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
     }
 
     if (q_row < S) {
@@ -681,6 +954,14 @@ void launch_rmsnorm_bf16(
     if (M <= 0 || D <= 0) return;
     dim3 block(256);
     dim3 grid(static_cast<uint32_t>(M));
+    if (((D & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
+        (weight == nullptr || ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u))) {
+        hipLaunchKernelGGL(k_rmsnorm_bf16_vec8, grid, block, 0, stream,
+                           x, weight, y, M, D >> 3, 1.0f / static_cast<float>(D), eps);
+        return;
+    }
     hipLaunchKernelGGL(k_rmsnorm_bf16, grid, block, 0, stream, x, weight, y, M, D, eps);
 }
 
@@ -695,6 +976,15 @@ void launch_layernorm_bf16(
     if (M <= 0 || D <= 0) return;
     dim3 block(256);
     dim3 grid(static_cast<uint32_t>(M));
+    if (((D & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u) &&
+        (weight == nullptr || ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u)) &&
+        (bias == nullptr || ((reinterpret_cast<uintptr_t>(bias) & 15u) == 0u))) {
+        hipLaunchKernelGGL(k_layernorm_bf16_vec8, grid, block, 0, stream,
+                           x, weight, bias, y, M, D >> 3, 1.0f / static_cast<float>(D), eps);
+        return;
+    }
     hipLaunchKernelGGL(k_layernorm_bf16, grid, block, 0, stream, x, weight, bias, y, M, D, eps);
 }
 
@@ -764,6 +1054,17 @@ void launch_unpatchify_finalize_rgb_thwc(
     bool finalize_imagenet_rgb,
     hipStream_t stream)
 {
+    if (batch <= 0 || latent_t <= 0 || latent_h <= 0 || latent_w <= 0 ||
+        out_channels <= 0 || patch_size_t <= 0 || patch_size <= 0) return;
+    const int64_t b_lt = static_cast<int64_t>(batch) * latent_t;
+    if (patch_size == 16 && patch_size_t == 4 && out_channels == 3 && b_lt <= 65535) {
+        const auto fd_lt = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(latent_t));
+        dim3 grid(static_cast<uint32_t>(latent_w), static_cast<uint32_t>(latent_h), static_cast<uint32_t>(b_lt));
+        hipLaunchKernelGGL(k_unpatchify_finalize_rgb_thwc_p16t4, grid, dim3(256), 0, stream,
+                           proj_tokens, out_rgb_bthwc, seq_stride, latent_t, latent_h, latent_w,
+                           fd_lt, finalize_imagenet_rgb);
+        return;
+    }
     int64_t total = static_cast<int64_t>(batch) * (latent_t * patch_size_t) *
                     (latent_h * patch_size) * (latent_w * patch_size) * out_channels;
     if (total <= 0) return;
@@ -771,8 +1072,8 @@ void launch_unpatchify_finalize_rgb_thwc(
     dim3 grid(static_cast<uint32_t>((total + 255) / 256));
     hipLaunchKernelGGL(k_unpatchify_finalize_rgb_thwc, grid, block, 0, stream,
                        proj_tokens, out_rgb_bthwc, batch, seq_stride,
-                       latent_t, latent_h, latent_w, out_channels,
-                       patch_size_t, patch_size, finalize_imagenet_rgb);
+                       latent_t, latent_h, latent_w, out_channels, patch_size_t, patch_size,
+                       finalize_imagenet_rgb);
 }
 
 void launch_patchify_rgb_thwc_to_bf16(

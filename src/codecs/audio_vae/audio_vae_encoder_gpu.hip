@@ -7,6 +7,14 @@ namespace r9700::audio_vae::gpu_enc_kernels {
 
 namespace {
 
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 // Pure gfx1201 Wave32 butterfly reductions using DPP + permlane16 + permlanex16 (zero ds_bpermute!).
 __device__ __forceinline__ float wave32_sum(float v) {
     v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
@@ -140,14 +148,14 @@ void k_audio_enc_conv1d_tiled_f32(
                 smem_w[w_co_local][w_ci_local] = w_val;
             }
 
-            __syncthreads();
+            lds_barrier_gfx12();
 
             #pragma unroll
             for (int32_t c = 0; c < TILE_CI; ++c) {
                 acc = fmaf(smem_w[wave_co][c], smem_x[c][lane_t], acc);
             }
 
-            __syncthreads();
+            lds_barrier_gfx12();
         }
     }
 
@@ -307,7 +315,7 @@ void k_audio_enc_layernorm_f32(
     if ((tid & 31) == 0) {
         lds_sum[tid >> 5] = sum;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (tid == 0) {
         float total_sum = 0.0f;
@@ -315,7 +323,7 @@ void k_audio_enc_layernorm_f32(
         for (int32_t w = 0; w < 8; ++w) total_sum += lds_sum[w];
         s_mean = total_sum / static_cast<float>(dim);
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     const float mean = s_mean;
     float sq = 0.0f;
@@ -327,7 +335,7 @@ void k_audio_enc_layernorm_f32(
     if ((tid & 31) == 0) {
         lds_sq[tid >> 5] = sq;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (tid == 0) {
         float total_sq = 0.0f;
@@ -336,7 +344,7 @@ void k_audio_enc_layernorm_f32(
         const float var = total_sq / static_cast<float>(dim);
         s_rstd = rsqrtf(var + eps);
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     const float rstd = s_rstd;
     for (int32_t i = tid; i < dim; i += 256) {
@@ -378,7 +386,7 @@ void k_audio_enc_causal_attn_f32(
         s_q[d] = q_ptr[d];
         s_out[d] = 0.0f;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     const float scale = rsqrtf(static_cast<float>(head_dim));
     const int32_t k_start = (window_size > 0 && (qi - window_size + 1) > 0) ? (qi - window_size + 1) : 0;
@@ -397,7 +405,7 @@ void k_audio_enc_causal_attn_f32(
         if ((tid & 31) == 0) {
             s_red[tid >> 5] = partial;
         }
-        __syncthreads();
+        lds_barrier_gfx12();
 
         if (tid == 0) {
             float dot = 0.0f;
@@ -405,7 +413,7 @@ void k_audio_enc_causal_attn_f32(
             for (int32_t w = 0; w < 8; ++w) dot += s_red[w];
             s_dot = dot * scale;
         }
-        __syncthreads();
+        lds_barrier_gfx12();
 
         const float score = s_dot;
         const float new_max = fmaxf(max_s, score);
@@ -418,7 +426,7 @@ void k_audio_enc_causal_attn_f32(
         for (int32_t d = tid; d < head_dim && d < kMaxHeadDim; d += 256) {
             s_out[d] = fmaf(s_out[d], rescale, weight_k * v_ptr[d]);
         }
-        __syncthreads();
+        lds_barrier_gfx12();
     }
 
     const float inv_sum = 1.0f / fmaxf(sum_exp, 1e-30f);

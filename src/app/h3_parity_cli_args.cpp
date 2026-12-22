@@ -206,6 +206,54 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--shift-v") return parse_f32(v, r.shift_v);
     if (f == "--shift-a") return parse_f32(v, r.shift_a);
     if (f == "--spark-topk") return parse_f32(v, r.spark_topk);
+    if (f == "--spark-topk-schedule") { r.spark_topk_schedule = trim_copy(v); return true; }
+    if (f == "--pass2-spark-topk-schedule") { r.pass2_spark_topk_schedule = trim_copy(v); return true; }
+    if (f == "--spark-layer-mask-reuse") {
+        int32_t lv = 0;
+        if (!parse_i32(v, lv) || (lv != 1 && lv != 2)) {
+            set_err(err, "--spark-layer-mask-reuse must be 1 or 2");
+            return false;
+        }
+        r.spark_layer_mask_reuse = lv;
+        return true;
+    }
+    if (f == "--controlnet") { r.controlnet_path = std::string(v); return true; }
+    if (f == "--control-video") { r.control_video_path = std::string(v); return true; }
+    if (f == "--control-image") { r.control_image_path = std::string(v); return true; }
+    if (f == "--control-mode") return parse_h3_controlnet_mode(v, r.control_mode, err);
+    if (f == "--control-strength") {
+        float sv = 0.0f;
+        if (!parse_f32(v, sv) || sv < 0.0f || sv > 10.0f) {
+            set_err(err, "--control-strength must be in [0.0, 10.0]");
+            return false;
+        }
+        r.control_strength = sv;
+        return true;
+    }
+    if (f == "--control-start") {
+        float sv = 0.0f;
+        if (!parse_f32(v, sv) || sv < 0.0f || sv > 1.0f) {
+            set_err(err, "--control-start must be in [0.0, 1.0]");
+            return false;
+        }
+        r.control_start = sv;
+        return true;
+    }
+    if (f == "--control-end") {
+        float sv = 0.0f;
+        if (!parse_f32(v, sv) || sv < 0.0f || sv > 1.0f) {
+            set_err(err, "--control-end must be in [0.0, 1.0]");
+            return false;
+        }
+        r.control_end = sv;
+        return true;
+    }
+    if (f == "--control-inpaint-mask") { r.control_inpaint_mask_path = std::string(v); return true; }
+    if (f == "--control-source-video") { r.control_source_video_path = std::string(v); return true; }
+    if (f == "--pass2-controlnet") { r.pass2_controlnet = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
+    if (f == "--prompt-cache-dir") { r.prompt_cache_dir = std::string(v); return true; }
+    if (f == "--no-prompt-cache") { r.no_prompt_cache = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
+    if (f == "--keep-qwen-pagecache") { r.keep_qwen_pagecache = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--reuse-kv") { r.reuse_kv = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--lock-audio") { r.lock_audio = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--ref-video-audio") {
@@ -328,6 +376,27 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             }
             continue;
         }
+        if (a == "--pass2-controlnet") {
+            req.pass2_controlnet = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.pass2_controlnet = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-prompt-cache") {
+            req.no_prompt_cache = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.no_prompt_cache = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--keep-qwen-pagecache") {
+            req.keep_qwen_pagecache = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.keep_qwen_pagecache = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -370,15 +439,23 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (k == "upscaler_3d_path") return std::string("--upscaler-3d");
         if (k == "first_frame_path") return std::string("--first-frame");
         if (k == "last_frame_path") return std::string("--last-frame");
+        if (k == "controlnet_path") return std::string("--controlnet");
+        if (k == "control_video_path") return std::string("--control-video");
+        if (k == "control_image_path") return std::string("--control-image");
+        if (k == "control_inpaint_mask_path") return std::string("--control-inpaint-mask");
+        if (k == "control_source_video_path") return std::string("--control-source-video");
         for (char& ch : k) if (ch == '_') ch = '-';
         return "--" + k;
     };
     for (size_t idx = 0; idx < root.keys.size(); ++idx) {
         const std::string& k = root.keys[idx]; const JVal& v = root.vals[idx];
         if (v.k == JVal::Null) continue;
-        if (k == "twopass" || k == "two_pass" || k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" || k == "plan_only" || k == "dry_run") {
+        if (k == "twopass" || k == "two_pass" || k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" ||
+            k == "pass2_controlnet" || k == "no_prompt_cache" || k == "keep_qwen_pagecache" ||
+            k == "plan_only" || k == "dry_run") {
             if (v.k != JVal::Bool) { set_err(err, k + " must be bool"); return false; }
-            if (k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio") {
+            if (k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" ||
+                k == "pass2_controlnet" || k == "no_prompt_cache" || k == "keep_qwen_pagecache") {
                 push_opt(to_flag(k), v.b ? "1" : "0");
             } else if (v.b) {
                 synth.push_back(k == "two_pass" ? "--two-pass" : to_flag(k));
@@ -393,7 +470,7 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
             bool is_int = (k == "width" || k == "height" || k == "frames" || k == "length" || k == "seed" ||
                            k == "steps" || k == "pass2_steps" || k == "dense_steps" || k == "pass2_dense_steps" ||
                            k == "pass2_width" || k == "pass2_height" || k == "pass2_seed" ||
-                           k == "text_len" || k == "neg_text_len");
+                           k == "text_len" || k == "neg_text_len" || k == "spark_layer_mask_reuse");
             if (is_int && std::floor(v.n) != v.n) { set_err(err, k + " must be integer"); return false; }
             push_opt(to_flag(k), is_int ? std::to_string(static_cast<int64_t>(v.n)) : std::to_string(v.n));
         } else if (k == "loras" || k == "pass2_loras") {
@@ -445,11 +522,37 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     if (!clean_p(req.models_dir, "models-dir") || !clean_p(req.dit_model_path, "dit-model") ||
         !clean_p(req.qwen_model_path, "qwen-model") || !clean_p(req.video_vae_path, "video-vae") ||
         !clean_p(req.audio_vae_path, "audio-vae") || !clean_p(req.image_vae_path, "image-vae") ||
-        !clean_p(req.upscaler_3d_path, "upscaler")) {
+        !clean_p(req.upscaler_3d_path, "upscaler") || !clean_p(req.controlnet_path, "controlnet") ||
+        !clean_p(req.control_video_path, "control-video") || !clean_p(req.control_image_path, "control-image") ||
+        !clean_p(req.control_inpaint_mask_path, "control-inpaint-mask") ||
+        !clean_p(req.control_source_video_path, "control-source-video") ||
+        !clean_p(req.prompt_cache_dir, "prompt-cache-dir")) {
         return false;
     }
     for (const auto& l : req.loras) if (!clean_p(l.path, "lora")) return false;
     for (const auto& l : req.pass2_loras) if (!clean_p(l.path, "pass2-lora")) return false;
+
+    if (!req.controlnet_path.empty()) {
+        const bool is_bare_name = (req.controlnet_path.find('/') == std::string::npos &&
+                                   req.controlnet_path.find('\\') == std::string::npos &&
+                                   !req.controlnet_path.starts_with("synth://"));
+        if (is_bare_name) {
+            const std::filesystem::path base = req.models_dir.empty()
+                ? std::filesystem::path(r9700::default_models_dir())
+                : std::filesystem::path(req.models_dir);
+            req.controlnet_path = (base / "model_patches" / req.controlnet_path).string();
+        }
+        if (req.control_strength > 0.0f) {
+            if (req.control_video_path.empty() && req.control_image_path.empty()) {
+                set_err(err, "--controlnet requires --control-video or --control-image when control_strength > 0");
+                return false;
+            }
+            if (req.control_mode == H3ControlNetMode::Inpaint && req.control_inpaint_mask_path.empty()) {
+                set_err(err, "--control-mode inpaint requires --control-inpaint-mask");
+                return false;
+            }
+        }
+    }
 
     H3FullModeSpec sp{};
     sp.mode = req.mode; sp.width = req.width; sp.height = req.height; sp.auto_align_canvas = false;
@@ -457,7 +560,10 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     sp.cfg = req.cfg; sp.prompt = req.prompt; sp.negative_prompt = req.negative_prompt;
     sp.text_len = std::max<int32_t>(1, req.text_len); sp.neg_text_len = std::max<int32_t>(1, req.neg_text_len);
     sp.shift_v = req.shift_v; sp.shift_a = req.shift_a; sp.dense_steps = req.dense_steps;
-    sp.spark_topk = req.spark_topk; sp.reuse_kv = req.reuse_kv; sp.lock_audio = req.lock_audio;
+    sp.spark_topk = req.spark_topk;
+    sp.spark_topk_schedule = req.spark_topk_schedule;
+    sp.spark_layer_mask_reuse = req.spark_layer_mask_reuse;
+    sp.reuse_kv = req.reuse_kv; sp.lock_audio = req.lock_audio;
     sp.loras = (!req.twopass && req.loras.empty()) ? req.pass2_loras : req.loras;
     sp.dit_model_path = req.dit_model_path; sp.qwen_model_path = req.qwen_model_path;
     sp.video_vae_path = req.video_vae_path; sp.audio_vae_path = req.audio_vae_path; sp.image_vae_path = req.image_vae_path;
@@ -471,9 +577,44 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     for (const auto& vd : req.ref_videos) sp.ref_videos.push_back({vd.width > 0 ? vd.width : req.width, vd.height > 0 ? vd.height : req.height, vd.frame_count > 0 ? vd.frame_count : req.frames, vd.has_soundtrack, vd.soundtrack_audio_latent_t, nullptr, 0, nullptr, 0});
     int32_t def_at = temporal_shape(req.frames).audio_latent_t;
     for (const auto& au : req.ref_audios) sp.ref_audios.push_back({au.audio_latent_t > 0 ? au.audio_latent_t : def_at, nullptr, 0});
+    if (!req.controlnet_path.empty()) {
+        sp.controlnet.enabled = true;
+        sp.controlnet.model_patch_path = req.controlnet_path;
+        sp.controlnet.mode = req.control_mode;
+        sp.controlnet.control_video_path = req.control_video_path;
+        sp.controlnet.control_image_path = req.control_image_path;
+        sp.controlnet.inpaint_mask_path = req.control_inpaint_mask_path;
+        sp.controlnet.source_video_path = req.control_source_video_path;
+        sp.controlnet.strength = req.control_strength;
+        sp.controlnet.start_percent = req.control_start;
+        sp.controlnet.end_percent = req.control_end;
+        sp.controlnet.pass2_enabled = req.pass2_controlnet;
+        sp.controlnet.has_control_video = !req.control_video_path.empty() || !req.control_image_path.empty();
+        sp.controlnet.has_mask = !req.control_inpaint_mask_path.empty();
+        sp.controlnet.has_source_video = !req.control_source_video_path.empty();
+    }
     if (req.twopass) {
-        std::vector<H3LoraSpec> s2_loras = req.pass2_loras.empty() ? req.loras : req.pass2_loras;
-        sp.twopass = {true, req.pass2_width, req.pass2_height, req.pass2_steps, req.pass2_denoise, req.pass2_cfg, req.shift_v, req.shift_a, req.pass2_dense_steps, req.spark_topk, req.reuse_kv, true, req.pass2_seed_override, 0, std::move(s2_loras), req.upscaler_3d_path, 32768.0};
+        std::vector<H3LoraSpec> s2_loras = req.pass2_loras;
+        sp.twopass = H3TwoPassSpec{};
+        sp.twopass.enabled = true;
+        sp.twopass.stage2_width = req.pass2_width;
+        sp.twopass.stage2_height = req.pass2_height;
+        sp.twopass.stage2_steps = req.pass2_steps;
+        sp.twopass.stage2_denoise = req.pass2_denoise;
+        sp.twopass.stage2_cfg = req.pass2_cfg;
+        sp.twopass.stage2_shift_v = req.shift_v;
+        sp.twopass.stage2_shift_a = req.shift_a;
+        sp.twopass.stage2_dense_steps = req.pass2_dense_steps;
+        sp.twopass.stage2_spark_topk = req.spark_topk;
+        sp.twopass.stage2_reuse_kv = req.reuse_kv;
+        sp.twopass.stage2_lock_audio = true;
+        sp.twopass.stage2_seed_override = req.pass2_seed_override;
+        sp.twopass.stage2_seed_offset = 0;
+        sp.twopass.stage2_loras = std::move(s2_loras);
+        sp.twopass.upscaler_3d_path = req.upscaler_3d_path;
+        sp.twopass.vram_budget_mib = 32768.0;
+        sp.twopass.stage2_spark_topk_schedule = req.pass2_spark_topk_schedule;
+        sp.twopass.stage2_spark_layer_mask_reuse = req.spark_layer_mask_reuse;
     }
     H3ValidatedModePlan val{};
     if (!validate_h3_full_mode_spec(sp, val, err)) return false;
@@ -481,7 +622,7 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     out_plan = {std::move(req), std::move(sp), std::move(val), {
         {H3PipelineStageId::StageA_EncodeCond, "A", "StageA_EncodeCond", true, 11400.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageB1_Pass1DiT, "B1", "StageB1_Pass1DiT", true, 22900.0, kParityVmmPostFreeGateMiB},
-        {H3PipelineStageId::StageC_LatentUpscale3D, "C", "StageC_LatentUpscale3D", is_tp, 3400.0, kParityVmmPostFreeGateMiB},
+        {H3PipelineStageId::StageC_LatentUpscale3D, "C", "StageC_LatentUpscale3D", is_tp, 23900.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageB2_Pass2DiT, "B2", "StageB2_Pass2DiT", is_tp, 24500.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageD_DecodeMux, "D", "StageD_DecodeMux", true, 7400.0, kParityVmmPostFreeGateMiB},
     }, is_tp};

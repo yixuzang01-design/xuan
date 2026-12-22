@@ -1,11 +1,15 @@
 #include "codecs/video_vae/video_vae_gpu.hpp"
+#include "r9700/arena.hpp"
 #include "r9700/pinned_copy.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <tuple>
 
 namespace r9700::video_vae {
 namespace {
@@ -27,7 +31,7 @@ inline bool check_hip(hipError_t st, const char* what, std::string* err) {
 }
 
 bool upload_as_bf16(
-    VmmPool& pool, void* scratch, size_t scratch_cap, PinnedStagingBuffer& h2d_stage,
+    VmmPool& pool, void* scratch, size_t scratch_cap, DoublePinnedStagingBuffer& h2d_stage,
     const void* host_ptr, DType src_dtype, size_t numel,
     const __hip_bfloat16*& out_dev, hipStream_t stream, std::string* err)
 {
@@ -36,7 +40,7 @@ bool upload_as_bf16(
     if (!dst) { if (err) *err = "sub_alloc BF16 failed"; return false; }
     out_dev = dst;
     if (src_dtype == DType::BF16) {
-        if (!h2d_stage.h2d(dst, host_ptr, numel * 2ULL, stream)) {
+        if (!h2d_stage.h2d_async(dst, host_ptr, numel * 2ULL, stream)) {
             if (err) *err = "up_bf16: pinned H2D failed";
             return false;
         }
@@ -44,7 +48,7 @@ bool upload_as_bf16(
     }
     const size_t src_b = numel * dtype_bytes(src_dtype);
     if (src_b > scratch_cap) { if (err) *err = "upload scratch overflow"; return false; }
-    if (!h2d_stage.h2d(scratch, host_ptr, src_b, stream)) {
+    if (!h2d_stage.h2d_async(scratch, host_ptr, src_b, stream)) {
         if (err) *err = "up_scr: pinned H2D failed";
         return false;
     }
@@ -60,7 +64,7 @@ bool upload_as_bf16(
 }
 
 bool upload_linear(
-    VmmPool& pool, void* scratch, size_t scratch_cap, PinnedStagingBuffer& h2d_stage,
+    VmmPool& pool, void* scratch, size_t scratch_cap, DoublePinnedStagingBuffer& h2d_stage,
     const VaeLinearHostDesc& h,
     const __hip_bfloat16*& d_w, const __hip_bfloat16*& d_b, QuantWeightView& qv,
     hipStream_t stream, std::string* err)
@@ -75,8 +79,8 @@ bool upload_linear(
         auto* d_q = static_cast<int8_t*>(pool.sub_alloc(tiled_b, 256));
         auto* d_s = static_cast<float*>(pool.sub_alloc(static_cast<size_t>(h.out_features) * 4ULL, 256));
         if (!d_q || !d_s) { if (err) *err = "sub_alloc i8 failed"; return false; }
-        if (!h2d_stage.h2d(scratch, h.weight, raw_b, stream) ||
-            !h2d_stage.h2d(d_s, h.weight_scale, static_cast<size_t>(h.out_features) * 4ULL, stream)) {
+        if (!h2d_stage.h2d_async(scratch, h.weight, raw_b, stream) ||
+            !h2d_stage.h2d_async(d_s, h.weight_scale, static_cast<size_t>(h.out_features) * 4ULL, stream)) {
             if (err) *err = "i8.w/s: pinned H2D failed";
             return false;
         }
@@ -171,18 +175,18 @@ bool stage_video_vae_decoder_gpu(
     sess.d_latents_std = static_cast<float*>(pool.sub_alloc(cfg.latents_std.size() * 4ULL, 256));
     sess.d_post_quant_w = static_cast<float*>(pool.sub_alloc(pq_w.size() * 4ULL, 256));
     sess.d_post_quant_b = pq_b.empty() ? nullptr : static_cast<float*>(pool.sub_alloc(pq_b.size() * 4ULL, 256));
-    PinnedStagingBuffer h2d_stage;
+    DoublePinnedStagingBuffer h2d_stage;
     if (!h2d_stage.init()) {
         if (err) *err = "hipHostMalloc failed for VideoVAE H2D staging";
         return false;
     }
-    if (!h2d_stage.h2d(sess.d_latents_mean, cfg.latents_mean.data(), cfg.latents_mean.size() * 4ULL, stream) ||
-        !h2d_stage.h2d(sess.d_latents_std, cfg.latents_std.data(), cfg.latents_std.size() * 4ULL, stream) ||
-        !h2d_stage.h2d(sess.d_post_quant_w, pq_w.data(), pq_w.size() * 4ULL, stream)) {
+    if (!h2d_stage.h2d_async(sess.d_latents_mean, cfg.latents_mean.data(), cfg.latents_mean.size() * 4ULL, stream) ||
+        !h2d_stage.h2d_async(sess.d_latents_std, cfg.latents_std.data(), cfg.latents_std.size() * 4ULL, stream) ||
+        !h2d_stage.h2d_async(sess.d_post_quant_w, pq_w.data(), pq_w.size() * 4ULL, stream)) {
         if (err) *err = "VideoVAE mean/std/pq_w pinned H2D failed";
         return false;
     }
-    if (sess.d_post_quant_b && !h2d_stage.h2d(sess.d_post_quant_b, pq_b.data(), pq_b.size() * 4ULL, stream)) {
+    if (sess.d_post_quant_b && !h2d_stage.h2d_async(sess.d_post_quant_b, pq_b.data(), pq_b.size() * 4ULL, stream)) {
         if (err) *err = "VideoVAE pq_b pinned H2D failed";
         return false;
     }
@@ -210,6 +214,10 @@ bool stage_video_vae_decoder_gpu(
             !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.ff_w1, dv.ff_w1_bf16_w, dv.ff_w1_bf16_b, dv.ff_w1_i8, stream, err) ||
             !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.ff_w2, dv.ff_w2_bf16_w, dv.ff_w2_bf16_b, dv.ff_w2_i8, stream, err) ||
             !upload_as_bf16(pool, sc, scratch_cap, h2d_stage, hs.scale2, hs.scale2_dtype, static_cast<size_t>(D), dv.scale2_bf16, stream, err)) return false;
+    }
+    if (!h2d_stage.flush()) {
+        if (err) *err = "VideoVAE H2D staging flush failed";
+        return false;
     }
     return check_hip(hipStreamSynchronize(stream), "stage_sync", err);
 }
@@ -257,22 +265,49 @@ void release_video_vae_decoder_gpu(VideoVaeGpuSession& sess) {
     sess.blend_arena_bytes = 0;
 }
 
-bool decode_video_vae_latents_gpu(
-    VideoVaeGpuSession& sess, const float* h_z_ncthw,
-    int32_t batch, int32_t channels, int32_t latent_t, int32_t latent_h, int32_t latent_w,
-    std::vector<float>& out_frames_thwc_f32,
-    int32_t& out_num_frames, int32_t& out_height, int32_t& out_width,
-    hipStream_t stream, std::string* err)
+namespace {
+
+struct VaeDecodeImplResult {
+    int32_t out_num_frames = 0;
+    int32_t out_height = 0;
+    int32_t out_width = 0;
+};
+
+bool decode_video_vae_latents_core(
+    VideoVaeGpuSession& sess,
+    const float* h_z_ncthw,
+    int32_t batch,
+    int32_t channels,
+    int32_t latent_t,
+    int32_t latent_h,
+    int32_t latent_w,
+    int32_t max_output_frames,
+    std::vector<float>* out_frames_thwc_f32,
+    StreamingMp4Muxer* stream_muxer,
+    VaeDecodeImplResult& res,
+    hipStream_t stream,
+    std::string* err)
 {
     if (!sess.vae || !sess.pool || !sess.pool->has_active_stage() || !h_z_ncthw || batch != 1 || latent_t <= 0) {
         if (err) *err = "invalid decode_video_vae_latents_gpu args or inactive VmmPool stage";
         return false;
     }
+    const bool u8_stream_mode = (stream_muxer != nullptr);
+    if (!u8_stream_mode && !out_frames_thwc_f32) {
+        if (err) *err = "decode_video_vae_latents_core requires F32 sink or StreamingMp4Muxer";
+        return false;
+    }
     const auto& cfg = sess.vae->config();
     const int32_t p = cfg.patch_size, pt = cfg.patch_size_t;
-    out_height = latent_h * p;
-    out_width = latent_w * p;
-    out_num_frames = compute_decoded_frame_count(latent_t, pt, cfg.clip_length, cfg.token_drop, false);
+    res.out_height = latent_h * p;
+    res.out_width = latent_w * p;
+    const int32_t full_num_frames = compute_decoded_frame_count(latent_t, pt, cfg.clip_length, cfg.token_drop, false);
+    res.out_num_frames = (max_output_frames > 0 && max_output_frames < full_num_frames)
+                             ? max_output_frames
+                             : full_num_frames;
+    const int32_t out_height = res.out_height;
+    const int32_t out_width = res.out_width;
+    const int32_t out_num_frames = res.out_num_frames;
 
     const bool single_frame = (latent_t == 1);
     const int32_t frame_pre_pad = py_mod_pos(-cfg.clip_length, pt);
@@ -296,9 +331,11 @@ bool decode_video_vae_latents_gpu(
     const int32_t nh = static_cast<int32_t>(tiles_h.starts.size());
     const int32_t nw = static_cast<int32_t>(tiles_w.starts.size());
     const size_t frame_elems = static_cast<size_t>(out_height) * out_width * cfg.out_channels;
-    out_frames_thwc_f32.assign(static_cast<size_t>(out_num_frames) * frame_elems, 0.0f);
+    if (!u8_stream_mode) {
+        out_frames_thwc_f32->assign(static_cast<size_t>(out_num_frames) * frame_elems, 0.0f);
+    }
 
-    std::vector<float> h_z_sub, h_tile_rgb, prev_tail;
+    std::vector<float> h_z_sub;
     int32_t prev_tail_frames = 0, write_cursor = 0;
     int32_t rope_t = -1, rope_h = -1, rope_w = -1;
     double t_h2d = 0.0, t_vit = 0.0, t_d2h = 0.0, t_blend = 0.0, t_fin = 0.0;
@@ -340,12 +377,15 @@ bool decode_video_vae_latents_gpu(
     for (float& ws : inv_wsum) ws = 1.0f / std::max(ws, 1e-8f);
 
     std::vector<SpatialTileGpuDesc> h_descs(tile_jobs.size());
+    std::vector<VaeTileGatherDesc> h_gather_descs(tile_jobs.size());
     std::vector<float> h_all_tile_w;
     h_all_tile_w.reserve(tile_jobs.size() * static_cast<size_t>(cfg.tile_size) * cfg.tile_size);
     for (size_t ti = 0; ti < tile_jobs.size(); ++ti) {
         h_descs[ti].py0 = tile_jobs[ti].py0;
         h_descs[ti].px0 = tile_jobs[ti].px0;
         h_descs[ti].w_offset = static_cast<int32_t>(h_all_tile_w.size());
+        h_gather_descs[ti].ly0 = tile_jobs[ti].ly0;
+        h_gather_descs[ti].lx0 = tile_jobs[ti].lx0;
         h_all_tile_w.insert(h_all_tile_w.end(), tile_jobs[ti].w_yx.begin(), tile_jobs[ti].w_yx.end());
     }
 
@@ -355,35 +395,90 @@ bool decode_video_vae_latents_gpu(
     auto ba_alloc = [&](size_t bytes) -> void* {
         size_t al = align256(bytes);
         if (ba_off + al > sess.blend_arena_bytes) return nullptr;
-        void* p = sess.d_blend_arena + ba_off;
+        void* ptr = sess.d_blend_arena + ba_off;
         ba_off += al;
-        return p;
+        return ptr;
     };
     auto* d_descs = static_cast<SpatialTileGpuDesc*>(ba_alloc(h_descs.size() * sizeof(SpatialTileGpuDesc)));
+    auto* d_gather_descs = static_cast<VaeTileGatherDesc*>(ba_alloc(h_gather_descs.size() * sizeof(VaeTileGatherDesc)));
+    auto* d_cursor = static_cast<VaeChunkBatchCursor*>(ba_alloc(sizeof(VaeChunkBatchCursor)));
     auto* d_tile_w = static_cast<float*>(ba_alloc(h_all_tile_w.size() * 4ULL));
     auto* d_inv_wsum = static_cast<float*>(ba_alloc(inv_wsum.size() * 4ULL));
     auto* d_chunk_acc = static_cast<float*>(ba_alloc(static_cast<size_t>(max_clip_frames) * frame_elems * 4ULL));
     auto* d_prev_tail = static_cast<float*>(ba_alloc(static_cast<size_t>(max_tail_frames) * frame_elems * 4ULL));
-    auto* d_out_chunk = static_cast<float*>(ba_alloc(static_cast<size_t>(chunk_dec) * frame_elems * 4ULL));
-    if (!d_descs || !d_tile_w || !d_inv_wsum || !d_chunk_acc || !d_prev_tail || !d_out_chunk) {
+    float* d_out_chunk_f32 = nullptr;
+    uint8_t* d_out_chunk_u8[2] = {nullptr, nullptr};
+    if (u8_stream_mode) {
+        const size_t u8_chunk_bytes = static_cast<size_t>(chunk_dec) * frame_elems;
+        d_out_chunk_u8[0] = static_cast<uint8_t*>(ba_alloc(u8_chunk_bytes));
+        d_out_chunk_u8[1] = static_cast<uint8_t*>(ba_alloc(u8_chunk_bytes));
+    } else {
+        d_out_chunk_f32 = static_cast<float*>(ba_alloc(static_cast<size_t>(chunk_dec) * frame_elems * 4ULL));
+    }
+    if (!d_descs || !d_gather_descs || !d_cursor || !d_tile_w || !d_inv_wsum || !d_chunk_acc || !d_prev_tail ||
+        (u8_stream_mode ? (!d_out_chunk_u8[0] || !d_out_chunk_u8[1]) : !d_out_chunk_f32)) {
         if (err) *err = "blend_arena sub_alloc overflow";
         return false;
     }
+
+    const size_t z_full_bytes = static_cast<size_t>(channels) * latent_t * latent_h * latent_w * sizeof(float);
+    auto* d_z_full = static_cast<float*>(ba_alloc(z_full_bytes));
+    const bool use_d_z_full = (d_z_full != nullptr);
+
     PinnedStagingBuffer io_stage;
     if (!io_stage.init()) {
         if (err) *err = "hipHostMalloc failed for VideoVAE decode IO staging";
         return false;
     }
-    if (!io_stage.h2d(d_descs, h_descs.data(), h_descs.size() * sizeof(SpatialTileGpuDesc), stream) ||
-        !io_stage.h2d(d_tile_w, h_all_tile_w.data(), h_all_tile_w.size() * 4ULL, stream) ||
-        !io_stage.h2d(d_inv_wsum, inv_wsum.data(), inv_wsum.size() * 4ULL, stream)) {
-        if (err) *err = "h2d_descs/tw/iw: pinned H2D failed";
+    {   // One-shot H2D for tile descriptors, blend weights, and full latent tensor.
+        auto tz0 = std::chrono::steady_clock::now();
+        DoublePinnedStagingBuffer init_stage;
+        if (!init_stage.init()) {
+            if (err) *err = "hipHostMalloc failed for VideoVAE init H2D staging";
+            return false;
+        }
+        if (!init_stage.h2d_async(d_descs, h_descs.data(), h_descs.size() * sizeof(SpatialTileGpuDesc), stream) ||
+            !init_stage.h2d_async(d_gather_descs, h_gather_descs.data(), h_gather_descs.size() * sizeof(VaeTileGatherDesc), stream) ||
+            !init_stage.h2d_async(d_tile_w, h_all_tile_w.data(), h_all_tile_w.size() * 4ULL, stream) ||
+            !init_stage.h2d_async(d_inv_wsum, inv_wsum.data(), inv_wsum.size() * 4ULL, stream) ||
+            (use_d_z_full && !init_stage.h2d_async(d_z_full, h_z_ncthw, z_full_bytes, stream)) ||
+            !init_stage.flush()) {
+            if (err) *err = "h2d_init: pinned H2D failed";
+            return false;
+        }
+        auto tz1 = std::chrono::steady_clock::now();
+        t_h2d += std::chrono::duration<double>(tz1 - tz0).count();
+    }
+
+    // Small pinned host cursor table so per-batch cursor updates are 100% async and never stall.
+    struct PinnedCursorTable {
+        VaeChunkBatchCursor* ptr = nullptr;
+        size_t cap = 0;
+        ~PinnedCursorTable() { if (ptr) (void)hipHostFree(ptr); }
+        bool init(size_t n) {
+            cap = std::max<size_t>(n, 16ULL);
+            return hipHostMalloc(reinterpret_cast<void**>(&ptr), cap * sizeof(VaeChunkBatchCursor), hipHostMallocDefault) == hipSuccess && ptr;
+        }
+    } pinned_cursors;
+    const size_t max_batches = static_cast<size_t>(num_chunks) * std::max<size_t>(1ULL, tile_jobs.size());
+    if (use_d_z_full && !pinned_cursors.init(max_batches)) {
+        if (err) *err = "hipHostMalloc failed for VideoVAE cursor table";
         return false;
     }
+    size_t cursor_slot = 0;
 
     const int32_t D = cfg.decoder_dim, P_out = sess.vae->decoder_proj_out().out_features;
     const int32_t max_b = std::max(1, sess.max_tile_batch);
     const bool prof = (std::getenv("R9700_VAE_PROFILE") != nullptr);
+    const bool disable_graph = prof || (std::getenv("R9700_VAE_NO_GRAPH") != nullptr);
+
+    using GraphKey = std::tuple<int32_t, int32_t, int32_t, int32_t>; // (clip_t, ly_len, lx_len, b_cur)
+    struct GraphSlot {
+        bool warmed = false;
+        bool failed = false;
+        r9700::GraphRunner runner;
+    };
+    std::map<GraphKey, GraphSlot> graph_cache;
 
     for (int32_t ci = 0; ci < num_chunks; ++ci) {
         const int32_t t0 = ci * tok_chunk;
@@ -408,25 +503,33 @@ bool decode_video_vae_latents_gpu(
             }
 
             auto ts0 = std::chrono::steady_clock::now();
-            const size_t one_z_elems = static_cast<size_t>(channels) * clip_t * ly_len * lx_len;
-            h_z_sub.resize(static_cast<size_t>(b_cur) * one_z_elems);
-            for (int32_t bi = 0; bi < b_cur; ++bi) {
-                const auto& jb = tile_jobs[t_cursor + static_cast<size_t>(bi)];
-                float* dst_b = h_z_sub.data() + static_cast<size_t>(bi) * one_z_elems;
-                for (int32_t c = 0; c < channels; ++c) {
-                    for (int32_t dt = 0; dt < clip_t; ++dt) {
-                        const int32_t src_t = std::min(t0 + dt, latent_t - 1);
-                        for (int32_t dy = 0; dy < ly_len; ++dy) {
-                            const float* sr = h_z_ncthw + (((static_cast<size_t>(c) * latent_t + src_t) * latent_h + (jb.ly0 + dy)) * latent_w + jb.lx0);
-                            float* dr = dst_b + (((static_cast<size_t>(c) * clip_t + dt) * ly_len + dy) * lx_len);
-                            std::memcpy(dr, sr, static_cast<size_t>(lx_len) * 4ULL);
+            if (use_d_z_full) {
+                pinned_cursors.ptr[cursor_slot] = VaeChunkBatchCursor{t0, static_cast<int32_t>(t_cursor)};
+                if (!check_hip(hipMemcpyAsync(
+                        d_cursor, &pinned_cursors.ptr[cursor_slot], sizeof(VaeChunkBatchCursor),
+                        hipMemcpyHostToDevice, stream), "h2d_cursor", err)) return false;
+                ++cursor_slot;
+            } else {
+                const size_t one_z_elems = static_cast<size_t>(channels) * clip_t * ly_len * lx_len;
+                h_z_sub.resize(static_cast<size_t>(b_cur) * one_z_elems);
+                for (int32_t bi = 0; bi < b_cur; ++bi) {
+                    const auto& jb = tile_jobs[t_cursor + static_cast<size_t>(bi)];
+                    float* dst_b = h_z_sub.data() + static_cast<size_t>(bi) * one_z_elems;
+                    for (int32_t c = 0; c < channels; ++c) {
+                        for (int32_t dt = 0; dt < clip_t; ++dt) {
+                            const int32_t src_t = std::min(t0 + dt, latent_t - 1);
+                            for (int32_t dy = 0; dy < ly_len; ++dy) {
+                                const float* sr = h_z_ncthw + (((static_cast<size_t>(c) * latent_t + src_t) * latent_h + (jb.ly0 + dy)) * latent_w + jb.lx0);
+                                float* dr = dst_b + (((static_cast<size_t>(c) * clip_t + dt) * ly_len + dy) * lx_len);
+                                std::memcpy(dr, sr, static_cast<size_t>(lx_len) * 4ULL);
+                            }
                         }
                     }
                 }
-            }
-            if (!io_stage.h2d(sess.d_z_tile, h_z_sub.data(), h_z_sub.size() * 4ULL, stream)) {
-                if (err) *err = "h2d_z: pinned H2D failed";
-                return false;
+                if (!io_stage.h2d(sess.d_z_tile, h_z_sub.data(), h_z_sub.size() * 4ULL, stream)) {
+                    if (err) *err = "h2d_z: pinned H2D failed";
+                    return false;
+                }
             }
             auto ts1 = std::chrono::steady_clock::now();
             t_h2d += std::chrono::duration<double>(ts1 - ts0).count();
@@ -434,37 +537,88 @@ bool decode_video_vae_latents_gpu(
             const int32_t np = clip_t * ly_len * lx_len;
             const int32_t seq_len = np + cfg.num_register_tokens + 1;
             const int32_t b_seq = b_cur * seq_len;
-            kernels::launch_denorm_post_quant_to_tokens_bf16(
-                sess.d_z_tile, sess.d_latents_mean, sess.d_latents_std,
-                sess.d_post_quant_w, sess.d_post_quant_b,
-                sess.d_patch_in, b_cur, cfg.embed_dim, cfg.z_channels, clip_t, ly_len, lx_len, stream);
-            if (!sess.blas.linear_bf16(sess.d_patch_in, sess.d_x_emb_w, sess.d_x_emb_b, sess.d_patch_emb, b_cur * np, D, cfg.z_channels, stream, err)) return false;
-            kernels::launch_append_register_and_zero_tokens_bf16(sess.d_patch_emb, sess.d_reg_tokens, sess.d_x_seq, b_cur, np, cfg.num_register_tokens, D, stream);
-
             if (rope_t != clip_t || rope_h != ly_len || rope_w != lx_len) {
-                kernels::launch_build_3d_rope_cos_sin(sess.d_rope_cos, sess.d_rope_sin, clip_t, ly_len, lx_len, cfg.num_register_tokens + 1, cfg.rope_rot_dim, cfg.rope_theta, stream);
+                kernels::launch_build_3d_rope_cos_sin(
+                    sess.d_rope_cos, sess.d_rope_sin, clip_t, ly_len, lx_len,
+                    cfg.num_register_tokens + 1, cfg.rope_rot_dim, cfg.rope_theta, stream);
                 rope_t = clip_t; rope_h = ly_len; rope_w = lx_len;
             }
-            const __hip_bfloat16 *prev_res_delta = nullptr, *prev_res_scale = nullptr;
-            for (int32_t l = 0; l < cfg.decoder_layers; ++l) {
-                if (!sess.vae->run_vit3d_block_gpu(l, sess.layers[static_cast<size_t>(l)],
-                        sess.d_x_seq, sess.d_norm_buf, sess.d_qkv_buf, sess.d_attn_out,
-                        sess.d_ff1_buf, sess.d_ff_mid, sess.d_proj_buf,
-                        sess.d_act_q_i8, sess.d_act_scale, nullptr,
-                        sess.d_rope_cos, sess.d_rope_sin, seq_len, &sess.blas, stream, err, b_cur,
-                        prev_res_delta, prev_res_scale)) return false;
-                if (cfg.format == VideoVaeWeightFormat::INT8_CONVROT) {
-                    prev_res_delta = sess.d_proj_buf;
-                    prev_res_scale = sess.layers[static_cast<size_t>(l)].scale2_bf16;
+
+            auto emit_vit_body = [&]() -> bool {
+                if (use_d_z_full) {
+                    kernels::launch_gather_denorm_post_quant_to_tokens_bf16(
+                        d_z_full, d_gather_descs, d_cursor,
+                        t0, static_cast<int32_t>(t_cursor),
+                        sess.d_latents_mean, sess.d_latents_std,
+                        sess.d_post_quant_w, sess.d_post_quant_b,
+                        sess.d_patch_in, b_cur, cfg.embed_dim, cfg.z_channels,
+                        latent_t, latent_h, latent_w, clip_t, ly_len, lx_len, stream);
+                } else {
+                    kernels::launch_denorm_post_quant_to_tokens_bf16(
+                        sess.d_z_tile, sess.d_latents_mean, sess.d_latents_std,
+                        sess.d_post_quant_w, sess.d_post_quant_b,
+                        sess.d_patch_in, b_cur, cfg.embed_dim, cfg.z_channels, clip_t, ly_len, lx_len, stream);
                 }
-            }
-            if (sess.d_norm_out_b) {
-                kernels::launch_layernorm_bf16(sess.d_x_seq, sess.d_norm_out_w, sess.d_norm_out_b, sess.d_norm_buf, b_seq, D, cfg.norm_eps, stream);
+                if (!sess.blas.linear_bf16(sess.d_patch_in, sess.d_x_emb_w, sess.d_x_emb_b, sess.d_patch_emb, b_cur * np, D, cfg.z_channels, stream, err)) return false;
+                kernels::launch_append_register_and_zero_tokens_bf16(sess.d_patch_emb, sess.d_reg_tokens, sess.d_x_seq, b_cur, np, cfg.num_register_tokens, D, stream);
+                const __hip_bfloat16 *prev_res_delta = nullptr, *prev_res_scale = nullptr;
+                for (int32_t l = 0; l < cfg.decoder_layers; ++l) {
+                    if (!sess.vae->run_vit3d_block_gpu(l, sess.layers[static_cast<size_t>(l)],
+                            sess.d_x_seq, sess.d_norm_buf, sess.d_qkv_buf, sess.d_attn_out,
+                            sess.d_ff1_buf, sess.d_ff_mid, sess.d_proj_buf,
+                            sess.d_act_q_i8, sess.d_act_scale, nullptr,
+                            sess.d_rope_cos, sess.d_rope_sin, seq_len, &sess.blas, stream, err, b_cur,
+                            prev_res_delta, prev_res_scale)) return false;
+                    if (cfg.format == VideoVaeWeightFormat::INT8_CONVROT) {
+                        prev_res_delta = sess.d_proj_buf;
+                        prev_res_scale = sess.layers[static_cast<size_t>(l)].scale2_bf16;
+                    }
+                }
+                if (sess.d_norm_out_b) {
+                    kernels::launch_layernorm_bf16(sess.d_x_seq, sess.d_norm_out_w, sess.d_norm_out_b, sess.d_norm_buf, b_seq, D, cfg.norm_eps, stream);
+                } else {
+                    kernels::launch_rmsnorm_bf16(sess.d_x_seq, sess.d_norm_out_w, sess.d_norm_buf, b_seq, D, cfg.norm_eps, stream);
+                }
+                if (!sess.blas.linear_bf16(sess.d_norm_buf, sess.d_proj_out_w, sess.d_proj_out_b, sess.d_rgb_tokens, b_seq, P_out, D, stream, err)) return false;
+                kernels::launch_unpatchify_finalize_rgb_thwc(sess.d_rgb_tokens, sess.d_tile_rgb, b_cur, seq_len, clip_t, ly_len, lx_len, cfg.out_channels, pt, p, false, stream);
+                return true;
+            };
+
+            const GraphKey gkey{clip_t, ly_len, lx_len, b_cur};
+            auto& gslot = graph_cache[gkey];
+            if (!disable_graph && gslot.runner.valid()) {
+                if (!gslot.runner.launch(stream)) {
+                    if (err) *err = "VideoVAE GraphRunner::launch failed";
+                    return false;
+                }
+            } else if (!disable_graph && gslot.warmed && !gslot.failed) {
+                // BlasLt heuristics for this shape were warmed on the first eager encounter.
+                if (gslot.runner.begin_capture(stream)) {
+                    const bool cap_ok = emit_vit_body();
+                    if (cap_ok && gslot.runner.end_capture_and_instantiate(stream)) {
+                        if (!gslot.runner.launch(stream)) {
+                            if (err) *err = "VideoVAE GraphRunner::launch failed after capture";
+                            return false;
+                        }
+                    } else {
+                        if (!cap_ok) {
+                            hipGraph_t abandoned = nullptr;
+                            (void)hipStreamEndCapture(stream, &abandoned);
+                            if (abandoned) (void)hipGraphDestroy(abandoned);
+                        }
+                        gslot.runner.reset();
+                        gslot.failed = true;
+                        if (!emit_vit_body()) return false;
+                    }
+                } else {
+                    gslot.failed = true;
+                    if (!emit_vit_body()) return false;
+                }
             } else {
-                kernels::launch_rmsnorm_bf16(sess.d_x_seq, sess.d_norm_out_w, sess.d_norm_buf, b_seq, D, cfg.norm_eps, stream);
+                if (!emit_vit_body()) return false;
+                gslot.warmed = true;
             }
-            if (!sess.blas.linear_bf16(sess.d_norm_buf, sess.d_proj_out_w, sess.d_proj_out_b, sess.d_rgb_tokens, b_seq, P_out, D, stream, err)) return false;
-            kernels::launch_unpatchify_finalize_rgb_thwc(sess.d_rgb_tokens, sess.d_tile_rgb, b_cur, seq_len, clip_t, ly_len, lx_len, cfg.out_channels, pt, p, false, stream);
+
             if (prof && !check_hip(hipStreamSynchronize(stream), "sync_vit", err)) return false;
             auto ts2 = std::chrono::steady_clock::now();
             t_vit += std::chrono::duration<double>(ts2 - ts1).count();
@@ -479,25 +633,35 @@ bool decode_video_vae_latents_gpu(
             t_blend += std::chrono::duration<double>(ts4 - ts2).count();
             t_cursor += static_cast<size_t>(b_cur);
         }
+
         auto tf0 = std::chrono::steady_clock::now();
         int32_t emit_len = 0;
+        auto finalize_and_emit = [&](const float* src_acc, const float* src_tail, int32_t len, int32_t pre_pad, int32_t tail_cnt) -> bool {
+            if (len <= 0) return true;
+            if (u8_stream_mode) {
+                const int slot = stream_muxer->current_slot();
+                if (!stream_muxer->wait_slot_d2h_on_stream(stream, err)) return false;
+                kernels::launch_finalize_chunk_rgb_u8(
+                    src_acc, src_tail, d_out_chunk_u8[slot], out_height, out_width, len, pre_pad, tail_cnt, stream);
+                if (!stream_muxer->submit_gpu_chunk_u8(d_out_chunk_u8[slot], len, stream, err)) return false;
+            } else {
+                kernels::launch_finalize_chunk_rgb_f32(
+                    src_acc, src_tail, d_out_chunk_f32, out_height, out_width, len, pre_pad, tail_cnt, stream);
+            }
+            return true;
+        };
+
         if (single_frame) {
-            // ComfyUI MiniMaxH3VideoVAE.decode (vae.py:1005-1008): repeat z 5x (tokens_chunk_size)
-            // and slice the first real frame after frame_pre_padding (last frame of latent 0).
-            emit_len = 1;
-            kernels::launch_finalize_chunk_rgb_f32(
-                d_chunk_acc, nullptr, d_out_chunk, out_height, out_width, 1, frame_pre_pad, 0, stream);
+            emit_len = std::max(0, std::min(1, out_num_frames - write_cursor));
+            if (!finalize_and_emit(d_chunk_acc, nullptr, emit_len, frame_pre_pad, 0)) return false;
             prev_tail_frames = 0;
         } else {
             const int32_t f0_len = std::max(0, std::min(chunk_dec, clip_frames) - frame_pre_pad);
             emit_len = std::max(0, std::min(f0_len, out_num_frames - write_cursor));
-            if (emit_len > 0) {
-                kernels::launch_finalize_chunk_rgb_f32(
-                    d_chunk_acc, d_prev_tail, d_out_chunk, out_height, out_width, emit_len, frame_pre_pad, prev_tail_frames, stream);
-            }
+            if (!finalize_and_emit(d_chunk_acc, d_prev_tail, emit_len, frame_pre_pad, prev_tail_frames)) return false;
             const int32_t f1_start = chunk_dec + frame_pre_pad;
             prev_tail_frames = std::max(0, clip_frames - f1_start);
-            if (prev_tail_frames > 0) {
+            if (prev_tail_frames > 0 && (write_cursor + emit_len) < out_num_frames) {
                 if (!check_hip(hipMemcpyAsync(
                         d_prev_tail, d_chunk_acc + static_cast<size_t>(f1_start) * frame_elems,
                         static_cast<size_t>(prev_tail_frames) * frame_elems * 4ULL,
@@ -508,10 +672,12 @@ bool decode_video_vae_latents_gpu(
         auto tf1 = std::chrono::steady_clock::now();
         t_fin += std::chrono::duration<double>(tf1 - tf0).count();
         if (emit_len > 0) {
-            float* dst_f = out_frames_thwc_f32.data() + static_cast<size_t>(write_cursor) * frame_elems;
-            if (!io_stage.d2h(dst_f, d_out_chunk, static_cast<size_t>(emit_len) * frame_elems * 4ULL, stream)) {
-                if (err) *err = "d2h_out: pinned D2H failed";
-                return false;
+            if (!u8_stream_mode) {
+                float* dst_f = out_frames_thwc_f32->data() + static_cast<size_t>(write_cursor) * frame_elems;
+                if (!io_stage.d2h(dst_f, d_out_chunk_f32, static_cast<size_t>(emit_len) * frame_elems * 4ULL, stream)) {
+                    if (err) *err = "d2h_out: pinned D2H failed";
+                    return false;
+                }
             }
             write_cursor += emit_len;
         }
@@ -519,23 +685,76 @@ bool decode_video_vae_latents_gpu(
         auto tf2 = std::chrono::steady_clock::now();
         t_d2h += std::chrono::duration<double>(tf2 - tf1).count();
     }
+
     const int32_t rem_tail = std::max(0, std::min(prev_tail_frames, out_num_frames - write_cursor));
     if (rem_tail > 0) {
         auto tf0 = std::chrono::steady_clock::now();
-        kernels::launch_finalize_chunk_rgb_f32(
-            d_prev_tail, nullptr, d_out_chunk, out_height, out_width, rem_tail, 0, 0, stream);
-        float* dst_f = out_frames_thwc_f32.data() + static_cast<size_t>(write_cursor) * frame_elems;
-        if (!io_stage.d2h(dst_f, d_out_chunk, static_cast<size_t>(rem_tail) * frame_elems * 4ULL, stream)) {
-            if (err) *err = "d2h_tail: pinned D2H failed";
-            return false;
+        if (u8_stream_mode) {
+            const int slot = stream_muxer->current_slot();
+            if (!stream_muxer->wait_slot_d2h_on_stream(stream, err)) return false;
+            kernels::launch_finalize_chunk_rgb_u8(
+                d_prev_tail, nullptr, d_out_chunk_u8[slot], out_height, out_width, rem_tail, 0, 0, stream);
+            if (!stream_muxer->submit_gpu_chunk_u8(d_out_chunk_u8[slot], rem_tail, stream, err)) return false;
+        } else {
+            kernels::launch_finalize_chunk_rgb_f32(
+                d_prev_tail, nullptr, d_out_chunk_f32, out_height, out_width, rem_tail, 0, 0, stream);
+            float* dst_f = out_frames_thwc_f32->data() + static_cast<size_t>(write_cursor) * frame_elems;
+            if (!io_stage.d2h(dst_f, d_out_chunk_f32, static_cast<size_t>(rem_tail) * frame_elems * 4ULL, stream)) {
+                if (err) *err = "d2h_tail: pinned D2H failed";
+                return false;
+            }
         }
         write_cursor += rem_tail;
         auto tf1 = std::chrono::steady_clock::now();
         t_d2h += std::chrono::duration<double>(tf1 - tf0).count();
     }
+
     if (!check_hip(hipStreamSynchronize(stream), "sync_final", err)) return false;
-    std::printf("    [Profile] H2D=%.3fs | ViT+Unpatch=%.3fs | D2H=%.3fs | TileBlendCPU=%.3fs | FinalizeCPU=%.3fs (nh=%d, nw=%d, chunks=%d)\n",
-                t_h2d, t_vit, t_d2h, t_blend, t_fin, nh, nw, num_chunks);
+    if (u8_stream_mode && !stream_muxer->wait_all_d2h(err)) return false;
+    graph_cache.clear();
+    std::printf("    [Profile] H2D=%.3fs | ViT+Unpatch=%.3fs | D2H=%.3fs | TileBlend=%.3fs | Finalize=%.3fs (nh=%d, nw=%d, chunks=%d, u8_stream=%d, z_full=%d)\n",
+                t_h2d, t_vit, t_d2h, t_blend, t_fin, nh, nw, num_chunks, u8_stream_mode ? 1 : 0, use_d_z_full ? 1 : 0);
+    return true;
+}
+
+} // namespace
+
+bool decode_video_vae_latents_gpu(
+    VideoVaeGpuSession& sess, const float* h_z_ncthw,
+    int32_t batch, int32_t channels, int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    std::vector<float>& out_frames_thwc_f32,
+    int32_t& out_num_frames, int32_t& out_height, int32_t& out_width,
+    hipStream_t stream, std::string* err)
+{
+    VaeDecodeImplResult res{};
+    if (!decode_video_vae_latents_core(
+            sess, h_z_ncthw, batch, channels, latent_t, latent_h, latent_w,
+            0, &out_frames_thwc_f32, nullptr, res, stream, err)) {
+        return false;
+    }
+    out_num_frames = res.out_num_frames;
+    out_height = res.out_height;
+    out_width = res.out_width;
+    return true;
+}
+
+bool decode_video_vae_latents_u8_stream_gpu(
+    VideoVaeGpuSession& sess, const float* h_z_ncthw,
+    int32_t batch, int32_t channels, int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    int32_t max_output_frames,
+    StreamingMp4Muxer& muxer,
+    int32_t& out_num_frames, int32_t& out_height, int32_t& out_width,
+    hipStream_t stream, std::string* err)
+{
+    VaeDecodeImplResult res{};
+    if (!decode_video_vae_latents_core(
+            sess, h_z_ncthw, batch, channels, latent_t, latent_h, latent_w,
+            max_output_frames, nullptr, &muxer, res, stream, err)) {
+        return false;
+    }
+    out_num_frames = res.out_num_frames;
+    out_height = res.out_height;
+    out_width = res.out_width;
     return true;
 }
 

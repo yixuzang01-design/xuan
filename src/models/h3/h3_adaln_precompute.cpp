@@ -209,6 +209,9 @@ struct ScopedUnprunedTemp {
     void* host_buf[2] = {nullptr, nullptr};
     uint8_t* dev_slot[2] = {nullptr, nullptr};
     uint8_t* dev_work = nullptr;
+    bool owns_dev_buffers = true;
+    StaticArena* scratch_arena = nullptr;
+    size_t scratch_mark = 0;
     hipStream_t dma_stream = nullptr;
     hipEvent_t h2d_done[2] = {nullptr, nullptr};
     hipEvent_t compute_done[2] = {nullptr, nullptr};
@@ -216,6 +219,7 @@ struct ScopedUnprunedTemp {
     hipEvent_t ev_gpu_stop = nullptr;
 
     ~ScopedUnprunedTemp() {
+        if (dma_stream) (void)hipStreamSynchronize(dma_stream);
         if (ev_gpu_start) (void)hipEventDestroy(ev_gpu_start);
         if (ev_gpu_stop)  (void)hipEventDestroy(ev_gpu_stop);
         for (int i = 0; i < 2; ++i) {
@@ -223,9 +227,15 @@ struct ScopedUnprunedTemp {
             if (compute_done[i]) (void)hipEventDestroy(compute_done[i]);
         }
         if (dma_stream) (void)hipStreamDestroy(dma_stream);
-        if (dev_work)   (void)hipFree(dev_work);
+        if (owns_dev_buffers) {
+            if (dev_work) (void)hipFree(dev_work);
+            for (int i = 0; i < 2; ++i) {
+                if (dev_slot[i]) (void)hipFree(dev_slot[i]);
+            }
+        } else if (scratch_arena != nullptr) {
+            scratch_arena->reset(scratch_mark);
+        }
         for (int i = 0; i < 2; ++i) {
-            if (dev_slot[i]) (void)hipFree(dev_slot[i]);
             if (host_buf[i]) (void)hipHostFree(host_buf[i]);
         }
     }
@@ -235,6 +245,9 @@ struct ScopedPrunedTemp {
     void* host_buf[2] = {nullptr, nullptr};
     uint8_t* dev_slot[2] = {nullptr, nullptr};
     __hip_bfloat16* dev_adaln_raw = nullptr;
+    bool owns_dev_buffers = true;
+    StaticArena* scratch_arena = nullptr;
+    size_t scratch_mark = 0;
     hipStream_t dma_stream = nullptr;
     hipEvent_t h2d_done[2] = {nullptr, nullptr};
     hipEvent_t compute_done[2] = {nullptr, nullptr};
@@ -242,16 +255,23 @@ struct ScopedPrunedTemp {
     hipEvent_t ev_gpu_stop = nullptr;
 
     ~ScopedPrunedTemp() {
+        if (dma_stream) (void)hipStreamSynchronize(dma_stream);
         if (ev_gpu_start) (void)hipEventDestroy(ev_gpu_start);
         if (ev_gpu_stop)  (void)hipEventDestroy(ev_gpu_stop);
         for (int i = 0; i < 2; ++i) {
             if (h2d_done[i])     (void)hipEventDestroy(h2d_done[i]);
             if (compute_done[i]) (void)hipEventDestroy(compute_done[i]);
         }
-        if (dma_stream)    (void)hipStreamDestroy(dma_stream);
-        if (dev_adaln_raw) (void)hipFree(dev_adaln_raw);
+        if (dma_stream) (void)hipStreamDestroy(dma_stream);
+        if (owns_dev_buffers) {
+            if (dev_adaln_raw) (void)hipFree(dev_adaln_raw);
+            for (int i = 0; i < 2; ++i) {
+                if (dev_slot[i]) (void)hipFree(dev_slot[i]);
+            }
+        } else if (scratch_arena != nullptr) {
+            scratch_arena->reset(scratch_mark);
+        }
         for (int i = 0; i < 2; ++i) {
-            if (dev_slot[i]) (void)hipFree(dev_slot[i]);
             if (host_buf[i]) (void)hipHostFree(host_buf[i]);
         }
     }
@@ -290,7 +310,8 @@ bool H3AdalnPrecomputer::precompute(
     StaticArena& table_arena,
     H3AdalnTable& out_table,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    StaticArena* scratch_arena)
 {
     const auto t_wall_begin = std::chrono::steady_clock::now();
     stats_ = H3AdalnPrecomputeStats{};
@@ -332,12 +353,35 @@ bool H3AdalnPrecomputer::precompute(
         const size_t work_bytes = t_q_bytes + t_scale_bytes + raw_bf16_bytes;
 
         ScopedUnprunedTemp tmp;
+        const size_t aligned_slot_bytes = align256(layout.total_bytes);
+        const size_t aligned_work_bytes = align256(work_bytes);
+        const size_t total_scratch_needed = 2ULL * aligned_slot_bytes + aligned_work_bytes;
+        bool use_scratch = false;
+        if (scratch_arena != nullptr) {
+            const size_t aligned_used = align256(scratch_arena->used());
+            if (scratch_arena->capacity() >= aligned_used &&
+                (scratch_arena->capacity() - aligned_used) >= total_scratch_needed) {
+                use_scratch = true;
+            }
+        }
+        if (use_scratch) {
+            tmp.owns_dev_buffers = false;
+            tmp.scratch_arena = scratch_arena;
+            tmp.scratch_mark = scratch_arena->mark();
+            tmp.dev_slot[0] = static_cast<uint8_t*>(scratch_arena->alloc(layout.total_bytes, 256));
+            tmp.dev_slot[1] = static_cast<uint8_t*>(scratch_arena->alloc(layout.total_bytes, 256));
+            tmp.dev_work = static_cast<uint8_t*>(scratch_arena->alloc(work_bytes, 256));
+            if (!tmp.dev_slot[0] || !tmp.dev_slot[1] || !tmp.dev_work) {
+                if (err) *err = "scratch_arena OOM allocating AdaLN dual-buffer slots";
+                return false;
+            }
+        }
         for (int s = 0; s < 2; ++s) {
             if (hipHostMalloc(&tmp.host_buf[s], layout.total_bytes, hipHostMallocDefault) != hipSuccess) {
                 if (err) *err = "hipHostMalloc failed for AdaLN dual-buffer pinned packet";
                 return false;
             }
-            if (hipMalloc(&tmp.dev_slot[s], layout.total_bytes) != hipSuccess) {
+            if (!use_scratch && hipMalloc(&tmp.dev_slot[s], layout.total_bytes) != hipSuccess) {
                 if (err) *err = "hipMalloc failed for AdaLN dual-buffer device slot";
                 return false;
             }
@@ -347,7 +391,7 @@ bool H3AdalnPrecomputer::precompute(
                 return false;
             }
         }
-        if (hipMalloc(&tmp.dev_work, work_bytes) != hipSuccess) {
+        if (!use_scratch && hipMalloc(&tmp.dev_work, work_bytes) != hipSuccess) {
             if (err) *err = "hipMalloc failed for temporary AdaLN work buffer";
             return false;
         }
@@ -362,7 +406,7 @@ bool H3AdalnPrecomputer::precompute(
         }
 
         stats_.temp_pinned_bytes = 2ULL * layout.total_bytes;
-        stats_.temp_device_bytes = 2ULL * layout.total_bytes + work_bytes;
+        stats_.temp_device_bytes = use_scratch ? 0ULL : (2ULL * layout.total_bytes + work_bytes);
 
         auto* d_t_q = reinterpret_cast<int8_t*>(tmp.dev_work);
         auto* d_t_scale = reinterpret_cast<float*>(tmp.dev_work + t_q_bytes);
@@ -497,16 +541,37 @@ bool H3AdalnPrecomputer::precompute(
                                                sizeof(__hip_bfloat16));
 
         ScopedPrunedTemp tmp;
+        const size_t total_pruned_scratch = 2ULL * align256(pkt_bytes) + align256(raw_bf16_bytes);
+        bool use_scratch = false;
+        if (scratch_arena != nullptr) {
+            const size_t aligned_used = align256(scratch_arena->used());
+            if (scratch_arena->capacity() >= aligned_used &&
+                (scratch_arena->capacity() - aligned_used) >= total_pruned_scratch) {
+                use_scratch = true;
+            }
+        }
+        if (use_scratch) {
+            tmp.owns_dev_buffers = false;
+            tmp.scratch_arena = scratch_arena;
+            tmp.scratch_mark = scratch_arena->mark();
+            tmp.dev_slot[0] = static_cast<uint8_t*>(scratch_arena->alloc(pkt_bytes, 256));
+            tmp.dev_slot[1] = static_cast<uint8_t*>(scratch_arena->alloc(pkt_bytes, 256));
+            tmp.dev_adaln_raw = static_cast<__hip_bfloat16*>(scratch_arena->alloc(raw_bf16_bytes, 256));
+            if (!tmp.dev_slot[0] || !tmp.dev_slot[1] || !tmp.dev_adaln_raw) {
+                if (err) *err = "scratch_arena OOM allocating pruned AdaLN dual-buffer slots";
+                return false;
+            }
+        }
         for (int s = 0; s < 2; ++s) {
             if (hipHostMalloc(&tmp.host_buf[s], pkt_bytes, hipHostMallocDefault) != hipSuccess ||
-                hipMalloc(&tmp.dev_slot[s], pkt_bytes) != hipSuccess ||
+                (!use_scratch && hipMalloc(&tmp.dev_slot[s], pkt_bytes) != hipSuccess) ||
                 hipEventCreateWithFlags(&tmp.h2d_done[s], hipEventDisableTiming) != hipSuccess ||
                 hipEventCreateWithFlags(&tmp.compute_done[s], hipEventDisableTiming) != hipSuccess) {
                 if (err) *err = "Failed allocating pruned AdaLN dual-buffer resources";
                 return false;
             }
         }
-        if (hipMalloc(&tmp.dev_adaln_raw, raw_bf16_bytes) != hipSuccess ||
+        if ((!use_scratch && hipMalloc(&tmp.dev_adaln_raw, raw_bf16_bytes) != hipSuccess) ||
             hipStreamCreateWithFlags(&tmp.dma_stream, hipStreamNonBlocking) != hipSuccess ||
             hipEventCreate(&tmp.ev_gpu_start) != hipSuccess ||
             hipEventCreate(&tmp.ev_gpu_stop) != hipSuccess) {
@@ -515,7 +580,7 @@ bool H3AdalnPrecomputer::precompute(
         }
 
         stats_.temp_pinned_bytes = 2ULL * pkt_bytes;
-        stats_.temp_device_bytes = 2ULL * pkt_bytes + raw_bf16_bytes;
+        stats_.temp_device_bytes = use_scratch ? 0ULL : (2ULL * pkt_bytes + raw_bf16_bytes);
 
         auto pack_pruned = [&](int layer_idx, void* dst_buf) -> bool {
             const auto keys = block_keys(layer_idx);
