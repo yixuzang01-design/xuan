@@ -2,6 +2,7 @@
 
 #include "r9700/arena.hpp"
 #include "r9700/kernels.hpp"
+#include "r9700/lora_bypass.hpp"
 #include "r9700/pinned_copy.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/types.hpp"
@@ -213,6 +214,30 @@ public:
     const QuantWeightView& out_weight() const { return out_w_; }
     const QuantWeightView& fc1_weight() const { return fc1_w_; }
     const QuantWeightView& fc2_weight() const { return fc2_w_; }
+
+    void set_lora_bypass(
+        const kernels::LoraBypassView& qkv,
+        const kernels::LoraBypassView& out,
+        const kernels::LoraBypassView& fc1,
+        const kernels::LoraBypassView& fc2) noexcept {
+        qkv_lora_ = qkv;
+        out_lora_ = out;
+        fc1_lora_ = fc1;
+        fc2_lora_ = fc2;
+    }
+    void clear_lora_bypass() noexcept {
+        qkv_lora_ = kernels::LoraBypassView{};
+        out_lora_ = kernels::LoraBypassView{};
+        fc1_lora_ = kernels::LoraBypassView{};
+        fc2_lora_ = kernels::LoraBypassView{};
+    }
+    bool has_lora_bypass() const noexcept {
+        return qkv_lora_.active() || out_lora_.active() || fc1_lora_.active() || fc2_lora_.active();
+    }
+    const kernels::LoraBypassView& qkv_lora_bypass() const noexcept { return qkv_lora_; }
+    const kernels::LoraBypassView& out_lora_bypass() const noexcept { return out_lora_; }
+    const kernels::LoraBypassView& fc1_lora_bypass() const noexcept { return fc1_lora_; }
+    const kernels::LoraBypassView& fc2_lora_bypass() const noexcept { return fc2_lora_; }
     bool preswizzled() const noexcept { return qkv_w_.weight_preswizzled; }
     void set_paired_swiglu(bool enable) noexcept { use_paired_swiglu_ = enable; }
     bool paired_swiglu() const noexcept { return use_paired_swiglu_; }
@@ -318,6 +343,11 @@ private:
     QuantWeightView out_w_{};
     QuantWeightView fc1_w_{};
     QuantWeightView fc2_w_{};
+
+    kernels::LoraBypassView qkv_lora_{};
+    kernels::LoraBypassView out_lora_{};
+    kernels::LoraBypassView fc1_lora_{};
+    kernels::LoraBypassView fc2_lora_{};
 
     H3AdaLNPacketLayout adaln_layout_{};
     uint8_t* adaln_slot_base_[2] = {nullptr, nullptr};

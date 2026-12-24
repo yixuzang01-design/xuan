@@ -245,6 +245,7 @@ r9700_add_hip_executable(bench_phase0_block
     src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_block.cpp
     benches/bench_phase0_block.hip
@@ -259,6 +260,7 @@ r9700_add_hip_executable(bench_adaln_precompute
     src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
@@ -276,6 +278,7 @@ r9700_add_hip_executable(test_p1_modules
     src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_block.cpp
     src/models/h3/h3_modules.hip
@@ -286,6 +289,26 @@ r9700_add_hip_executable(test_p1_modules
 )
 if(TARGET test_p1_modules AND R9700_HIPBLASLT_LIB)
     target_link_libraries(test_p1_modules PRIVATE ${R9700_HIPBLASLT_LIB})
+endif()
+
+r9700_add_hip_executable(test_lora_bypass_v031
+    src/kernels/bf16_gemm.hip
+    src/kernels/convrot_quant.hip
+    src/kernels/rmsnorm_rope.hip
+    src/kernels/residual.hip
+    src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
+    src/kernels/attn_dense_wmma.hip
+    src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
+    src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_block.cpp
+    src/models/h3/h3_lora_fold.hip
+    src/models/h3/h3_lora_fold.cpp
+    tests/test_lora_bypass_v031.hip
+)
+if(TARGET test_lora_bypass_v031 AND R9700_HIPBLASLT_LIB)
+    target_link_libraries(test_lora_bypass_v031 PRIVATE ${R9700_HIPBLASLT_LIB})
 endif()
 
 # P1-D (CPU): Dual-Clock Euler Sampler + SafetensorsWriter + CondIO unit test
@@ -318,6 +341,7 @@ r9700_add_hip_executable(test_50layer_parity
     src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_adaln_precompute.cpp
@@ -346,6 +370,7 @@ r9700_add_hip_executable(bench_controlnet_gpu
     src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_adaln_precompute.cpp
@@ -369,6 +394,7 @@ r9700_add_hip_executable(h3_dit_run
     src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/kernels/attn_spark_wmma.hip
+    src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
     src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_adaln_precompute.cpp
@@ -656,6 +682,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/kernels/gemm_i8_paired_swiglu.hip
         src/kernels/attn_dense_wmma.hip
         src/kernels/attn_spark_wmma.hip
+        src/kernels/lora_bypass.hip
         src/models/h3/h3_adaln_split.hip
         src/models/h3/h3_adaln_precompute.hip
         src/models/h3/h3_controlnet_gpu.hip

@@ -215,7 +215,8 @@ void spark_select_and_tail_kernel(
     int32_t sink_kv0, int32_t sink_kv1,
     bool include_tail,
     int32_t qb_start,
-    int32_t qb_diag_offset) {
+    int32_t qb_diag_offset,
+    int32_t boundary_qb) {
     // Exact 32 KiB union LDS -> 4 CTAs / WGP (8 waves / SIMD32) + tiled Phase-2 supporting NK <= 65535
     union alignas(16) SharedSelect32K {
         struct {
@@ -242,20 +243,19 @@ void spark_select_and_tail_kernel(
     const int32_t n_sink = max(0, sink1 - sink0);
     const float eff_ratio     = (d_topk_ratio != nullptr) ? (*d_topk_ratio) : topk_ratio;
     const float clamped_ratio = !(eff_ratio >= 0.0f) ? 0.0f : (eff_ratio > 1.0f ? 1.0f : eff_ratio);
-    int32_t topk = static_cast<int32_t>(__builtin_rintf(clamped_ratio * static_cast<float>(NK - n_sink)));
-    if (NK > 1) {
-        topk = max(1, min(topk, NK - 1));
-    } else {
-        topk = 0;
-    }
     const int32_t n_non_sink = max(0, NK - n_sink);
-    int32_t k_select = min(topk, n_non_sink);
+    int32_t k_select = 0;
+    if (n_non_sink > 0 && clamped_ratio > 0.0f) {
+        k_select = static_cast<int32_t>(ceilf(clamped_ratio * static_cast<float>(n_non_sink)));
+        k_select = max(1, min(k_select, n_non_sink));
+    }
     if (idx_stride < NK) {
         const int32_t max_non_sink = max(0, idx_stride - n_sink - 3);
         k_select = min(k_select, max_non_sink);
     }
     const int32_t n_iters    = (NK + 31) >> 5;
 
+    int32_t  q_k_select = k_select;
     uint16_t thr_u16   = 0xFFFFu;
     float    m_tail    = -1e30f;
     bool     has_tail  = false;
@@ -265,11 +265,17 @@ void spark_select_and_tail_kernel(
     if (w_grp < q_cnt) {
         const int32_t qb         = qb_base + w_grp;
         const int32_t qb_diag    = qb + qb_diag_offset;
+        const bool    is_bndry_q = (boundary_qb >= 0 && qb_diag == boundary_qb);
+        q_k_select = is_bndry_q ? n_non_sink : k_select;
+        if (idx_stride < NK) {
+            const int32_t max_non_sink = max(0, idx_stride - n_sink - 3);
+            q_k_select = min(q_k_select, max_non_sink);
+        }
         const size_t  hq_idx     = static_cast<size_t>(h) * NQ + qb;
         const uint16_t* scores_row = spark_scores + hq_idx * NK;
         int32_t*      my_hist    = sm.s.hist[w_grp];
 
-        if (k_select > 0 && k_select < n_non_sink) {
+        if (q_k_select > 0 && q_k_select < n_non_sink) {
             #pragma unroll
             for (int32_t b = d4; b < 256; b += 32) my_hist[b] = 0;
             wave_ds_fence();
@@ -284,25 +290,25 @@ void spark_select_and_tail_kernel(
             wave_ds_fence();
 
             int32_t target_hi = 0;
-            int32_t rem_k     = k_select;
+            int32_t rem_k     = q_k_select;
             int32_t acc       = 0;
             #pragma nounroll
             for (int32_t c = 0; c < 8; ++c) {
                 const int32_t b   = 255 - (c * 32 + d4);
                 const int32_t cnt = my_hist[b];
                 const int32_t chunk_sum = wave32_sum_i32(cnt);
-                if (acc + chunk_sum >= k_select) {
+                if (acc + chunk_sum >= q_k_select) {
                     int32_t chosen_hi = 0;
-                    int32_t rk        = k_select;
+                    int32_t rk        = q_k_select;
                     if (d4 == 0) {
                         int32_t run = acc;
                         #pragma nounroll
                         for (int32_t j = 0; j < 32; ++j) {
                             const int32_t bj = 255 - (c * 32 + j);
                             const int32_t cj = my_hist[bj];
-                            if (run + cj >= k_select) {
+                            if (run + cj >= q_k_select) {
                                 chosen_hi = bj;
-                                rk = k_select - run;
+                                rk = q_k_select - run;
                                 break;
                             }
                             run += cj;
@@ -364,6 +370,7 @@ void spark_select_and_tail_kernel(
         uint16_t* exact_dst = spark_exact_idx + hq_idx * idx_stride;
         const uint32_t thr_u32 = static_cast<uint32_t>(thr_u16);
         int32_t   exact_cnt = 0;
+        int32_t   local_max_ex = -1;
         float     m_local   = -1e30f;
         for (int32_t it = 0; it < n_iters; ++it) {
             const int32_t i = (it << 5) + d4;
@@ -372,12 +379,12 @@ void spark_select_and_tail_kernel(
             if (i < NK) {
                 const uint32_t u = static_cast<uint32_t>(scores_row[i]);
                 u_f32 = ordered_u16_to_float(static_cast<uint16_t>(u));
-                if (k_select >= n_non_sink) {
+                if (q_k_select >= n_non_sink) {
                     raw_ex = true;
                 } else {
                     const bool is_diag = (i >= qb_diag - 1) && (i <= qb_diag + 1);
                     const bool is_sink = (i >= sink0) && (i < sink1);
-                    raw_ex = is_diag || is_sink || (k_select > 0 && u >= thr_u32);
+                    raw_ex = is_diag || is_sink || (q_k_select > 0 && u >= thr_u32);
                 }
             }
             const uint32_t mask    = __builtin_amdgcn_ballot_w32(raw_ex);
@@ -386,6 +393,7 @@ void spark_select_and_tail_kernel(
             const bool     ex      = raw_ex && (dst_pos < idx_stride);
             if (ex) {
                 exact_dst[dst_pos] = static_cast<uint16_t>(i);
+                local_max_ex = i;
             } else if (i < NK) {
                 m_local = fmaxf(m_local, u_f32);
             }
@@ -395,7 +403,7 @@ void spark_select_and_tail_kernel(
             spark_exact_cnt[hq_idx] = exact_cnt;
         }
         if (exact_cnt == idx_stride && idx_stride < NK) {
-            max_ex_kb = (idx_stride > 0) ? static_cast<int32_t>(exact_dst[idx_stride - 1]) : -1;
+            max_ex_kb = (idx_stride > 0) ? static_cast<int32_t>(wave32_max_f32(static_cast<float>(local_max_ex))) : -1;
         }
 
         const int32_t tail_cnt = NK - exact_cnt;
@@ -414,7 +422,7 @@ void spark_select_and_tail_kernel(
                     const uint16_t u = scores_row[i];
                     const bool is_diag = (i >= qb_diag - 1) && (i <= qb_diag + 1);
                     const bool is_sink = (i >= sink0) && (i < sink1);
-                    const bool raw_ex  = (k_select >= n_non_sink) || is_diag || is_sink || (k_select > 0 && u >= thr_u16);
+                    const bool raw_ex  = (q_k_select >= n_non_sink) || is_diag || is_sink || (q_k_select > 0 && u >= thr_u16);
                     const bool ex      = raw_ex && (i <= max_ex_kb);
                     if (!ex) {
                         const int32_t len = min(64, S_kv - i * 64);
@@ -496,7 +504,7 @@ void spark_select_and_tail_kernel(
                     const uint16_t u = scores_row[li];
                     const bool is_diag = (i >= qb_diag - 1) && (i <= qb_diag + 1);
                     const bool is_sink = (i >= sink0) && (i < sink1);
-                    const bool raw_ex  = (k_select >= n_non_sink) || is_diag || is_sink || (k_select > 0 && u >= thr_u16);
+                    const bool raw_ex  = (q_k_select >= n_non_sink) || is_diag || is_sink || (q_k_select > 0 && u >= thr_u16);
                     const bool ex      = raw_ex && (i <= max_ex_kb);
                     const float w = ex ? 0.0f : __builtin_amdgcn_exp2f(ordered_u16_to_float(u) - m_tail);
                     const uint32_t w_pk = pack_2xf32_to_f16_u32(w, 0.0f);
@@ -1265,7 +1273,8 @@ void launch_attn_spark_select(
     bool include_tail, hipStream_t stream,
     int32_t q_row_start,
     int32_t qb_diag_offset,
-    const float* d_topk_ratio) {
+    const float* d_topk_ratio,
+    int32_t boundary_qb) {
     if (S_q <= 0 || S_kv <= 0 || H <= 0) return;
     const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
     const int32_t nk = (S_kv + kAttnBc - 1) / kAttnBc;
@@ -1284,7 +1293,7 @@ void launch_attn_spark_select(
         ws.spark_exact_idx, ws.spark_exact_cnt,
         ws.spark_tail_ml, ws.spark_tail_o,
         S_kv, nq, nk, idx_stride, safe_ratio, d_topk_ratio,
-        sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset);
+        sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb);
 }
 
 void launch_attn_spark_tail_from_mask(
@@ -1357,6 +1366,7 @@ void launch_attn_spark_wmma(
     const bool    reuse_mask    = (exec_opts != nullptr) && exec_opts->reuse_exact_mask;
     const bool    skip_q        = (exec_opts != nullptr) && exec_opts->q_already_quantized;
     const bool    skip_kv_stats = (exec_opts != nullptr) && exec_opts->kv_stats_ready;
+    const int32_t boundary_qb   = (exec_opts != nullptr) ? exec_opts->boundary_qb : -1;
 
     if (!workspace || !out_bf16 || !qkv.k || !qkv.v || (!skip_q && !qkv.q)) return;
     if (qkv.row_stride_elems < static_cast<int64_t>(H) * D || (qkv.row_stride_elems & 7) != 0) return;
@@ -1383,7 +1393,7 @@ void launch_attn_spark_wmma(
     if (!reuse_mask) {
         attn_detail::launch_attn_spark_proxy(ws, S, S, H, scale, stream, q_prep_start);
         attn_detail::launch_attn_spark_select(
-            ws, S, S, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, q_prep_start, 0, d_topk_ratio);
+            ws, S, S, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, q_prep_start, 0, d_topk_ratio, boundary_qb);
     } else if (include_tail) {
         attn_detail::launch_attn_spark_tail_from_mask(ws, S, S, H, scale, include_tail, stream, q_prep_start);
     }
@@ -1407,6 +1417,7 @@ void launch_attn_spark_wmma_qchunk(
     const int32_t stride_cap   = (exec_opts != nullptr) ? exec_opts->exact_stride_cap : 0;
     const bool    reuse_mask   = (exec_opts != nullptr) && exec_opts->reuse_exact_mask;
     const bool    skip_q       = (exec_opts != nullptr) && exec_opts->q_already_quantized;
+    const int32_t boundary_qb  = (exec_opts != nullptr) ? exec_opts->boundary_qb : -1;
 
     if (!kv_workspace || !q_workspace || !out_chunk_bf16 || (!skip_q && !q_bf16)) return;
     if (!skip_q && (q_row_stride_elems < static_cast<int64_t>(H) * D || (q_row_stride_elems & 3) != 0)) return;
@@ -1436,7 +1447,7 @@ void launch_attn_spark_wmma_qchunk(
     if (!reuse_mask) {
         attn_detail::launch_attn_spark_proxy(ws, S_q, S_kv, H, scale, stream, 0);
         attn_detail::launch_attn_spark_select(
-            ws, S_q, S_kv, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset, d_topk_ratio);
+            ws, S_q, S_kv, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset, d_topk_ratio, boundary_qb);
     } else if (include_tail) {
         attn_detail::launch_attn_spark_tail_from_mask(ws, S_q, S_kv, H, scale, include_tail, stream, 0);
     }

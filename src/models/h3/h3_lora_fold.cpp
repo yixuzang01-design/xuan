@@ -1,6 +1,7 @@
 #include "models/h3/h3_lora_fold.hpp"
 #include "models/h3/h3_block.hpp"
 #include "r9700/pinned_copy.hpp"
+#include <hip/hip_fp16.h>
 
 #include <algorithm>
 #include <array>
@@ -144,10 +145,19 @@ bool find_lora_pair(
             continue;
         }
 
+        const std::string kdora = p + ".dora_scale";
+        if (lora_st.has(kdora)) {
+            if (err) *err = "Unsupported DoRA tensor (.dora_scale) detected for " + p;
+            return false;
+        }
         const auto& ea = lora_st.at(found_a);
         const auto& eb = lora_st.at(found_b);
         if (ea.dtype != DType::BF16 || eb.dtype != DType::BF16) {
-            if (err) *err = "LoRA A/B weights must be BF16 for " + p;
+            if (err) {
+                *err = "LoRA A/B weights must be BF16 for " + p +
+                       " (got a_dtype=" + std::to_string(static_cast<int>(ea.dtype)) +
+                       ", b_dtype=" + std::to_string(static_cast<int>(eb.dtype)) + ")";
+            }
             return false;
         }
         if (ea.shape.size() != 2 || eb.shape.size() != 2) {
@@ -173,6 +183,29 @@ bool find_lora_pair(
                 __hip_bfloat16 bf{};
                 std::memcpy(&bf, eal.host_ptr, sizeof(__hip_bfloat16));
                 alpha_val = __bfloat162float(bf);
+            } else if (eal.dtype == DType::F16 && eal.nbytes() >= sizeof(__half)) {
+                __half h{};
+                std::memcpy(&h, eal.host_ptr, sizeof(__half));
+                alpha_val = __half2float(h);
+            } else if (eal.dtype == DType::I32 && eal.nbytes() >= sizeof(int32_t)) {
+                int32_t iv = 0;
+                std::memcpy(&iv, eal.host_ptr, sizeof(int32_t));
+                alpha_val = static_cast<float>(iv);
+            } else if (eal.dtype == DType::I64 && eal.nbytes() >= sizeof(int64_t)) {
+                int64_t iv64 = 0;
+                std::memcpy(&iv64, eal.host_ptr, sizeof(int64_t));
+                alpha_val = static_cast<float>(iv64);
+            } else if (eal.dtype == DType::F64 && eal.nbytes() >= sizeof(double)) {
+                double dv = 0.0;
+                std::memcpy(&dv, eal.host_ptr, sizeof(double));
+                alpha_val = static_cast<float>(dv);
+            } else {
+                if (err) {
+                    *err = "Unsupported LoRA .alpha dtype (" +
+                           std::to_string(static_cast<int>(eal.dtype)) +
+                           ", nbytes=" + std::to_string(eal.nbytes()) + ") for " + kalpha;
+                }
+                return false;
             }
         }
 
@@ -191,7 +224,9 @@ std::string strip_lora_key_to_module_prefix(std::string_view key) {
         ".lora_B.weight",
         ".lora_down.weight",
         ".lora_up.weight",
-        ".alpha"
+        ".alpha",
+        ".dora_scale",
+        ".diff_b"
     };
     bool matched_suffix = false;
     for (std::string_view suf : kSuffixes) {
@@ -596,6 +631,11 @@ bool fold_opened_loras_bf16_inplace(
     PinnedStagingBuffer stage;
     bool ok = stage.init();
     if (!ok && err) *err = "hipHostMalloc failed in fold_bf16_weight_inplace";
+    // Zero d_delta before idx==0 GEMM so uninitialized scratch pages cannot trigger 0.0f * NaN.
+    if (ok && hipMemsetAsync(d_delta, 0, delta_bytes, stream) != hipSuccess) {
+        ok = false;
+        if (err) *err = "hipMemsetAsync failed for d_delta in fold_bf16_weight_inplace";
+    }
     for (size_t idx = 0; ok && idx < matches.size(); ++idx) {
         const auto& item = matches[idx];
         ok = stage.h2d(d_a, item.match.lora_a->host_ptr, item.match.lora_a->nbytes(), stream) &&
@@ -841,6 +881,250 @@ bool H3LoRAFolder::fold_bf16_weight_inplace(
     return fold_opened_loras_bf16_inplace(
         std::span<const OpenedLoRAView>(&view, 1),
         blas, model_prefix, weight_bf16_dev, N, K, stream, err, scratch_arena);
+}
+
+bool H3LoRAFolder::partition_loras_for_bypass(
+    std::span<const H3LoRASpec> loras,
+    std::vector<H3LoRASpec>& out_inplace,
+    std::vector<H3LoRASpec>& out_bypass,
+    std::string* err,
+    int32_t max_bypass_rank)
+{
+    out_inplace.clear();
+    out_bypass.clear();
+    if (loras.empty()) return true;
+
+    for (const auto& spec : loras) {
+        if (spec.path.empty() || spec.strength == 0.0f) continue;
+        if (spec.is_turbo || max_bypass_rank <= 0) {
+            out_inplace.push_back(spec);
+            continue;
+        }
+
+        SafetensorsMmap st;
+        if (!st.open(spec.path, err)) {
+            return false;
+        }
+        if (!check_lora_lossless_quant_policy(st, err)) {
+            return false;
+        }
+
+        int32_t max_block_rank = 0;
+        bool has_block_keys = false;
+        for (const auto& key : st.keys()) {
+            if (key.size() >= 11 && key.compare(key.size() - 11, 11, ".dora_scale") == 0) {
+                if (err) *err = "Unsupported DoRA tensor (.dora_scale) detected in LoRA: " + key;
+                return false;
+            }
+            const bool is_a = (key.size() >= 14 && key.compare(key.size() - 14, 14, ".lora_A.weight") == 0) ||
+                              (key.size() >= 17 && key.compare(key.size() - 17, 17, ".lora_down.weight") == 0);
+            if (!is_a) continue;
+            const std::string norm = strip_lora_key_to_module_prefix(key);
+            if (norm.rfind("blocks.", 0) != 0) continue;
+            const auto& ea = st.at(key);
+            if (ea.dtype != DType::BF16 || ea.shape.size() != 2) {
+                if (err) *err = "Unsupported LoRA A tensor dtype/shape for " + key;
+                return false;
+            }
+            has_block_keys = true;
+            max_block_rank = std::max(max_block_rank, static_cast<int32_t>(ea.shape[0]));
+        }
+
+        if (has_block_keys && max_block_rank > 0 && max_block_rank <= max_bypass_rank) {
+            out_bypass.push_back(spec);
+        } else {
+            out_inplace.push_back(spec);
+        }
+    }
+    return true;
+}
+
+bool H3LoRAFolder::build_block_bypass_tables(
+    std::span<const H3LoRASpec> bypass_loras,
+    const H3Config& cfg,
+    StaticArena& bypass_arena,
+    std::vector<H3BlockLoraBypass>& out_blocks,
+    hipStream_t stream,
+    std::string* err,
+    std::span<const std::string> extra_known_prefixes)
+{
+    out_blocks.clear();
+    out_blocks.resize(static_cast<size_t>(cfg.num_layers));
+    bypass_arena.release();
+    if (bypass_loras.empty() || cfg.num_layers <= 0) {
+        return true;
+    }
+
+    std::vector<std::unique_ptr<SafetensorsMmap>> mmaps;
+    std::vector<OpenedLoRAView> views;
+    mmaps.reserve(bypass_loras.size());
+    views.reserve(bypass_loras.size());
+    for (const auto& spec : bypass_loras) {
+        if (spec.path.empty() || spec.strength == 0.0f) continue;
+        auto st = std::make_unique<SafetensorsMmap>();
+        if (!st->open(spec.path, err)) return false;
+        if (!check_lora_lossless_quant_policy(*st, err)) return false;
+        views.push_back(OpenedLoRAView{st.get(), spec.strength, spec.path});
+        mmaps.push_back(std::move(st));
+    }
+    if (views.empty()) return true;
+
+    const int32_t hidden = cfg.hidden_size;
+    const int32_t inner  = cfg.num_heads * cfg.head_dim;
+    const int32_t ffn    = cfg.ffn_size;
+
+    struct LinearSpec {
+        int32_t layer;
+        int32_t slot; // 0:qkv, 1:out, 2:fc1, 3:fc2
+        std::string prefix;
+        int32_t N;
+        int32_t K;
+        struct MatchItem {
+            LoRAKeyMatch match{};
+            float strength = 0.0f;
+        };
+        std::vector<MatchItem> items;
+        int32_t total_rank = 0;
+    };
+
+    std::vector<LinearSpec> specs;
+    specs.reserve(static_cast<size_t>(cfg.num_layers) * 4);
+    std::unordered_set<std::string> known_prefixes;
+    known_prefixes.reserve(static_cast<size_t>(cfg.num_layers) * 4 + extra_known_prefixes.size());
+    for (const auto& kp : extra_known_prefixes) known_prefixes.insert(kp);
+
+    for (int32_t l = 0; l < cfg.num_layers; ++l) {
+        const std::string p = "blocks." + std::to_string(l) + ".";
+        const std::array<std::tuple<int32_t, std::string, int32_t, int32_t>, 4> defs = {{
+            {0, p + "attn.qkv_proj", 3 * inner, hidden},
+            {1, p + "attn.out_proj", hidden, inner},
+            {2, p + "mlp.fc1",       2 * ffn, hidden},
+            {3, p + "mlp.fc2",       hidden, ffn},
+        }};
+        for (const auto& [slot, pref, N, K] : defs) {
+            known_prefixes.insert(pref);
+            LinearSpec ls{l, slot, pref, N, K, {}, 0};
+            for (const auto& lv : views) {
+                LoRAKeyMatch m{};
+                std::string match_err;
+                if (!find_lora_pair(*lv.st, pref, N, K, m, &match_err)) {
+                    if (!match_err.empty()) {
+                        if (err) *err = match_err;
+                        return false;
+                    }
+                    continue;
+                }
+                ls.items.push_back({m, lv.strength});
+                ls.total_rank += m.rank;
+            }
+            if (ls.total_rank > 0) {
+                specs.push_back(std::move(ls));
+            }
+        }
+    }
+
+    for (const auto& lv : views) {
+        warn_unmatched_lora_modules(*lv.st, lv.label, known_prefixes);
+    }
+    if (specs.empty()) return true;
+
+    size_t total_bytes = 0;
+    size_t max_buf_bytes = 0;
+    for (const auto& s : specs) {
+        const size_t a_bytes = static_cast<size_t>(s.total_rank) * static_cast<size_t>(s.K) * sizeof(__hip_bfloat16);
+        const size_t b_bytes = static_cast<size_t>(s.N) * static_cast<size_t>(s.total_rank) * sizeof(__hip_bfloat16);
+        const size_t sc_bytes = static_cast<size_t>(s.total_rank) * sizeof(float);
+        total_bytes += align256(a_bytes) + align256(b_bytes) + align256(sc_bytes);
+        max_buf_bytes = std::max({max_buf_bytes, a_bytes, b_bytes, sc_bytes});
+    }
+    total_bytes += 4096ull;
+
+    if (!bypass_arena.init(total_bytes)) {
+        if (err) {
+            *err = "Failed allocating lora_bypass_arena (" +
+                   std::to_string(total_bytes / (1024ull * 1024ull)) + " MiB)";
+        }
+        return false;
+    }
+
+    PinnedStagingBuffer stage;
+    if (!stage.init(std::max<size_t>(max_buf_bytes, 4ull * 1024ull * 1024ull))) {
+        bypass_arena.release();
+        if (err) *err = "PinnedStagingBuffer::init failed in build_block_bypass_tables";
+        return false;
+    }
+
+    std::vector<uint16_t> h_b_concat;
+    std::vector<uint16_t> h_a_concat;
+    std::vector<float>    h_scales;
+
+    for (const auto& s : specs) {
+        const size_t a_elems = static_cast<size_t>(s.total_rank) * static_cast<size_t>(s.K);
+        const size_t b_elems = static_cast<size_t>(s.N) * static_cast<size_t>(s.total_rank);
+        const size_t a_bytes = a_elems * sizeof(__hip_bfloat16);
+        const size_t b_bytes = b_elems * sizeof(__hip_bfloat16);
+        const size_t sc_bytes = static_cast<size_t>(s.total_rank) * sizeof(float);
+
+        auto* d_a = static_cast<__hip_bfloat16*>(bypass_arena.alloc(a_bytes, 256));
+        auto* d_b = static_cast<__hip_bfloat16*>(bypass_arena.alloc(b_bytes, 256));
+        auto* d_sc = static_cast<float*>(bypass_arena.alloc(sc_bytes, 256));
+        if (!d_a || !d_b || !d_sc) {
+            bypass_arena.release();
+            if (err) *err = "lora_bypass_arena OOM for " + s.prefix;
+            return false;
+        }
+
+        // Concatenate A[R_total, K] vertically and B[N, R_total] horizontally, plus per-rank scale[R_total].
+        h_a_concat.resize(a_elems);
+        h_b_concat.resize(b_elems);
+        h_scales.resize(static_cast<size_t>(s.total_rank));
+
+        int32_t r_off = 0;
+        for (const auto& item : s.items) {
+            const int32_t ri = item.match.rank;
+            const float scale_i = (item.match.alpha / static_cast<float>(ri)) * item.strength;
+            for (int32_t r = 0; r < ri; ++r) {
+                h_scales[static_cast<size_t>(r_off + r)] = scale_i;
+            }
+            std::memcpy(
+                h_a_concat.data() + static_cast<size_t>(r_off) * static_cast<size_t>(s.K),
+                item.match.lora_a->host_ptr,
+                static_cast<size_t>(ri) * static_cast<size_t>(s.K) * sizeof(uint16_t));
+
+            const auto* src_b = static_cast<const uint16_t*>(item.match.lora_b->host_ptr);
+            const size_t r_tot = static_cast<size_t>(s.total_rank);
+            const size_t ri_sz = static_cast<size_t>(ri);
+            for (int32_t n = 0; n < s.N; ++n) {
+                std::memcpy(
+                    h_b_concat.data() + static_cast<size_t>(n) * r_tot + static_cast<size_t>(r_off),
+                    src_b + static_cast<size_t>(n) * ri_sz,
+                    ri_sz * sizeof(uint16_t));
+            }
+            r_off += ri;
+        }
+
+        if (!stage.h2d(d_a, h_a_concat.data(), a_bytes, stream) ||
+            !stage.h2d(d_b, h_b_concat.data(), b_bytes, stream) ||
+            !stage.h2d(d_sc, h_scales.data(), sc_bytes, stream)) {
+            bypass_arena.release();
+            if (err) *err = "H2D upload failed in build_block_bypass_tables for " + s.prefix;
+            return false;
+        }
+
+        kernels::LoraBypassView view{d_a, d_b, d_sc, s.N, s.K, s.total_rank};
+        auto& blk = out_blocks[static_cast<size_t>(s.layer)];
+        if (s.slot == 0) blk.qkv = view;
+        else if (s.slot == 1) blk.out = view;
+        else if (s.slot == 2) blk.fc1 = view;
+        else blk.fc2 = view;
+    }
+
+    if (hipStreamSynchronize(stream) != hipSuccess) {
+        bypass_arena.release();
+        if (err) *err = "hipStreamSynchronize failed in build_block_bypass_tables";
+        return false;
+    }
+    return true;
 }
 
 bool H3LoRAFolder::fold_bf16_weight_inplace(

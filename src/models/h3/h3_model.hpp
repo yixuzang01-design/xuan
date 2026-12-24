@@ -293,6 +293,7 @@ private:
         std::string* err);
 
     void update_peak_vram();
+    void invalidate_graphs();
     void reset_all_graphs() noexcept;
     void release_controlnet_graphs() noexcept;
     void release_uncond_branch();
@@ -332,6 +333,8 @@ private:
     SafetensorsMmap model_mmap_;
     std::string loaded_model_path_;
     std::vector<H3LoraSpec> applied_loras_;
+    std::vector<H3LoraSpec> applied_inplace_loras_;
+    std::vector<H3LoraSpec> applied_bypass_loras_;
     H3Config cfg_{};
     H3DitProbeReport dit_probe_{};
     H3ModelLoadOptions opts_{};
@@ -340,6 +343,7 @@ private:
     kernels::BlasLtContext blas_;
 
     StaticArena weight_arena_;
+    StaticArena lora_bypass_arena_;
     StaticArena adaln_arena_;
     StaticArena act_arena_;
 

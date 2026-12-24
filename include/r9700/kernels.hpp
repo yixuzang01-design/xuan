@@ -211,6 +211,7 @@ struct SparkExecOpts {
     bool reuse_exact_mask     = false;   // odd layer 2l+1: skip proxy+histogram, reuse exact_idx/cnt
     bool q_already_quantized  = false;   // true when R2-3 fused kernel already populated q_i8/q_scale
     bool kv_stats_ready       = false;   // true when R2-3 fused kernel already populated partial_ksum/vmax
+    int32_t boundary_qb       = -1;      // optional query block straddling a modality boundary (forced exact)
 };
 
 size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);

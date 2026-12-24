@@ -3,6 +3,7 @@
 #include "r9700/arena.hpp"
 #include "r9700/bf16_gemm.hpp"
 #include "r9700/kernels.hpp"
+#include "r9700/lora_bypass.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/types.hpp"
 #include "models/h3/h3_config.hpp"
@@ -19,6 +20,21 @@
 namespace r9700::models::h3 {
 
 using H3LoRASpec = H3LoraSpec;
+
+// Default maximum rank routed to exact runtime BF16 low-rank bypass (non-Turbo LoRAs).
+inline constexpr int32_t kDefaultBypassMaxRank = 32;
+
+// Per-block runtime BF16 low-rank bypass weight views (non-owning; backed by H3Model::lora_bypass_arena_).
+struct H3BlockLoraBypass {
+    kernels::LoraBypassView qkv;
+    kernels::LoraBypassView out;
+    kernels::LoraBypassView fc1;
+    kernels::LoraBypassView fc2;
+
+    bool any_active() const noexcept {
+        return qkv.active() || out.active() || fc1.active() || fc2.active();
+    }
+};
 
 // Describes one quantized ConvRot INT8 linear weight on GPU to be folded in-place.
 struct H3QuantLinearFoldTarget {
@@ -135,6 +151,25 @@ public:
         std::span<const H3LoRASpec> loras,
         std::vector<std::string>& out_prefixes,
         std::string* err = nullptr);
+
+    // Partition active LoRAs into in-place INT8 fold (Turbo or rank > max_bypass_rank)
+    // vs runtime BF16 low-rank bypass (non-Turbo and block rank <= max_bypass_rank).
+    static bool partition_loras_for_bypass(
+        std::span<const H3LoRASpec> loras,
+        std::vector<H3LoRASpec>& out_inplace,
+        std::vector<H3LoRASpec>& out_bypass,
+        std::string* err = nullptr,
+        int32_t max_bypass_rank = kDefaultBypassMaxRank);
+
+    // Build concatenated BF16 low-rank bypass tables for all DiT blocks inside bypass_arena.
+    static bool build_block_bypass_tables(
+        std::span<const H3LoRASpec> bypass_loras,
+        const H3Config& cfg,
+        StaticArena& bypass_arena,
+        std::vector<H3BlockLoraBypass>& out_blocks,
+        hipStream_t stream,
+        std::string* err = nullptr,
+        std::span<const std::string> extra_known_prefixes = {});
 
     // Fold a list of quantized linear targets (e.g., 1 block = 4 matrices, or 50 blocks = 200 matrices)
     // in-place on GPU using reusable single-matrix temporary buffers (carved from scratch_arena when

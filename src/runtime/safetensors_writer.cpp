@@ -95,6 +95,7 @@ const char* SafetensorsWriter::dtype_to_string(DType dt) {
         case DType::U8:       return "U8";
         case DType::I32:      return "I32";
         case DType::F64:      return "F64";
+        case DType::I64:      return "I64";
     }
     return nullptr;
 }

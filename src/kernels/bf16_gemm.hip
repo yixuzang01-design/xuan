@@ -92,14 +92,158 @@ bool map_hip_dtype(DType dt, hipDataType& out) {
     return false;
 }
 
+using bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
+using f32x8  = float  __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+// Fast native gfx1201 Wave32 BF16 WMMA fallback for BF16xBF16 -> {F32, BF16} (e.g., K=16 LoRA GEMMs).
+// Grid: ((N + 63) / 64, (M + 63) / 64), Block: 256 (8 Wave32 = 4 M-waves x 2 N-waves, 16x32 per wave).
+template <bool BTrans, bool OutF32>
+__global__ __launch_bounds__(256)
+void fallback_gemm_bf16_wmma_kernel(
+    const __hip_bfloat16* __restrict__ a,
+    const __hip_bfloat16* __restrict__ b,
+    void* __restrict__ c,
+    const void* __restrict__ bias,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    float alpha,
+    float beta)
+{
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    __shared__ __bf16 smem_a[64][16];
+    __shared__ __bf16 smem_b[64][16]; // [n_local][k_local]
+
+    const int32_t m_base  = static_cast<int32_t>(blockIdx.y) * 64;
+    const int32_t n_base  = static_cast<int32_t>(blockIdx.x) * 64;
+    const int32_t tid     = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane    = tid & 31;
+    const int32_t half    = lane >> 4;
+    const int32_t idx16   = lane & 15;
+
+    const int32_t wm_off = (wave_id >> 1) * 16; // 0, 16, 32, 48
+    const int32_t wn_off = (wave_id & 1) * 32;  // 0, 32
+
+    f32x8 acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    f32x8 acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int32_t load_r = tid >> 2;       // 0..63
+    const int32_t load_c = (tid & 3) << 2; // 0, 4, 8, 12
+
+    for (int32_t kb = 0; kb < K; kb += 16) {
+        const int32_t gm = m_base + load_r;
+        if (gm < M) {
+            const __bf16* a_row = reinterpret_cast<const __bf16*>(a + static_cast<int64_t>(gm) * K);
+            #pragma unroll
+            for (int32_t i = 0; i < 4; ++i) {
+                const int32_t gk = kb + load_c + i;
+                smem_a[load_r][load_c + i] = (gk < K) ? a_row[gk] : static_cast<__bf16>(0.0f);
+            }
+        } else {
+            #pragma unroll
+            for (int32_t i = 0; i < 4; ++i) {
+                smem_a[load_r][load_c + i] = static_cast<__bf16>(0.0f);
+            }
+        }
+
+        const int32_t gn = n_base + load_r;
+        if constexpr (BTrans) {
+            if (gn < N) {
+                const __bf16* b_row = reinterpret_cast<const __bf16*>(b + static_cast<int64_t>(gn) * K);
+                #pragma unroll
+                for (int32_t i = 0; i < 4; ++i) {
+                    const int32_t gk = kb + load_c + i;
+                    smem_b[load_r][load_c + i] = (gk < K) ? b_row[gk] : static_cast<__bf16>(0.0f);
+                }
+            } else {
+                #pragma unroll
+                for (int32_t i = 0; i < 4; ++i) {
+                    smem_b[load_r][load_c + i] = static_cast<__bf16>(0.0f);
+                }
+            }
+        } else {
+            // Non-transposed B[K, N]: load coalesced along N (4 rows x 64 cols per pass)
+            const int32_t bn_col = tid & 63;   // 0..63
+            const int32_t bk_base = tid >> 6;  // 0..3
+            const int32_t g_col = n_base + bn_col;
+            #pragma unroll
+            for (int32_t p = 0; p < 4; ++p) {
+                const int32_t bk = bk_base + p * 4;
+                const int32_t gk = kb + bk;
+                __bf16 val = static_cast<__bf16>(0.0f);
+                if (gk < K && g_col < N) {
+                    val = reinterpret_cast<const __bf16*>(b)[static_cast<int64_t>(gk) * N + g_col];
+                }
+                smem_b[bn_col][bk] = val;
+            }
+        }
+        lds_barrier_gfx12();
+
+        const bf16x8 a_frag  = *reinterpret_cast<const bf16x8*>(&smem_a[wm_off + idx16][half * 8]);
+        const bf16x8 b_frag0 = *reinterpret_cast<const bf16x8*>(&smem_b[wn_off + idx16][half * 8]);
+        const bf16x8 b_frag1 = *reinterpret_cast<const bf16x8*>(&smem_b[wn_off + 16 + idx16][half * 8]);
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(b_frag0, a_frag, acc0);
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(b_frag1, a_frag, acc1);
+        lds_barrier_gfx12();
+    }
+
+    const int32_t gm = m_base + wm_off + idx16;
+    if (gm < M) {
+        const int32_t n0_base = n_base + wn_off + half * 8;
+        const int32_t n1_base = n0_base + 16;
+        const int64_t row_off = static_cast<int64_t>(gm) * N;
+        auto store_8 = [&](int32_t nb, const f32x8& acc) __attribute__((always_inline)) {
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t gn = nb + r;
+                if (gn < N) {
+                    float out_v = alpha * acc[r];
+                    const int64_t idx = row_off + gn;
+                    if constexpr (OutF32) {
+                        if (beta != 0.0f) {
+                            out_v += beta * static_cast<const float*>(c)[idx];
+                        }
+                        if (bias != nullptr) {
+                            out_v += static_cast<const float*>(bias)[gn];
+                        }
+                        static_cast<float*>(c)[idx] = out_v;
+                    } else {
+                        if (beta != 0.0f) {
+                            out_v += beta * __bfloat162float(static_cast<const __hip_bfloat16*>(c)[idx]);
+                        }
+                        if (bias != nullptr) {
+                            out_v += __bfloat162float(static_cast<const __hip_bfloat16*>(bias)[gn]);
+                        }
+                        static_cast<__hip_bfloat16*>(c)[idx] = __float2bfloat16(out_v);
+                    }
+                }
+            }
+        };
+        store_8(n0_base, acc0);
+        store_8(n1_base, acc1);
+    }
+#endif
+}
+
 struct CachedAlgoEntry {
     int32_t M;
     int32_t N;
     int32_t K;
     DType a_dt;
+    DType b_dt;
     DType c_dt;
     bool b_trans;
     bool has_bias;
+    bool beta_is_zero;
     bool has_algo;
     hipblasLtMatmulAlgo_t algo;
 };
@@ -242,6 +386,7 @@ bool BlasLtContext::gemm(
         return false;
     }
 
+    const bool beta_is_zero = (beta == 0.0f);
     auto* cache_ptr = static_cast<BlasLtCache*>(cache_);
     CachedAlgoEntry hit_val{};
     bool has_hit = false;
@@ -249,8 +394,9 @@ bool BlasLtContext::gemm(
         std::lock_guard<std::mutex> lk(cache_ptr->mu);
         for (const auto& e : cache_ptr->entries) {
             if (e.M == M && e.N == N && e.K == K &&
-                e.a_dt == a_dtype && e.c_dt == c_dtype &&
-                e.b_trans == b_transposed && e.has_bias == has_bias) {
+                e.a_dt == a_dtype && e.b_dt == b_dtype && e.c_dt == c_dtype &&
+                e.b_trans == b_transposed && e.has_bias == has_bias &&
+                e.beta_is_zero == beta_is_zero) {
                 hit_val = e;
                 has_hit = true;
                 break;
@@ -285,7 +431,7 @@ bool BlasLtContext::gemm(
             st = hipblasLtMatmulAlgoGetHeuristic(
                 h, desc, lay_first, lay_second, lay_c, lay_c, pref, 4, heur, &returned);
 
-            CachedAlgoEntry new_entry{M, N, K, a_dtype, c_dtype, b_transposed, has_bias, false, {}};
+            CachedAlgoEntry new_entry{M, N, K, a_dtype, b_dtype, c_dtype, b_transposed, has_bias, beta_is_zero, false, {}};
             if (st == HIPBLAS_STATUS_SUCCESS && returned > 0) {
                 for (int i = 0; i < returned; ++i) {
                     st = hipblasLtMatmul(
@@ -314,8 +460,9 @@ bool BlasLtContext::gemm(
                 bool exists = false;
                 for (const auto& e : cache_ptr->entries) {
                     if (e.M == M && e.N == N && e.K == K &&
-                        e.a_dt == a_dtype && e.c_dt == c_dtype &&
-                        e.b_trans == b_transposed && e.has_bias == has_bias) {
+                        e.a_dt == a_dtype && e.b_dt == b_dtype && e.c_dt == c_dtype &&
+                        e.b_trans == b_transposed && e.has_bias == has_bias &&
+                        e.beta_is_zero == beta_is_zero) {
                         exists = true;
                         break;
                     }
@@ -333,22 +480,49 @@ bool BlasLtContext::gemm(
     hipblasLtMatmulDescDestroy(desc);
 
     if (!ok) {
-        std::fprintf(stderr,
-                     "[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel "
-                     "(M=%d N=%d K=%d a_dt=%d c_dt=%d bias=%d b_trans=%d)\n",
-                     M, N, K, static_cast<int>(a_dtype), static_cast<int>(c_dtype),
-                     has_bias ? 1 : 0, b_transposed ? 1 : 0);
-        if (std::getenv("R9700_UPSCALER_PROFILE")) {
-            std::printf("  [BlasLt FALLBACK] M=%d N=%d K=%d bias=%d b_trans=%d\n",
-                        M, N, K, has_bias ? 1 : 0, b_transposed ? 1 : 0);
+        if (a_dtype == DType::BF16 && b_dtype == DType::BF16 &&
+            (c_dtype == DType::F32 || c_dtype == DType::BF16)) {
+            const dim3 grid(
+                static_cast<uint32_t>((N + 63) / 64),
+                static_cast<uint32_t>((M + 63) / 64),
+                1u);
+            const auto* a_bf = static_cast<const __hip_bfloat16*>(a);
+            const auto* b_bf = static_cast<const __hip_bfloat16*>(b);
+            if (b_transposed) {
+                if (c_dtype == DType::F32) {
+                    hipLaunchKernelGGL((fallback_gemm_bf16_wmma_kernel<true, true>), grid, dim3(256), 0, stream,
+                                       a_bf, b_bf, c, bias, M, N, K, alpha, beta);
+                } else {
+                    hipLaunchKernelGGL((fallback_gemm_bf16_wmma_kernel<true, false>), grid, dim3(256), 0, stream,
+                                       a_bf, b_bf, c, bias, M, N, K, alpha, beta);
+                }
+            } else {
+                if (c_dtype == DType::F32) {
+                    hipLaunchKernelGGL((fallback_gemm_bf16_wmma_kernel<false, true>), grid, dim3(256), 0, stream,
+                                       a_bf, b_bf, c, bias, M, N, K, alpha, beta);
+                } else {
+                    hipLaunchKernelGGL((fallback_gemm_bf16_wmma_kernel<false, false>), grid, dim3(256), 0, stream,
+                                       a_bf, b_bf, c, bias, M, N, K, alpha, beta);
+                }
+            }
+        } else {
+            std::fprintf(stderr,
+                         "[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel "
+                         "(M=%d N=%d K=%d a_dt=%d b_dt=%d c_dt=%d bias=%d b_trans=%d)\n",
+                         M, N, K, static_cast<int>(a_dtype), static_cast<int>(b_dtype), static_cast<int>(c_dtype),
+                         has_bias ? 1 : 0, b_transposed ? 1 : 0);
+            if (std::getenv("R9700_UPSCALER_PROFILE")) {
+                std::printf("  [BlasLt FALLBACK] M=%d N=%d K=%d bias=%d b_trans=%d\n",
+                            M, N, K, has_bias ? 1 : 0, b_transposed ? 1 : 0);
+            }
+            const uint64_t total = static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
+            const uint64_t needed_blocks = (total + 255ULL) / 256ULL;
+            constexpr uint64_t kMaxGridX = 2147483647ULL;
+            const uint32_t blocks = static_cast<uint32_t>(
+                needed_blocks > kMaxGridX ? kMaxGridX : needed_blocks);
+            fallback_gemm_f32acc_kernel<<<blocks, 256, 0, stream>>>(
+                a, a_dtype, b, b_dtype, b_transposed, c, c_dtype, bias, M, N, K, alpha, beta);
         }
-        const uint64_t total = static_cast<uint64_t>(M) * static_cast<uint64_t>(N);
-        const uint64_t needed_blocks = (total + 255ULL) / 256ULL;
-        constexpr uint64_t kMaxGridX = 2147483647ULL;
-        const uint32_t blocks = static_cast<uint32_t>(
-            needed_blocks > kMaxGridX ? kMaxGridX : needed_blocks);
-        fallback_gemm_f32acc_kernel<<<blocks, 256, 0, stream>>>(
-            a, a_dtype, b, b_dtype, b_transposed, c, c_dtype, bias, M, N, K, alpha, beta);
     }
 
     return true;

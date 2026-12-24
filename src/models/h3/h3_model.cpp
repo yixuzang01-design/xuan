@@ -289,10 +289,15 @@ void H3Model::release_session() noexcept {
     session_ready_ = false;
 }
 
+void H3Model::invalidate_graphs() {
+    reset_all_graphs();
+}
+
 void H3Model::release() {
     release_session();
     ctrl_ = nullptr;
     io_stage_.release();
+    lora_bypass_arena_.release();
     weight_arena_.release();
     blas_.release();
 
@@ -316,6 +321,8 @@ void H3Model::release() {
     model_mmap_.close();
     loaded_model_path_.clear();
     applied_loras_.clear();
+    applied_inplace_loras_.clear();
+    applied_bypass_loras_.clear();
     weights_loaded_ = false;
 }
 
@@ -459,37 +466,26 @@ bool H3Model::apply_loras_inplace(
     std::string* err,
     StaticArena* scratch_arena)
 {
+    for (auto& blk : blocks_) {
+        blk.clear_lora_bypass();
+    }
+    lora_bypass_arena_.release();
+    applied_inplace_loras_.clear();
+    applied_bypass_loras_.clear();
+    invalidate_graphs();
+
     if (loras.empty()) {
         lora_fold_ms_ = 0.0;
         return true;
     }
     const auto t0 = std::chrono::steady_clock::now();
 
-    std::vector<H3QuantLinearFoldTarget> targets;
-    targets.reserve(static_cast<size_t>(cfg_.num_layers) * 4);
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        const auto& blk = blocks_[static_cast<size_t>(l)];
-        const std::string p = "blocks." + std::to_string(l) + ".";
-        const std::pair<std::string, const QuantWeightView*> views[4] = {
-            {p + "attn.qkv_proj", &blk.qkv_weight()},
-            {p + "attn.out_proj", &blk.out_weight()},
-            {p + "mlp.fc1",       &blk.fc1_weight()},
-            {p + "mlp.fc2",       &blk.fc2_weight()},
-        };
-        for (const auto& kv : views) {
-            H3QuantLinearFoldTarget tgt;
-            tgt.model_prefix = kv.first;
-            tgt.qdata_btiled = const_cast<int8_t*>(kv.second->qdata);
-            tgt.weight_scale = const_cast<float*>(kv.second->scale);
-            tgt.N = kv.second->N;
-            tgt.K = kv.second->K;
-            tgt.convrot_group = kv.second->convrot_group;
-            tgt.weight_preswizzled = kv.second->weight_preswizzled;
-            targets.push_back(std::move(tgt));
-        }
+    std::vector<H3LoraSpec> inplace_loras;
+    std::vector<H3LoraSpec> bypass_loras;
+    if (!H3LoRAFolder::partition_loras_for_bypass(loras, inplace_loras, bypass_loras, err)) {
+        return false;
     }
 
-    H3LoRAFolder folder;
     const auto& dims = non_block_.dims();
     const int32_t inner = dims.num_heads * dims.head_dim;
     const auto& ref_layers = non_block_.refiner_layers();
@@ -504,9 +500,56 @@ bool H3Model::apply_loras_inplace(
         refiner_prefixes.push_back(rp + "mlp.fc2");
     }
 
-    if (!folder.fold_targets_inplace(loras, blas_, targets, stream_, err, refiner_prefixes, scratch_arena)) {
-        return false;
+    // 1. Fold high-rank / Turbo LoRAs in-place into INT8 ConvRot base weights.
+    if (!inplace_loras.empty()) {
+        std::vector<H3QuantLinearFoldTarget> targets;
+        targets.reserve(static_cast<size_t>(cfg_.num_layers) * 4);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto& blk = blocks_[static_cast<size_t>(l)];
+            const std::string p = "blocks." + std::to_string(l) + ".";
+            const std::pair<std::string, const QuantWeightView*> views[4] = {
+                {p + "attn.qkv_proj", &blk.qkv_weight()},
+                {p + "attn.out_proj", &blk.out_weight()},
+                {p + "mlp.fc1",       &blk.fc1_weight()},
+                {p + "mlp.fc2",       &blk.fc2_weight()},
+            };
+            for (const auto& kv : views) {
+                H3QuantLinearFoldTarget tgt;
+                tgt.model_prefix = kv.first;
+                tgt.qdata_btiled = const_cast<int8_t*>(kv.second->qdata);
+                tgt.weight_scale = const_cast<float*>(kv.second->scale);
+                tgt.N = kv.second->N;
+                tgt.K = kv.second->K;
+                tgt.convrot_group = kv.second->convrot_group;
+                tgt.weight_preswizzled = kv.second->weight_preswizzled;
+                targets.push_back(std::move(tgt));
+            }
+        }
+        H3LoRAFolder folder;
+        if (!folder.fold_targets_inplace(inplace_loras, blas_, targets, stream_, err, refiner_prefixes, scratch_arena)) {
+            return false;
+        }
     }
+
+    // 2. Build exact runtime BF16 low-rank bypass tables for low-rank non-Turbo LoRAs (zero INT8 SR noise).
+    if (!bypass_loras.empty()) {
+        std::vector<H3BlockLoraBypass> bypass_tables;
+        if (!H3LoRAFolder::build_block_bypass_tables(
+                bypass_loras, cfg_, lora_bypass_arena_, bypass_tables, stream_, err, refiner_prefixes)) {
+            return false;
+        }
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto& bt = bypass_tables[static_cast<size_t>(l)];
+            blocks_[static_cast<size_t>(l)].set_lora_bypass(bt.qkv, bt.out, bt.fc1, bt.fc2);
+        }
+        std::fprintf(stderr,
+                     "[H3Model] Runtime BF16 LoRA bypass active: %zu low-rank LoRA(s), %.2f MiB VRAM (inplace INT8 fold: %zu)\n",
+                     bypass_loras.size(),
+                     static_cast<double>(lora_bypass_arena_.used()) / (1024.0 * 1024.0),
+                     inplace_loras.size());
+    }
+
+    // 3. Apply all LoRAs (both inplace and bypass) to BF16 token_refiner layers in FP32.
     for (size_t rl = 0; rl < ref_layers.size(); ++rl) {
         const std::string rp = "token_refiner.blocks." + std::to_string(rl) + ".";
         const auto& rw = ref_layers[rl];
@@ -527,6 +570,9 @@ bool H3Model::apply_loras_inplace(
                 const_cast<__hip_bfloat16*>(rw.fc2_w), dims.hidden_size, dims.ffn_size,
                 stream_, err, scratch_arena)) return false;
     }
+
+    applied_inplace_loras_ = std::move(inplace_loras);
+    applied_bypass_loras_ = std::move(bypass_loras);
 
     const auto t1 = std::chrono::steady_clock::now();
     lora_fold_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -551,14 +597,42 @@ bool H3Model::reconfigure_loras(
 
     const auto t0 = std::chrono::steady_clock::now();
     if (!applied_loras_.empty()) {
-        std::vector<std::string> touched_prefixes;
-        if (!H3LoRAFolder::collect_touched_module_prefixes(applied_loras_, touched_prefixes, err)) {
-            return false;
+        // Release any active runtime bypass tables immediately.
+        for (auto& blk : blocks_) {
+            blk.clear_lora_bypass();
         }
-        if (!restore_base_matrices_from_mmap(touched_prefixes, err)) {
-            return false;
+        lora_bypass_arena_.release();
+        invalidate_graphs();
+
+        // Restore base matrices touched in-place: INT8 block matrices from applied_inplace_loras_,
+        // plus BF16 token_refiner matrices from all applied_loras_.
+        std::vector<std::string> touched_prefixes;
+        if (!applied_inplace_loras_.empty()) {
+            if (!H3LoRAFolder::collect_touched_module_prefixes(applied_inplace_loras_, touched_prefixes, err)) {
+                return false;
+            }
+        }
+        if (!applied_bypass_loras_.empty()) {
+            std::vector<std::string> bypass_prefixes;
+            if (!H3LoRAFolder::collect_touched_module_prefixes(applied_bypass_loras_, bypass_prefixes, err)) {
+                return false;
+            }
+            for (const auto& bp : bypass_prefixes) {
+                if (bp.rfind("token_refiner.", 0) == 0) {
+                    touched_prefixes.push_back(bp);
+                }
+            }
+        }
+        if (!touched_prefixes.empty()) {
+            std::sort(touched_prefixes.begin(), touched_prefixes.end());
+            touched_prefixes.erase(std::unique(touched_prefixes.begin(), touched_prefixes.end()), touched_prefixes.end());
+            if (!restore_base_matrices_from_mmap(touched_prefixes, err)) {
+                return false;
+            }
         }
         applied_loras_.clear();
+        applied_inplace_loras_.clear();
+        applied_bypass_loras_.clear();
     }
 
     if (!norm_target.empty()) {
@@ -850,6 +924,9 @@ bool H3Model::capture_backbone_graph(
 {
     const int32_t n_mod_segs = static_cast<int32_t>(expanded_spans_.size());
     const int32_t spark_sink_kv1 = has_video_seg_ ? ((video_seg_desc_.start + 63) / 64) : 0;
+    const int32_t spark_boundary_qb = (has_video_seg_ && ((video_seg_desc_.start & 63) != 0))
+                                          ? (video_seg_desc_.start / 64)
+                                          : -1;
     const bool ctrl_active = with_controlnet && ctrl_ != nullptr && ctrl_->enabled() && ctrl_->embed_ready();
     if (!runner.begin_capture(stream_)) {
         if (err) *err = "GraphRunner::begin_capture failed";
@@ -866,6 +943,7 @@ bool H3Model::capture_backbone_graph(
         kernels::SparkExecOpts sopts{};
         sopts.d_topk_ratio = d_spark_topk_ratio_;
         sopts.exact_stride_cap = spark_exact_stride_cap_;
+        sopts.boundary_qb = spark_boundary_qb;
         sopts.reuse_exact_mask = use_spark && (spark_layer_mask_reuse_ >= 2) &&
                                  ((l % spark_layer_mask_reuse_) != 0) &&
                                  !(ctrl_active && l > 0 && ctrl_->control_index_for_base_layer(l - 1) >= 0);
@@ -939,6 +1017,7 @@ bool H3Model::capture_chunked_layer_graphs(
     const float* d_sin = is_uncond ? uncond_.d_sin : d_sin_;
     __hip_bfloat16* d_h_work = (is_uncond && uncond_.use_custom_bws) ? uncond_.d_h_work : d_h_work_;
     const int32_t spark_sink_kv1 = has_vid ? ((vid_seg.start + 63) / 64) : 0;
+    const int32_t spark_boundary_qb = (has_vid && ((vid_seg.start & 63) != 0)) ? (vid_seg.start / 64) : -1;
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         H3BlockWorkspace lws = (is_uncond && uncond_.use_custom_bws)
@@ -950,6 +1029,7 @@ bool H3Model::capture_chunked_layer_graphs(
         kernels::SparkExecOpts sopts{};
         sopts.d_topk_ratio = d_spark_topk_ratio_;
         sopts.exact_stride_cap = spark_exact_stride_cap_;
+        sopts.boundary_qb = spark_boundary_qb;
         sopts.reuse_exact_mask = use_spark && (spark_layer_mask_reuse_ >= 2) &&
                                  ((l % spark_layer_mask_reuse_) != 0);
 
@@ -1531,6 +1611,7 @@ bool H3Model::run_step_branch_device(
                                       ? uncond_.custom_bws.chunked_attn
                                       : (!block_ws_.empty() && block_ws_[0].chunked_attn);
     const int32_t spark_sink_kv1 = has_vid ? ((vid_seg.start + 63) / 64) : 0;
+    const int32_t spark_boundary_qb = (has_vid && ((vid_seg.start & 63) != 0)) ? (vid_seg.start / 64) : -1;
 
     const bool do_locked_aud_copy = has_aud && locked_aud_embedded;
     const bool do_aud_embed = has_aud && audio_numel_ > 0 && d_audio_x != nullptr &&
@@ -1723,6 +1804,7 @@ bool H3Model::run_step_branch_device(
                 kernels::SparkExecOpts sopts{};
                 sopts.d_topk_ratio = d_spark_topk_ratio_;
                 sopts.exact_stride_cap = spark_exact_stride_cap_;
+                sopts.boundary_qb = spark_boundary_qb;
                 sopts.reuse_exact_mask = ctx.use_spark && (spark_layer_mask_reuse_ >= 2) &&
                                          ((l % spark_layer_mask_reuse_) != 0) &&
                                          !(ctrl_active && l > 0 && ctrl_->control_index_for_base_layer(l - 1) >= 0);
@@ -1881,6 +1963,7 @@ bool H3Model::run_step_branch_device(
             kernels::SparkExecOpts sopts{};
             sopts.d_topk_ratio = d_spark_topk_ratio_;
             sopts.exact_stride_cap = spark_exact_stride_cap_;
+            sopts.boundary_qb = spark_boundary_qb;
             sopts.reuse_exact_mask = ctx.use_spark && (spark_layer_mask_reuse_ >= 2) &&
                                      ((l % spark_layer_mask_reuse_) != 0);
             if (!blocks_[static_cast<size_t>(l)].forward_attn_mlp(
@@ -1928,6 +2011,7 @@ bool H3Model::run_step_branch_device(
             kernels::SparkExecOpts sopts{};
             sopts.d_topk_ratio = d_spark_topk_ratio_;
             sopts.exact_stride_cap = spark_exact_stride_cap_;
+            sopts.boundary_qb = spark_boundary_qb;
             sopts.reuse_exact_mask = ctx.use_spark && (spark_layer_mask_reuse_ >= 2) &&
                                      ((l % spark_layer_mask_reuse_) != 0);
             if (!blocks_[static_cast<size_t>(l)].forward_attn_mlp(
@@ -1973,6 +2057,7 @@ bool H3Model::run_step_branch_device(
             kernels::SparkExecOpts sopts{};
             sopts.d_topk_ratio = d_spark_topk_ratio_;
             sopts.exact_stride_cap = spark_exact_stride_cap_;
+            sopts.boundary_qb = spark_boundary_qb;
             sopts.reuse_exact_mask = ctx.use_spark && (spark_layer_mask_reuse_ >= 2) &&
                                      ((l % spark_layer_mask_reuse_) != 0) &&
                                      !(ctrl_active && l > 0 && ctrl_->control_index_for_base_layer(l - 1) >= 0);

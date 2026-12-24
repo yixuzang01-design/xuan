@@ -198,6 +198,7 @@ bool map_dtype(const std::string& s, DType& out) {
     if (s == "F8_E4M3" || s == "FP8_E4M3") { out = DType::FP8_E4M3; return true; }
     if (s == "U8") { out = DType::U8; return true; }
     if (s == "I32") { out = DType::I32; return true; }
+    if (s == "I64") { out = DType::I64; return true; }
     return false;
 }
 

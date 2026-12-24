@@ -19,6 +19,14 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 #endif
 }
 
+__device__ __forceinline__ void global_store_wait_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    __threadfence_block();
+#endif
+}
+
 __device__ __forceinline__ void hadamard4_inplace(float& x0, float& x1, float& x2, float& x3) {
     float a0 = x0, a1 = x1, a2 = x2, a3 = x3;
     float s = a0 + a1 + a2 + a3;
@@ -260,6 +268,8 @@ void convrot_requant_pack_btiled_kernel(
         }
     }
 
+    // Drain Pass 1 global stores to w_f32_scratch before Pass 2 re-reads the same addresses.
+    global_store_wait_gfx12();
     const float row_max = block256_max(local_max, s_red_max, wave_id, lane);
     const float row_scale = fmaxf(row_max / 127.0f, 1e-30f);
     if (tid == 0) {
