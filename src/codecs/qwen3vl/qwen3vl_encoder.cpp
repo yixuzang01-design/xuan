@@ -6,7 +6,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sys/mman.h>
+#include <unistd.h>
+
+#ifndef R9700_QWEN3VL_CPU_ONLY
+namespace r9700::app {
+// Weak optional hook into persistent DMA stream 0 from h3_full_backend.cpp.
+// Resolves to non-null in engine/parity builds and nullptr in standalone tests.
+__attribute__((weak)) hipStream_t gpu_backend_dma_stream_0();
+} // namespace r9700::app
+#endif
 
 namespace r9700::codecs::qwen3vl {
 #ifndef R9700_QWEN3VL_CPU_ONLY
@@ -30,6 +40,15 @@ inline bool is_forbidden_quant(const Qwen3VLQuantSpec& q) {
     if (!validate_lossless_quant_tag(q.format, nullptr)) return true;
     return (q.format != "int8_tensorwise" || !q.convrot || (q.convrot_groupsize != 64 && q.convrot_groupsize != 256));
 }
+inline bool has_any_h3_ab_env() noexcept {
+    if (!environ) return false;
+    for (char** p = environ; *p != nullptr; ++p) {
+        if (std::strncmp(*p, "H3_AB_", 6) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 #ifndef R9700_QWEN3VL_CPU_ONLY
 inline bool hip_ok(hipError_t st, const char* what, std::string* err) {
     if (st == hipSuccess) return true;
@@ -43,9 +62,13 @@ bool Qwen3VLEncoder::open_and_probe(
     const std::string& safetensors_path, const Qwen3VLEncoderLimits& limits, std::string* err) {
     probed_ = false; limits_ = limits;
     if (std::getenv("H3_AB_BF16_GEMM") != nullptr) limits_.tile_int8_weights = false;
+    if (std::getenv("H3_DISABLE_ASSET_VISION_CACHE") != nullptr) asset_vision_cache_enabled_ = false;
+    if (std::getenv("H3_DISABLE_PREFIX_KV_CACHE") != nullptr) prefix_kv_cache_enabled_ = false;
     if (!st_.open(safetensors_path, err) || !probe_and_validate_qwen3vl(st_, cfg_, err)) return false;
     if (is_forbidden_quant(cfg_.quant)) { if (err) *err = "INT4 / non-int8_tensorwise ConvRot forbidden"; return false; }
     if (!plan_stage_a_ledger(st_, cfg_, limits_, ledger_, err)) return false;
+    model_signature_ = std::filesystem::path(safetensors_path).filename().string() +
+                       ":" + std::to_string(ledger_.safetensors_raw_bytes);
     h_vis_pos_embed_bf16_ = (limits_.max_vision_patches > 0)
         ? static_cast<const uint16_t*>(st_.at(global_keys().visual_pos_embed_weight).host_ptr)
         : nullptr;
@@ -165,6 +188,8 @@ void Qwen3VLEncoder::advise_drop_pagecache() noexcept {
 
 void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
     const bool was_loaded = stage_loaded_;
+    // Always 100% release transient in-VRAM PrefixKvCache so Stage A unload guarantees post_free <= +32 MiB.
+    prefix_kv_cache_.release_gpu();
 #ifndef R9700_QWEN3VL_CPU_ONLY
     blas_.release();
     pool.release_stage();
@@ -185,8 +210,9 @@ void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
     }
 }
 
-bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string* err) {
+bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string* err, hipStream_t dma_stream) {
 #ifdef R9700_QWEN3VL_CPU_ONLY
+    (void)dma_stream;
     if (err) *err = "load_stage_a unavailable in R9700_QWEN3VL_CPU_ONLY build";
     return false;
 #else
@@ -196,8 +222,8 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     if (!pool.allocate_stage(ledger_.total_requested_bytes, err)) return false;
     auto sub_raw = [&](size_t nb) -> void* { return pool.sub_alloc(align_up_sz(nb, 256), 256); };
 
-    std::vector<WeightStreamItem> raw_items;
-    raw_items.reserve(static_cast<size_t>(ledger_.bound_tensor_count));
+    std::vector<WeightStreamItem> upload_items;
+    upload_items.reserve(static_cast<size_t>(ledger_.bound_tensor_count));
     bool alloc_ok = true;
     auto alloc_raw = [&](const std::string& k) -> const void* {
         const auto& e = st_.at(k);
@@ -208,7 +234,7 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
         item.dst_dev = d;
         item.nbytes = e.nbytes();
         item.repack_i8_btiled = false;
-        raw_items.push_back(item);
+        upload_items.push_back(item);
         return d;
     };
     auto up_bf16 = [&](const std::string& k) { return static_cast<const __hip_bfloat16*>(alloc_raw(k)); };
@@ -216,28 +242,81 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     const auto gk = global_keys();
     if (!(d_embed_tokens_ = up_bf16(gk.embed_tokens_weight))) { if (err) *err = "Stage A sub_alloc failed for embed_tokens"; return false; }
     d_lm_layers_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
-    struct PendingRepack { std::string w_key; int8_t* d_dst; int32_t N; int32_t K; };
-    std::vector<PendingRepack> repacks;
-    repacks.reserve(static_cast<size_t>(cfg_.num_hidden_layers) * 7);
     for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         const auto lk = lm_layer_keys(i); auto& ly = d_lm_layers_[i];
-        auto alloc_qw = [&](const Qwen3VLQuantLinearKeys& ql, QuantWeightView& qv) {
+        auto enqueue_qw = [&](const Qwen3VLQuantLinearKeys& ql, QuantWeightView& qv, void* prealloc_qdata) {
             const auto& we = st_.at(ql.weight);
             qv.N = static_cast<int32_t>(we.shape[0]); qv.K = static_cast<int32_t>(we.shape[1]);
-            qv.convrot_group = static_cast<int16_t>(cfg_.quant.convrot_groupsize); qv.weight_tiled = limits_.tile_int8_weights;
-            qv.qdata = static_cast<int8_t*>(sub_raw(calc_tiled_i8_bytes(qv.N, qv.K, qv.weight_tiled)));
-            if (!qv.qdata) { alloc_ok = false; }
-            repacks.push_back({ql.weight, const_cast<int8_t*>(qv.qdata), qv.N, qv.K});
+            qv.convrot_group = static_cast<int16_t>(cfg_.quant.convrot_groupsize);
+            qv.weight_tiled = limits_.tile_int8_weights;
+            qv.weight_preswizzled = limits_.tile_int8_weights && ((qv.K & 63) == 0);
+            qv.qdata = prealloc_qdata
+                ? static_cast<int8_t*>(prealloc_qdata)
+                : static_cast<int8_t*>(sub_raw(calc_tiled_i8_bytes(qv.N, qv.K, qv.weight_tiled)));
+            if (!qv.qdata) { alloc_ok = false; return; }
+            WeightStreamItem item{};
+            item.src_host = we.host_ptr;
+            item.dst_dev = const_cast<int8_t*>(qv.qdata);
+            item.nbytes = we.nbytes();
+            item.repack_i8_btiled = qv.weight_tiled;
+            item.N = qv.N;
+            item.K = qv.K;
+            item.repack_preswizzle = qv.weight_preswizzled;
+            upload_items.push_back(item);
         };
-        alloc_qw(lk.q_proj, ly.q_proj); alloc_qw(lk.k_proj, ly.k_proj); alloc_qw(lk.v_proj, ly.v_proj);
-        alloc_qw(lk.o_proj, ly.o_proj); alloc_qw(lk.gate_proj, ly.gate_proj); alloc_qw(lk.up_proj, ly.up_proj); alloc_qw(lk.down_proj, ly.down_proj);
+        enqueue_qw(lk.q_proj, ly.q_proj, nullptr);
+        enqueue_qw(lk.k_proj, ly.k_proj, nullptr);
+        enqueue_qw(lk.v_proj, ly.v_proj, nullptr);
+        enqueue_qw(lk.o_proj, ly.o_proj, nullptr);
+        // Allocate gate_proj and up_proj back-to-back in one contiguous slab for PairedSwiGLU.
+        const auto& g_we = st_.at(lk.gate_proj.weight);
+        const auto& u_we = st_.at(lk.up_proj.weight);
+        if (g_we.shape.size() == 2 && u_we.shape.size() == 2 && g_we.shape == u_we.shape) {
+            const size_t one_bytes = calc_tiled_i8_bytes(
+                static_cast<int32_t>(g_we.shape[0]), static_cast<int32_t>(g_we.shape[1]), limits_.tile_int8_weights);
+            uint8_t* gu_base = static_cast<uint8_t*>(sub_raw(one_bytes * 2ULL));
+            if (!gu_base) { alloc_ok = false; }
+            enqueue_qw(lk.gate_proj, ly.gate_proj, gu_base);
+            enqueue_qw(lk.up_proj, ly.up_proj, gu_base ? (gu_base + one_bytes) : nullptr);
+            if (gu_base) {
+                ly.gate_up_proj = ly.gate_proj;
+                ly.gate_up_proj.N = ly.gate_proj.N + ly.up_proj.N;
+            }
+        } else {
+            enqueue_qw(lk.gate_proj, ly.gate_proj, nullptr);
+            enqueue_qw(lk.up_proj, ly.up_proj, nullptr);
+        }
+        enqueue_qw(lk.down_proj, ly.down_proj, nullptr);
     }
     for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         const auto lk = lm_layer_keys(i); auto& ly = d_lm_layers_[i];
         ly.input_layernorm_w = up_bf16(lk.input_layernorm_weight); ly.post_attention_layernorm_w = up_bf16(lk.post_attention_layernorm_weight);
         ly.q_norm_w = up_bf16(lk.q_norm_weight); ly.k_norm_w = up_bf16(lk.k_norm_weight);
         ly.q_proj.scale = up_f32(lk.q_proj.weight_scale); ly.k_proj.scale = up_f32(lk.k_proj.weight_scale); ly.v_proj.scale = up_f32(lk.v_proj.weight_scale);
-        ly.o_proj.scale = up_f32(lk.o_proj.weight_scale); ly.gate_proj.scale = up_f32(lk.gate_proj.weight_scale); ly.up_proj.scale = up_f32(lk.up_proj.weight_scale); ly.down_proj.scale = up_f32(lk.down_proj.weight_scale);
+        ly.o_proj.scale = up_f32(lk.o_proj.weight_scale);
+        // Allocate gate_proj and up_proj scales contiguously [2*F] so gate_up_proj.scale works for PairedSwiGLU.
+        const auto& gs_e = st_.at(lk.gate_proj.weight_scale);
+        const auto& us_e = st_.at(lk.up_proj.weight_scale);
+        if (ly.gate_up_proj.qdata != nullptr && gs_e.nbytes() == us_e.nbytes() &&
+            gs_e.nbytes() == static_cast<size_t>(ly.gate_proj.N) * sizeof(float)) {
+            uint8_t* gu_sc = static_cast<uint8_t*>(sub_raw(gs_e.nbytes() + us_e.nbytes()));
+            if (!gu_sc) {
+                alloc_ok = false;
+            } else {
+                WeightStreamItem ig{gs_e.host_ptr, gu_sc, gs_e.nbytes(), false, 0, 0, false};
+                WeightStreamItem iu{us_e.host_ptr, gu_sc + gs_e.nbytes(), us_e.nbytes(), false, 0, 0, false};
+                upload_items.push_back(ig);
+                upload_items.push_back(iu);
+                ly.gate_proj.scale = reinterpret_cast<const float*>(gu_sc);
+                ly.up_proj.scale = reinterpret_cast<const float*>(gu_sc + gs_e.nbytes());
+                ly.gate_up_proj.scale = ly.gate_proj.scale;
+            }
+        } else {
+            ly.gate_proj.scale = up_f32(lk.gate_proj.weight_scale);
+            ly.up_proj.scale = up_f32(lk.up_proj.weight_scale);
+            ly.gate_up_proj = {};
+        }
+        ly.down_proj.scale = up_f32(lk.down_proj.weight_scale);
     }
     if (limits_.max_vision_patches > 0) {
         d_vis_patch_w_ = up_bf16(gk.visual_patch_embed_proj_weight); d_vis_patch_b_ = up_bf16(gk.visual_patch_embed_proj_bias); d_vis_pos_w_ = up_bf16(gk.visual_pos_embed_weight);
@@ -300,9 +379,23 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     }
     if (!blas_.init(ledger_.blas_workspace_bytes, ledger_.blas_workspace_bytes ? sub_raw(ledger_.blas_workspace_bytes) : nullptr, err)) return false;
 
-    // Use caller's single stream for both H2D and repack to avoid spawning an extra
-    // concurrent HSA stream (~30 MiB retained pool per extra stream on ROCm 10.2).
-    // Multi-threaded CPU copy still overlaps with GPU H2D+repack via ping-pong slots.
+    // Sort ALL weight uploads strictly by ascending safetensors physical offset (src_host)
+    // to eliminate 737 backward seeks and the 22.6 GB layer 9->10 seek.
+    std::sort(upload_items.begin(), upload_items.end(),
+              [](const WeightStreamItem& a, const WeightStreamItem& b) noexcept {
+                  return reinterpret_cast<uintptr_t>(a.src_host) < reinterpret_cast<uintptr_t>(b.src_host);
+              });
+
+    // True dual-stream H2D + Repack overlap: prefer caller dma_stream or persistent gpu_backend_dma_stream_0().
+    // PipelinedWeightStreamer enforces hipEventRecord/hipStreamWaitEvent handoff across both streams.
+    hipStream_t eff_dma_stream = dma_stream;
+    if (eff_dma_stream == nullptr && (&r9700::app::gpu_backend_dma_stream_0 != nullptr)) {
+        eff_dma_stream = r9700::app::gpu_backend_dma_stream_0();
+    }
+    if (eff_dma_stream == nullptr) {
+        eff_dma_stream = stream;
+    }
+
     constexpr size_t kStageSlotBytes = 32ULL << 20; // 32 MiB ping-pong slots
     const size_t stage_slot_aligned = align_up_sz(kStageSlotBytes, 256);
     void* d_stage0 = limits_.tile_int8_weights ? static_cast<void*>(act_base) : nullptr;
@@ -315,26 +408,14 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
             d_stage0,
             d_stage1,
             d_stage_cap,
-            stream,
+            eff_dma_stream,
             stream,
             /*cpu_threads=*/0,
             err,
             &kernels::launch_repack_weight_i8_tiled)) {
         return false;
     }
-    for (const WeightStreamItem& item : raw_items) {
-        if (!streamer.enqueue(item, err)) return false;
-    }
-    for (const auto& rp : repacks) {
-        const auto& we = st_.at(rp.w_key);
-        WeightStreamItem item{};
-        item.src_host = we.host_ptr;
-        item.dst_dev = rp.d_dst;
-        item.nbytes = we.nbytes();
-        item.repack_i8_btiled = limits_.tile_int8_weights;
-        item.N = rp.N;
-        item.K = rp.K;
-        item.repack_preswizzle = false;
+    for (const WeightStreamItem& item : upload_items) {
         if (!streamer.enqueue(item, err)) return false;
     }
     if (!streamer.flush(err)) return false;
@@ -343,38 +424,58 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
 #endif
 }
 
-bool Qwen3VLEncoder::run_vision_tower_gpu(
-    const std::vector<H3VisionSpanInfo>& spans, int32_t& out_total_merged_tokens, hipStream_t stream, std::string* err) {
+std::string Qwen3VLEncoder::compute_span_asset_key(const H3VisionSpanInfo& sp) const {
+    AssetVisionCacheKeyInput kin{};
+    kin.model_signature = model_signature_;
+    kin.vision_depth = cfg_.vision.depth;
+    kin.vision_hidden_size = cfg_.vision.hidden_size;
+    kin.out_hidden_size = cfg_.vision.out_hidden_size;
+    kin.num_deepstack = cfg_.vision.num_deepstack_mergers;
+    kin.grid_t = sp.patch_data.grid_t;
+    kin.grid_h = sp.patch_data.grid_h;
+    kin.grid_w = sp.patch_data.grid_w;
+    kin.resized_h = sp.patch_data.resized_h;
+    kin.resized_w = sp.patch_data.resized_w;
+    kin.merged_tokens = sp.patch_data.merged_tokens;
+    kin.is_video_block = sp.is_video_block;
+    kin.flatten_patches = sp.patch_data.flatten_patches.data();
+    kin.flatten_patches_count = sp.patch_data.flatten_patches.size();
+    kin.extra_tag = "fp32_vis_v2";
+    return Qwen3VLAssetVisionCache::compute_patch_key(kin);
+}
+
+bool Qwen3VLEncoder::run_vision_span_gpu(
+    const H3VisionSpanInfo& sp, int32_t merged_offset, int32_t& out_merged_tokens, hipStream_t stream, std::string* err) {
 #ifdef R9700_QWEN3VL_CPU_ONLY
-    if (err) *err = "run_vision_tower_gpu unavailable in R9700_QWEN3VL_CPU_ONLY build";
+    (void)sp; (void)merged_offset; (void)out_merged_tokens; (void)stream;
+    if (err) *err = "run_vision_span_gpu unavailable in R9700_QWEN3VL_CPU_ONLY build";
     return false;
 #else
-    out_total_merged_tokens = 0;
-    if (spans.empty()) return true;
+    out_merged_tokens = 0;
     const int32_t vh = cfg_.vision.hidden_size, vi = cfg_.vision.intermediate_size, md = cfg_.vision.merge_hidden_size, oh = cfg_.vision.out_hidden_size;
     const int32_t patch_dim = cfg_.vision.in_channels * cfg_.vision.temporal_patch_size * cfg_.vision.patch_size * cfg_.vision.patch_size;
-    std::vector<std::array<int32_t, 3>> grids;
-    std::vector<int32_t> cu_seqlens = {0};
-    int32_t total_patches = 0, max_vis_seq = 0;
-    for (const auto& sp : spans) {
-        const auto& pd = sp.patch_data; const int32_t flen = pd.grid_h * pd.grid_w;
-        grids.push_back({pd.grid_t, pd.grid_h, pd.grid_w}); max_vis_seq = std::max(max_vis_seq, flen);
-        for (int32_t t = 0; t < pd.grid_t; ++t) cu_seqlens.push_back(cu_seqlens.back() + flen);
-        total_patches += pd.grid_t * flen;
+    const auto& pd = sp.patch_data;
+    const int32_t flen = pd.grid_h * pd.grid_w;
+    const int32_t total_patches = pd.grid_t * flen;
+    if (total_patches <= 0 || total_patches > limits_.max_vision_patches) {
+        if (err) *err = "Vision patches exceed Stage A limit";
+        return false;
     }
-    if (total_patches <= 0 || total_patches > limits_.max_vision_patches) { if (err) *err = "Vision patches exceed Stage A limit"; return false; }
-    std::vector<float> h_patches, h_pos_f32, h_cos, h_sin;
-    h_patches.reserve(static_cast<size_t>(total_patches) * patch_dim);
-    for (const auto& sp : spans) h_patches.insert(h_patches.end(), sp.patch_data.flatten_patches.begin(), sp.patch_data.flatten_patches.end());
+    std::vector<std::array<int32_t, 3>> grids = {{pd.grid_t, pd.grid_h, pd.grid_w}};
+    std::vector<int32_t> cu_seqlens = {0};
+    for (int32_t t = 0; t < pd.grid_t; ++t) cu_seqlens.push_back(cu_seqlens.back() + flen);
+    const int32_t max_vis_seq = flen;
+    std::vector<float> h_pos_f32, h_cos, h_sin;
     cpu_ref::vision_interpolate_pos_embed_f32(h_vis_pos_embed_bf16_, cfg_.vision.num_position_embeddings, vh, cfg_.vision.spatial_merge_size, grids, h_pos_f32);
     cpu_ref::vision_rotary_cos_sin_f32(cfg_.vision.head_dim, cfg_.vision.spatial_merge_size, cfg_.vision.rope_theta, grids, h_cos, h_sin);
-    if (!hip_ok(hipMemcpyAsync(d_vis_in_f32_, h_patches.data(), h_patches.size() * 4, hipMemcpyHostToDevice, stream), "vis_patch", err) ||
+    if (!hip_ok(hipMemcpyAsync(d_vis_in_f32_, pd.flatten_patches.data(), pd.flatten_patches.size() * 4, hipMemcpyHostToDevice, stream), "vis_patch", err) ||
         !hip_ok(hipMemcpyAsync(d_vis_norm_f32_, h_pos_f32.data(), h_pos_f32.size() * 4, hipMemcpyHostToDevice, stream), "vis_pos", err) ||
         !hip_ok(hipMemcpyAsync(d_vis_cos_, h_cos.data(), h_cos.size() * 4, hipMemcpyHostToDevice, stream), "vis_cos", err) ||
         !hip_ok(hipMemcpyAsync(d_vis_sin_, h_sin.data(), h_sin.size() * 4, hipMemcpyHostToDevice, stream), "vis_sin", err) ||
         !hip_ok(hipMemcpyAsync(d_vis_cu_seqlens_, cu_seqlens.data(), cu_seqlens.size() * 4, hipMemcpyHostToDevice, stream), "vis_cu", err) ||
         !hip_ok(hipStreamSynchronize(stream), "vis_h2d_sync", err)) return false;
 
+    const bool ab_bf16_vis_wmma = (std::getenv("H3_AB_BF16_VIS_WMMA") != nullptr);
     const bool ab_bf16_vis = (std::getenv("H3_AB_BF16_VIS") != nullptr);
     const bool ab_f32_vis_attn = (std::getenv("H3_AB_FP32_ATTN") != nullptr);
     __hip_bfloat16* ab_vis_x_bf = nullptr;
@@ -401,6 +502,12 @@ bool Qwen3VLEncoder::run_vision_tower_gpu(
             kernels_qwen3vl::launch_bf16_to_f32(ab_vis_o_bf, out_f32, static_cast<int64_t>(M) * N, stream);
             return true;
         }
+        if (ab_bf16_vis_wmma) {
+            kernels_qwen3vl::launch_vis_linear_bf16_wmma_f32(x_f32, w_bf16, b_bf16, out_f32, M, N, K, stream);
+            return true;
+        }
+        // Default lossless FP32 Vision GEMM (dequantize BF16 weights -> FP32 + hipBLASLt FP32)
+        // to prevent 27-layer single-BF16 drift triggering LM L43 head-44 sink flips.
         kernels_qwen3vl::launch_bf16_to_f32(w_bf16, d_vis_w_f32_, static_cast<int64_t>(N) * K, stream);
         if (b_bf16) {
             kernels_qwen3vl::launch_bf16_to_f32(b_bf16, d_vis_b_f32_, static_cast<int64_t>(N), stream);
@@ -427,6 +534,7 @@ bool Qwen3VLEncoder::run_vision_tower_gpu(
         if (!linear_f32_from_bf16_wb(d_vis_mlp_mid_f32_, mv.fc2_w, mv.fc2_b, dst_f32, n_merged, oh, md)) return false;
         return true;
     };
+    const size_t merged_elem_off = static_cast<size_t>(merged_offset) * static_cast<size_t>(oh);
     for (int32_t b = 0; b < cfg_.vision.depth; ++b) {
         const auto& vb = d_vis_blocks_[b];
         vis_ln(d_vis_x_f32_, vb.norm1_w, vb.norm1_b, d_vis_norm_f32_, total_patches, vh);
@@ -450,11 +558,82 @@ bool Qwen3VLEncoder::run_vision_tower_gpu(
         kernels_qwen3vl::launch_residual_add_f32(d_vis_x_f32_, d_vis_norm_f32_, total_patches, vh, stream);
         round_vis_bf16(d_vis_x_f32_, static_cast<int64_t>(total_patches) * vh);
         for (size_t ds = 0; ds < cfg_.vision.deepstack_visual_indexes.size() && ds < d_deepstack_mergers_.size(); ++ds) {
-            if (cfg_.vision.deepstack_visual_indexes[ds] == b && !run_merger_gpu(d_deepstack_mergers_[ds], n_merged, md, d_deepstack_feats_[ds])) return false;
+            if (cfg_.vision.deepstack_visual_indexes[ds] == b &&
+                !run_merger_gpu(d_deepstack_mergers_[ds], n_merged, md, d_deepstack_feats_[ds] + merged_elem_off)) {
+                return false;
+            }
         }
     }
-    if (!run_merger_gpu(d_vis_merger_, total_patches, vh, d_vis_merged_)) return false;
-    out_total_merged_tokens = n_merged;
+    if (!run_merger_gpu(d_vis_merger_, total_patches, vh, d_vis_merged_ + merged_elem_off)) return false;
+    out_merged_tokens = n_merged;
+    return true;
+#endif
+}
+
+bool Qwen3VLEncoder::run_vision_tower_gpu(
+    const std::vector<H3VisionSpanInfo>& spans,
+    const std::vector<std::string>& span_keys,
+    int32_t& out_total_merged_tokens,
+    hipStream_t stream,
+    std::string* err) {
+#ifdef R9700_QWEN3VL_CPU_ONLY
+    (void)spans; (void)span_keys; (void)out_total_merged_tokens; (void)stream;
+    if (err) *err = "run_vision_tower_gpu unavailable in R9700_QWEN3VL_CPU_ONLY build";
+    return false;
+#else
+    out_total_merged_tokens = 0;
+    if (spans.empty()) return true;
+    const int32_t oh = cfg_.vision.out_hidden_size;
+    const int32_t num_ds = static_cast<int32_t>(d_deepstack_feats_.size());
+    const int32_t ms = std::max(1, cfg_.vision.spatial_merge_size);
+    const int32_t max_merged = limits_.max_vision_patches / (ms * ms);
+    Qwen3VLAssetVisionCache* asset_cache = has_any_h3_ab_env() ? nullptr : active_asset_cache();
+
+    int32_t merged_cursor = 0;
+    for (size_t si = 0; si < spans.size(); ++si) {
+        const auto& sp = spans[si];
+        const int32_t expected_merged = (sp.patch_data.grid_t * sp.patch_data.grid_h * sp.patch_data.grid_w) / (ms * ms);
+        if (expected_merged <= 0 || merged_cursor + expected_merged > max_merged) {
+            if (err) *err = "Vision merged tokens exceed Stage A limit";
+            return false;
+        }
+        const std::string& key = (si < span_keys.size()) ? span_keys[si] : compute_span_asset_key(sp);
+        const size_t n_el = static_cast<size_t>(expected_merged) * static_cast<size_t>(oh);
+        const size_t merged_elem_off = static_cast<size_t>(merged_cursor) * static_cast<size_t>(oh);
+
+        CachedAssetVisionFeatures cached{};
+        if (asset_cache && asset_cache->get(key, cached) &&
+            cached.merged_tokens == expected_merged && cached.hidden_size == oh && cached.num_deepstack == num_ds) {
+            if (!hip_ok(hipMemcpyAsync(d_vis_merged_ + merged_elem_off, cached.merged_f32.data(), n_el * sizeof(float), hipMemcpyHostToDevice, stream), "asset_vis_h2d", err)) return false;
+            for (int32_t d = 0; d < num_ds; ++d) {
+                if (!hip_ok(hipMemcpyAsync(d_deepstack_feats_[d] + merged_elem_off, cached.deepstack_f32[d].data(), n_el * sizeof(float), hipMemcpyHostToDevice, stream), "asset_ds_h2d", err)) return false;
+            }
+            if (!hip_ok(hipStreamSynchronize(stream), "asset_vis_h2d_sync", err)) return false;
+            merged_cursor += expected_merged;
+            continue;
+        }
+
+        int32_t produced = 0;
+        if (!run_vision_span_gpu(sp, merged_cursor, produced, stream, err)) return false;
+        if (asset_cache && produced == expected_merged) {
+            CachedAssetVisionFeatures entry{};
+            entry.cache_key_hex = key;
+            entry.merged_tokens = produced;
+            entry.hidden_size = oh;
+            entry.num_deepstack = num_ds;
+            entry.merged_f32.resize(n_el);
+            entry.deepstack_f32.resize(static_cast<size_t>(num_ds));
+            if (!hip_ok(hipMemcpyAsync(entry.merged_f32.data(), d_vis_merged_ + merged_elem_off, n_el * sizeof(float), hipMemcpyDeviceToHost, stream), "asset_vis_d2h", err)) return false;
+            for (int32_t d = 0; d < num_ds; ++d) {
+                entry.deepstack_f32[d].resize(n_el);
+                if (!hip_ok(hipMemcpyAsync(entry.deepstack_f32[d].data(), d_deepstack_feats_[d] + merged_elem_off, n_el * sizeof(float), hipMemcpyDeviceToHost, stream), "asset_ds_d2h", err)) return false;
+            }
+            if (!hip_ok(hipStreamSynchronize(stream), "asset_vis_d2h_sync", err)) return false;
+            (void)asset_cache->put(entry);
+        }
+        merged_cursor += produced;
+    }
+    out_total_merged_tokens = merged_cursor;
     return true;
 #endif
 }
@@ -492,34 +671,6 @@ bool Qwen3VLEncoder::encode(
         ~ProfCleanup() { for (auto& s : spans) { if (s.e0) (void)hipEventDestroy(s.e0); if (s.e1) (void)hipEventDestroy(s.e1); } }
     } prof_guard{prof_spans};
 
-    prof_begin(kProfOther);
-    if (!hip_ok(hipMemcpyAsync(d_token_ids_, prompt.expanded_token_ids.data(), S * 4, hipMemcpyHostToDevice, stream), "tok_h2d", err)) return false;
-    kernels_qwen3vl::launch_embed_lookup_bf16_to_f32(d_embed_tokens_, d_token_ids_, d_hidden_f32_, S, cfg_.vocab_size, cfg_.hidden_size, stream);
-    prof_end();
-    int32_t total_vis_merged = 0;
-    if (!prompt.vision_spans.empty()) {
-        prof_begin(kProfVis);
-        if (!run_vision_tower_gpu(prompt.vision_spans, total_vis_merged, stream, err)) return false;
-        prof_end();
-        std::vector<int32_t> vis_pos; vis_pos.reserve(static_cast<size_t>(total_vis_merged));
-        for (const auto& sp : prompt.vision_spans) for (int32_t k = 0; k < sp.embed_size; ++k) vis_pos.push_back(sp.embed_start + k);
-        prof_begin(kProfOther);
-        if (!hip_ok(hipMemcpyAsync(d_vis_positions_, vis_pos.data(), vis_pos.size() * 4, hipMemcpyHostToDevice, stream), "vpos_h2d", err) ||
-            !hip_ok(hipStreamSynchronize(stream), "vpos_h2d_sync", err)) return false;
-        kernels_qwen3vl::launch_vision_scatter_or_inject_f32(d_hidden_f32_, d_vis_merged_, d_vis_positions_, total_vis_merged, S, cfg_.hidden_size, false, stream);
-        prof_end();
-    }
-    const int64_t* d_pos_ptr = nullptr;
-    prof_begin(kProfNormRope);
-    if (prompt.mrope_position_ids.size() == static_cast<size_t>(3 * S)) {
-        if (!hip_ok(hipMemcpyAsync(d_pos_ids_3xs_, prompt.mrope_position_ids.data(), 3 * S * 8, hipMemcpyHostToDevice, stream), "mrope_h2d", err)) return false;
-        d_pos_ptr = d_pos_ids_3xs_;
-    }
-    const int32_t sec0 = cfg_.mrope_section.size() > 0 ? cfg_.mrope_section[0] : (cfg_.head_dim / 2);
-    const int32_t sec1 = cfg_.mrope_section.size() > 1 ? cfg_.mrope_section[1] : 0;
-    const int32_t sec2 = cfg_.mrope_section.size() > 2 ? cfg_.mrope_section[2] : 0;
-    kernels_qwen3vl::launch_build_mrope_cos_sin_f32(d_pos_ptr, d_rope_cos_, d_rope_sin_, S, cfg_.head_dim, lm_rope_theta_, sec0, sec1, sec2, true, stream);
-    prof_end();
     const int32_t gs = cfg_.quant.convrot_groupsize;
     const bool ab_tensorwise = (std::getenv("H3_AB_TENSORWISE_ACT") != nullptr);
     const bool ab_untiled_a = ab_tensorwise || (std::getenv("H3_AB_UNTILED_A") != nullptr);
@@ -527,7 +678,110 @@ bool Qwen3VLEncoder::encode(
     const bool ab_bf16_gemm = (std::getenv("H3_AB_BF16_GEMM") != nullptr);
     const bool ab_f32_lm_attn = (std::getenv("H3_AB_FP32_ATTN") != nullptr);
     const bool w_per_chan = (st_.at(lm_layer_keys(0).q_proj.weight_scale).nbytes() > 4);
-    const bool a_tiled = (!ab_untiled_a) && (S > 8);
+
+    // Compute per-asset vision keys upfront (shared by AssetVisionCache and PrefixKvCache).
+    std::vector<std::string> span_keys;
+    span_keys.reserve(prompt.vision_spans.size());
+    for (const auto& sp : prompt.vision_spans) {
+        span_keys.push_back(compute_span_asset_key(sp));
+    }
+
+    const bool allow_prefix_kv = prefix_kv_cache_enabled_ && !ab_bf16_gemm && !ab_tensorwise && !ab_f32_lm_attn && !ab_bf16_res;
+    const int32_t prefix_len = allow_prefix_kv
+        ? prefix_kv_cache_.match_prefix_len(prompt, span_keys, cfg_.num_hidden_layers, cfg_.kv_dim, cfg_.hidden_size)
+        : 0;
+    const size_t total_out = static_cast<size_t>(S) * static_cast<size_t>(cfg_.hidden_size);
+    out.hidden_bf16.resize(total_out);
+
+    // 100% full causal prefix hit in transient in-VRAM PrefixKvCache -> instant D2H reuse.
+    if (prefix_len == S && prefix_kv_cache_.out_bf16_ptr() != nullptr) {
+        prof_begin(kProfOther);
+        if (!hip_ok(hipMemcpyAsync(out.hidden_bf16.data(), prefix_kv_cache_.out_bf16_ptr(), total_out * 2, hipMemcpyDeviceToHost, stream),
+                    "prefix_full_d2h", err)) {
+            return false;
+        }
+        prof_end();
+        if (!hip_ok(hipStreamSynchronize(stream), "prefix_full_sync", err)) return false;
+        prefix_kv_cache_.record_hit(prefix_len);
+        if (populate_hidden_f32) {
+            out.hidden_f32.resize(total_out);
+            const auto* u16 = reinterpret_cast<const uint16_t*>(out.hidden_bf16.data());
+            for (size_t i = 0; i < total_out; ++i) out.hidden_f32[i] = cpu_ref::bf16_bits_to_f32(u16[i]);
+        } else {
+            out.hidden_f32.clear();
+        }
+        out.token_tags = prompt.token_tags.empty() ? build_minimax_token_tags(S, prompt.vision_spans) : prompt.token_tags;
+        out.seq_len = S; out.hidden_size = cfg_.hidden_size;
+        return true;
+    }
+
+    const int32_t q_len = S - prefix_len;
+    const bool store_prefix_kv = allow_prefix_kv && (prefix_len == 0) &&
+                                 prefix_kv_cache_.prepare_store(cfg_.num_hidden_layers, cfg_.kv_dim, cfg_.hidden_size, S);
+
+    prof_begin(kProfOther);
+    if (!hip_ok(hipMemcpyAsync(d_token_ids_, prompt.expanded_token_ids.data() + prefix_len,
+                               static_cast<size_t>(q_len) * 4, hipMemcpyHostToDevice, stream), "tok_h2d", err)) return false;
+    kernels_qwen3vl::launch_embed_lookup_bf16_to_f32(d_embed_tokens_, d_token_ids_, d_hidden_f32_, q_len, cfg_.vocab_size, cfg_.hidden_size, stream);
+    prof_end();
+
+    // Only run vision spans belonging to the uncached suffix [prefix_len, S).
+    std::vector<H3VisionSpanInfo> active_spans;
+    std::vector<std::string> active_span_keys;
+    for (size_t si = 0; si < prompt.vision_spans.size(); ++si) {
+        if (prompt.vision_spans[si].embed_start >= prefix_len) {
+            active_spans.push_back(prompt.vision_spans[si]);
+            active_span_keys.push_back(span_keys[si]);
+        }
+    }
+    int32_t total_vis_merged = 0;
+    if (!active_spans.empty()) {
+        prof_begin(kProfVis);
+        if (!run_vision_tower_gpu(active_spans, active_span_keys, total_vis_merged, stream, err)) return false;
+        prof_end();
+        std::vector<int32_t> vis_pos; vis_pos.reserve(static_cast<size_t>(total_vis_merged));
+        for (const auto& sp : active_spans) {
+            for (int32_t k = 0; k < sp.embed_size; ++k) vis_pos.push_back((sp.embed_start - prefix_len) + k);
+        }
+        prof_begin(kProfOther);
+        if (!hip_ok(hipMemcpyAsync(d_vis_positions_, vis_pos.data(), vis_pos.size() * 4, hipMemcpyHostToDevice, stream), "vpos_h2d", err) ||
+            !hip_ok(hipStreamSynchronize(stream), "vpos_h2d_sync", err)) return false;
+        kernels_qwen3vl::launch_vision_scatter_or_inject_f32(d_hidden_f32_, d_vis_merged_, d_vis_positions_, total_vis_merged, q_len, cfg_.hidden_size, false, stream);
+        prof_end();
+    }
+    std::vector<int64_t> h_pos_slice;
+    const int64_t* d_pos_ptr = nullptr;
+    prof_begin(kProfNormRope);
+    if (prompt.mrope_position_ids.size() == static_cast<size_t>(3 * S)) {
+        if (prefix_len == 0) {
+            if (!hip_ok(hipMemcpyAsync(d_pos_ids_3xs_, prompt.mrope_position_ids.data(), static_cast<size_t>(3) * S * 8, hipMemcpyHostToDevice, stream), "mrope_h2d", err)) return false;
+        } else {
+            h_pos_slice.resize(static_cast<size_t>(3) * static_cast<size_t>(q_len));
+            for (int32_t ax = 0; ax < 3; ++ax) {
+                std::memcpy(h_pos_slice.data() + static_cast<size_t>(ax) * q_len,
+                            prompt.mrope_position_ids.data() + static_cast<size_t>(ax) * S + prefix_len,
+                            static_cast<size_t>(q_len) * sizeof(int64_t));
+            }
+            if (!hip_ok(hipMemcpyAsync(d_pos_ids_3xs_, h_pos_slice.data(), h_pos_slice.size() * 8, hipMemcpyHostToDevice, stream), "mrope_slice_h2d", err)) return false;
+        }
+        d_pos_ptr = d_pos_ids_3xs_;
+    } else if (prefix_len > 0) {
+        h_pos_slice.resize(static_cast<size_t>(3) * static_cast<size_t>(q_len));
+        for (int32_t ax = 0; ax < 3; ++ax) {
+            for (int32_t i = 0; i < q_len; ++i) {
+                h_pos_slice[static_cast<size_t>(ax) * q_len + i] = static_cast<int64_t>(prefix_len + i);
+            }
+        }
+        if (!hip_ok(hipMemcpyAsync(d_pos_ids_3xs_, h_pos_slice.data(), h_pos_slice.size() * 8, hipMemcpyHostToDevice, stream), "mrope_1d_slice_h2d", err)) return false;
+        d_pos_ptr = d_pos_ids_3xs_;
+    }
+    const int32_t sec0 = cfg_.mrope_section.size() > 0 ? cfg_.mrope_section[0] : (cfg_.head_dim / 2);
+    const int32_t sec1 = cfg_.mrope_section.size() > 1 ? cfg_.mrope_section[1] : 0;
+    const int32_t sec2 = cfg_.mrope_section.size() > 2 ? cfg_.mrope_section[2] : 0;
+    kernels_qwen3vl::launch_build_mrope_cos_sin_f32(d_pos_ptr, d_rope_cos_, d_rope_sin_, q_len, cfg_.head_dim, lm_rope_theta_, sec0, sec1, sec2, true, stream);
+    prof_end();
+    const bool a_tiled = (!ab_untiled_a) && (q_len > 8);
+    const bool a_preswizzle = a_tiled && limits_.tile_int8_weights;
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg_.head_dim));
     __hip_bfloat16* ab_w_bf16 = nullptr;
     __hip_bfloat16* ab_x_bf16 = nullptr;
@@ -539,121 +793,169 @@ bool Qwen3VLEncoder::encode(
         const size_t max_k = static_cast<size_t>(std::max({cfg_.hidden_size, cfg_.q_dim, cfg_.intermediate_size}));
         const size_t max_wk = static_cast<size_t>(cfg_.intermediate_size) * cfg_.hidden_size;
         if (!hip_ok(hipMalloc(&ab_w_bf16, max_wk * 2), "ab_w_bf16", err) ||
-            !hip_ok(hipMalloc(&ab_x_bf16, static_cast<size_t>(S) * max_k * 2), "ab_x_bf16", err)) return false;
+            !hip_ok(hipMalloc(&ab_x_bf16, static_cast<size_t>(q_len) * max_k * 2), "ab_x_bf16", err)) return false;
         std::printf("[AB] BF16_GEMM enabled (w_scale_per_chan=%d, gs=%d)\n", w_per_chan ? 1 : 0, gs);
     }
     auto round_hidden_bf16 = [&]() {
         if (!ab_bf16_res) return;
-        const int64_t n_el = static_cast<int64_t>(S) * cfg_.hidden_size;
+        const int64_t n_el = static_cast<int64_t>(q_len) * cfg_.hidden_size;
         kernels_qwen3vl::launch_f32_to_bf16(d_hidden_f32_, d_proj_out_, n_el, stream);
         kernels_qwen3vl::launch_bf16_to_f32(d_proj_out_, d_hidden_f32_, n_el, stream);
     };
     round_hidden_bf16();
-    auto quant_act = [&](const __hip_bfloat16* x_in, int32_t K) {
+    auto quant_act = [&](const __hip_bfloat16* x_in, int32_t K, bool preswiz) {
         if (ab_bf16_gemm) {
-            kernels_qwen3vl::launch_ab_convrot_bf16(x_in, ab_x_bf16, S, K, gs, stream);
+            kernels_qwen3vl::launch_ab_convrot_bf16(x_in, ab_x_bf16, q_len, K, gs, stream);
             return;
         }
-        kernels::launch_convrot_quant_i8(x_in, d_quant_a_, d_quant_scale_, S, K, gs, false, a_tiled, stream);
-        if (ab_tensorwise) kernels_qwen3vl::launch_ab_requant_tensorwise_untiled(d_quant_a_, d_quant_scale_, d_vis_in_f32_, S, K, stream);
+        kernels::launch_convrot_quant_i8(x_in, d_quant_a_, d_quant_scale_, q_len, K, gs, false, a_tiled, stream, 0, preswiz);
+        if (ab_tensorwise) kernels_qwen3vl::launch_ab_requant_tensorwise_untiled(d_quant_a_, d_quant_scale_, d_vis_in_f32_, q_len, K, stream);
     };
-    auto run_qw_gemm = [&](const QuantWeightView& w, __hip_bfloat16* y_out) {
+    auto run_qw_gemm = [&](const QuantWeightView& w, __hip_bfloat16* y_out, bool a_preswiz) {
         if (ab_bf16_gemm) {
             kernels_qwen3vl::launch_ab_dequant_i8_to_bf16(w.qdata, w.scale, ab_w_bf16, w.N, w.K, w_per_chan, stream);
-            (void)blas_.linear_bf16(ab_x_bf16, ab_w_bf16, nullptr, y_out, S, w.N, w.K, stream, err);
+            (void)blas_.linear_bf16(ab_x_bf16, ab_w_bf16, nullptr, y_out, q_len, w.N, w.K, stream, err);
             return;
         }
-        kernels::launch_gemm_i8_bf16(d_quant_a_, w, d_quant_scale_, y_out, S, a_tiled, stream);
+        kernels::launch_gemm_i8_bf16(d_quant_a_, w, d_quant_scale_, y_out, q_len, a_tiled, stream, nullptr, a_preswiz);
     };
     auto q_gemm = [&](const __hip_bfloat16* x_in, int32_t K, const QuantWeightView& w, __hip_bfloat16* y_out) {
+        const bool cur_preswiz = a_preswizzle && w.weight_preswizzled;
         prof_begin(kProfConvRot);
-        quant_act(x_in, K);
+        quant_act(x_in, K, cur_preswiz);
         prof_end();
         prof_begin(kProfGemm);
-        run_qw_gemm(w, y_out);
+        run_qw_gemm(w, y_out, cur_preswiz);
         prof_end();
     };
     for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
         const auto& ly = d_lm_layers_[l];
+        const bool qkv_preswiz = a_preswizzle && ly.q_proj.weight_preswizzled;
         if (ab_bf16_gemm || ab_tensorwise) {
             prof_begin(kProfNormRope);
-            kernels_qwen3vl::launch_rmsnorm_f32_to_bf16(d_hidden_f32_, ly.input_layernorm_w, d_norm_buf_, S, cfg_.hidden_size, cfg_.rms_norm_eps, stream);
+            kernels_qwen3vl::launch_rmsnorm_f32_to_bf16(d_hidden_f32_, ly.input_layernorm_w, d_norm_buf_, q_len, cfg_.hidden_size, cfg_.rms_norm_eps, stream);
             prof_end();
             prof_begin(kProfConvRot);
-            quant_act(d_norm_buf_, cfg_.hidden_size);
+            quant_act(d_norm_buf_, cfg_.hidden_size, false);
             prof_end();
         } else {
             prof_begin(kProfConvRot);
-            kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_i8(d_hidden_f32_, ly.input_layernorm_w, d_quant_a_, d_quant_scale_, S, cfg_.hidden_size, gs, cfg_.rms_norm_eps, a_tiled, stream);
+            kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_i8(d_hidden_f32_, ly.input_layernorm_w, d_quant_a_, d_quant_scale_, q_len, cfg_.hidden_size, gs, cfg_.rms_norm_eps, a_tiled, stream, qkv_preswiz);
             prof_end();
         }
         prof_begin(kProfGemm);
-        run_qw_gemm(ly.q_proj, d_q_);
-        run_qw_gemm(ly.k_proj, d_k_);
-        run_qw_gemm(ly.v_proj, d_v_);
+        run_qw_gemm(ly.q_proj, d_q_, qkv_preswiz);
+        run_qw_gemm(ly.k_proj, d_k_, qkv_preswiz);
+        run_qw_gemm(ly.v_proj, d_v_, qkv_preswiz);
         prof_end();
         prof_begin(kProfNormRope);
-        kernels_qwen3vl::launch_qk_rmsnorm_mrope_bf16(d_q_, d_k_, ly.q_norm_w, ly.k_norm_w, d_rope_cos_, d_rope_sin_, S, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, stream);
+        kernels_qwen3vl::launch_qk_rmsnorm_mrope_bf16(d_q_, d_k_, ly.q_norm_w, ly.k_norm_w, d_rope_cos_, d_rope_sin_, q_len, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, stream);
         prof_end();
+        if (store_prefix_kv) {
+            const size_t kv_bytes = static_cast<size_t>(q_len) * static_cast<size_t>(cfg_.kv_dim) * sizeof(uint16_t);
+            if (!hip_ok(hipMemcpyAsync(prefix_kv_cache_.layer_k_ptr(l), d_k_, kv_bytes, hipMemcpyDeviceToDevice, stream), "prefix_k_d2d", err) ||
+                !hip_ok(hipMemcpyAsync(prefix_kv_cache_.layer_v_ptr(l), d_v_, kv_bytes, hipMemcpyDeviceToDevice, stream), "prefix_v_d2d", err)) {
+                return false;
+            }
+        }
         prof_begin(kProfAttn);
         if (ab_f32_lm_attn)
-            kernels_qwen3vl::launch_ab_gqa_causal_attn_f32(d_q_, d_k_, d_v_, d_attn_out_, S, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, stream);
+            kernels_qwen3vl::launch_ab_gqa_causal_attn_f32(d_q_, d_k_, d_v_, d_attn_out_, q_len, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, stream);
         else
-            kernels_qwen3vl::launch_gqa_causal_attn_wmma_bf16(d_q_, d_k_, d_v_, d_attn_out_, S, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, true, stream);
+            kernels_qwen3vl::launch_gqa_causal_attn_wmma_bf16(
+                d_q_, d_k_, d_v_, d_attn_out_, q_len, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, true, stream,
+                (prefix_len > 0) ? prefix_kv_cache_.layer_k_ptr(l) : nullptr,
+                (prefix_len > 0) ? prefix_kv_cache_.layer_v_ptr(l) : nullptr,
+                prefix_len);
         prof_end();
         q_gemm(d_attn_out_, cfg_.q_dim, ly.o_proj, d_proj_out_);
         prof_begin(kProfOther);
-        kernels_qwen3vl::launch_residual_add_bf16_to_f32(d_hidden_f32_, d_proj_out_, S, cfg_.hidden_size, stream);
+        kernels_qwen3vl::launch_residual_add_bf16_to_f32(d_hidden_f32_, d_proj_out_, q_len, cfg_.hidden_size, stream);
         round_hidden_bf16();
         prof_end();
+        const bool mlp_preswiz = a_preswizzle && ly.gate_proj.weight_preswizzled;
         if (ab_bf16_gemm || ab_tensorwise) {
             prof_begin(kProfNormRope);
-            kernels_qwen3vl::launch_rmsnorm_f32_to_bf16(d_hidden_f32_, ly.post_attention_layernorm_w, d_norm_buf_, S, cfg_.hidden_size, cfg_.rms_norm_eps, stream);
+            kernels_qwen3vl::launch_rmsnorm_f32_to_bf16(d_hidden_f32_, ly.post_attention_layernorm_w, d_norm_buf_, q_len, cfg_.hidden_size, cfg_.rms_norm_eps, stream);
             prof_end();
             prof_begin(kProfConvRot);
-            quant_act(d_norm_buf_, cfg_.hidden_size);
+            quant_act(d_norm_buf_, cfg_.hidden_size, false);
             prof_end();
         } else {
             prof_begin(kProfConvRot);
-            kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_i8(d_hidden_f32_, ly.post_attention_layernorm_w, d_quant_a_, d_quant_scale_, S, cfg_.hidden_size, gs, cfg_.rms_norm_eps, a_tiled, stream);
+            kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_i8(d_hidden_f32_, ly.post_attention_layernorm_w, d_quant_a_, d_quant_scale_, q_len, cfg_.hidden_size, gs, cfg_.rms_norm_eps, a_tiled, stream, mlp_preswiz);
             prof_end();
         }
-        prof_begin(kProfGemm);
-        run_qw_gemm(ly.gate_proj, d_mlp_gate_);
-        run_qw_gemm(ly.up_proj, d_mlp_up_);
-        prof_end();
-        if (ab_bf16_gemm || ab_tensorwise) {
-            prof_begin(kProfOther);
-            kernels_qwen3vl::launch_swiglu_bf16(d_mlp_gate_, d_mlp_up_, d_mlp_act_, S, cfg_.intermediate_size, stream);
+        // Disabled for Qwen3-VL LM: PairedSwiGLU truncates SwiGLU intermediate to BF16 before
+        // down_proj ConvRot+INT8, causing LM accuracy drift. Keep separated preswizzled gate/up
+        // + launch_swiglu_convrot_quant_i8 (FP32-register SwiGLU -> ConvRot INT8 -> down_preswiz).
+        const bool use_paired_swiglu = false;
+        if (use_paired_swiglu) {
+            // PairedSwiGLU: single WMMA pass reads A once for Gate+Up and outputs fused SwiGLU BF16.
+            prof_begin(kProfGemm);
+            kernels::launch_gemm_i8_paired_swiglu_bf16(
+                d_quant_a_, ly.gate_up_proj, d_quant_scale_, d_mlp_act_, q_len, a_tiled, stream, mlp_preswiz);
             prof_end();
             q_gemm(d_mlp_act_, cfg_.intermediate_size, ly.down_proj, d_proj_out_);
         } else {
-            prof_begin(kProfConvRot);
-            kernels_qwen3vl::launch_swiglu_convrot_quant_i8(d_mlp_gate_, d_mlp_up_, d_quant_a_, d_quant_scale_, S, cfg_.intermediate_size, gs, a_tiled, stream);
-            prof_end();
             prof_begin(kProfGemm);
-            run_qw_gemm(ly.down_proj, d_proj_out_);
+            run_qw_gemm(ly.gate_proj, d_mlp_gate_, mlp_preswiz);
+            run_qw_gemm(ly.up_proj, d_mlp_up_, mlp_preswiz);
             prof_end();
+            if (ab_bf16_gemm || ab_tensorwise) {
+                prof_begin(kProfOther);
+                kernels_qwen3vl::launch_swiglu_bf16(d_mlp_gate_, d_mlp_up_, d_mlp_act_, q_len, cfg_.intermediate_size, stream);
+                prof_end();
+                q_gemm(d_mlp_act_, cfg_.intermediate_size, ly.down_proj, d_proj_out_);
+            } else {
+                const bool down_preswiz = a_preswizzle && ly.down_proj.weight_preswizzled;
+                prof_begin(kProfConvRot);
+                kernels_qwen3vl::launch_swiglu_convrot_quant_i8(d_mlp_gate_, d_mlp_up_, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, gs, a_tiled, stream, down_preswiz);
+                prof_end();
+                prof_begin(kProfGemm);
+                run_qw_gemm(ly.down_proj, d_proj_out_, down_preswiz);
+                prof_end();
+            }
         }
         prof_begin(kProfOther);
-        kernels_qwen3vl::launch_residual_add_bf16_to_f32(d_hidden_f32_, d_proj_out_, S, cfg_.hidden_size, stream);
+        kernels_qwen3vl::launch_residual_add_bf16_to_f32(d_hidden_f32_, d_proj_out_, q_len, cfg_.hidden_size, stream);
         round_hidden_bf16();
         if (total_vis_merged > 0 && static_cast<size_t>(l) < d_deepstack_feats_.size()) {
-            kernels_qwen3vl::launch_vision_scatter_or_inject_f32(d_hidden_f32_, d_deepstack_feats_[l], d_vis_positions_, total_vis_merged, S, cfg_.hidden_size, true, stream);
+            kernels_qwen3vl::launch_vision_scatter_or_inject_f32(d_hidden_f32_, d_deepstack_feats_[l], d_vis_positions_, total_vis_merged, q_len, cfg_.hidden_size, true, stream);
             round_hidden_bf16();
         }
         prof_end();
     }
-    const size_t total_out = static_cast<size_t>(S) * cfg_.hidden_size;
-    out.hidden_bf16.resize(total_out);
     prof_begin(kProfOther);
-    kernels_qwen3vl::launch_f32_to_bf16(d_hidden_f32_, d_proj_out_, static_cast<int64_t>(total_out), stream);
-    if (!hip_ok(hipMemcpyAsync(out.hidden_bf16.data(), d_proj_out_, total_out * 2, hipMemcpyDeviceToHost, stream),
+    const size_t prefix_elems = static_cast<size_t>(prefix_len) * static_cast<size_t>(cfg_.hidden_size);
+    const size_t suffix_elems = static_cast<size_t>(q_len) * static_cast<size_t>(cfg_.hidden_size);
+    if (prefix_len > 0) {
+        if (!hip_ok(hipMemcpyAsync(out.hidden_bf16.data(), prefix_kv_cache_.out_bf16_ptr(), prefix_elems * 2, hipMemcpyDeviceToHost, stream),
+                    "prefix_out_d2h", err)) {
+            return false;
+        }
+    }
+    kernels_qwen3vl::launch_f32_to_bf16(d_hidden_f32_, d_proj_out_, static_cast<int64_t>(suffix_elems), stream);
+    if (store_prefix_kv) {
+        if (!hip_ok(hipMemcpyAsync(prefix_kv_cache_.out_bf16_ptr(), d_proj_out_, suffix_elems * 2, hipMemcpyDeviceToDevice, stream),
+                    "prefix_out_d2d", err)) {
+            return false;
+        }
+    }
+    if (!hip_ok(hipMemcpyAsync(out.hidden_bf16.data() + prefix_elems, d_proj_out_, suffix_elems * 2, hipMemcpyDeviceToHost, stream),
                 "out_d2h", err)) {
         return false;
     }
     prof_end();
     if (!hip_ok(hipStreamSynchronize(stream), "encode sync", err)) return false;
+    if (prefix_len > 0) {
+        prefix_kv_cache_.record_hit(prefix_len);
+    } else {
+        prefix_kv_cache_.record_miss();
+        if (store_prefix_kv) {
+            prefix_kv_cache_.commit_metadata(prompt, span_keys, S);
+        }
+    }
     if (do_prof) {
         double t_ms[kProfCount] = {};
         for (const auto& sp : prof_spans) {

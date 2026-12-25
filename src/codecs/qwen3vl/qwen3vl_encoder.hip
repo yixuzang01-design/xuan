@@ -619,6 +619,10 @@ void qk_rmsnorm_mrope_d128_kernel(
 // 7. Native gfx1201 Wave32 WMMA GQA Causal FlashAttention (D=128)
 //    Uses __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12 (FP16 Q/K/V & P
 //    for 8x finer softmax resolution vs BF16, 0 spill, 0 ds_bpermute).
+//    Optimizations:
+//      - Transposed smem_vt[128][24] for bank-conflict-free ds_load_b128 V-frag reads
+//      - Causal LPT (Longest Processing Time first) reverse Q-tile scheduling
+//      - Optional transient PrefixKvCache (k_prefix_bf16/v_prefix_bf16, prefix_len > 0)
 //    CTA = 256 threads (8 Wave32s). All 8 waves share 1 KV head & 16-row Q tile,
 //    amplifying KV LDS reuse 8x (for Qwen3-VL 32B GQA 64:8).
 // ----------------------------------------------------------------------------
@@ -633,14 +637,21 @@ void gqa_causal_attn_wmma_d128_kernel(
     int32_t num_kv_heads,
     int32_t gqa_ratio,
     float scale,
-    bool causal)
+    bool causal,
+    const __hip_bfloat16* __restrict__ k_prefix_bf16,
+    const __hip_bfloat16* __restrict__ v_prefix_bf16,
+    int32_t prefix_len)
 {
     constexpr int32_t D = 128;
-    constexpr int32_t LDS_STRIDE = 136; // +8 f16 padding avoids 32-bank LDS conflicts
-    __shared__ _Float16 smem_k[16][LDS_STRIDE];
-    __shared__ _Float16 smem_v[16][LDS_STRIDE];
+    constexpr int32_t LDS_K_STRIDE = 136; // +8 f16 padding avoids 32-bank LDS conflicts
+    constexpr int32_t LDS_VT_STRIDE = 24; // 48 B/row (12 banks): 16-byte aligned & 0-conflict ds_load_b128
+    __shared__ _Float16 smem_k[16][LDS_K_STRIDE];
+    __shared__ _Float16 smem_vt[D][LDS_VT_STRIDE];
 
-    const int32_t q_tile = static_cast<int32_t>(blockIdx.x);
+    // LPT reverse Q-tile scheduling for causal attention so longest KV tiles launch first.
+    const int32_t q_tile = causal
+        ? (static_cast<int32_t>(gridDim.x) - 1 - static_cast<int32_t>(blockIdx.x))
+        : static_cast<int32_t>(blockIdx.x);
     const int32_t kv_h   = static_cast<int32_t>(blockIdx.y);
     const int32_t g_blk  = static_cast<int32_t>(blockIdx.z);
 
@@ -658,6 +669,7 @@ void gqa_causal_attn_wmma_d128_kernel(
     const int32_t q_h      = valid_head ? (kv_h * gqa_ratio + g_idx) : (kv_h * gqa_ratio);
     const int32_t q_pos    = q_base + idx16;
     const int32_t q_clamp  = (q_pos < S) ? q_pos : (S - 1);
+    const int32_t q_abs    = prefix_len + q_pos;
 
     auto to_clamped_f16 = [](__hip_bfloat16 b) -> _Float16 {
         const float v = __bfloat162float(b);
@@ -689,12 +701,13 @@ void gqa_causal_attn_wmma_d128_kernel(
     float l_i = 0.0f;
     const float scale_log2e = scale * kLog2E;
 
-    const int32_t k_limit = causal ? ((q_base + 16 < S) ? (q_base + 16) : S) : S;
+    const int32_t total_kv = prefix_len + S;
+    const int32_t k_limit = causal ? ((prefix_len + q_base + 16 < total_kv) ? (prefix_len + q_base + 16) : total_kv) : total_kv;
     const int32_t load_r  = tid >> 4;       // 0..15
     const int32_t load_c  = (tid & 15) * 8; // 0..120
 
     for (int32_t k_base = 0; k_base < k_limit; k_base += 16) {
-        // Cooperative 256-thread coalesced 128-bit load of K[16, 128] and V[16, 128]
+        // Cooperative 256-thread coalesced 128-bit load of K[16, 128] and transposed V^T[128, 16]
         const int32_t gk = k_base + load_r;
         f16x8 kv_zero = {static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
                          static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
@@ -702,10 +715,14 @@ void gqa_causal_attn_wmma_d128_kernel(
                          static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)};
         f16x8 k_vec = kv_zero;
         f16x8 v_vec = kv_zero;
-        if (gk < S) {
-            const int64_t kv_off = (static_cast<int64_t>(gk) * num_kv_heads + kv_h) * D + load_c;
-            const BF16Pack8 pk = *reinterpret_cast<const BF16Pack8*>(k_bf16 + kv_off);
-            const BF16Pack8 pv = *reinterpret_cast<const BF16Pack8*>(v_bf16 + kv_off);
+        if (gk < total_kv) {
+            const bool from_prefix = (gk < prefix_len);
+            const int32_t row_idx = from_prefix ? gk : (gk - prefix_len);
+            const __hip_bfloat16* k_src = from_prefix ? k_prefix_bf16 : k_bf16;
+            const __hip_bfloat16* v_src = from_prefix ? v_prefix_bf16 : v_bf16;
+            const int64_t kv_off = (static_cast<int64_t>(row_idx) * num_kv_heads + kv_h) * D + load_c;
+            const BF16Pack8 pk = *reinterpret_cast<const BF16Pack8*>(k_src + kv_off);
+            const BF16Pack8 pv = *reinterpret_cast<const BF16Pack8*>(v_src + kv_off);
             k_vec = {
                 to_clamped_f16(pk.v[0]), to_clamped_f16(pk.v[1]),
                 to_clamped_f16(pk.v[2]), to_clamped_f16(pk.v[3]),
@@ -720,7 +737,10 @@ void gqa_causal_attn_wmma_d128_kernel(
             };
         }
         *reinterpret_cast<f16x8*>(&smem_k[load_r][load_c]) = k_vec;
-        *reinterpret_cast<f16x8*>(&smem_v[load_r][load_c]) = v_vec;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            smem_vt[load_c + i][load_r] = v_vec[i];
+        }
         lds_barrier_gfx12();
 
         if (valid_head) {
@@ -737,7 +757,7 @@ void gqa_causal_attn_wmma_d128_kernel(
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 const int32_t kp = k_base + half * 8 + r;
-                const bool ok = (kp < S) && (!causal || kp <= q_pos);
+                const bool ok = (kp < total_kv) && (!causal || kp <= q_abs);
                 const float sv = ok ? (s_acc[r] * scale_log2e) : -1e30f;
                 s_val[r] = sv;
                 m_local = fmaxf(m_local, sv);
@@ -764,21 +784,12 @@ void gqa_causal_attn_wmma_d128_kernel(
             }
             l_i += p_sum + lane_xor16(p_sum);
 
-            // 2. Output O += V^T[128, 16] @ P[16, 16]
+            // 2. Output O += V^T[128, 16] @ P[16, 16] via 128-bit coalesced LDS reads
             const int32_t k_sub = half * 8;
             #pragma unroll
             for (int32_t dt = 0; dt < 8; ++dt) {
                 const int32_t d_col = dt * 16 + idx16;
-                f16x8 v_frag = {
-                    smem_v[k_sub + 0][d_col],
-                    smem_v[k_sub + 1][d_col],
-                    smem_v[k_sub + 2][d_col],
-                    smem_v[k_sub + 3][d_col],
-                    smem_v[k_sub + 4][d_col],
-                    smem_v[k_sub + 5][d_col],
-                    smem_v[k_sub + 6][d_col],
-                    smem_v[k_sub + 7][d_col],
-                };
+                const f16x8 v_frag = *reinterpret_cast<const f16x8*>(&smem_vt[d_col][k_sub]);
                 o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
                     v_frag, p_f16, o_acc[dt]);
             }
@@ -891,16 +902,18 @@ __device__ __forceinline__ void store_q_i8_vec8(
     int32_t col,
     int32_t K,
     bool tiled_a,
+    bool preswizzle_a,
     const I8Pack8& pack)
 {
-    if (tiled_a && (K % kConvRotTileK == 0)) {
-        const int32_t m_blk = row / kConvRotTileM;
-        const int32_t m_in  = row % kConvRotTileM;
-        const int32_t k_blk = col / kConvRotTileK;
-        const int32_t k_in  = col % kConvRotTileK;
-        const int32_t num_k_tiles = K / kConvRotTileK;
-        const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) * (kConvRotTileM * kConvRotTileK);
-        *reinterpret_cast<I8Pack8*>(out_q_i8 + tile_base + m_in * kConvRotTileK + k_in) = pack;
+    if (tiled_a && ((K & (kConvRotTileK - 1)) == 0)) {
+        const int32_t m_blk = row >> 7;
+        const int32_t m_in  = row & 127;
+        const int32_t k_blk = col >> 6;
+        const int32_t logical_k8 = (col & 63) >> 3;
+        const int32_t phys_k8 = preswizzle_a ? (logical_k8 ^ ((m_in >> 1) & 7)) : logical_k8;
+        const int32_t num_k_tiles = K >> 6;
+        const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
+        *reinterpret_cast<I8Pack8*>(out_q_i8 + tile_base + (m_in << 6) + (phys_k8 << 3)) = pack;
     } else {
         *reinterpret_cast<I8Pack8*>(out_q_i8 + static_cast<int64_t>(row) * K + col) = pack;
     }
@@ -916,7 +929,8 @@ void rmsnorm_f32_convrot_quant_i8_kernel(
     int32_t K,
     int32_t group_size,
     float eps,
-    bool tiled_a)
+    bool tiled_a,
+    bool preswizzle_a)
 {
     __shared__ float s_red_sum[8];
     __shared__ float s_red_max[8];
@@ -929,7 +943,7 @@ void rmsnorm_f32_convrot_quant_i8_kernel(
     if (row >= S) {
         I8Pack8 z{};
         for (int32_t col = tid * 8; col < K; col += 2048) {
-            if (col + 8 <= K) store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, z);
+            if (col + 8 <= K) store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, preswizzle_a, z);
         }
         return;
     }
@@ -990,7 +1004,7 @@ void rmsnorm_f32_convrot_quant_i8_kernel(
             I8Pack8 qp;
             #pragma unroll
             for (int i = 0; i < 8; ++i) qp.v[i] = quant_i8_rn(vals[i], row_scale);
-            store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, qp);
+            store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, preswizzle_a, qp);
         }
     }
 }
@@ -1004,7 +1018,8 @@ void swiglu_convrot_quant_i8_kernel(
     int32_t S,
     int32_t K,
     int32_t group_size,
-    bool tiled_a)
+    bool tiled_a,
+    bool preswizzle_a)
 {
     __shared__ float s_red_max[8];
 
@@ -1016,7 +1031,7 @@ void swiglu_convrot_quant_i8_kernel(
     if (row >= S) {
         I8Pack8 z{};
         for (int32_t col = tid * 8; col < K; col += 2048) {
-            if (col + 8 <= K) store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, z);
+            if (col + 8 <= K) store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, preswizzle_a, z);
         }
         return;
     }
@@ -1063,9 +1078,153 @@ void swiglu_convrot_quant_i8_kernel(
             I8Pack8 qp;
             #pragma unroll
             for (int i = 0; i < 8; ++i) qp.v[i] = quant_i8_rn(vals[i], row_scale);
-            store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, qp);
+            store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, preswizzle_a, qp);
         }
     }
+}
+
+// ----------------------------------------------------------------------------
+// 8b. Native gfx1201 Wave32 BF16 WMMA -> FP32 Accumulate Vision Linear
+//     out_f32[M, N] = bf16(x_f32[M, K]) @ w_bf16[N, K]^T + bias_bf16[N]
+//     Red-Team Vision Guardrail: preserves original BF16 weights directly
+//     (NEVER converts to FP16, avoiding 22,460 tiny-weight underflow-to-zero).
+//     Macro-tile: 64x64x32, 256 threads (8 Wave32s, 4 in M x 2 in N), 10 KiB LDS,
+//     vgpr_spill_count == 0, ds_bpermute == 0.
+// ----------------------------------------------------------------------------
+__global__ __launch_bounds__(256, 4)
+void vis_linear_bf16_wmma_f32_kernel(
+    const float* __restrict__ x_f32,
+    const __hip_bfloat16* __restrict__ w_bf16,
+    const __hip_bfloat16* __restrict__ b_bf16,
+    float* __restrict__ out_f32,
+    int32_t M,
+    int32_t N,
+    int32_t K)
+{
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    constexpr int32_t LDS_STRIDE = 40; // 32 + 8 bf16 pad (80 B/row = 20 banks, 0-conflict ds_load_b128)
+    __shared__ __bf16 smem_a[64][LDS_STRIDE];
+    __shared__ __bf16 smem_b[64][LDS_STRIDE];
+
+    const int32_t m_base  = static_cast<int32_t>(blockIdx.y) * 64;
+    const int32_t n_base  = static_cast<int32_t>(blockIdx.x) * 64;
+    const int32_t tid     = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane    = tid & 31;
+    const int32_t half    = lane >> 4;
+    const int32_t idx16   = lane & 15;
+
+    const int32_t wm_off = (wave_id >> 1) * 16; // 0, 16, 32, 48
+    const int32_t wn_off = (wave_id & 1) * 32;  // 0, 32
+
+    f32x8 acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    f32x8 acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int32_t load_r = tid >> 2;       // 0..63
+    const int32_t load_c = (tid & 3) << 3; // 0, 8, 16, 24
+    const int32_t gm_load = m_base + load_r;
+    const int32_t gn_load = n_base + load_r;
+    const bool k_vec8_aligned = ((K & 7) == 0);
+    const float* x_row_load = (gm_load < M) ? (x_f32 + static_cast<int64_t>(gm_load) * K) : nullptr;
+    const __hip_bfloat16* w_row_load = (gn_load < N) ? (w_bf16 + static_cast<int64_t>(gn_load) * K) : nullptr;
+    const bf16x8 z8 = {
+        static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f),
+        static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f),
+        static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f),
+        static_cast<__bf16>(0.0f), static_cast<__bf16>(0.0f)
+    };
+
+    for (int32_t kb = 0; kb < K; kb += 32) {
+        const int32_t gk = kb + load_c;
+        bf16x8 a_vec = z8;
+        if (x_row_load != nullptr) {
+            if (k_vec8_aligned && (gk + 8 <= K)) {
+                const float4 lo = *reinterpret_cast<const float4*>(x_row_load + gk);
+                const float4 hi = *reinterpret_cast<const float4*>(x_row_load + gk + 4);
+                a_vec = {
+                    static_cast<__bf16>(__float2bfloat16(lo.x)),
+                    static_cast<__bf16>(__float2bfloat16(lo.y)),
+                    static_cast<__bf16>(__float2bfloat16(lo.z)),
+                    static_cast<__bf16>(__float2bfloat16(lo.w)),
+                    static_cast<__bf16>(__float2bfloat16(hi.x)),
+                    static_cast<__bf16>(__float2bfloat16(hi.y)),
+                    static_cast<__bf16>(__float2bfloat16(hi.z)),
+                    static_cast<__bf16>(__float2bfloat16(hi.w)),
+                };
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    a_vec[i] = (gk + i < K)
+                        ? static_cast<__bf16>(__float2bfloat16(x_row_load[gk + i]))
+                        : static_cast<__bf16>(0.0f);
+                }
+            }
+        }
+        *reinterpret_cast<bf16x8*>(&smem_a[load_r][load_c]) = a_vec;
+
+        bf16x8 b_vec = z8;
+        if (w_row_load != nullptr) {
+            if (k_vec8_aligned && (gk + 8 <= K)) {
+                b_vec = *reinterpret_cast<const bf16x8*>(w_row_load + gk);
+            } else {
+                const __bf16* w_raw = reinterpret_cast<const __bf16*>(w_row_load);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    b_vec[i] = (gk + i < K) ? w_raw[gk + i] : static_cast<__bf16>(0.0f);
+                }
+            }
+        }
+        *reinterpret_cast<bf16x8*>(&smem_b[load_r][load_c]) = b_vec;
+
+        lds_barrier_gfx12();
+
+        #pragma unroll
+        for (int32_t kk = 0; kk < 32; kk += 16) {
+            const int32_t k_off = kk + half * 8;
+            const bf16x8 a_frag  = *reinterpret_cast<const bf16x8*>(&smem_a[wm_off + idx16][k_off]);
+            const bf16x8 b_frag0 = *reinterpret_cast<const bf16x8*>(&smem_b[wn_off + idx16][k_off]);
+            const bf16x8 b_frag1 = *reinterpret_cast<const bf16x8*>(&smem_b[wn_off + 16 + idx16][k_off]);
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(b_frag0, a_frag, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(b_frag1, a_frag, acc1);
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t gm = m_base + wm_off + idx16;
+    if (gm < M) {
+        const int32_t n0_base = n_base + wn_off + half * 8;
+        const int32_t n1_base = n0_base + 16;
+        float* out_row = out_f32 + static_cast<int64_t>(gm) * N;
+        auto store_8 = [&](int32_t nb, const f32x8& acc) __attribute__((always_inline)) {
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t gn = nb + r;
+                if (gn < N) {
+                    float v = acc[r];
+                    if (b_bf16 != nullptr) {
+                        v += __bfloat162float(b_bf16[gn]);
+                    }
+                    out_row[gn] = v;
+                }
+            }
+        };
+        store_8(n0_base, acc0);
+        store_8(n1_base, acc1);
+    }
+#else
+    const int64_t total = static_cast<int64_t>(M) * N;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+        const int32_t m = static_cast<int32_t>(idx / N);
+        const int32_t n = static_cast<int32_t>(idx - static_cast<int64_t>(m) * N);
+        float acc = (b_bf16 != nullptr) ? __bfloat162float(b_bf16[n]) : 0.0f;
+        const float* xr = x_f32 + static_cast<int64_t>(m) * K;
+        const __hip_bfloat16* wr = w_bf16 + static_cast<int64_t>(n) * K;
+        for (int32_t k = 0; k < K; ++k) {
+            acc += __bfloat162float(__float2bfloat16(xr[k])) * __bfloat162float(wr[k]);
+        }
+        out_f32[idx] = acc;
+    }
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -1867,16 +2026,21 @@ void launch_gqa_causal_attn_wmma_bf16(
     int32_t num_kv_heads,
     float scale,
     bool causal,
-    hipStream_t stream)
+    hipStream_t stream,
+    const __hip_bfloat16* k_prefix_bf16,
+    const __hip_bfloat16* v_prefix_bf16,
+    int32_t prefix_len)
 {
     if (S <= 0 || num_heads <= 0 || num_kv_heads <= 0 || (num_heads % num_kv_heads) != 0) return;
+    const int32_t eff_prefix = (prefix_len > 0 && k_prefix_bf16 != nullptr && v_prefix_bf16 != nullptr) ? prefix_len : 0;
     const int32_t gqa_ratio = num_heads / num_kv_heads;
     const uint32_t q_tiles = static_cast<uint32_t>((S + 15) / 16);
     const uint32_t g_blks  = static_cast<uint32_t>((gqa_ratio + 7) / 8);
     dim3 grid(q_tiles, static_cast<uint32_t>(num_kv_heads), g_blks);
     hipLaunchKernelGGL(gqa_causal_attn_wmma_d128_kernel,
         grid, dim3(256), 0, stream,
-        q_bf16, k_bf16, v_bf16, out_bf16, S, num_heads, num_kv_heads, gqa_ratio, scale, causal);
+        q_bf16, k_bf16, v_bf16, out_bf16, S, num_heads, num_kv_heads, gqa_ratio, scale, causal,
+        k_prefix_bf16, v_prefix_bf16, eff_prefix);
 }
 
 void launch_swiglu_bf16(
@@ -1906,13 +2070,14 @@ void launch_rmsnorm_f32_convrot_quant_i8(
     int32_t group_size,
     float eps,
     bool tiled_a,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool preswizzle_a)
 {
     if (S <= 0 || K <= 0) return;
     const int32_t grid_rows = tiled_a ? (((S + kConvRotTileM - 1) / kConvRotTileM) * kConvRotTileM) : S;
     hipLaunchKernelGGL(rmsnorm_f32_convrot_quant_i8_kernel,
         dim3(static_cast<uint32_t>(grid_rows)), dim3(256), 0, stream,
-        x_f32, norm_w, out_q_i8, out_scale_f32, S, K, group_size, eps, tiled_a);
+        x_f32, norm_w, out_q_i8, out_scale_f32, S, K, group_size, eps, tiled_a, preswizzle_a);
 }
 
 void launch_swiglu_convrot_quant_i8(
@@ -1924,13 +2089,31 @@ void launch_swiglu_convrot_quant_i8(
     int32_t K,
     int32_t group_size,
     bool tiled_a,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool preswizzle_a)
 {
     if (S <= 0 || K <= 0) return;
     const int32_t grid_rows = tiled_a ? (((S + kConvRotTileM - 1) / kConvRotTileM) * kConvRotTileM) : S;
     hipLaunchKernelGGL(swiglu_convrot_quant_i8_kernel,
         dim3(static_cast<uint32_t>(grid_rows)), dim3(256), 0, stream,
-        gate_bf16, up_bf16, out_q_i8, out_scale_f32, S, K, group_size, tiled_a);
+        gate_bf16, up_bf16, out_q_i8, out_scale_f32, S, K, group_size, tiled_a, preswizzle_a);
+}
+
+void launch_vis_linear_bf16_wmma_f32(
+    const float* x_f32,
+    const __hip_bfloat16* w_bf16,
+    const __hip_bfloat16* b_bf16,
+    float* out_f32,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    hipStream_t stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0 || !x_f32 || !w_bf16 || !out_f32) return;
+    const dim3 grid(static_cast<uint32_t>((N + 63) / 64), static_cast<uint32_t>((M + 63) / 64), 1);
+    hipLaunchKernelGGL(vis_linear_bf16_wmma_f32_kernel,
+        grid, dim3(256), 0, stream,
+        x_f32, w_bf16, b_bf16, out_f32, M, N, K);
 }
 
 void launch_f32_to_bf16(

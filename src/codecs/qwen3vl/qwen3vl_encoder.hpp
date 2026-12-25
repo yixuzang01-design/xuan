@@ -1,5 +1,6 @@
 #pragma once
 
+#include "codecs/qwen3vl/qwen3vl_asset_cache.hpp"
 #include "codecs/qwen3vl/qwen3vl_config.hpp"
 #include "codecs/qwen3vl/qwen3vl_weight_map.hpp"
 #include "codecs/qwen3vl/qwen_bpe_tokenizer.hpp"
@@ -70,6 +71,7 @@ struct Qwen3VLLayerDeviceViews {
     QuantWeightView o_proj{};
     QuantWeightView gate_proj{};
     QuantWeightView up_proj{};
+    QuantWeightView gate_up_proj{}; // Paired [2*intermediate, hidden] view for launch_gemm_i8_paired_swiglu_bf16
     QuantWeightView down_proj{};
 };
 
@@ -216,19 +218,23 @@ void launch_build_mrope_cos_sin_f32(
     bool interleaved,
     hipStream_t stream);
 
-// Native gfx1201 Wave32 WMMA GQA Causal FlashAttention (D=128, v_wmma_f32_16x16x16_bf16_w32)
-// Supports arbitrary GQA ratio (num_heads % num_kv_heads == 0) and causal mask.
+// Native gfx1201 Wave32 WMMA GQA Causal FlashAttention (D=128, v_wmma_f32_16x16x16_f16_w32)
+// Supports arbitrary GQA ratio (num_heads % num_kv_heads == 0), causal LPT scheduling,
+// transposed smem_vt, and optional transient PrefixKvCache (prefix_len > 0).
 void launch_gqa_causal_attn_wmma_bf16(
-    const __hip_bfloat16* q_bf16,       // [S, num_heads * 128]
-    const __hip_bfloat16* k_bf16,       // [S, num_kv_heads * 128]
-    const __hip_bfloat16* v_bf16,       // [S, num_kv_heads * 128]
-    __hip_bfloat16* out_bf16,           // [S, num_heads * 128]
+    const __hip_bfloat16* q_bf16,       // [q_len, num_heads * 128]
+    const __hip_bfloat16* k_bf16,       // [q_len, num_kv_heads * 128]
+    const __hip_bfloat16* v_bf16,       // [q_len, num_kv_heads * 128]
+    __hip_bfloat16* out_bf16,           // [q_len, num_heads * 128]
     int32_t S,
     int32_t num_heads,
     int32_t num_kv_heads,
     float scale,
     bool causal,
-    hipStream_t stream);
+    hipStream_t stream,
+    const __hip_bfloat16* k_prefix_bf16 = nullptr, // [prefix_len, num_kv_heads * 128] or nullptr
+    const __hip_bfloat16* v_prefix_bf16 = nullptr, // [prefix_len, num_kv_heads * 128] or nullptr
+    int32_t prefix_len = 0);
 
 // SwiGLU activation: out[s, i] = silu(gate[s, i]) * up[s, i]
 void launch_swiglu_bf16(
@@ -250,7 +256,8 @@ void launch_rmsnorm_f32_convrot_quant_i8(
     int32_t group_size,
     float eps,
     bool tiled_a,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool preswizzle_a = false);
 
 // Fused SwiGLU (in FP32) + Hadamard ConvRot + Row-wise INT8 Dynamic Quantization
 void launch_swiglu_convrot_quant_i8(
@@ -262,6 +269,20 @@ void launch_swiglu_convrot_quant_i8(
     int32_t K,
     int32_t group_size,
     bool tiled_a,
+    hipStream_t stream,
+    bool preswizzle_a = false);
+
+// Native gfx1201 Wave32 BF16 WMMA -> FP32 accumulate Vision Linear:
+// out_f32[M, N] = bf16(x_f32[M, K]) @ w_bf16[N, K]^T + bias_bf16[N]
+// Preserves native BF16 weights (NEVER FP16, avoiding tiny weight underflow).
+void launch_vis_linear_bf16_wmma_f32(
+    const float* x_f32,                 // [M, K]
+    const __hip_bfloat16* w_bf16,       // [N, K] original BF16 weights
+    const __hip_bfloat16* b_bf16,       // [N] optional BF16 bias (may be nullptr)
+    float* out_f32,                     // [M, N] FP32 output
+    int32_t M,
+    int32_t N,
+    int32_t K,
     hipStream_t stream);
 
 // --- Vision Tower Kernels ---
@@ -542,7 +563,7 @@ bool run_real_weights_embed_and_layer_cpu(
 class Qwen3VLEncoder {
 public:
     Qwen3VLEncoder() = default;
-    ~Qwen3VLEncoder() = default;
+    ~Qwen3VLEncoder() { prefix_kv_cache_.release_gpu(); }
 
     Qwen3VLEncoder(const Qwen3VLEncoder&) = delete;
     Qwen3VLEncoder& operator=(const Qwen3VLEncoder&) = delete;
@@ -562,18 +583,38 @@ public:
         Qwen3VLStageALedger& out_ledger,
         std::string* err = nullptr);
 
-    // Allocate Stage A from VmmPool, upload all 1,602 tensors (repacking INT8 weights to gfx1201 tiles),
+    // Allocate Stage A from VmmPool, upload all 1,602 tensors in ascending physical file-offset order
+    // over real dual-stream (dma_stream -> compute_stream with hipEvent handoff, preswizzled INT8 B-tiles),
     // and bind activation / attention / BlasLt scratch buffers without any extra hipMalloc.
+    // If dma_stream == nullptr, automatically binds gpu_backend_dma_stream_0() when linked.
     bool load_stage_a(
         VmmPool& pool,
         hipStream_t stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        hipStream_t dma_stream = nullptr);
 
-    // Unbind device pointers and release Stage A physical pages back to ROCm via VmmPool.
+    // Unbind device pointers, release transient PrefixKvCache VRAM, and release Stage A physical pages.
     void release_stage_a(VmmPool& pool);
 
     void set_drop_pagecache_on_release(bool enable) noexcept { drop_pagecache_on_release_ = enable; }
     void advise_drop_pagecache() noexcept;
+
+    // Single-asset disk Vision feature cache (default: r9700::default_cache_dir("asset_vision"), 8 GiB LRU).
+    void set_asset_vision_cache(Qwen3VLAssetVisionCache* external_cache) noexcept { external_asset_cache_ = external_cache; }
+    void set_asset_vision_cache_enabled(bool enable) noexcept { asset_vision_cache_enabled_ = enable; }
+    bool asset_vision_cache_enabled() const noexcept { return asset_vision_cache_enabled_; }
+    AssetVisionCacheStats asset_vision_cache_stats() const {
+        return active_asset_cache() ? active_asset_cache()->stats() : AssetVisionCacheStats{};
+    }
+
+    // Transient in-VRAM 50-layer causal PrefixKvCache (NEVER written to disk; 100% freed on release_stage_a/dtor).
+    void set_prefix_kv_cache_enabled(bool enable) noexcept {
+        prefix_kv_cache_enabled_ = enable;
+        if (!enable) prefix_kv_cache_.release_gpu();
+    }
+    bool prefix_kv_cache_enabled() const noexcept { return prefix_kv_cache_enabled_; }
+    void clear_prefix_kv_cache() noexcept { prefix_kv_cache_.release_gpu(); }
+    PrefixKvCacheStats prefix_kv_cache_stats() const noexcept { return prefix_kv_cache_.stats(); }
 
     // Full GPU forward pass: Vision Tower (27 blocks + 3 DeepStack mergers + PatchMerger)
     // + Token Embedding + Vision scatter + 50-layer Qwen3 LM (no final RMSNorm).
@@ -592,13 +633,30 @@ public:
     const SafetensorsMmap& safetensors() const { return st_; }
 
 private:
+    Qwen3VLAssetVisionCache* active_asset_cache() noexcept {
+        if (!asset_vision_cache_enabled_) return nullptr;
+        return external_asset_cache_ ? external_asset_cache_ : &default_asset_cache_;
+    }
+    const Qwen3VLAssetVisionCache* active_asset_cache() const noexcept {
+        if (!asset_vision_cache_enabled_) return nullptr;
+        return external_asset_cache_ ? external_asset_cache_ : &default_asset_cache_;
+    }
+    std::string compute_span_asset_key(const H3VisionSpanInfo& sp) const;
+    bool run_vision_span_gpu(
+        const H3VisionSpanInfo& sp,
+        int32_t merged_offset,
+        int32_t& out_merged_tokens,
+        hipStream_t stream,
+        std::string* err);
     bool run_vision_tower_gpu(
         const std::vector<H3VisionSpanInfo>& spans,
+        const std::vector<std::string>& span_keys,
         int32_t& out_total_merged_tokens,
         hipStream_t stream,
         std::string* err);
 
     SafetensorsMmap st_;
+    std::string model_signature_;
     Qwen3VLConfig cfg_{};
     Qwen3VLEncoderLimits limits_{};
     Qwen3VLStageALedger ledger_{};
@@ -606,6 +664,11 @@ private:
     bool probed_ = false;
     bool stage_loaded_ = false;
     bool drop_pagecache_on_release_ = false;
+    bool asset_vision_cache_enabled_ = true;
+    bool prefix_kv_cache_enabled_ = true;
+    Qwen3VLAssetVisionCache* external_asset_cache_ = nullptr;
+    Qwen3VLAssetVisionCache default_asset_cache_{};
+    Qwen3VLPrefixKvCache prefix_kv_cache_{};
 
     // Device weight views (all sub-allocated inside VmmPool Stage A)
     const __hip_bfloat16* d_embed_tokens_ = nullptr;

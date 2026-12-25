@@ -425,6 +425,8 @@ bool encode_qwen_prompts_gpu(
 
     codecs::qwen3vl::Qwen3VLEncoder qwen;
     qwen.set_drop_pagecache_on_release(!req.keep_qwen_pagecache);
+    qwen.set_asset_vision_cache_enabled(cache_enabled);
+    qwen.set_prefix_kv_cache_enabled(neg_ep != nullptr && !neg_hit);
     codecs::qwen3vl::Qwen3VLEncoderLimits lim{};
     int32_t max_s = 0;
     int32_t tp = 0;
@@ -451,6 +453,19 @@ bool encode_qwen_prompts_gpu(
     if (ok && !pos_hit) ok = qwen.encode(pos_ep, qo_pos, s, err, /*populate_hidden_f32=*/false);
     if (ok && neg_ep && !neg_hit) ok = qwen.encode(*neg_ep, qo_neg, s, err, /*populate_hidden_f32=*/false);
     ok = ok && sync_persistent_streams();
+    if (ok) {
+        const auto avs = qwen.asset_vision_cache_stats();
+        const auto pks = qwen.prefix_kv_cache_stats();
+        if (avs.mem_hits + avs.disk_hits + avs.misses > 0 || pks.hits > 0) {
+            std::fprintf(stderr,
+                         "[STAGE-A-QWEN] AssetVisionCache mem_hits=%llu disk_hits=%llu misses=%llu | PrefixKvCache hits=%llu saved_tokens=%llu\n",
+                         static_cast<unsigned long long>(avs.mem_hits),
+                         static_cast<unsigned long long>(avs.disk_hits),
+                         static_cast<unsigned long long>(avs.misses),
+                         static_cast<unsigned long long>(pks.hits),
+                         static_cast<unsigned long long>(pks.cached_tokens_reused));
+        }
+    }
     if (telem) telem->record_peak(0, false);
     qwen.release_stage_a(pool);
     if (!ok) return false;
