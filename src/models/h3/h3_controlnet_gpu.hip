@@ -683,4 +683,35 @@ void launch_ctrl_masked_scale_add_bf16(
     }
 }
 
+namespace {
+
+__global__ __launch_bounds__(256, 4)
+void ctrl_fill_bf16_kernel(
+    __hip_bfloat16* __restrict__ dst,
+    __hip_bfloat16 val,
+    int32_t N)
+{
+    const int32_t idx = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    if (idx < N) {
+        dst[idx] = val;
+    }
+}
+
+} // namespace
+
+void launch_ctrl_fill_bf16(
+    __hip_bfloat16* dst_bf16,
+    float value,
+    int32_t N,
+    hipStream_t stream)
+{
+    if (!dst_bf16 || N <= 0) return;
+    const uint32_t blocks = static_cast<uint32_t>((N + 255) / 256);
+    const __hip_bfloat16 v = __float2bfloat16(value);
+    hipLaunchKernelGGL(
+        ctrl_fill_bf16_kernel,
+        dim3(blocks), dim3(256u), 0, stream,
+        dst_bf16, v, N);
+}
+
 } // namespace r9700::models::h3

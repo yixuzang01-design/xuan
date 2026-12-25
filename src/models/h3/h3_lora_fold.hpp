@@ -161,7 +161,8 @@ public:
         std::string* err = nullptr,
         int32_t max_bypass_rank = kDefaultBypassMaxRank);
 
-    // Build concatenated BF16 low-rank bypass tables for all DiT blocks inside bypass_arena.
+    // Build concatenated low-rank bypass tables (legacy BF16 + Hadamard pre-rotated INT8)
+    // for all DiT blocks inside bypass_arena.
     static bool build_block_bypass_tables(
         std::span<const H3LoRASpec> bypass_loras,
         const H3Config& cfg,
@@ -169,7 +170,8 @@ public:
         std::vector<H3BlockLoraBypass>& out_blocks,
         hipStream_t stream,
         std::string* err = nullptr,
-        std::span<const std::string> extra_known_prefixes = {});
+        std::span<const std::string> extra_known_prefixes = {},
+        int32_t convrot_group = 256);
 
     // Fold a list of quantized linear targets (e.g., 1 block = 4 matrices, or 50 blocks = 200 matrices)
     // in-place on GPU using reusable single-matrix temporary buffers (carved from scratch_arena when

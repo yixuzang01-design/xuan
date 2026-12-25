@@ -259,6 +259,32 @@ void k_group_norm_finalize_stats(
     out_rstd[bg] = rsqrtf(var + eps);
 }
 
+// Once-per-ResBlock [C] channel precomputation of modulated GroupNorm affine parameters.
+// Strictly preserves the 3 exact intermediate __float2bfloat16 truncations matching PyTorch parity (< 5e-3 relL2).
+__global__ __launch_bounds__(256)
+void k_precompute_mod_gn_affine_bf16(
+    const __hip_bfloat16* __restrict__ norm_weight,
+    const __hip_bfloat16* __restrict__ norm_bias,
+    const __hip_bfloat16* __restrict__ mod_scale,
+    const __hip_bfloat16* __restrict__ mod_shift,
+    __hip_bfloat16* __restrict__ out_eff_weight,
+    __hip_bfloat16* __restrict__ out_eff_bias,
+    int32_t channels)
+{
+    const int32_t c = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    if (c >= channels) return;
+    float w_eff = __bfloat162float(norm_weight[c]);
+    float b_eff = __bfloat162float(norm_bias[c]);
+    if (mod_scale != nullptr) {
+        const float s = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(mod_scale[c])));
+        const float sh = (mod_shift != nullptr) ? __bfloat162float(mod_shift[c]) : 0.0f;
+        w_eff = __bfloat162float(__float2bfloat16(w_eff * s));
+        b_eff = __bfloat162float(__float2bfloat16(fmaf(b_eff, s, sh)));
+    }
+    out_eff_weight[c] = __float2bfloat16(w_eff);
+    out_eff_bias[c] = __float2bfloat16(b_eff);
+}
+
 __global__ __launch_bounds__(256)
 void k_fused_group_norm_mod_silu_ndhwc(
     const __hip_bfloat16* __restrict__ x_ndhwc_slab,
@@ -1019,6 +1045,24 @@ void launch_group_norm_finalize_stats(
     dim3 grid(static_cast<uint32_t>((total_bg + 63) / 64));
     hipLaunchKernelGGL(k_group_norm_finalize_stats, grid, block, 0, stream,
                        group_sum, group_sq_sum, out_mean, out_rstd, total_bg, elems_per_group, eps);
+}
+
+void launch_precompute_mod_gn_affine_bf16(
+    const __hip_bfloat16* norm_weight,
+    const __hip_bfloat16* norm_bias,
+    const __hip_bfloat16* mod_scale,
+    const __hip_bfloat16* mod_shift,
+    __hip_bfloat16* out_eff_weight,
+    __hip_bfloat16* out_eff_bias,
+    int32_t channels,
+    hipStream_t stream)
+{
+    if (channels <= 0) return;
+    const dim3 block(256);
+    const dim3 grid(static_cast<uint32_t>((channels + 255) / 256));
+    hipLaunchKernelGGL(
+        k_precompute_mod_gn_affine_bf16, grid, block, 0, stream,
+        norm_weight, norm_bias, mod_scale, mod_shift, out_eff_weight, out_eff_bias, channels);
 }
 
 void launch_fused_group_norm_mod_silu_ndhwc(

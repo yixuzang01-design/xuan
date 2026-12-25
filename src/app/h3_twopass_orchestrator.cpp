@@ -1,12 +1,18 @@
 #include "app/h3_twopass_orchestrator.hpp"
 #include "codecs/video_vae/ref_media_io.hpp"
+#include "r9700/safetensors.hpp"
+#include "r9700/safetensors_writer.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 
 namespace r9700::app {
 namespace {
@@ -228,6 +234,353 @@ struct StageVmmScopeGuard {
     }
 };
 
+void pack_twopass_latent_bundle(
+    const FullModeExecutionPlan& plan,
+    const StageACondArtifacts& cond,
+    const std::vector<float>& b1_video,
+    const std::vector<float>& b1_audio,
+    H3TwoPassLatentBundle& out_bundle) {
+    out_bundle = H3TwoPassLatentBundle{};
+    const auto& req = plan.request;
+    const auto& val = plan.validated;
+    auto& m = out_bundle.meta;
+    m.format_version = "h3_twopass_latent_v1";
+    m.mode = to_string(val.mode);
+    m.width = val.aligned_width;
+    m.height = val.aligned_height;
+    m.frames = val.temporal.frame_count;
+    m.seed = req.seed;
+    m.steps = val.sample_cfg.steps;
+    m.dense_steps = val.sample_cfg.dense_steps;
+    m.denoise = val.sample_cfg.denoise;
+    m.cfg = val.cfg_plan.cfg_scale;
+    m.shift_v = val.sample_cfg.shift_v;
+    m.shift_a = val.sample_cfg.shift_a;
+    m.spark_topk = val.sample_cfg.spark_topk;
+    m.lock_audio = val.sample_cfg.lock_audio;
+    m.prompt = req.prompt;
+    m.negative_prompt = req.negative_prompt;
+    m.prompt_cache_key = cond.prompt_cache_key;
+    m.neg_prompt_cache_key = cond.neg_prompt_cache_key;
+    m.text_tokens = cond.text_tokens;
+    m.text_dim = cond.text_dim;
+    m.neg_text_tokens = cond.neg_text_tokens;
+    m.neg_text_dim = cond.neg_text_dim;
+    m.b1_video_shape = val.video_latent_shape;
+    m.b1_audio_shape = val.audio_latent_shape;
+    m.mm_canonical_tag_prefix = cond.mm_bundle.canonical_tag_prefix;
+
+    m.mm_video_metas.reserve(cond.mm_bundle.video_metas.size());
+    for (const auto& vm : cond.mm_bundle.video_metas) {
+        H3TwoPassPackedVideoMeta pm{};
+        pm.key = vm.key;
+        pm.prompt_tag = vm.prompt_tag;
+        pm.comfy_kind = static_cast<int32_t>(vm.comfy_kind);
+        pm.segment_kind = static_cast<int32_t>(vm.segment_kind);
+        pm.shape = vm.shape;
+        pm.offset = vm.offset;
+        pm.numel = vm.numel;
+        pm.token_len = vm.token_len;
+        m.mm_video_metas.push_back(std::move(pm));
+    }
+    m.mm_audio_metas.reserve(cond.mm_bundle.audio_metas.size());
+    for (const auto& am : cond.mm_bundle.audio_metas) {
+        H3TwoPassPackedAudioMeta pm{};
+        pm.key = am.key;
+        pm.prompt_tag = am.prompt_tag;
+        pm.comfy_kind = static_cast<int32_t>(am.comfy_kind);
+        pm.segment_kind = static_cast<int32_t>(am.segment_kind);
+        pm.shape = am.shape;
+        pm.offset = am.offset;
+        pm.numel = am.numel;
+        pm.token_len = am.token_len;
+        m.mm_audio_metas.push_back(std::move(pm));
+    }
+    m.mm_ordered_items.reserve(cond.mm_bundle.ordered_items.size());
+    for (const auto& oi : cond.mm_bundle.ordered_items) {
+        H3TwoPassOrderedItem po{};
+        po.comfy_kind = static_cast<int32_t>(oi.comfy_kind);
+        po.segment_kind = static_cast<int32_t>(oi.segment_kind);
+        po.cond_video_index = oi.cond_video_index;
+        po.cond_audio_index = oi.cond_audio_index;
+        po.token_len = oi.token_len;
+        po.tag = oi.tag;
+        m.mm_ordered_items.push_back(std::move(po));
+    }
+
+    out_bundle.b1_video_latent = b1_video;
+    out_bundle.b1_audio_latent = b1_audio;
+    out_bundle.text_embed = cond.text_embed;
+    out_bundle.neg_text_embed = cond.neg_text_embed;
+    out_bundle.text_embed_bf16 = cond.text_embed_bf16;
+    out_bundle.text_token_tags = cond.text_token_tags;
+    out_bundle.neg_text_embed_bf16 = cond.neg_text_embed_bf16;
+    out_bundle.neg_text_token_tags = cond.neg_text_token_tags;
+    out_bundle.mm_cond_videos_flat = cond.mm_bundle.cond_videos_flat;
+    out_bundle.mm_cond_audios_flat = cond.mm_bundle.cond_audios_flat;
+    out_bundle.locked_ref_audio_shape = cond.locked_ref_audio_shape;
+    out_bundle.locked_ref_audio_latent = cond.locked_ref_audio_latent;
+
+    out_bundle.resolved_video_guides.reserve(cond.resolved_video_guides.size());
+    for (const auto& g : cond.resolved_video_guides) {
+        H3TwoPassVideoGuide pg{};
+        pg.frame_idx = g.frame_idx;
+        pg.num_frames = g.num_frames;
+        pg.strength = g.strength;
+        pg.clean_latent = g.clean_latent;
+        out_bundle.resolved_video_guides.push_back(std::move(pg));
+    }
+    out_bundle.resolved_audio_guides.reserve(cond.resolved_audio_guides.size());
+    for (const auto& g : cond.resolved_audio_guides) {
+        H3TwoPassAudioGuide pg{};
+        pg.start_frame = g.start_frame;
+        pg.num_frames = g.num_frames;
+        pg.strength = g.strength;
+        pg.clean_latent = g.clean_latent;
+        out_bundle.resolved_audio_guides.push_back(std::move(pg));
+    }
+    out_bundle.encoded_keyframes.reserve(cond.encoded_keyframes.size());
+    for (const auto& kf : cond.encoded_keyframes) {
+        H3TwoPassResolvedKeyframe pk{};
+        pk.raw_frame_idx = kf.raw_frame_idx;
+        pk.resolved_frame_index = kf.resolved_frame_index;
+        pk.timeline_offset_t = kf.timeline_offset_t;
+        pk.crop_mode = static_cast<uint8_t>(kf.crop_mode);
+        pk.has_video = kf.has_video;
+        pk.guide_pixel_frames = kf.guide_pixel_frames;
+        pk.video_latent_t = kf.video_latent_t;
+        pk.video_latent_h = kf.video_latent_h;
+        pk.video_latent_w = kf.video_latent_w;
+        pk.video_latent = kf.video_latent;
+        pk.has_audio = kf.has_audio;
+        pk.max_audio_latent_t = kf.max_audio_latent_t;
+        pk.cropped_audio_latent_t = kf.cropped_audio_latent_t;
+        pk.audio_latent = kf.audio_latent;
+        out_bundle.encoded_keyframes.push_back(std::move(pk));
+    }
+    out_bundle.has_control_latent = cond.has_control_latent;
+    out_bundle.control_latent_shape = cond.control_latent_shape;
+    out_bundle.control_latent = cond.control_latent;
+}
+
+void unpack_twopass_latent_bundle(
+    const H3TwoPassLatentBundle& bundle,
+    StageACondArtifacts& out_cond,
+    std::vector<float>& out_b1_video,
+    std::vector<float>& out_b1_audio) {
+    out_cond = StageACondArtifacts{};
+    const auto& m = bundle.meta;
+    out_cond.text_tokens = m.text_tokens;
+    out_cond.text_dim = m.text_dim;
+    out_cond.neg_text_tokens = m.neg_text_tokens;
+    out_cond.neg_text_dim = m.neg_text_dim;
+    out_cond.prompt_cache_key = m.prompt_cache_key;
+    out_cond.neg_prompt_cache_key = m.neg_prompt_cache_key;
+    out_cond.text_embed = bundle.text_embed;
+    out_cond.neg_text_embed = bundle.neg_text_embed;
+    out_cond.text_embed_bf16 = bundle.text_embed_bf16;
+    out_cond.text_token_tags = bundle.text_token_tags;
+    out_cond.neg_text_embed_bf16 = bundle.neg_text_embed_bf16;
+    out_cond.neg_text_token_tags = bundle.neg_text_token_tags;
+
+    out_cond.mm_bundle.cond_videos_flat = bundle.mm_cond_videos_flat;
+    out_cond.mm_bundle.cond_audios_flat = bundle.mm_cond_audios_flat;
+    out_cond.mm_bundle.canonical_tag_prefix = m.mm_canonical_tag_prefix;
+    out_cond.mm_bundle.video_metas.reserve(m.mm_video_metas.size());
+    for (const auto& pm : m.mm_video_metas) {
+        PackedCondVideoMeta vm{};
+        vm.key = pm.key;
+        vm.prompt_tag = pm.prompt_tag;
+        vm.comfy_kind = static_cast<H3ComfySegmentKind>(pm.comfy_kind);
+        vm.segment_kind = static_cast<H3SegmentKind>(pm.segment_kind);
+        vm.shape = pm.shape;
+        vm.offset = pm.offset;
+        vm.numel = pm.numel;
+        vm.token_len = pm.token_len;
+        out_cond.mm_bundle.video_metas.push_back(std::move(vm));
+    }
+    out_cond.mm_bundle.audio_metas.reserve(m.mm_audio_metas.size());
+    for (const auto& pm : m.mm_audio_metas) {
+        PackedCondAudioMeta am{};
+        am.key = pm.key;
+        am.prompt_tag = pm.prompt_tag;
+        am.comfy_kind = static_cast<H3ComfySegmentKind>(pm.comfy_kind);
+        am.segment_kind = static_cast<H3SegmentKind>(pm.segment_kind);
+        am.shape = pm.shape;
+        am.offset = pm.offset;
+        am.numel = pm.numel;
+        am.token_len = pm.token_len;
+        out_cond.mm_bundle.audio_metas.push_back(std::move(am));
+    }
+    out_cond.mm_bundle.ordered_items.reserve(m.mm_ordered_items.size());
+    for (const auto& po : m.mm_ordered_items) {
+        MultimodalOrderedItem oi{};
+        oi.comfy_kind = static_cast<H3ComfySegmentKind>(po.comfy_kind);
+        oi.segment_kind = static_cast<H3SegmentKind>(po.segment_kind);
+        oi.cond_video_index = po.cond_video_index;
+        oi.cond_audio_index = po.cond_audio_index;
+        oi.token_len = po.token_len;
+        oi.tag = po.tag;
+        out_cond.mm_bundle.ordered_items.push_back(std::move(oi));
+    }
+
+    out_cond.locked_ref_audio_shape = bundle.locked_ref_audio_shape;
+    out_cond.locked_ref_audio_latent = bundle.locked_ref_audio_latent;
+    out_cond.resolved_video_guides.reserve(bundle.resolved_video_guides.size());
+    for (const auto& pg : bundle.resolved_video_guides) {
+        VideoGuideSpec g{};
+        g.frame_idx = pg.frame_idx;
+        g.num_frames = pg.num_frames;
+        g.strength = pg.strength;
+        g.clean_latent = pg.clean_latent;
+        out_cond.resolved_video_guides.push_back(std::move(g));
+    }
+    out_cond.resolved_audio_guides.reserve(bundle.resolved_audio_guides.size());
+    for (const auto& pg : bundle.resolved_audio_guides) {
+        AudioGuideSpec g{};
+        g.start_frame = pg.start_frame;
+        g.num_frames = pg.num_frames;
+        g.strength = pg.strength;
+        g.clean_latent = pg.clean_latent;
+        out_cond.resolved_audio_guides.push_back(std::move(g));
+    }
+    out_cond.encoded_keyframes.reserve(bundle.encoded_keyframes.size());
+    for (const auto& pk : bundle.encoded_keyframes) {
+        H3ResolvedKeyframe kf{};
+        kf.raw_frame_idx = pk.raw_frame_idx;
+        kf.resolved_frame_index = pk.resolved_frame_index;
+        kf.timeline_offset_t = pk.timeline_offset_t;
+        kf.crop_mode = static_cast<H3ResizeCropMode>(pk.crop_mode);
+        kf.has_video = pk.has_video;
+        kf.guide_pixel_frames = pk.guide_pixel_frames;
+        kf.video_latent_t = pk.video_latent_t;
+        kf.video_latent_h = pk.video_latent_h;
+        kf.video_latent_w = pk.video_latent_w;
+        kf.video_latent = pk.video_latent;
+        kf.has_audio = pk.has_audio;
+        kf.max_audio_latent_t = pk.max_audio_latent_t;
+        kf.cropped_audio_latent_t = pk.cropped_audio_latent_t;
+        kf.audio_latent = pk.audio_latent;
+        out_cond.encoded_keyframes.push_back(std::move(kf));
+    }
+    out_cond.has_control_latent = bundle.has_control_latent;
+    out_cond.control_latent_shape = bundle.control_latent_shape;
+    out_cond.control_latent = bundle.control_latent;
+
+    out_b1_video = bundle.b1_video_latent;
+    out_b1_audio = bundle.b1_audio_latent;
+}
+
+struct Sha256Hasher {
+    uint32_t s[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint8_t buf[64] = {};
+    size_t blen = 0;
+    uint64_t total_bits = 0;
+
+    static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+    void compress(const uint8_t blk[64]) {
+        static constexpr uint32_t K[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(blk[i * 4]) << 24) | (uint32_t(blk[i * 4 + 1]) << 16) |
+                   (uint32_t(blk[i * 4 + 2]) << 8) | uint32_t(blk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+        s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+    }
+
+    void update(const void* data, size_t n) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        total_bits += static_cast<uint64_t>(n) * 8ULL;
+        while (n > 0) {
+            const size_t take = std::min(n, 64 - blen);
+            std::memcpy(buf + blen, p, take);
+            blen += take; p += take; n -= take;
+            if (blen == 64) { compress(buf); blen = 0; }
+        }
+    }
+    void update_str(const std::string& str) {
+        const uint64_t len = static_cast<uint64_t>(str.size());
+        update(&len, sizeof(len));
+        if (!str.empty()) update(str.data(), str.size());
+    }
+    std::string final_hex() {
+        uint8_t pad = 0x80;
+        const uint64_t bits = total_bits;
+        update(&pad, 1);
+        uint8_t z = 0;
+        while (blen != 56) update(&z, 1);
+        uint8_t be[8];
+        for (int i = 0; i < 8; ++i) be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xffu);
+        update(be, 8);
+        char out[65];
+        for (int i = 0; i < 8; ++i) std::snprintf(out + i * 8, 9, "%08x", s[i]);
+        return std::string(out, 64);
+    }
+};
+
+void hash_file_fingerprint(Sha256Hasher& h, const std::string& path) {
+    std::error_code ec;
+    const std::filesystem::path p(path);
+    const std::filesystem::path abs_p = std::filesystem::weakly_canonical(p, ec);
+    h.update_str(ec ? path : abs_p.string());
+    if (!std::filesystem::exists(p, ec) || !std::filesystem::is_regular_file(p, ec)) {
+        const uint64_t absent = 0;
+        h.update(&absent, sizeof(absent));
+        return;
+    }
+    const uint64_t fsz = static_cast<uint64_t>(std::filesystem::file_size(p, ec));
+    h.update(&fsz, sizeof(fsz));
+    const auto mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+    const int64_t mt_i64 = static_cast<int64_t>(mt);
+    h.update(&mt_i64, sizeof(mt_i64));
+    // Hash head + tail content (up to 64 KiB each) for content sensitivity even on same mtime/size.
+    std::ifstream ifs(p, std::ios::binary);
+    if (ifs.is_open()) {
+        std::vector<char> chunk(std::min<uint64_t>(fsz, 65536ULL));
+        if (!chunk.empty() && ifs.read(chunk.data(), static_cast<std::streamsize>(chunk.size()))) {
+            h.update(chunk.data(), chunk.size());
+        }
+        if (fsz > 65536ULL) {
+            const uint64_t tail_sz = std::min<uint64_t>(fsz - 65536ULL, 65536ULL);
+            chunk.resize(static_cast<size_t>(tail_sz));
+            ifs.seekg(static_cast<std::streamoff>(fsz - tail_sz), std::ios::beg);
+            if (ifs.read(chunk.data(), static_cast<std::streamsize>(tail_sz))) {
+                h.update(chunk.data(), chunk.size());
+            }
+        }
+    }
+}
+
 } // namespace
 
 bool run_cpu_euler_dit_pass(
@@ -325,63 +678,95 @@ bool execute_parity_pipeline_plan(
     const auto& val = plan.validated;
     const size_t b1_v_numel = numel_5d(val.video_latent_shape);
     const size_t a_numel = numel_4d(val.audio_latent_shape);
+    const bool from_latent = !plan.request.from_latent_path.empty();
 
-    // Stage A: Condition & Reference Encoding
-    {
-        StageVmmScopeGuard vmm_guard{0, hooks, out_result};
-        const auto t0 = std::chrono::steady_clock::now();
-        if (!prepare_stage_a_multimodal_and_guides(plan, hooks, out_result.stage_a, err)) return false;
-        if (hooks.run_stage_a && !hooks.run_stage_a(plan, out_result.stage_a, err)) return false;
-        const double dt_a = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (!finish_stage(0, dt_a, 0)) return false;
-    }
-
-    // Stage B1: Pass-1 DiT Sampling
-    {
-        StageVmmScopeGuard vmm_guard{1, hooks, out_result};
-        const auto t0 = std::chrono::steady_clock::now();
-        KeyframeReinjectEngine reinject_b1;
-        bool use_reinject_b1 = false;
-        if (!out_result.stage_a.resolved_video_guides.empty()) {
-            if (!reinject_b1.configure_video(24, val.temporal.video_latent_t,
-                    static_cast<int32_t>(val.video_latent_shape[3]), static_cast<int32_t>(val.video_latent_shape[4]),
-                    out_result.stage_a.resolved_video_guides, err)) {
-                return false;
-            }
-            use_reinject_b1 = true;
-        }
-        const float* b1_audio_init = nullptr;
-        if (val.sample_cfg.lock_audio && a_numel > 0) {
-            if (out_result.stage_a.locked_ref_audio_latent.size() != a_numel) {
-                out_result.stage_a.locked_ref_audio_latent.assign(a_numel, 0.0f);
-            }
-            b1_audio_init = out_result.stage_a.locked_ref_audio_latent.data();
-            if (!reinject_b1.configure_audio(32, 2, val.temporal.audio_latent_t, true, b1_audio_init, {}, err)) {
-                return false;
-            }
-            use_reinject_b1 = true;
-        }
-        H3DualPassScheduleConfig b1_sc{
-            val.sample_cfg.steps, val.sample_cfg.denoise, val.cfg_plan.cfg_scale,
-            val.sample_cfg.shift_v, val.sample_cfg.shift_a, val.sample_cfg.dense_steps,
-            val.sample_cfg.spark_topk, val.sample_cfg.lock_audio, val.sample_cfg.reuse_kv};
-        H3DualPassScheduleTable b1_tbl{};
-        if (!H3DualPassScheduler::build_schedule(b1_sc, b1_tbl, err)) return false;
-        DitPassInvokeContext b1_ctx{
-            1, "B1", val.aligned_width, val.aligned_height, val.temporal.frame_count, plan.request.seed,
-            val.video_latent_shape, val.audio_latent_shape, b1_sc, std::move(b1_tbl), val.loras, false,
-            &out_result.stage_a, use_reinject_b1 ? &reinject_b1 : nullptr, nullptr, b1_v_numel, b1_audio_init, a_numel};
-        DitPassResult b1_res{};
-        if (!hooks.run_dit_pass(plan, b1_ctx, b1_res, err)) return false;
-        if (b1_res.video_latent.size() != b1_v_numel || b1_res.audio_latent.size() != a_numel) {
-            set_err(err, "Stage B1 output latent size mismatch");
+    if (from_latent) {
+        if (!plan.is_twopass || !val.twopass_plan.has_value()) {
+            set_err(err, "--from-latent requires a two-pass execution plan (Stage C -> B2 -> D)");
             return false;
         }
-        out_result.b1_video_latent = std::move(b1_res.video_latent);
-        out_result.b1_audio_latent = std::move(b1_res.audio_latent);
-        out_result.b1_model_evals = b1_res.model_evals;
-        const double dt_b1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (!finish_stage(1, dt_b1, out_result.b1_model_evals)) return false;
+        H3TwoPassLatentBundle bundle{};
+        if (!H3CondIO::load_twopass_latent_bundle(plan.request.from_latent_path, bundle, err)) {
+            return false;
+        }
+        if (bundle.b1_video_latent.size() != b1_v_numel) {
+            set_err(err, "--from-latent b1_video_latent size mismatch vs planned Stage B1 shape");
+            return false;
+        }
+        if (a_numel > 0 && bundle.b1_audio_latent.size() != a_numel) {
+            set_err(err, "--from-latent b1_audio_latent size mismatch vs planned Stage B1 audio shape");
+            return false;
+        }
+        unpack_twopass_latent_bundle(bundle, out_result.stage_a, out_result.b1_video_latent, out_result.b1_audio_latent);
+        out_result.loaded_from_latent = true;
+    } else {
+        // Stage A: Condition & Reference Encoding
+        {
+            StageVmmScopeGuard vmm_guard{0, hooks, out_result};
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!prepare_stage_a_multimodal_and_guides(plan, hooks, out_result.stage_a, err)) return false;
+            if (hooks.run_stage_a && !hooks.run_stage_a(plan, out_result.stage_a, err)) return false;
+            const double dt_a = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!finish_stage(0, dt_a, 0)) return false;
+        }
+
+        // Stage B1: Pass-1 DiT Sampling
+        {
+            StageVmmScopeGuard vmm_guard{1, hooks, out_result};
+            const auto t0 = std::chrono::steady_clock::now();
+            KeyframeReinjectEngine reinject_b1;
+            bool use_reinject_b1 = false;
+            if (!out_result.stage_a.resolved_video_guides.empty()) {
+                if (!reinject_b1.configure_video(24, val.temporal.video_latent_t,
+                        static_cast<int32_t>(val.video_latent_shape[3]), static_cast<int32_t>(val.video_latent_shape[4]),
+                        out_result.stage_a.resolved_video_guides, err)) {
+                    return false;
+                }
+                use_reinject_b1 = true;
+            }
+            const float* b1_audio_init = nullptr;
+            if (val.sample_cfg.lock_audio && a_numel > 0) {
+                if (out_result.stage_a.locked_ref_audio_latent.size() != a_numel) {
+                    out_result.stage_a.locked_ref_audio_latent.assign(a_numel, 0.0f);
+                }
+                b1_audio_init = out_result.stage_a.locked_ref_audio_latent.data();
+                if (!reinject_b1.configure_audio(32, 2, val.temporal.audio_latent_t, true, b1_audio_init, {}, err)) {
+                    return false;
+                }
+                use_reinject_b1 = true;
+            }
+            H3DualPassScheduleConfig b1_sc{
+                val.sample_cfg.steps, val.sample_cfg.denoise, val.cfg_plan.cfg_scale,
+                val.sample_cfg.shift_v, val.sample_cfg.shift_a, val.sample_cfg.dense_steps,
+                val.sample_cfg.spark_topk, val.sample_cfg.lock_audio, val.sample_cfg.reuse_kv};
+            H3DualPassScheduleTable b1_tbl{};
+            if (!H3DualPassScheduler::build_schedule(b1_sc, b1_tbl, err)) return false;
+            DitPassInvokeContext b1_ctx{
+                1, "B1", val.aligned_width, val.aligned_height, val.temporal.frame_count, plan.request.seed,
+                val.video_latent_shape, val.audio_latent_shape, b1_sc, std::move(b1_tbl), val.loras, false,
+                &out_result.stage_a, use_reinject_b1 ? &reinject_b1 : nullptr, nullptr, b1_v_numel, b1_audio_init, a_numel};
+            DitPassResult b1_res{};
+            if (!hooks.run_dit_pass(plan, b1_ctx, b1_res, err)) return false;
+            if (b1_res.video_latent.size() != b1_v_numel || b1_res.audio_latent.size() != a_numel) {
+                set_err(err, "Stage B1 output latent size mismatch");
+                return false;
+            }
+            out_result.b1_video_latent = std::move(b1_res.video_latent);
+            out_result.b1_audio_latent = std::move(b1_res.audio_latent);
+            out_result.b1_model_evals = b1_res.model_evals;
+            const double dt_b1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!finish_stage(1, dt_b1, out_result.b1_model_evals)) return false;
+        }
+
+        if (!plan.request.save_latent_path.empty()) {
+            const std::string save_path = resolve_save_latent_output_path(plan.request);
+            H3TwoPassLatentBundle bundle{};
+            pack_twopass_latent_bundle(plan, out_result.stage_a, out_result.b1_video_latent, out_result.b1_audio_latent, bundle);
+            if (!H3CondIO::save_twopass_latent_bundle(save_path, bundle, err)) {
+                return false;
+            }
+            out_result.saved_latent_path = save_path;
+        }
     }
 
     const std::vector<float>* final_video = &out_result.b1_video_latent;
@@ -470,6 +855,170 @@ bool execute_parity_pipeline_plan(
     }
 
     out_result.completed = true;
+    return true;
+}
+
+LatentMediaCache::LatentMediaCache(std::string cache_dir, uint64_t max_bytes, bool enabled)
+    : cache_dir_(cache_dir.empty() ? r9700::default_cache_dir("latent_media").string() : std::move(cache_dir)),
+      max_bytes_(max_bytes),
+      enabled_(enabled) {
+    if (const char* env = std::getenv("H3_NO_LATENT_MEDIA_CACHE");
+        env && (std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0)) {
+        enabled_ = false;
+    }
+}
+
+std::string LatentMediaCache::entry_path(const std::string& key_hex) const {
+    return (std::filesystem::path(cache_dir_) / (key_hex + ".safetensors")).string();
+}
+
+bool LatentMediaCache::compute_key(
+    const LatentMediaCacheKeyInput& in,
+    std::string& out_hex,
+    std::string* err) {
+    if (in.media_kind.empty() || in.media_path.empty()) {
+        set_err(err, "LatentMediaCache::compute_key requires non-empty media_kind and media_path");
+        return false;
+    }
+    Sha256Hasher h;
+    h.update_str("h3_latent_media_cache_v1");
+    h.update_str(in.media_kind);
+    hash_file_fingerprint(h, in.media_path);
+    hash_file_fingerprint(h, in.vae_path);
+    h.update(&in.target_width, sizeof(in.target_width));
+    h.update(&in.target_height, sizeof(in.target_height));
+    h.update(&in.target_frames, sizeof(in.target_frames));
+    const uint8_t ea = in.extract_audio ? 1u : 0u;
+    h.update(&ea, sizeof(ea));
+    h.update_str(in.extra_tag);
+    out_hex = h.final_hex();
+    return true;
+}
+
+bool LatentMediaCache::get_video(
+    const std::string& key_hex,
+    EncodedRefVideoPayload& out_payload,
+    std::string* err) const {
+    if (!enabled_ || key_hex.empty()) return false;
+    const std::string p = entry_path(key_hex);
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return false;
+    SafetensorsMmap st;
+    if (!st.open(p, err)) return false;
+    if (!st.has("video_latent")) return false;
+    const auto& ve = st.at("video_latent");
+    if (ve.dtype != DType::F32 || ve.shape.size() != 5) return false;
+    std::array<int64_t, 5> vsh{};
+    for (size_t i = 0; i < 5; ++i) vsh[i] = ve.shape[i];
+    const size_t vn = numel_5d(vsh);
+    if (vn * sizeof(float) != ve.nbytes()) return false;
+    out_payload = EncodedRefVideoPayload{};
+    out_payload.video_shape = vsh;
+    out_payload.video_latent.resize(vn);
+    if (vn > 0) std::memcpy(out_payload.video_latent.data(), ve.host_ptr, ve.nbytes());
+    if (st.has("audio_latent")) {
+        const auto& ae = st.at("audio_latent");
+        if (ae.dtype != DType::F32 || ae.shape.size() != 4) return false;
+        std::array<int64_t, 4> ash{};
+        for (size_t i = 0; i < 4; ++i) ash[i] = ae.shape[i];
+        const size_t an = numel_4d(ash);
+        if (an * sizeof(float) != ae.nbytes()) return false;
+        out_payload.has_audio = (an > 0);
+        out_payload.audio_shape = ash;
+        out_payload.audio_latent.resize(an);
+        if (an > 0) std::memcpy(out_payload.audio_latent.data(), ae.host_ptr, ae.nbytes());
+    }
+    // Touch mtime for LRU freshness.
+    std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now(), ec);
+    return true;
+}
+
+bool LatentMediaCache::put_video(
+    const std::string& key_hex,
+    const EncodedRefVideoPayload& payload,
+    std::string* err) const {
+    if (!enabled_ || key_hex.empty()) return false;
+    const size_t vn = numel_5d(payload.video_shape);
+    if (vn == 0 || payload.video_latent.size() != vn) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir_, ec);
+    SafetensorsWriter writer;
+    writer.add_metadata("format_version", "h3_latent_media_v1");
+    writer.add_metadata("kind", "video");
+    const std::vector<int64_t> vsh(payload.video_shape.begin(), payload.video_shape.end());
+    if (!writer.add_tensor("video_latent", DType::F32, vsh, payload.video_latent.data(), false, err)) return false;
+    if (payload.has_audio && !payload.audio_latent.empty()) {
+        const std::vector<int64_t> ash(payload.audio_shape.begin(), payload.audio_shape.end());
+        if (numel_4d(payload.audio_shape) == payload.audio_latent.size()) {
+            if (!writer.add_tensor("audio_latent", DType::F32, ash, payload.audio_latent.data(), false, err)) return false;
+        }
+    }
+    const std::string dst = entry_path(key_hex);
+    const std::string tmp = dst + ".tmp." + std::to_string(static_cast<unsigned long long>(std::hash<std::string>{}(key_hex)));
+    if (!writer.write_to_file(tmp, err)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    (void)r9700::enforce_cache_lru_budget(cache_dir_, max_bytes_);
+    return true;
+}
+
+bool LatentMediaCache::get_audio(
+    const std::string& key_hex,
+    EncodedRefAudioPayload& out_payload,
+    std::string* err) const {
+    if (!enabled_ || key_hex.empty()) return false;
+    const std::string p = entry_path(key_hex);
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return false;
+    SafetensorsMmap st;
+    if (!st.open(p, err)) return false;
+    if (!st.has("audio_latent")) return false;
+    const auto& ae = st.at("audio_latent");
+    if (ae.dtype != DType::F32 || ae.shape.size() != 4) return false;
+    std::array<int64_t, 4> ash{};
+    for (size_t i = 0; i < 4; ++i) ash[i] = ae.shape[i];
+    const size_t an = numel_4d(ash);
+    if (an * sizeof(float) != ae.nbytes()) return false;
+    out_payload = EncodedRefAudioPayload{};
+    out_payload.audio_shape = ash;
+    out_payload.audio_latent.resize(an);
+    if (an > 0) std::memcpy(out_payload.audio_latent.data(), ae.host_ptr, ae.nbytes());
+    std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now(), ec);
+    return true;
+}
+
+bool LatentMediaCache::put_audio(
+    const std::string& key_hex,
+    const EncodedRefAudioPayload& payload,
+    std::string* err) const {
+    if (!enabled_ || key_hex.empty()) return false;
+    const size_t an = numel_4d(payload.audio_shape);
+    if (an == 0 || payload.audio_latent.size() != an) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(cache_dir_, ec);
+    SafetensorsWriter writer;
+    writer.add_metadata("format_version", "h3_latent_media_v1");
+    writer.add_metadata("kind", "audio");
+    const std::vector<int64_t> ash(payload.audio_shape.begin(), payload.audio_shape.end());
+    if (!writer.add_tensor("audio_latent", DType::F32, ash, payload.audio_latent.data(), false, err)) return false;
+    const std::string dst = entry_path(key_hex);
+    const std::string tmp = dst + ".tmp." + std::to_string(static_cast<unsigned long long>(std::hash<std::string>{}(key_hex)));
+    if (!writer.write_to_file(tmp, err)) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    (void)r9700::enforce_cache_lru_budget(cache_dir_, max_bytes_);
     return true;
 }
 

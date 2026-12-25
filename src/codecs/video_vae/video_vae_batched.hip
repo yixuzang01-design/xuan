@@ -513,10 +513,10 @@ void k_blend_spatial_tiles_rgb_f32(
     const float* __restrict__ tile_rgb, const SpatialTileGpuDesc* __restrict__ descs,
     const float* __restrict__ tile_weights, const float* __restrict__ inv_wsum,
     float* __restrict__ chunk_acc, int32_t b_cur, int32_t clip_frames, int32_t py_len, int32_t px_len,
-    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch)
+    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, int32_t frame_start)
 {
     const int32_t x0 = static_cast<int32_t>(blockIdx.x) * 16, y0 = static_cast<int32_t>(blockIdx.y) * 16;
-    const int32_t ft = static_cast<int32_t>(blockIdx.z);
+    const int32_t ft = frame_start + static_cast<int32_t>(blockIdx.z);
     const int32_t x = x0 + static_cast<int32_t>(threadIdx.x & 15), y = y0 + static_cast<int32_t>(threadIdx.x >> 4);
     if (x >= out_w || y >= out_h) return;
     int32_t hits[9], nhit = 0;
@@ -722,12 +722,20 @@ void launch_vit3d_flash_attn_d64_wmma_bf16_batched(
 void launch_blend_spatial_tiles_rgb_f32(
     const float* tile_rgb, const SpatialTileGpuDesc* descs, const float* tile_weights, const float* inv_wsum,
     float* chunk_acc, int32_t b_cur, int32_t clip_frames, int32_t py_len, int32_t px_len,
-    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, hipStream_t stream)
+    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, hipStream_t stream,
+    int32_t frame_start, int32_t frame_count)
 {
     if (b_cur <= 0 || clip_frames <= 0 || out_h <= 0 || out_w <= 0) return;
-    dim3 grid(static_cast<uint32_t>((out_w + 15) / 16), static_cast<uint32_t>((out_h + 15) / 16), static_cast<uint32_t>(clip_frames));
+    if (frame_start < 0) frame_start = 0;
+    if (frame_start >= clip_frames) return;
+    const int32_t n_frames = (frame_count < 0)
+                                 ? (clip_frames - frame_start)
+                                 : std::min(frame_count, clip_frames - frame_start);
+    if (n_frames <= 0) return;
+    dim3 grid(static_cast<uint32_t>((out_w + 15) / 16), static_cast<uint32_t>((out_h + 15) / 16), static_cast<uint32_t>(n_frames));
     hipLaunchKernelGGL(k_blend_spatial_tiles_rgb_f32, grid, dim3(256), 0, stream,
-                       tile_rgb, descs, tile_weights, inv_wsum, chunk_acc, b_cur, clip_frames, py_len, px_len, out_h, out_w, first_batch, last_batch);
+                       tile_rgb, descs, tile_weights, inv_wsum, chunk_acc, b_cur, clip_frames, py_len, px_len,
+                       out_h, out_w, first_batch, last_batch, frame_start);
 }
 
 void launch_finalize_chunk_rgb_f32(

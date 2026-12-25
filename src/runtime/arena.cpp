@@ -1,16 +1,99 @@
 #include "r9700/arena.hpp"
 
+#include <limits>
+
 namespace r9700 {
+
+size_t arena_estimate_coloring_overhead(size_t num_large_tensors) {
+    constexpr size_t kMaxPadPerTensor = StaticArena::kCacheColorStride;
+    if (num_large_tensors > std::numeric_limits<size_t>::max() / kMaxPadPerTensor) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return num_large_tensors * kMaxPadPerTensor;
+}
+
+ArenaAllocPlan arena_plan_alloc(uintptr_t base_addr,
+                                size_t current_offset,
+                                size_t capacity,
+                                size_t bytes,
+                                size_t alignment,
+                                uint32_t color_idx) {
+    ArenaAllocPlan plan{};
+    if (alignment == 0) {
+        alignment = 1;
+    }
+    if (current_offset > capacity || current_offset > UINTPTR_MAX - base_addr) {
+        return plan;
+    }
+
+    const uintptr_t cur_addr = base_addr + static_cast<uintptr_t>(current_offset);
+    const uintptr_t rem = cur_addr % static_cast<uintptr_t>(alignment);
+    size_t align_pad = 0;
+    if (rem != 0) {
+        align_pad = alignment - static_cast<size_t>(rem);
+        if (current_offset > SIZE_MAX - align_pad) {
+            return plan;
+        }
+    }
+    const size_t base_aligned = current_offset + align_pad;
+    if (base_aligned > capacity || bytes > capacity - base_aligned) {
+        return plan;
+    }
+
+    // Apply GL2 cache coloring for large tensors (>= 16 MiB) when caller's alignment
+    // is compatible with 4 KiB coloring steps. Extra padding is strictly < 64 KiB and
+    // gracefully falls back to `base_aligned` if the arena has a tight fixed budget.
+    if (bytes >= StaticArena::kCacheColorThreshold &&
+        alignment <= StaticArena::kCacheColorStep &&
+        (StaticArena::kCacheColorStep % alignment) == 0 &&
+        base_aligned <= UINTPTR_MAX - base_addr) {
+        constexpr size_t kStep   = StaticArena::kCacheColorStep;   // 4 KiB
+        constexpr size_t kStride = StaticArena::kCacheColorStride; // 64 KiB
+        const uintptr_t addr0 = base_addr + static_cast<uintptr_t>(base_aligned);
+        const size_t step_rem = static_cast<size_t>(addr0 & (kStep - 1));
+        const size_t step_pad = (step_rem == 0) ? 0 : (kStep - step_rem);
+        if (step_pad <= UINTPTR_MAX - addr0) {
+            const uintptr_t addr_4k = addr0 + static_cast<uintptr_t>(step_pad);
+            const size_t cur_slot = static_cast<size_t>(addr_4k & (kStride - 1));
+            const size_t desired_slot =
+                static_cast<size_t>(color_idx & (StaticArena::kCacheColorCount - 1u)) * kStep;
+            const size_t color_delta = (desired_slot - cur_slot) & (kStride - 1);
+            const size_t extra_pad = step_pad + color_delta; // strictly < 64 KiB
+            if (extra_pad <= capacity - base_aligned &&
+                bytes <= capacity - (base_aligned + extra_pad)) {
+                plan.ok = true;
+                plan.colored = true;
+                plan.offset = base_aligned + extra_pad;
+                plan.coloring_pad = extra_pad;
+                return plan;
+            }
+        }
+    }
+
+    plan.ok = true;
+    plan.colored = false;
+    plan.offset = base_aligned;
+    plan.coloring_pad = 0;
+    return plan;
+}
 
 StaticArena::~StaticArena() {
     release();
 }
 
 StaticArena::StaticArena(StaticArena&& other) noexcept
-    : base_(other.base_), capacity_(other.capacity_), offset_(other.offset_) {
+    : base_(other.base_),
+      capacity_(other.capacity_),
+      offset_(other.offset_),
+      large_alloc_color_(other.large_alloc_color_),
+      coloring_overhead_bytes_(other.coloring_overhead_bytes_),
+      cache_coloring_enabled_(other.cache_coloring_enabled_) {
     other.base_ = nullptr;
     other.capacity_ = 0;
     other.offset_ = 0;
+    other.large_alloc_color_ = 0;
+    other.coloring_overhead_bytes_ = 0;
+    other.cache_coloring_enabled_ = false;
 }
 
 StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
@@ -19,15 +102,22 @@ StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
         base_ = other.base_;
         capacity_ = other.capacity_;
         offset_ = other.offset_;
+        large_alloc_color_ = other.large_alloc_color_;
+        coloring_overhead_bytes_ = other.coloring_overhead_bytes_;
+        cache_coloring_enabled_ = other.cache_coloring_enabled_;
         other.base_ = nullptr;
         other.capacity_ = 0;
         other.offset_ = 0;
+        other.large_alloc_color_ = 0;
+        other.coloring_overhead_bytes_ = 0;
+        other.cache_coloring_enabled_ = false;
     }
     return *this;
 }
 
-bool StaticArena::init(size_t capacity_bytes) {
+bool StaticArena::init(size_t capacity_bytes, bool enable_cache_coloring) {
     release();
+    cache_coloring_enabled_ = enable_cache_coloring;
     if (capacity_bytes == 0) {
         return true;
     }
@@ -38,6 +128,8 @@ bool StaticArena::init(size_t capacity_bytes) {
     base_ = static_cast<uint8_t*>(ptr);
     capacity_ = capacity_bytes;
     offset_ = 0;
+    large_alloc_color_ = 0;
+    coloring_overhead_bytes_ = 0;
     return true;
 }
 
@@ -48,34 +140,36 @@ void StaticArena::release() {
     }
     capacity_ = 0;
     offset_ = 0;
+    large_alloc_color_ = 0;
+    coloring_overhead_bytes_ = 0;
 }
 
 void* StaticArena::alloc(size_t bytes, size_t alignment) {
     if (base_ == nullptr) {
         return nullptr;
     }
-    if (alignment == 0) {
-        alignment = 1;
-    }
-    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base_);
-    if (offset_ > UINTPTR_MAX - base_addr) {
-        return nullptr;
-    }
-    const uintptr_t cur_addr = base_addr + static_cast<uintptr_t>(offset_);
-    const uintptr_t rem = cur_addr % static_cast<uintptr_t>(alignment);
-    size_t pad = 0;
-    if (rem != 0) {
-        pad = alignment - static_cast<size_t>(rem);
-        if (offset_ > SIZE_MAX - pad) {
+    if (!cache_coloring_enabled_) {
+        if (alignment == 0) alignment = 1;
+        const size_t aligned = (offset_ + alignment - 1) & ~(alignment - 1);
+        if (aligned + bytes > capacity_) {
             return nullptr;
         }
+        void* out = base_ + aligned;
+        offset_ = aligned + bytes;
+        return out;
     }
-    const size_t aligned = offset_ + pad;
-    if (aligned > capacity_ || bytes > capacity_ - aligned) {
+    const uintptr_t base_addr = reinterpret_cast<uintptr_t>(base_);
+    const ArenaAllocPlan plan =
+        arena_plan_alloc(base_addr, offset_, capacity_, bytes, alignment, large_alloc_color_);
+    if (!plan.ok) {
         return nullptr;
     }
-    void* out = base_ + aligned;
-    offset_ = aligned + bytes;
+    if (plan.colored) {
+        ++large_alloc_color_;
+        coloring_overhead_bytes_ += plan.coloring_pad;
+    }
+    void* out = base_ + plan.offset;
+    offset_ = plan.offset + bytes;
     return out;
 }
 
@@ -86,6 +180,10 @@ size_t StaticArena::mark() const {
 void StaticArena::reset(size_t saved_mark) {
     if (saved_mark <= capacity_) {
         offset_ = saved_mark;
+        if (saved_mark == 0) {
+            large_alloc_color_ = 0;
+            coloring_overhead_bytes_ = 0;
+        }
     }
 }
 

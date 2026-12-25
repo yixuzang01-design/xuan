@@ -445,9 +445,54 @@ int test_real_h3_block0_bypass_vs_fold(hipStream_t stream) {
     std::printf("[6] Real H3 blocks.0.out_proj 3-LoRA bypass: pure_relL2=%.4f pure_cos=%.6f | add_cos=%.6f (was SR fold relL2=6.4253 cos=0.1523)\n",
                 e_pure.rel_l2, e_pure.cos_sim, e_add.cos_sim);
 
+    // [7] W1-A Hadamard-rotated INT8 Stage 1 + Retired-LDS Fused Stage 2 numerical gate
+    if (!out_l.rot_i8_active()) {
+        std::fprintf(stderr, "[FAIL] out_l.rot_i8_active() is false!\n");
+        return 1;
+    }
+    __hip_bfloat16 *d_lora_tmp = nullptr, *d_y_rot = nullptr;
+    CHECK_HIP(hipMalloc(&d_lora_tmp, static_cast<size_t>(M) * out_l.R_pad * sizeof(__hip_bfloat16)));
+    CHECK_HIP(hipMalloc(&d_y_rot, static_cast<size_t>(M) * N * sizeof(__hip_bfloat16)));
+    kernels::launch_lora_stage1_rot_i8(
+        d_xq, d_xs, out_l, d_lora_tmp, M, /*a_tiled=*/true, stream, out_w.weight_preswizzled);
+    const kernels::GemmFusedLoraDesc ldesc{d_lora_tmp, out_l.b_pad_bf16, out_l.R_pad};
+    kernels::launch_gemm_i8_bf16_lora(
+        d_xq, out_w, d_xs, d_y_rot, M, /*a_tiled=*/true, stream, nullptr, out_w.weight_preswizzled, 0, &ldesc);
+    CHECK_HIP(hipStreamSynchronize(stream));
+    std::vector<__hip_bfloat16> h_yrot(M * N);
+    CHECK_HIP(hipMemcpy(h_yrot.data(), d_y_rot, M * N * 2, hipMemcpyDeviceToHost));
+    std::vector<float> y_ref_f(M * N), y_rot_f(M * N), rot_delta_f(M * N);
+    for (size_t i = 0; i < y_ref_f.size(); ++i) {
+        y_ref_f[i] = bf2f(h_yb[i]) + cpu_delta[i];
+        y_rot_f[i] = bf2f(h_yrot[i]);
+        rot_delta_f[i] = bf2f(h_yrot[i]) - bf2f(h_yb[i]);
+    }
+    auto e_rot_tot = compare_vec(y_rot_f, y_ref_f);
+    (void)rot_delta_f;
+    // Also verify pure W1-A Stage1+Stage2 delta with zeroed base scale (eliminates O(10) y_base BF16 rounding floor)
+    QuantWeightView zero_w = out_w;
+    float* d_zero_sc = nullptr;
+    CHECK_HIP(hipMalloc(&d_zero_sc, static_cast<size_t>(N) * sizeof(float)));
+    CHECK_HIP(hipMemsetAsync(d_zero_sc, 0, static_cast<size_t>(N) * sizeof(float), stream));
+    zero_w.scale = d_zero_sc;
+    zero_w.bias = nullptr;
+    kernels::launch_gemm_i8_bf16_lora(
+        d_xq, zero_w, d_xs, d_y_rot, M, /*a_tiled=*/true, stream, nullptr, out_w.weight_preswizzled, 0, &ldesc);
+    CHECK_HIP(hipStreamSynchronize(stream));
+    CHECK_HIP(hipMemcpy(h_yrot.data(), d_y_rot, M * N * 2, hipMemcpyDeviceToHost));
+    std::vector<float> pure_rot_delta(M * N);
+    for (size_t i = 0; i < pure_rot_delta.size(); ++i) pure_rot_delta[i] = bf2f(h_yrot[i]);
+    auto e_rot_pure = compare_vec(pure_rot_delta, cpu_delta);
+    (void)hipFree(d_zero_sc);
+    std::printf("[7] W1-A Hadamard-INT8 Stage1+FusedStage2 (R=%d, R_pad=%d): total_relL2=%.5f total_cos=%.6f | pure_delta_relL2=%.5f pure_delta_cos=%.6f\n",
+                out_l.R, out_l.R_pad, e_rot_tot.rel_l2, e_rot_tot.cos_sim, e_rot_pure.rel_l2, e_rot_pure.cos_sim);
+    (void)hipFree(d_lora_tmp); (void)hipFree(d_y_rot);
+
     (void)hipFree(d_x); (void)hipFree(d_y_base); (void)hipFree(d_y_byp); (void)hipFree(d_tmp);
     (void)hipFree(d_xq); (void)hipFree(d_xs);
     if (e_pure.non_finite != 0 || e_pure.rel_l2 > 0.02 || e_pure.cos_sim < 0.999) return 1;
+    if (e_rot_tot.non_finite != 0 || e_rot_tot.rel_l2 > 0.005 || e_rot_tot.cos_sim < 0.9999) return 1;
+    if (e_rot_pure.non_finite != 0 || e_rot_pure.rel_l2 > 0.03 || e_rot_pure.cos_sim < 0.999) return 1;
     return 0;
 }
 

@@ -163,6 +163,133 @@ struct H3LatentOutMetadata {
     bool reuse_kv = false;
 };
 
+// Self-contained two-pass B1 -> C -> B2 -> D handoff bundle (.latent.safetensors).
+// Carries B1 latents plus all Stage-A conditioning artifacts (text embeds, mm_bundle,
+// guides, keyframes, locked ref audio, control latent, prompt_cache_key & source metadata)
+// so --from-latent can skip Stage A & B1 with bit-exact Stage C/B2/D inputs.
+struct H3TwoPassPackedVideoMeta {
+    std::string key;
+    std::string prompt_tag;
+    int32_t comfy_kind = 0;
+    int32_t segment_kind = 1;
+    std::array<int64_t, 5> shape{1, 24, 0, 0, 0};
+    size_t offset = 0;
+    size_t numel = 0;
+    int32_t token_len = 0;
+};
+
+struct H3TwoPassPackedAudioMeta {
+    std::string key;
+    std::string prompt_tag;
+    int32_t comfy_kind = 0;
+    int32_t segment_kind = 2;
+    std::array<int64_t, 4> shape{1, 32, 2, 0};
+    size_t offset = 0;
+    size_t numel = 0;
+    int32_t token_len = 0;
+};
+
+struct H3TwoPassOrderedItem {
+    int32_t comfy_kind = 0;
+    int32_t segment_kind = 0;
+    int32_t cond_video_index = -1;
+    int32_t cond_audio_index = -1;
+    int32_t token_len = 0;
+    std::string tag;
+};
+
+struct H3TwoPassVideoGuide {
+    int32_t frame_idx = 0;
+    int32_t num_frames = 1;
+    float strength = 1.0f;
+    std::vector<float> clean_latent;
+};
+
+struct H3TwoPassAudioGuide {
+    int32_t start_frame = 0;
+    int32_t num_frames = 0;
+    float strength = 1.0f;
+    std::vector<float> clean_latent;
+};
+
+struct H3TwoPassResolvedKeyframe {
+    int32_t raw_frame_idx = 0;
+    int32_t resolved_frame_index = 0;
+    double timeline_offset_t = 0.0;
+    uint8_t crop_mode = 1;
+    bool has_video = false;
+    int32_t guide_pixel_frames = 0;
+    int32_t video_latent_t = 0;
+    int32_t video_latent_h = 0;
+    int32_t video_latent_w = 0;
+    std::vector<float> video_latent;
+    bool has_audio = false;
+    int32_t max_audio_latent_t = 0;
+    int32_t cropped_audio_latent_t = 0;
+    std::vector<float> audio_latent;
+};
+
+struct H3TwoPassLatentMetadata {
+    std::string format_version = "h3_twopass_latent_v1";
+    std::string mode = "t2va";
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t frames = 0;
+    int64_t seed = 42;
+    int32_t steps = 20;
+    int32_t dense_steps = 4;
+    float denoise = 1.0f;
+    float cfg = 1.0f;
+    float shift_v = 12.0f;
+    float shift_a = 3.0f;
+    float spark_topk = 0.20f;
+    bool lock_audio = false;
+    std::string prompt;
+    std::string negative_prompt;
+    std::string prompt_cache_key;
+    std::string neg_prompt_cache_key;
+    int32_t text_tokens = 0;
+    int32_t text_dim = 0;
+    int32_t neg_text_tokens = 0;
+    int32_t neg_text_dim = 0;
+    std::array<int64_t, 5> b1_video_shape{1, 24, 0, 0, 0};
+    std::array<int64_t, 4> b1_audio_shape{1, 32, 2, 0};
+    std::vector<H3TwoPassPackedVideoMeta> mm_video_metas;
+    std::vector<H3TwoPassPackedAudioMeta> mm_audio_metas;
+    std::vector<H3TwoPassOrderedItem> mm_ordered_items;
+    std::string mm_canonical_tag_prefix;
+};
+
+struct H3TwoPassLatentBundle {
+    H3TwoPassLatentMetadata meta{};
+
+    // Stage B1 latents
+    std::vector<float> b1_video_latent; // F32 [1, 24, T, H, W]
+    std::vector<float> b1_audio_latent; // F32 [1, 32, 2, Ta]
+
+    // Stage A text embeddings & tags (F32 CPU mock + BF16 GPU)
+    std::vector<float> text_embed;
+    std::vector<float> neg_text_embed;
+    std::vector<uint16_t> text_embed_bf16;
+    std::vector<int32_t> text_token_tags;
+    std::vector<uint16_t> neg_text_embed_bf16;
+    std::vector<int32_t> neg_text_token_tags;
+
+    // Stage A MultimodalPackedCondBundle payload buffers
+    std::vector<float> mm_cond_videos_flat;
+    std::vector<float> mm_cond_audios_flat;
+
+    // Stage A locked ref audio, guides, keyframes & optional ControlNet latent
+    std::array<int64_t, 4> locked_ref_audio_shape{1, 32, 2, 0};
+    std::vector<float> locked_ref_audio_latent;
+    std::vector<H3TwoPassVideoGuide> resolved_video_guides;
+    std::vector<H3TwoPassAudioGuide> resolved_audio_guides;
+    std::vector<H3TwoPassResolvedKeyframe> encoded_keyframes;
+    bool has_control_latent = false;
+    std::array<int64_t, 5> control_latent_shape{1, 0, 0, 0, 0};
+    std::vector<float> control_latent;
+};
+
 class H3CondIO {
 public:
     // Open and strictly validate cond_in.safetensors per PARALLEL_PLAN.md §2.1.
@@ -179,6 +306,24 @@ public:
         const float* audio_latent,
         const std::array<int64_t, 4>& audio_shape,
         const H3LatentOutMetadata& meta,
+        std::string* err = nullptr);
+
+    // Save self-contained .latent.safetensors bundle for --save-latent / --from-latent.
+    static bool save_twopass_latent_bundle(
+        const std::string& path,
+        const H3TwoPassLatentBundle& bundle,
+        std::string* err = nullptr);
+
+    // Load complete self-contained .latent.safetensors bundle.
+    static bool load_twopass_latent_bundle(
+        const std::string& path,
+        H3TwoPassLatentBundle& out_bundle,
+        std::string* err = nullptr);
+
+    // Fast header-only probe of .latent.safetensors metadata & shapes (zero tensor copy).
+    static bool probe_twopass_latent_bundle_meta(
+        const std::string& path,
+        H3TwoPassLatentMetadata& out_meta,
         std::string* err = nullptr);
 };
 

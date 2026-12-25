@@ -36,7 +36,7 @@ struct H3BlockWorkspace {
     int32_t exact_stride_cap = 0;         // R2-4/R2-6 compact Spark exact_idx stride (0 -> NK)
     bool    chunked_attn = false;
     bool    preserve_spark_mask = false;  // R2-6 keep spark_exact_idx/cnt live across MLP boundary
-    bool    use_paired_swiglu = false;    // R1-3b opt-in paired Gate+Up WMMA SwiGLU
+    bool    use_paired_swiglu = true;     // R1-3b/W0-A paired Gate+Up WMMA SwiGLU (default enabled)
 
     int8_t*         t_q_i8         = nullptr; // [max_m, adaln_in_dim]
     float*          t_scale_f32    = nullptr; // [max_m]
@@ -48,8 +48,11 @@ struct H3BlockWorkspace {
     __hip_bfloat16* scale_mlp      = nullptr;
     __hip_bfloat16* gate_mlp       = nullptr;
 
-    int8_t*         act_q_i8       = nullptr; // [tiled_a_padded_rows(max_s), max(hidden, inner, ffn)]
+    int8_t*         act_q_i8       = nullptr; // [tiled_a_padded_rows(max_s or attn_chunk), max(hidden, inner)]
+    int8_t*         mlp_act_q_i8   = nullptr; // [tiled_a_padded_rows(chunk_s), max(hidden, ffn)] (aliases slab0 tail)
     float*          act_scale_f32  = nullptr; // [max_s]
+    __hip_bfloat16* lora_tmp_bf16  = nullptr; // dedicated [scale_rows, 128] BF16 buffer for Hadamard LoRA Stage 1->2 (never aliases slab0)
+    size_t          lora_tmp_elems = 0;
 
     __hip_bfloat16* qkv_bf16       = nullptr; // [max_s, 3 * inner] (or chunked stage after kv_ws)
     void*           attn_workspace = nullptr; // attn_workspace_bytes(max_s, H, D, true, exact_stride_cap)
@@ -158,7 +161,8 @@ public:
         bool alloc_adaln_slots,
         PinnedStagingBuffer* h2d_stage = nullptr,
         PipelinedWeightStreamer* streamer = nullptr,
-        bool preswizzle = true);
+        bool preswizzle = true,
+        bool interleave_fc1 = true);
 
     // Allocate reusable activation workspace for up to (max_s, max_m) inside act_arena.
     bool allocate_workspace(
@@ -241,6 +245,10 @@ public:
     bool preswizzled() const noexcept { return qkv_w_.weight_preswizzled; }
     void set_paired_swiglu(bool enable) noexcept { use_paired_swiglu_ = enable; }
     bool paired_swiglu() const noexcept { return use_paired_swiglu_; }
+    bool fc1_interleaved() const noexcept { return fc1_interleaved_; }
+    // Toggle fc1_w_ (qdata, scale, bias) in-place between [Gate_F, Up_F] and 64-row interleaved [Gate_64, Up_64].
+    // Call set_fc1_interleaved(false, stream) before in-place INT8 LoRA fold and true after.
+    bool set_fc1_interleaved(bool enable, hipStream_t stream);
 
     // Stage 1: Unpruned AdaLN projection + 6-way BF16 split into ws modulation tables.
     // Reads active_adaln_slot_ only; once complete, active_adaln_slot_ can be immediately overwritten by async H2D DMA.
@@ -332,7 +340,8 @@ private:
     H3Config cfg_{};
     int layer_idx_ = 0;
     int32_t n_modalities_ = 3;
-    bool use_paired_swiglu_ = false;
+    bool use_paired_swiglu_ = true;
+    bool fc1_interleaved_ = false;
 
     const __hip_bfloat16* norm1_w_  = nullptr;
     const __hip_bfloat16* norm2_w_  = nullptr;

@@ -1075,4 +1075,30 @@ SpatialTilePlan plan_spatial_tiles(int32_t pixel_len, int32_t tile_size, int32_t
     return plan;
 }
 
+TemporalChunkFramePlan plan_temporal_chunk_frames(
+    int32_t clip_frames,
+    int32_t chunk_dec,
+    int32_t frame_pre_pad,
+    int32_t out_num_frames,
+    int32_t write_cursor,
+    bool single_frame)
+{
+    TemporalChunkFramePlan plan{};
+    const int32_t rem_total = std::max(0, out_num_frames - write_cursor);
+    plan.emit_start = frame_pre_pad;
+    plan.tail_start = chunk_dec + frame_pre_pad;
+    if (single_frame) {
+        plan.emit_len = (frame_pre_pad < clip_frames) ? std::min(1, rem_total) : 0;
+        plan.prev_tail_frames = 0;
+        plan.needed_tail_frames = 0;
+        return plan;
+    }
+    const int32_t f0_len = std::max(0, std::min(chunk_dec, clip_frames) - frame_pre_pad);
+    plan.emit_len = std::min(f0_len, rem_total);
+    plan.prev_tail_frames = std::max(0, clip_frames - plan.tail_start);
+    const int32_t rem_after_emit = std::max(0, rem_total - plan.emit_len);
+    plan.needed_tail_frames = std::min(plan.prev_tail_frames, rem_after_emit);
+    return plan;
+}
+
 } // namespace r9700::video_vae

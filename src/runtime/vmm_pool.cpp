@@ -24,6 +24,21 @@ size_t vmm_align_up(size_t bytes, size_t granularity) {
     return bytes + pad;
 }
 
+size_t vmm_virtual_reserve_alignment(size_t page_granularity) {
+    if (page_granularity == 0) {
+        page_granularity = VmmPool::kDefaultGranularity;
+    }
+    constexpr size_t kTarget = VmmPool::kVirtualReserveAlignment;
+    if (page_granularity >= kTarget) {
+        return page_granularity;
+    }
+    if ((kTarget % page_granularity) == 0) {
+        return kTarget;
+    }
+    const size_t aligned = vmm_align_up(kTarget, page_granularity);
+    return aligned != 0 ? aligned : page_granularity;
+}
+
 bool vmm_plan_ranges(const std::vector<size_t>& request_sizes,
                      size_t sub_alignment,
                      size_t page_granularity,
@@ -141,8 +156,10 @@ VmmPool::VmmPool(VmmPool&& other) noexcept
       using_vmm_(other.using_vmm_),
       stage_is_vmm_(other.stage_is_vmm_),
       granularity_(other.granularity_),
+      va_alignment_(other.va_alignment_),
       stage_ptr_(other.stage_ptr_),
       mapped_bytes_(other.mapped_bytes_),
+      reserved_bytes_(other.reserved_bytes_),
       requested_bytes_(other.requested_bytes_),
       sub_offset_(other.sub_offset_),
       alloc_handle_(other.alloc_handle_),
@@ -150,8 +167,10 @@ VmmPool::VmmPool(VmmPool&& other) noexcept
     other.initialized_ = false;
     other.using_vmm_ = false;
     other.stage_is_vmm_ = false;
+    other.va_alignment_ = kVirtualReserveAlignment;
     other.stage_ptr_ = nullptr;
     other.mapped_bytes_ = 0;
+    other.reserved_bytes_ = 0;
     other.requested_bytes_ = 0;
     other.sub_offset_ = 0;
     other.alloc_handle_ = hipMemGenericAllocationHandle_t{};
@@ -166,8 +185,10 @@ VmmPool& VmmPool::operator=(VmmPool&& other) noexcept {
         using_vmm_ = other.using_vmm_;
         stage_is_vmm_ = other.stage_is_vmm_;
         granularity_ = other.granularity_;
+        va_alignment_ = other.va_alignment_;
         stage_ptr_ = other.stage_ptr_;
         mapped_bytes_ = other.mapped_bytes_;
+        reserved_bytes_ = other.reserved_bytes_;
         requested_bytes_ = other.requested_bytes_;
         sub_offset_ = other.sub_offset_;
         alloc_handle_ = other.alloc_handle_;
@@ -176,8 +197,10 @@ VmmPool& VmmPool::operator=(VmmPool&& other) noexcept {
         other.initialized_ = false;
         other.using_vmm_ = false;
         other.stage_is_vmm_ = false;
+        other.va_alignment_ = kVirtualReserveAlignment;
         other.stage_ptr_ = nullptr;
         other.mapped_bytes_ = 0;
+        other.reserved_bytes_ = 0;
         other.requested_bytes_ = 0;
         other.sub_offset_ = 0;
         other.alloc_handle_ = hipMemGenericAllocationHandle_t{};
@@ -190,6 +213,7 @@ bool VmmPool::init(int device_id, bool allow_fallback, std::string* err) {
     device_id_ = device_id;
     allow_fallback_ = allow_fallback;
     granularity_ = kDefaultGranularity;
+    va_alignment_ = kVirtualReserveAlignment;
 
     const hipMemAllocationProp prop = make_vmm_prop(device_id_);
     size_t queried_gran = 0;
@@ -206,6 +230,7 @@ bool VmmPool::init(int device_id, bool allow_fallback, std::string* err) {
         } else {
             granularity_ = queried_gran;
         }
+        va_alignment_ = vmm_virtual_reserve_alignment(granularity_);
         using_vmm_ = true;
         initialized_ = true;
         last_status_ = "vmm_ready";
@@ -256,9 +281,29 @@ void* VmmPool::allocate_stage(size_t bytes, std::string* err) {
         bool mapped = false;
 
         hipError_t st = hipMemCreate(&handle, aligned_bytes, &prop, 0);
+        size_t reserve_bytes = aligned_bytes;
         if (st == hipSuccess) {
             created = true;
-            st = hipMemAddressReserve(&va_ptr, aligned_bytes, granularity_, nullptr, 0);
+            // Reserve virtual address space with 64 MiB alignment (unlocks UTCL2 frag=14)
+            // while keeping physical allocation strictly at 2 MiB page granularity.
+            const size_t target_va_align = vmm_virtual_reserve_alignment(granularity_);
+            st = hipMemAddressReserve(&va_ptr, aligned_bytes, target_va_align, nullptr, 0);
+            if (st != hipSuccess) {
+                // Some ROCm drivers require reservation size to be a multiple of VA alignment;
+                // virtual reservation consumes zero physical VRAM.
+                const size_t va_rounded = vmm_align_up(aligned_bytes, target_va_align);
+                if (va_rounded != 0 && va_rounded != aligned_bytes) {
+                    st = hipMemAddressReserve(&va_ptr, va_rounded, target_va_align, nullptr, 0);
+                    if (st == hipSuccess) {
+                        reserve_bytes = va_rounded;
+                    }
+                }
+            }
+            if (st != hipSuccess) {
+                // Graceful fallback to page-granularity VA alignment if driver rejects 64 MiB.
+                reserve_bytes = aligned_bytes;
+                st = hipMemAddressReserve(&va_ptr, aligned_bytes, granularity_, nullptr, 0);
+            }
         }
         if (st == hipSuccess) {
             reserved = true;
@@ -277,6 +322,7 @@ void* VmmPool::allocate_stage(size_t bytes, std::string* err) {
             stage_ptr_ = static_cast<uint8_t*>(va_ptr);
             alloc_handle_ = handle;
             mapped_bytes_ = aligned_bytes;
+            reserved_bytes_ = reserve_bytes;
             requested_bytes_ = bytes;
             sub_offset_ = 0;
             stage_is_vmm_ = true;
@@ -289,7 +335,7 @@ void* VmmPool::allocate_stage(size_t bytes, std::string* err) {
             (void)hipMemUnmap(va_ptr, aligned_bytes);
         }
         if (reserved && va_ptr != nullptr) {
-            (void)hipMemAddressFree(va_ptr, aligned_bytes);
+            (void)hipMemAddressFree(va_ptr, reserve_bytes);
         }
         if (created) {
             (void)hipMemRelease(handle);
@@ -316,6 +362,7 @@ void* VmmPool::allocate_stage(size_t bytes, std::string* err) {
 
     stage_ptr_ = static_cast<uint8_t*>(fallback_ptr);
     mapped_bytes_ = aligned_bytes;
+    reserved_bytes_ = aligned_bytes;
     requested_bytes_ = bytes;
     sub_offset_ = 0;
     stage_is_vmm_ = false;
@@ -331,7 +378,7 @@ void VmmPool::release_stage() {
         if (stage_is_vmm_) {
             (void)hipMemUnmap(stage_ptr_, mapped_bytes_);
             (void)hipMemRelease(alloc_handle_);
-            (void)hipMemAddressFree(stage_ptr_, mapped_bytes_);
+            (void)hipMemAddressFree(stage_ptr_, reserved_bytes_ != 0 ? reserved_bytes_ : mapped_bytes_);
             (void)hipDeviceSynchronize();
         } else {
             (void)hipFree(stage_ptr_);
@@ -343,6 +390,7 @@ void VmmPool::release_stage() {
     }
     stage_ptr_ = nullptr;
     mapped_bytes_ = 0;
+    reserved_bytes_ = 0;
     requested_bytes_ = 0;
     sub_offset_ = 0;
     stage_is_vmm_ = false;

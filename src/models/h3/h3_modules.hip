@@ -55,6 +55,15 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+using h3_bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
+using h3_f32x8  = float  __attribute__((ext_vector_type(8)));
+
+#if defined(__gfx1201__) || defined(__gfx1200__)
+__device__ __forceinline__ __bf16 hip_bf16_to_raw(__hip_bfloat16 v) {
+    return __builtin_bit_cast(__bf16, v);
+}
+#endif
+
 __global__ __launch_bounds__(256)
 void time_sinusoid_f32_kernel(
     const float* __restrict__ t_f32,
@@ -751,6 +760,594 @@ void audio_patch_embed_fused_bf16_kernel(
     }
 }
 
+// W4-MODULES: BM=128 BN=96 BK=32 2-Term BF16 Ozaki native Wave32 WMMA fused FinalLayer Video.
+// Exact BF16 modulate + 2-term Ozaki FP32 weight (w_hi + w_lo, PSNR > 100 dB) + unpatchify/crop.
+// Reduces weight read traffic by 128x vs 1 token/CTA; zero VGPR spill, zero ds_bpermute.
+__global__ __launch_bounds__(256)
+void final_modulate_linear_unpatchify_video_wmma_ozaki_kernel(
+    const __hip_bfloat16* __restrict__ x_bf16,
+    const __hip_bfloat16* __restrict__ norm_w_bf16,
+    const __hip_bfloat16* __restrict__ adaln_bf16,
+    const float* __restrict__ weight_f32,
+    const float* __restrict__ bias_f32,
+    float* __restrict__ out_video_ncthw_f32,
+    int32_t seg_start,
+    int32_t seg_len,
+    int32_t mod_row,
+    const int32_t* __restrict__ d_mod_row_opt,
+    int32_t hidden,
+    float eps,
+    int32_t C,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t pt,
+    int32_t ph,
+    int32_t pw,
+    int32_t T_orig,
+    int32_t H_orig,
+    int32_t W_orig,
+    bool negate_output)
+{
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    // LDS: 10 KiB (s_a) + 7.5 KiB (s_w_hi) + 7.5 KiB (s_w_lo) + 0.5 KiB (s_rstd) = 25.5 KiB.
+    // Inner stride 40 __bf16 (80 B = 20 banks, 16-byte aligned) eliminates 128-bit LDS bank conflicts.
+    __shared__ alignas(16) __bf16 s_a[128][40];
+    __shared__ alignas(16) __bf16 s_w_hi[96][40];
+    __shared__ alignas(16) __bf16 s_w_lo[96][40];
+    __shared__ float s_rstd[128];
+
+    const int32_t r_base = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t n_base = static_cast<int32_t>(blockIdx.y) * 96;
+    if (r_base >= seg_len) return;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t half = lane >> 4;
+    const int32_t idx16 = lane & 15;
+
+    const int32_t ph_pw = ph * pw;
+    const int32_t pt_ph_pw = pt * ph_pw;
+    const int32_t patch_dim = C * pt_ph_pw;
+    if (n_base >= patch_dim) return;
+
+    const int32_t mr = d_mod_row_opt ? *d_mod_row_opt : mod_row;
+    const __hip_bfloat16* shift_row = adaln_bf16 + static_cast<int64_t>(mr) * (2 * hidden);
+    const __hip_bfloat16* scale_row = shift_row + hidden;
+
+    const bool x_vec_ok =
+        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) && ((hidden & 7) == 0);
+    const bool mod_vec_ok =
+        ((reinterpret_cast<uintptr_t>(norm_w_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(adaln_bf16) & 15u) == 0u) && ((hidden & 7) == 0);
+    const bool w_vec_ok =
+        ((reinterpret_cast<uintptr_t>(weight_f32) & 15u) == 0u) && ((hidden & 3) == 0);
+
+    // Pass 1: compute rstd for all 128 tokens (8 waves x 16 tokens/wave).
+    for (int32_t i = 0; i < 16; ++i) {
+        const int32_t r_local = wave_id * 16 + i;
+        const int32_t r_glob = r_base + r_local;
+        float sq = 0.0f;
+        if (r_glob < seg_len) {
+            const __hip_bfloat16* x_row = x_bf16 + static_cast<int64_t>(seg_start + r_glob) * hidden;
+            if (x_vec_ok) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x_row);
+                const int32_t n_vec = hidden >> 3;
+                for (int32_t v = lane; v < n_vec; v += 32) {
+                    const uint4 pack = xv[v];
+                    const __hip_bfloat16* bp = reinterpret_cast<const __hip_bfloat16*>(&pack);
+                    #pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        const float fv = __bfloat162float(bp[j]);
+                        sq += fv * fv;
+                    }
+                }
+            } else {
+                for (int32_t c = lane; c < hidden; c += 32) {
+                    const float fv = __bfloat162float(x_row[c]);
+                    sq += fv * fv;
+                }
+            }
+            sq = wave32_sum(sq);
+        }
+        if (lane == 0) {
+            s_rstd[r_local] = (r_glob < seg_len) ? rsqrtf(sq / static_cast<float>(hidden) + eps) : 0.0f;
+        }
+    }
+    lds_barrier_gfx12();
+
+    // Register-cache rstd for the 2 rows this thread loads into s_a.
+    const int32_t load_r0 = tid >> 2;        // 0..63
+    const int32_t load_r1 = load_r0 + 64;    // 64..127
+    const int32_t load_c = (tid & 3) << 3;   // 0, 8, 16, 24
+    const float rstd0 = s_rstd[load_r0];
+    const float rstd1 = s_rstd[load_r1];
+    const int32_t r_glob0 = r_base + load_r0;
+    const int32_t r_glob1 = r_base + load_r1;
+    const __hip_bfloat16* x_row0 = (r_glob0 < seg_len)
+        ? (x_bf16 + static_cast<int64_t>(seg_start + r_glob0) * hidden) : nullptr;
+    const __hip_bfloat16* x_row1 = (r_glob1 < seg_len)
+        ? (x_bf16 + static_cast<int64_t>(seg_start + r_glob1) * hidden) : nullptr;
+
+    // Weight load mapping: 8 threads/row (float4 = 4 floats each -> 32 cols), 3 passes x 32 rows = 96 rows.
+    const int32_t w_rbase = tid >> 3;        // 0..31
+    const int32_t w_c = (tid & 7) << 2;      // 0, 4, ..., 28
+
+    // Wave tile mapping: 4 M-waves (32 rows = 2x16) x 2 N-waves (48 cols = 3x16).
+    const int32_t wm_off = (wave_id >> 1) * 32;
+    const int32_t wn_off = (wave_id & 1) * 48;
+
+    h3_f32x8 acc_hi[2][3];
+    h3_f32x8 acc_lo[2][3];
+    #pragma unroll
+    for (int32_t mt = 0; mt < 2; ++mt) {
+        #pragma unroll
+        for (int32_t nt = 0; nt < 3; ++nt) {
+            acc_hi[mt][nt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            acc_lo[mt][nt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
+    const __bf16 zero_bf16 = static_cast<__bf16>(0.0f);
+
+    for (int32_t kb = 0; kb < hidden; kb += 32) {
+        const bool full_k = (kb + 31 < hidden);
+
+        // 1. Load norm_w, scale, shift for [kb + load_c .. +7] once and reuse across r0 and r1.
+        float wf[8];
+        float sc[8];
+        float sh[8];
+        if (mod_vec_ok && full_k) {
+            const uint4 nw_u = *reinterpret_cast<const uint4*>(norm_w_bf16 + kb + load_c);
+            const uint4 sc_u = *reinterpret_cast<const uint4*>(scale_row + kb + load_c);
+            const uint4 sh_u = *reinterpret_cast<const uint4*>(shift_row + kb + load_c);
+            const __hip_bfloat16* nw_p = reinterpret_cast<const __hip_bfloat16*>(&nw_u);
+            const __hip_bfloat16* sc_p = reinterpret_cast<const __hip_bfloat16*>(&sc_u);
+            const __hip_bfloat16* sh_p = reinterpret_cast<const __hip_bfloat16*>(&sh_u);
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                wf[j] = __bfloat162float(nw_p[j]);
+                sc[j] = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(sc_p[j])));
+                sh[j] = __bfloat162float(sh_p[j]);
+            }
+        } else {
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                const int32_t gk = kb + load_c + j;
+                if (gk < hidden) {
+                    wf[j] = __bfloat162float(norm_w_bf16[gk]);
+                    sc[j] = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(scale_row[gk])));
+                    sh[j] = __bfloat162float(shift_row[gk]);
+                } else {
+                    wf[j] = 0.0f;
+                    sc[j] = 0.0f;
+                    sh[j] = 0.0f;
+                }
+            }
+        }
+
+        auto load_mod_row = [&](int32_t r_local, const __hip_bfloat16* xr, float rstd) __attribute__((always_inline)) {
+            if (xr != nullptr) {
+                if (x_vec_ok && full_k) {
+                    const uint4 x_u = *reinterpret_cast<const uint4*>(xr + kb + load_c);
+                    const __hip_bfloat16* xp = reinterpret_cast<const __hip_bfloat16*>(&x_u);
+                    h3_bf16x8 out_v;
+                    #pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        const float v = __bfloat162float(xp[j]);
+                        const float norm_b = __bfloat162float(__float2bfloat16((v * rstd) * wf[j]));
+                        const float prod_b = __bfloat162float(__float2bfloat16(norm_b * sc[j]));
+                        out_v[j] = hip_bf16_to_raw(__float2bfloat16(prod_b + sh[j]));
+                    }
+                    *reinterpret_cast<h3_bf16x8*>(&s_a[r_local][load_c]) = out_v;
+                } else {
+                    #pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        const int32_t gk = kb + load_c + j;
+                        if (gk < hidden) {
+                            const float v = __bfloat162float(xr[gk]);
+                            const float norm_b = __bfloat162float(__float2bfloat16((v * rstd) * wf[j]));
+                            const float prod_b = __bfloat162float(__float2bfloat16(norm_b * sc[j]));
+                            s_a[r_local][load_c + j] = hip_bf16_to_raw(__float2bfloat16(prod_b + sh[j]));
+                        } else {
+                            s_a[r_local][load_c + j] = zero_bf16;
+                        }
+                    }
+                }
+            } else {
+                const h3_bf16x8 z = {zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16};
+                *reinterpret_cast<h3_bf16x8*>(&s_a[r_local][load_c]) = z;
+            }
+        };
+        load_mod_row(load_r0, x_row0, rstd0);
+        load_mod_row(load_r1, x_row1, rstd1);
+
+        // 2. Load FP32 weights [96 x 32] and perform 2-Term BF16 Ozaki decomposition (w_hi, w_lo).
+        #pragma unroll
+        for (int32_t pass = 0; pass < 3; ++pass) {
+            const int32_t wn_local = w_rbase + pass * 32;
+            const int32_t gn = n_base + wn_local;
+            if (gn < patch_dim) {
+                const float* w_row = weight_f32 + static_cast<int64_t>(gn) * hidden;
+                if (w_vec_ok && full_k) {
+                    const float4 wf4 = *reinterpret_cast<const float4*>(w_row + kb + w_c);
+                    const float wv[4] = {wf4.x, wf4.y, wf4.z, wf4.w};
+                    #pragma unroll
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const __hip_bfloat16 wh = __float2bfloat16(wv[j]);
+                        const __hip_bfloat16 wl = __float2bfloat16(wv[j] - __bfloat162float(wh));
+                        s_w_hi[wn_local][w_c + j] = hip_bf16_to_raw(wh);
+                        s_w_lo[wn_local][w_c + j] = hip_bf16_to_raw(wl);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const int32_t gk = kb + w_c + j;
+                        if (gk < hidden) {
+                            const float wv = w_row[gk];
+                            const __hip_bfloat16 wh = __float2bfloat16(wv);
+                            const __hip_bfloat16 wl = __float2bfloat16(wv - __bfloat162float(wh));
+                            s_w_hi[wn_local][w_c + j] = hip_bf16_to_raw(wh);
+                            s_w_lo[wn_local][w_c + j] = hip_bf16_to_raw(wl);
+                        } else {
+                            s_w_hi[wn_local][w_c + j] = zero_bf16;
+                            s_w_lo[wn_local][w_c + j] = zero_bf16;
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int32_t j = 0; j < 4; ++j) {
+                    s_w_hi[wn_local][w_c + j] = zero_bf16;
+                    s_w_lo[wn_local][w_c + j] = zero_bf16;
+                }
+            }
+        }
+        lds_barrier_gfx12();
+
+        // 3. Native gfx1201 Wave32 BF16 WMMA accumulate (2 K-subtiles of 16).
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_bf16x8 a0 = *reinterpret_cast<const h3_bf16x8*>(&s_a[wm_off + idx16][k_sub + half * 8]);
+            const h3_bf16x8 a1 = *reinterpret_cast<const h3_bf16x8*>(&s_a[wm_off + 16 + idx16][k_sub + half * 8]);
+            #pragma unroll
+            for (int32_t nt = 0; nt < 3; ++nt) {
+                const h3_bf16x8 wh = *reinterpret_cast<const h3_bf16x8*>(&s_w_hi[wn_off + nt * 16 + idx16][k_sub + half * 8]);
+                acc_hi[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wh, a0, acc_hi[0][nt]);
+                acc_hi[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wh, a1, acc_hi[1][nt]);
+                const h3_bf16x8 wl = *reinterpret_cast<const h3_bf16x8*>(&s_w_lo[wn_off + nt * 16 + idx16][k_sub + half * 8]);
+                acc_lo[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wl, a0, acc_lo[0][nt]);
+                acc_lo[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wl, a1, acc_lo[1][nt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    // Epilogue: combine Ozaki hi+lo, add bias, optional negate, unpatchify + crop to NCTHW.
+    const int32_t hw_tok = h_tok * w_tok;
+    const int32_t r0_out = r_base + wm_off + idx16;
+    const int32_t r1_out = r0_out + 16;
+
+    int32_t tt0 = 0, ht0 = 0, wt0 = 0;
+    if (r0_out < seg_len) {
+        tt0 = r0_out / hw_tok;
+        const int32_t rem0 = r0_out - tt0 * hw_tok;
+        ht0 = rem0 / w_tok;
+        wt0 = rem0 - ht0 * w_tok;
+    }
+    int32_t tt1 = 0, ht1 = 0, wt1 = 0;
+    if (r1_out < seg_len) {
+        tt1 = r1_out / hw_tok;
+        const int32_t rem1 = r1_out - tt1 * hw_tok;
+        ht1 = rem1 / w_tok;
+        wt1 = rem1 - ht1 * w_tok;
+    }
+
+    #pragma unroll
+    for (int32_t nt = 0; nt < 3; ++nt) {
+        const int32_t d_base = n_base + wn_off + nt * 16 + half * 8;
+        if (d_base >= patch_dim) continue;
+        int32_t c_ch = d_base / pt_ph_pw;
+        int32_t rem = d_base - c_ch * pt_ph_pw;
+        int32_t rr = rem / ph_pw;
+        rem -= rr * ph_pw;
+        int32_t p = rem / pw;
+        int32_t q = rem - p * pw;
+
+        #pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+            const int32_t d_out = d_base + j;
+            if (d_out < patch_dim) {
+                const float b_val = bias_f32 ? bias_f32[d_out] : 0.0f;
+                if (r0_out < seg_len) {
+                    const int32_t t_full = tt0 * pt + rr;
+                    const int32_t h_full = ht0 * ph + p;
+                    const int32_t w_full = wt0 * pw + q;
+                    if (t_full < T_orig && h_full < H_orig && w_full < W_orig) {
+                        float val = (acc_hi[0][nt][j] + acc_lo[0][nt][j]) + b_val;
+                        if (negate_output) val = -val;
+                        const int64_t dst_idx =
+                            (((static_cast<int64_t>(c_ch) * T_orig + t_full) * H_orig + h_full) * W_orig) + w_full;
+                        out_video_ncthw_f32[dst_idx] = val;
+                    }
+                }
+                if (r1_out < seg_len) {
+                    const int32_t t_full = tt1 * pt + rr;
+                    const int32_t h_full = ht1 * ph + p;
+                    const int32_t w_full = wt1 * pw + q;
+                    if (t_full < T_orig && h_full < H_orig && w_full < W_orig) {
+                        float val = (acc_hi[1][nt][j] + acc_lo[1][nt][j]) + b_val;
+                        if (negate_output) val = -val;
+                        const int64_t dst_idx =
+                            (((static_cast<int64_t>(c_ch) * T_orig + t_full) * H_orig + h_full) * W_orig) + w_full;
+                        out_video_ncthw_f32[dst_idx] = val;
+                    }
+                }
+            }
+            if (++q == pw) {
+                q = 0;
+                if (++p == ph) {
+                    p = 0;
+                    if (++rr == pt) {
+                        rr = 0;
+                        ++c_ch;
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+// W4-MODULES: BM=128 BN=32 BK=32 2-Term BF16 Ozaki native Wave32 WMMA fused FinalLayer Audio.
+__global__ __launch_bounds__(256)
+void final_modulate_linear_unpack_audio_wmma_ozaki_kernel(
+    const __hip_bfloat16* __restrict__ x_bf16,
+    const __hip_bfloat16* __restrict__ norm_w_bf16,
+    const __hip_bfloat16* __restrict__ adaln_bf16,
+    const float* __restrict__ weight_f32,
+    const float* __restrict__ bias_f32,
+    float* __restrict__ out_audio_f32,
+    int32_t seg_start,
+    int32_t seg_len,
+    int32_t mod_row,
+    const int32_t* __restrict__ d_mod_row_opt,
+    int32_t hidden,
+    float eps,
+    int32_t C,
+    int32_t ch,
+    int32_t Ta,
+    bool negate_output)
+{
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    // LDS: 10 KiB (s_a) + 2.5 KiB (s_w_hi) + 2.5 KiB (s_w_lo) + 0.5 KiB (s_rstd) = 15.5 KiB.
+    __shared__ alignas(16) __bf16 s_a[128][40];
+    __shared__ alignas(16) __bf16 s_w_hi[32][40];
+    __shared__ alignas(16) __bf16 s_w_lo[32][40];
+    __shared__ float s_rstd[128];
+
+    const int32_t r_base = static_cast<int32_t>(blockIdx.x) * 128;
+    const int32_t n_base = static_cast<int32_t>(blockIdx.y) * 32;
+    if (r_base >= seg_len || n_base >= C) return;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t half = lane >> 4;
+    const int32_t idx16 = lane & 15;
+
+    const int32_t mr = d_mod_row_opt ? *d_mod_row_opt : mod_row;
+    const __hip_bfloat16* shift_row = adaln_bf16 + static_cast<int64_t>(mr) * (2 * hidden);
+    const __hip_bfloat16* scale_row = shift_row + hidden;
+
+    const bool x_vec_ok =
+        ((reinterpret_cast<uintptr_t>(x_bf16) & 15u) == 0u) && ((hidden & 7) == 0);
+    const bool mod_vec_ok =
+        ((reinterpret_cast<uintptr_t>(norm_w_bf16) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(adaln_bf16) & 15u) == 0u) && ((hidden & 7) == 0);
+    const bool w_vec_ok =
+        ((reinterpret_cast<uintptr_t>(weight_f32) & 15u) == 0u) && ((hidden & 3) == 0);
+
+    for (int32_t i = 0; i < 16; ++i) {
+        const int32_t r_local = wave_id * 16 + i;
+        const int32_t r_glob = r_base + r_local;
+        float sq = 0.0f;
+        if (r_glob < seg_len) {
+            const __hip_bfloat16* x_row = x_bf16 + static_cast<int64_t>(seg_start + r_glob) * hidden;
+            if (x_vec_ok) {
+                const uint4* xv = reinterpret_cast<const uint4*>(x_row);
+                const int32_t n_vec = hidden >> 3;
+                for (int32_t v = lane; v < n_vec; v += 32) {
+                    const uint4 pack = xv[v];
+                    const __hip_bfloat16* bp = reinterpret_cast<const __hip_bfloat16*>(&pack);
+                    #pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        const float fv = __bfloat162float(bp[j]);
+                        sq += fv * fv;
+                    }
+                }
+            } else {
+                for (int32_t c = lane; c < hidden; c += 32) {
+                    const float fv = __bfloat162float(x_row[c]);
+                    sq += fv * fv;
+                }
+            }
+            sq = wave32_sum(sq);
+        }
+        if (lane == 0) {
+            s_rstd[r_local] = (r_glob < seg_len) ? rsqrtf(sq / static_cast<float>(hidden) + eps) : 0.0f;
+        }
+    }
+    lds_barrier_gfx12();
+
+    const int32_t load_r0 = tid >> 2;
+    const int32_t load_r1 = load_r0 + 64;
+    const int32_t load_c = (tid & 3) << 3;
+    const float rstd0 = s_rstd[load_r0];
+    const float rstd1 = s_rstd[load_r1];
+    const int32_t r_glob0 = r_base + load_r0;
+    const int32_t r_glob1 = r_base + load_r1;
+    const __hip_bfloat16* x_row0 = (r_glob0 < seg_len)
+        ? (x_bf16 + static_cast<int64_t>(seg_start + r_glob0) * hidden) : nullptr;
+    const __hip_bfloat16* x_row1 = (r_glob1 < seg_len)
+        ? (x_bf16 + static_cast<int64_t>(seg_start + r_glob1) * hidden) : nullptr;
+
+    const int32_t w_r = tid >> 3;        // 0..31
+    const int32_t w_c = (tid & 7) << 2;  // 0, 4, ..., 28
+    const int32_t wm_off = wave_id * 16; // 8 waves x 16 rows = 128 rows
+
+    h3_f32x8 acc_hi[2] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}
+    };
+    h3_f32x8 acc_lo[2] = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}
+    };
+    const __bf16 zero_bf16 = static_cast<__bf16>(0.0f);
+
+    for (int32_t kb = 0; kb < hidden; kb += 32) {
+        const bool full_k = (kb + 31 < hidden);
+
+        float wf[8], sc[8], sh[8];
+        if (mod_vec_ok && full_k) {
+            const uint4 nw_u = *reinterpret_cast<const uint4*>(norm_w_bf16 + kb + load_c);
+            const uint4 sc_u = *reinterpret_cast<const uint4*>(scale_row + kb + load_c);
+            const uint4 sh_u = *reinterpret_cast<const uint4*>(shift_row + kb + load_c);
+            const __hip_bfloat16* nw_p = reinterpret_cast<const __hip_bfloat16*>(&nw_u);
+            const __hip_bfloat16* sc_p = reinterpret_cast<const __hip_bfloat16*>(&sc_u);
+            const __hip_bfloat16* sh_p = reinterpret_cast<const __hip_bfloat16*>(&sh_u);
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                wf[j] = __bfloat162float(nw_p[j]);
+                sc[j] = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(sc_p[j])));
+                sh[j] = __bfloat162float(sh_p[j]);
+            }
+        } else {
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                const int32_t gk = kb + load_c + j;
+                if (gk < hidden) {
+                    wf[j] = __bfloat162float(norm_w_bf16[gk]);
+                    sc[j] = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(scale_row[gk])));
+                    sh[j] = __bfloat162float(shift_row[gk]);
+                } else {
+                    wf[j] = 0.0f; sc[j] = 0.0f; sh[j] = 0.0f;
+                }
+            }
+        }
+
+        auto load_mod_row = [&](int32_t r_local, const __hip_bfloat16* xr, float rstd) __attribute__((always_inline)) {
+            if (xr != nullptr) {
+                if (x_vec_ok && full_k) {
+                    const uint4 x_u = *reinterpret_cast<const uint4*>(xr + kb + load_c);
+                    const __hip_bfloat16* xp = reinterpret_cast<const __hip_bfloat16*>(&x_u);
+                    h3_bf16x8 out_v;
+                    #pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        const float v = __bfloat162float(xp[j]);
+                        const float norm_b = __bfloat162float(__float2bfloat16((v * rstd) * wf[j]));
+                        const float prod_b = __bfloat162float(__float2bfloat16(norm_b * sc[j]));
+                        out_v[j] = hip_bf16_to_raw(__float2bfloat16(prod_b + sh[j]));
+                    }
+                    *reinterpret_cast<h3_bf16x8*>(&s_a[r_local][load_c]) = out_v;
+                } else {
+                    #pragma unroll
+                    for (int32_t j = 0; j < 8; ++j) {
+                        const int32_t gk = kb + load_c + j;
+                        if (gk < hidden) {
+                            const float v = __bfloat162float(xr[gk]);
+                            const float norm_b = __bfloat162float(__float2bfloat16((v * rstd) * wf[j]));
+                            const float prod_b = __bfloat162float(__float2bfloat16(norm_b * sc[j]));
+                            s_a[r_local][load_c + j] = hip_bf16_to_raw(__float2bfloat16(prod_b + sh[j]));
+                        } else {
+                            s_a[r_local][load_c + j] = zero_bf16;
+                        }
+                    }
+                }
+            } else {
+                const h3_bf16x8 z = {zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16, zero_bf16};
+                *reinterpret_cast<h3_bf16x8*>(&s_a[r_local][load_c]) = z;
+            }
+        };
+        load_mod_row(load_r0, x_row0, rstd0);
+        load_mod_row(load_r1, x_row1, rstd1);
+
+        const int32_t gn = n_base + w_r;
+        if (gn < C) {
+            const float* w_row = weight_f32 + static_cast<int64_t>(gn) * hidden;
+            if (w_vec_ok && full_k) {
+                const float4 wf4 = *reinterpret_cast<const float4*>(w_row + kb + w_c);
+                const float wv[4] = {wf4.x, wf4.y, wf4.z, wf4.w};
+                #pragma unroll
+                for (int32_t j = 0; j < 4; ++j) {
+                    const __hip_bfloat16 wh = __float2bfloat16(wv[j]);
+                    const __hip_bfloat16 wl = __float2bfloat16(wv[j] - __bfloat162float(wh));
+                    s_w_hi[w_r][w_c + j] = hip_bf16_to_raw(wh);
+                    s_w_lo[w_r][w_c + j] = hip_bf16_to_raw(wl);
+                }
+            } else {
+                #pragma unroll
+                for (int32_t j = 0; j < 4; ++j) {
+                    const int32_t gk = kb + w_c + j;
+                    if (gk < hidden) {
+                        const float wv = w_row[gk];
+                        const __hip_bfloat16 wh = __float2bfloat16(wv);
+                        const __hip_bfloat16 wl = __float2bfloat16(wv - __bfloat162float(wh));
+                        s_w_hi[w_r][w_c + j] = hip_bf16_to_raw(wh);
+                        s_w_lo[w_r][w_c + j] = hip_bf16_to_raw(wl);
+                    } else {
+                        s_w_hi[w_r][w_c + j] = zero_bf16;
+                        s_w_lo[w_r][w_c + j] = zero_bf16;
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                s_w_hi[w_r][w_c + j] = zero_bf16;
+                s_w_lo[w_r][w_c + j] = zero_bf16;
+            }
+        }
+        lds_barrier_gfx12();
+
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_bf16x8 a0 = *reinterpret_cast<const h3_bf16x8*>(&s_a[wm_off + idx16][k_sub + half * 8]);
+            #pragma unroll
+            for (int32_t nt = 0; nt < 2; ++nt) {
+                const h3_bf16x8 wh = *reinterpret_cast<const h3_bf16x8*>(&s_w_hi[nt * 16 + idx16][k_sub + half * 8]);
+                acc_hi[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wh, a0, acc_hi[nt]);
+                const h3_bf16x8 wl = *reinterpret_cast<const h3_bf16x8*>(&s_w_lo[nt * 16 + idx16][k_sub + half * 8]);
+                acc_lo[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(wl, a0, acc_lo[nt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t r_out = r_base + wm_off + idx16;
+    if (r_out < seg_len) {
+        const int32_t s_ch = r_out / Ta;
+        const int32_t t = r_out - s_ch * Ta;
+        #pragma unroll
+        for (int32_t nt = 0; nt < 2; ++nt) {
+            const int32_t d_base = n_base + nt * 16 + half * 8;
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                const int32_t d_out = d_base + j;
+                if (d_out < C) {
+                    float val = (acc_hi[nt][j] + acc_lo[nt][j]) + (bias_f32 ? bias_f32[d_out] : 0.0f);
+                    if (negate_output) val = -val;
+                    out_audio_f32[(static_cast<int64_t>(d_out) * ch + s_ch) * Ta + t] = val;
+                }
+            }
+        }
+    }
+#endif
+}
+
 // R3-5a: Wave32 0-spill fused FinalLayer Video (exact BF16 modulate + FP32 linear + unpatchify/crop)
 // Fast LDS path for hidden <= 16384 (10.5 KiB LDS at hidden=5376).
 __global__ __launch_bounds__(256)
@@ -1257,6 +1854,248 @@ void writeback_audio_post_step_f64acc_kernel(
         m * static_cast<double>(d_audio_clean[idx]));
 }
 
+// W4-MODULES: Dual-Clock b-Exact ABM32-PEC fused single-step kernel (FP64 accumulation).
+// Red-team guardrail: d_mask_t != nullptr && mask > 0.0f strictly forces 1st-order Euler.
+__global__ __launch_bounds__(256)
+void cfg_abm32_pec_step_f64acc_kernel(
+    float* __restrict__ d_x_inout,
+    const float* __restrict__ d_x_model_in,
+    const float* __restrict__ d_v_cond,
+    const float* __restrict__ d_v_uncond,
+    float* __restrict__ d_v_hist1,
+    float* __restrict__ d_v_hist2,
+    size_t n,
+    float cfg_scale,
+    double c0,
+    double c1,
+    double c2,
+    double dt_euler,
+    bool update_history,
+    const float* __restrict__ d_mask_t,
+    size_t mask_inner_stride,
+    size_t mask_len,
+    uint32_t* __restrict__ d_nan_flag)
+{
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx >= n) return;
+
+    const float* x_src = d_x_model_in ? d_x_model_in : d_x_inout;
+    const float vc_f = d_v_cond[idx];
+    bool bad = (!isfinite(vc_f)) || (!isfinite(cfg_scale)) || (cfg_scale < 0.0f);
+    float v0_f = vc_f;
+    if (cfg_scale > 1.0f && d_v_uncond != nullptr) {
+        const float vu_f = d_v_uncond[idx];
+        bad = bad || !isfinite(vu_f);
+        const double vc = static_cast<double>(vc_f);
+        const double vu = static_cast<double>(vu_f);
+        v0_f = static_cast<float>(vu + static_cast<double>(cfg_scale) * (vc - vu));
+        bad = bad || !isfinite(v0_f);
+    }
+
+    const float v1_f = d_v_hist1 ? d_v_hist1[idx] : 0.0f;
+    const float v2_f = d_v_hist2 ? d_v_hist2[idx] : 0.0f;
+
+    bool force_euler = false;
+    if (d_mask_t != nullptr) {
+        size_t m_idx = idx;
+        if (mask_len > 0u) {
+            m_idx = (mask_inner_stride <= 1u)
+                ? (idx % mask_len)
+                : ((idx / mask_inner_stride) % mask_len);
+        }
+        force_euler = (d_mask_t[m_idx] > 0.0f);
+    }
+
+    double step_delta = 0.0;
+    if (force_euler) {
+        step_delta = dt_euler * static_cast<double>(v0_f);
+    } else {
+        const double d0 = c0 * static_cast<double>(v0_f);
+        const double d1 = (c1 != 0.0 && d_v_hist1 != nullptr) ? (c1 * static_cast<double>(v1_f)) : 0.0;
+        const double d2 = (c2 != 0.0 && d_v_hist2 != nullptr) ? (c2 * static_cast<double>(v2_f)) : 0.0;
+        step_delta = (d0 + d1) + d2;
+    }
+
+    const float out_f = static_cast<float>(static_cast<double>(x_src[idx]) + step_delta);
+    bad = bad || !isfinite(out_f);
+    d_x_inout[idx] = out_f;
+
+    if (update_history) {
+        if (d_v_hist2 != nullptr) {
+            d_v_hist2[idx] = v1_f;
+        }
+        if (d_v_hist1 != nullptr) {
+            d_v_hist1[idx] = v0_f;
+        }
+    }
+
+    if (bad && d_nan_flag != nullptr) {
+        atomicOr(d_nan_flag, 1u);
+    }
+}
+
+// W4-MODULES: 128-bit vectorized forward token permutation (with optional indirect linear ctrl residual).
+template <bool InverseScatter>
+__global__ __launch_bounds__(256)
+void permute_tokens_bf16_kernel(
+    const __hip_bfloat16* __restrict__ in_bf16,
+    __hip_bfloat16* __restrict__ out_bf16,
+    const int32_t* __restrict__ perm_idx,
+    int32_t num_tokens,
+    int32_t other_tokens,
+    int32_t hidden,
+    const __hip_bfloat16* __restrict__ d_ctrl_embed_linear_bf16,
+    int32_t ctrl_tokens,
+    float ctrl_scale)
+{
+    const int32_t p = static_cast<int32_t>(blockIdx.x);
+    if (p >= num_tokens) return;
+
+    const int32_t lin = perm_idx[p];
+    if (lin < 0 || lin >= other_tokens) return;
+
+    const int32_t src_tok = InverseScatter ? p : lin;
+    const int32_t dst_tok = InverseScatter ? lin : p;
+    const __hip_bfloat16* src_row = in_bf16 + static_cast<int64_t>(src_tok) * hidden;
+    __hip_bfloat16* dst_row = out_bf16 + static_cast<int64_t>(dst_tok) * hidden;
+    const __hip_bfloat16* ctrl_row =
+        (d_ctrl_embed_linear_bf16 != nullptr && lin < ctrl_tokens && ctrl_scale != 0.0f)
+            ? (d_ctrl_embed_linear_bf16 + static_cast<int64_t>(lin) * hidden)
+            : nullptr;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const bool vec_ok =
+        ((hidden & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_row) & 15u) == 0u) &&
+        (ctrl_row == nullptr || ((reinterpret_cast<uintptr_t>(ctrl_row) & 15u) == 0u));
+
+    if (vec_ok) {
+        const int32_t n_vec = hidden >> 3;
+        const uint4* sv = reinterpret_cast<const uint4*>(src_row);
+        uint4* dv = reinterpret_cast<uint4*>(dst_row);
+        if (ctrl_row == nullptr) {
+            for (int32_t v = tid; v < n_vec; v += 256) {
+                dv[v] = sv[v];
+            }
+        } else {
+            const uint4* cv = reinterpret_cast<const uint4*>(ctrl_row);
+            for (int32_t v = tid; v < n_vec; v += 256) {
+                const uint4 s_u = sv[v];
+                const uint4 c_u = cv[v];
+                uint4 o_u;
+                const __hip_bfloat16* sp = reinterpret_cast<const __hip_bfloat16*>(&s_u);
+                const __hip_bfloat16* cp = reinterpret_cast<const __hip_bfloat16*>(&c_u);
+                __hip_bfloat16* op = reinterpret_cast<__hip_bfloat16*>(&o_u);
+                #pragma unroll
+                for (int32_t j = 0; j < 8; ++j) {
+                    op[j] = __float2bfloat16(__bfloat162float(sp[j]) + ctrl_scale * __bfloat162float(cp[j]));
+                }
+                dv[v] = o_u;
+            }
+        }
+    } else {
+        if (ctrl_row == nullptr) {
+            for (int32_t c = tid; c < hidden; c += 256) {
+                dst_row[c] = src_row[c];
+            }
+        } else {
+            for (int32_t c = tid; c < hidden; c += 256) {
+                dst_row[c] = __float2bfloat16(
+                    __bfloat162float(src_row[c]) + ctrl_scale * __bfloat162float(ctrl_row[c]));
+            }
+        }
+    }
+}
+
+// W4-MODULES: 128-bit vectorized in-place indirect linear residual add on permuted tokens.
+__global__ __launch_bounds__(256)
+void add_indexed_residual_bf16_kernel(
+    __hip_bfloat16* __restrict__ x_perm_bf16,
+    const __hip_bfloat16* __restrict__ d_ctrl_embed_linear_bf16,
+    const int32_t* __restrict__ perm_idx,
+    int32_t num_tokens,
+    int32_t ctrl_tokens,
+    int32_t hidden,
+    float ctrl_scale)
+{
+    const int32_t p = static_cast<int32_t>(blockIdx.x);
+    if (p >= num_tokens) return;
+
+    const int32_t lin = perm_idx[p];
+    if (lin < 0 || lin >= ctrl_tokens) return;
+
+    __hip_bfloat16* x_row = x_perm_bf16 + static_cast<int64_t>(p) * hidden;
+    const __hip_bfloat16* ctrl_row = d_ctrl_embed_linear_bf16 + static_cast<int64_t>(lin) * hidden;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    const bool vec_ok =
+        ((hidden & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(x_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(ctrl_row) & 15u) == 0u);
+    if (vec_ok) {
+        const int32_t n_vec = hidden >> 3;
+        uint4* xv = reinterpret_cast<uint4*>(x_row);
+        const uint4* cv = reinterpret_cast<const uint4*>(ctrl_row);
+        for (int32_t v = tid; v < n_vec; v += 256) {
+            const uint4 x_u = xv[v];
+            const uint4 c_u = cv[v];
+            uint4 o_u;
+            const __hip_bfloat16* xp = reinterpret_cast<const __hip_bfloat16*>(&x_u);
+            const __hip_bfloat16* cp = reinterpret_cast<const __hip_bfloat16*>(&c_u);
+            __hip_bfloat16* op = reinterpret_cast<__hip_bfloat16*>(&o_u);
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                op[j] = __float2bfloat16(__bfloat162float(xp[j]) + ctrl_scale * __bfloat162float(cp[j]));
+            }
+            xv[v] = o_u;
+        }
+    } else {
+        for (int32_t c = tid; c < hidden; c += 256) {
+            x_row[c] = __float2bfloat16(
+                __bfloat162float(x_row[c]) + ctrl_scale * __bfloat162float(ctrl_row[c]));
+        }
+    }
+}
+
+// W4-MODULES: 128-bit vectorized forward row permutation for F32 buffers (e.g. RoPE cos/sin).
+__global__ __launch_bounds__(256)
+void permute_rows_f32_kernel(
+    const float* __restrict__ in_linear_f32,
+    float* __restrict__ out_perm_f32,
+    const int32_t* __restrict__ perm_idx,
+    int32_t num_tokens,
+    int32_t src_tokens,
+    int32_t row_dim)
+{
+    const int32_t p = static_cast<int32_t>(blockIdx.x);
+    if (p >= num_tokens) return;
+
+    const int32_t lin = perm_idx[p];
+    if (lin < 0 || lin >= src_tokens) return;
+
+    const float* src_row = in_linear_f32 + static_cast<int64_t>(lin) * row_dim;
+    float* dst_row = out_perm_f32 + static_cast<int64_t>(p) * row_dim;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    const bool vec_ok =
+        ((row_dim & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_row) & 15u) == 0u);
+    if (vec_ok) {
+        const int32_t n_vec = row_dim >> 2;
+        const float4* sv = reinterpret_cast<const float4*>(src_row);
+        float4* dv = reinterpret_cast<float4*>(dst_row);
+        for (int32_t v = tid; v < n_vec; v += 256) {
+            dv[v] = sv[v];
+        }
+    } else {
+        for (int32_t c = tid; c < row_dim; c += 256) {
+            dst_row[c] = src_row[c];
+        }
+    }
+}
+
 } // namespace
 
 void launch_time_sinusoid_f32(
@@ -1562,7 +2401,18 @@ void launch_final_modulate_linear_unpatchify_video(
     hipStream_t stream)
 {
     if (seg_len <= 0 || hidden <= 0 || C <= 0 || T_orig <= 0 || H_orig <= 0 || W_orig <= 0) return;
-    if (hidden <= 16384) {
+    const int32_t patch_dim = C * pt * ph * pw;
+    if (patch_dim <= 0) return;
+    if (seg_len >= 16) {
+        dim3 grid(
+            static_cast<uint32_t>((seg_len + 127) / 128),
+            static_cast<uint32_t>((patch_dim + 95) / 96),
+            1u);
+        final_modulate_linear_unpatchify_video_wmma_ozaki_kernel<<<grid, 256, 0, stream>>>(
+            x_bf16, norm_w_bf16, adaln_bf16, weight_f32, bias_f32, out_video_ncthw_f32,
+            seg_start, seg_len, mod_row, d_mod_row_opt, hidden, eps,
+            C, h_tok, w_tok, pt, ph, pw, T_orig, H_orig, W_orig, negate_output);
+    } else if (hidden <= 16384) {
         const size_t smem = static_cast<size_t>(hidden) * sizeof(__hip_bfloat16);
         final_modulate_linear_unpatchify_video_kernel<<<static_cast<uint32_t>(seg_len), 256, smem, stream>>>(
             x_bf16, norm_w_bf16, adaln_bf16, weight_f32, bias_f32, out_video_ncthw_f32,
@@ -1596,7 +2446,15 @@ void launch_final_modulate_linear_unpack_audio(
     hipStream_t stream)
 {
     if (seg_len <= 0 || hidden <= 0 || C <= 0 || ch <= 0 || Ta <= 0) return;
-    if (hidden <= 16384) {
+    if (seg_len >= 16) {
+        dim3 grid(
+            static_cast<uint32_t>((seg_len + 127) / 128),
+            static_cast<uint32_t>((C + 31) / 32),
+            1u);
+        final_modulate_linear_unpack_audio_wmma_ozaki_kernel<<<grid, 256, 0, stream>>>(
+            x_bf16, norm_w_bf16, adaln_bf16, weight_f32, bias_f32, out_audio_f32,
+            seg_start, seg_len, mod_row, d_mod_row_opt, hidden, eps, C, ch, Ta, negate_output);
+    } else if (hidden <= 16384) {
         const size_t smem = static_cast<size_t>(hidden) * sizeof(__hip_bfloat16);
         final_modulate_linear_unpack_audio_kernel<<<static_cast<uint32_t>(seg_len), 256, smem, stream>>>(
             x_bf16, norm_w_bf16, adaln_bf16, weight_f32, bias_f32, out_audio_f32,
@@ -1713,6 +2571,206 @@ void launch_writeback_audio_post_step_f64acc(
     const uint32_t blocks = static_cast<uint32_t>((total + 255u) / 256u);
     writeback_audio_post_step_f64acc_kernel<<<blocks, 256, 0, stream>>>(
         d_x_next_inplace, d_audio_clean, d_mask_l, planes, L, lock_audio);
+}
+
+void launch_cfg_abm32_pec_step_f64acc(
+    float* d_x_inout,
+    const float* d_x_model_in,
+    const float* d_v_cond,
+    const float* d_v_uncond,
+    float* d_v_hist1,
+    float* d_v_hist2,
+    size_t n,
+    float cfg_scale,
+    double c0,
+    double c1,
+    double c2,
+    double dt_euler,
+    bool update_history,
+    const float* d_mask_t,
+    size_t mask_inner_stride,
+    size_t mask_len,
+    uint32_t* d_nan_flag,
+    hipStream_t stream)
+{
+    if (n == 0 || !d_x_inout || !d_v_cond) return;
+    const size_t safe_stride = (mask_inner_stride == 0u) ? 1u : mask_inner_stride;
+    const uint32_t blocks = static_cast<uint32_t>((n + 255u) / 256u);
+    cfg_abm32_pec_step_f64acc_kernel<<<blocks, 256, 0, stream>>>(
+        d_x_inout, d_x_model_in, d_v_cond, d_v_uncond, d_v_hist1, d_v_hist2,
+        n, cfg_scale, c0, c1, c2, dt_euler, update_history,
+        d_mask_t, safe_stride, mask_len, d_nan_flag);
+}
+
+void build_cube4x4x4_perm_table_host(
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t seg_offset,
+    int32_t base_linear_index,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx)
+{
+    out_perm_idx.clear();
+    if (out_inv_perm_idx) out_inv_perm_idx->clear();
+    if (t_tok <= 0 || h_tok <= 0 || w_tok <= 0) return;
+
+    const int32_t total = t_tok * h_tok * w_tok;
+    out_perm_idx.reserve(static_cast<size_t>(total));
+
+    const int32_t t_full = (t_tok / 4) * 4;
+    const int32_t h_full = (h_tok / 4) * 4;
+    const int32_t w_full = (w_tok / 4) * 4;
+
+    std::vector<int32_t> shell_tokens;
+    const int32_t interior_total = t_full * h_full * w_full;
+    shell_tokens.reserve(static_cast<size_t>(total - interior_total));
+    for (int32_t t = 0; t < t_tok; ++t) {
+        for (int32_t h = 0; h < h_tok; ++h) {
+            for (int32_t w = 0; w < w_tok; ++w) {
+                if (t >= t_full || h >= h_full || w >= w_full) {
+                    shell_tokens.push_back(base_linear_index + (t * h_tok + h) * w_tok + w);
+                }
+            }
+        }
+    }
+
+    std::vector<int32_t> cube_tokens;
+    cube_tokens.reserve(static_cast<size_t>(interior_total));
+    for (int32_t ct = 0; ct < t_full; ct += 4) {
+        for (int32_t ch = 0; ch < h_full; ch += 4) {
+            for (int32_t cw = 0; cw < w_full; cw += 4) {
+                for (int32_t dt = 0; dt < 4; ++dt) {
+                    for (int32_t dh = 0; dh < 4; ++dh) {
+                        for (int32_t dw = 0; dw < 4; ++dw) {
+                            const int32_t lin = ((ct + dt) * h_tok + (ch + dh)) * w_tok + (cw + dw);
+                            cube_tokens.push_back(base_linear_index + lin);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const int32_t rem64 = ((seg_offset % 64) + 64) % 64;
+    const int32_t phase = (64 - rem64) % 64;
+
+    const int32_t shell_n = static_cast<int32_t>(shell_tokens.size());
+    const int32_t cube_n = static_cast<int32_t>(cube_tokens.size());
+
+    if (shell_n >= phase) {
+        for (int32_t i = 0; i < phase; ++i) {
+            out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = 0; i < cube_n; ++i) {
+            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = phase; i < shell_n; ++i) {
+            out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
+        }
+    } else if (cube_n >= 64) {
+        // Borrow (phase - shell_n) tokens from the last 4x4x4 cube to phase-align all preceding cubes.
+        const int32_t borrow = phase - shell_n;
+        const int32_t aligned_cube_n = cube_n - 64;
+        for (int32_t i = 0; i < shell_n; ++i) {
+            out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = 0; i < borrow; ++i) {
+            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(aligned_cube_n + i)]);
+        }
+        for (int32_t i = 0; i < aligned_cube_n; ++i) {
+            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = borrow; i < 64; ++i) {
+            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(aligned_cube_n + i)]);
+        }
+    } else {
+        for (int32_t i = 0; i < shell_n; ++i) {
+            out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
+        }
+        for (int32_t i = 0; i < cube_n; ++i) {
+            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(i)]);
+        }
+    }
+
+    if (out_inv_perm_idx) {
+        out_inv_perm_idx->assign(static_cast<size_t>(total), -1);
+        for (int32_t p = 0; p < total; ++p) {
+            const int32_t local_lin = out_perm_idx[static_cast<size_t>(p)] - base_linear_index;
+            if (local_lin >= 0 && local_lin < total) {
+                (*out_inv_perm_idx)[static_cast<size_t>(local_lin)] = p;
+            }
+        }
+    }
+}
+
+void launch_permute_tokens_bf16(
+    const __hip_bfloat16* in_linear_bf16,
+    __hip_bfloat16* out_perm_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t src_tokens,
+    int32_t hidden,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    int32_t ctrl_tokens,
+    float ctrl_scale,
+    hipStream_t stream)
+{
+    if (num_tokens <= 0 || src_tokens <= 0 || hidden <= 0) return;
+    if (!in_linear_bf16 || !out_perm_bf16 || !perm_idx) return;
+    permute_tokens_bf16_kernel<false><<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
+        in_linear_bf16, out_perm_bf16, perm_idx, num_tokens, src_tokens, hidden,
+        d_ctrl_embed_linear_bf16, ctrl_tokens, ctrl_scale);
+}
+
+void launch_unpermute_tokens_bf16(
+    const __hip_bfloat16* in_perm_bf16,
+    __hip_bfloat16* out_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t dst_tokens,
+    int32_t hidden,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    int32_t ctrl_tokens,
+    float ctrl_scale,
+    hipStream_t stream)
+{
+    if (num_tokens <= 0 || dst_tokens <= 0 || hidden <= 0) return;
+    if (!in_perm_bf16 || !out_linear_bf16 || !perm_idx) return;
+    permute_tokens_bf16_kernel<true><<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
+        in_perm_bf16, out_linear_bf16, perm_idx, num_tokens, dst_tokens, hidden,
+        d_ctrl_embed_linear_bf16, ctrl_tokens, ctrl_scale);
+}
+
+void launch_add_indexed_residual_bf16(
+    __hip_bfloat16* x_perm_bf16,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t ctrl_tokens,
+    int32_t hidden,
+    float ctrl_scale,
+    hipStream_t stream)
+{
+    if (num_tokens <= 0 || ctrl_tokens <= 0 || hidden <= 0 || ctrl_scale == 0.0f) return;
+    if (!x_perm_bf16 || !d_ctrl_embed_linear_bf16 || !perm_idx) return;
+    add_indexed_residual_bf16_kernel<<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
+        x_perm_bf16, d_ctrl_embed_linear_bf16, perm_idx, num_tokens, ctrl_tokens, hidden, ctrl_scale);
+}
+
+void launch_permute_rows_f32(
+    const float* in_linear_f32,
+    float* out_perm_f32,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t src_tokens,
+    int32_t row_dim,
+    hipStream_t stream)
+{
+    if (num_tokens <= 0 || src_tokens <= 0 || row_dim <= 0) return;
+    if (!in_linear_f32 || !out_perm_f32 || !perm_idx) return;
+    permute_rows_f32_kernel<<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
+        in_linear_f32, out_perm_f32, perm_idx, num_tokens, src_tokens, row_dim);
 }
 
 } // namespace r9700::models::h3

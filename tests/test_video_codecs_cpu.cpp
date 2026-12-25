@@ -428,13 +428,41 @@ void test_cpu_math_parity(
         int32_t frames_31 = r9700::video_vae::compute_decoded_frame_count(31, 4, 17, 3, false);
         int32_t frames_32 = r9700::video_vae::compute_decoded_frame_count(32, 4, 17, 3, false);
         int32_t frames_31_nc = r9700::video_vae::compute_decoded_frame_count(31, 4, 17, 3, true);
-        auto tiles_1088 = r9700::video_vae::plan_spatial_tiles(1088, 256, 64, 16);
-        auto tiles_1920 = r9700::video_vae::plan_spatial_tiles(1920, 256, 64, 16);
+        // Verify default golden-divisor tile config (tile_size=256, tile_overlap_min=48 -> 5x9 = 45 tiles, zero remainder)
+        r9700::video_vae::VideoVaeConfig default_vae_cfg{};
+        CHECK_COND(default_vae_cfg.tile_size == 256 && default_vae_cfg.tile_overlap_min == 48,
+                   "VideoVaeConfig default tile_size=256, tile_overlap_min=48 mismatch");
+        auto tiles_1088 = r9700::video_vae::plan_spatial_tiles(1088, default_vae_cfg.tile_size, default_vae_cfg.tile_overlap_min, 16);
+        auto tiles_1920 = r9700::video_vae::plan_spatial_tiles(1920, default_vae_cfg.tile_size, default_vae_cfg.tile_overlap_min, 16);
         CHECK_COND(frames_1 == 1 && frames_5 == 17 && frames_17 == 56 && frames_31 == 103 && frames_32 == 107,
                    "Unexpected causal decoded frame count vs MiniMaxH3VideoVAE.decode_output_shape");
         CHECK_COND(frames_31_nc == 103, "Unexpected noncausal decoded frame count for T_lat=31");
-        CHECK_COND(!tiles_1088.starts.empty() && tiles_1088.starts.back() + 256 == 1088, "1088p spatial tile end mismatch");
-        CHECK_COND(!tiles_1920.starts.empty() && tiles_1920.starts.back() + 256 == 1920, "1920w spatial tile end mismatch");
+        CHECK_COND(tiles_1088.starts.size() == 5 && tiles_1920.starts.size() == 9 &&
+                       tiles_1088.starts.size() * tiles_1920.starts.size() == 45,
+                   "1920x1088 golden-divisor tile count must be 5x9 = 45 tiles");
+        CHECK_COND(tiles_1088.starts.back() + 256 == 1088, "1088p spatial tile end mismatch");
+        CHECK_COND(tiles_1920.starts.back() + 256 == 1920, "1920w spatial tile end mismatch");
+        for (int32_t ov : tiles_1088.overlaps) {
+            CHECK_COND(ov == 48, "1088h overlap must be exact 48 (zero remainder)");
+        }
+        for (int32_t ov : tiles_1920.overlaps) {
+            CHECK_COND(ov == 48, "1920w overlap must be exact 48 (zero remainder)");
+        }
+        // Verify temporal chunk active-frame plan skips 6/28 always-discarded frames per chunk
+        auto fp_std = r9700::video_vae::plan_temporal_chunk_frames(28, 20, 3, 103, 0, false);
+        CHECK_COND(fp_std.emit_start == 3 && fp_std.emit_len == 17 &&
+                       fp_std.tail_start == 23 && fp_std.prev_tail_frames == 5 &&
+                       fp_std.needed_tail_frames == 5,
+                   "Standard 28-frame chunk must keep [3,20) + [23,28) = 22/28 frames (skip 6/28)");
+        auto fp_last = r9700::video_vae::plan_temporal_chunk_frames(28, 20, 3, 103, 85, false);
+        CHECK_COND(fp_last.emit_start == 3 && fp_last.emit_len == 17 &&
+                       fp_last.tail_start == 23 && fp_last.prev_tail_frames == 5 &&
+                       fp_last.needed_tail_frames == 1,
+                   "Last chunk of T_lat=31 must clamp needed_tail_frames to 1 while preserving prev_tail_frames=5");
+        auto fp_single = r9700::video_vae::plan_temporal_chunk_frames(20, 20, 3, 1, 0, true);
+        CHECK_COND(fp_single.emit_start == 3 && fp_single.emit_len == 1 &&
+                       fp_single.prev_tail_frames == 0 && fp_single.needed_tail_frames == 0,
+                   "Single-frame decode must keep only frame 3");
         std::printf("[PASS] Denorm + Unpatchify bijection + 3D RoPE + Chunk plan (T_lat=31 -> %d frames, 1088x1920 -> %zux%zu tiles)\n",
                     frames_31, tiles_1088.starts.size(), tiles_1920.starts.size());
     }

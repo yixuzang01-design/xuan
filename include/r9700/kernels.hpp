@@ -119,8 +119,10 @@ void launch_gemm_i8_bf16(
     bool a_preswizzled = false,
     int64_t out_row_stride_elems = 0);
 
-// R1-3b: Paired Gate+Up INT8 WMMA 128x64x64 GEMM + fused SwiGLU -> BF16 [M, F]
+// R1-3b / W0-A: Paired Gate+Up INT8 WMMA 128x64x64 GEMM + fused SwiGLU -> BF16 [M, F]
 // Requires w_gate_up.N == 2 * F, F % 128 == 0, w_gate_up.K % 64 == 0.
+// When interleaved_gate_up == true, w_gate_up (qdata, scale, bias) uses 64-row interleaved [Gate_64, Up_64] layout
+// (each 128-row B-tile holds 64 Gate rows + 64 Up rows at +4096 B offset).
 void launch_gemm_i8_paired_swiglu_bf16(
     const int8_t* a_i8,
     const QuantWeightView& w_gate_up,
@@ -128,7 +130,29 @@ void launch_gemm_i8_paired_swiglu_bf16(
     __hip_bfloat16* out_mid_bf16,
     int32_t M, bool a_tiled, hipStream_t stream,
     bool a_preswizzled = false,
-    int64_t out_row_stride_elems = 0);
+    int64_t out_row_stride_elems = 0,
+    bool interleaved_gate_up = false);
+
+// W0-A: Repack row-major [2*F, K] INT8 [Gate_F, Up_F] directly into 64-row interleaved [Gate_64, Up_64] B-tiled layout.
+void launch_repack_weight_i8_paired_interleaved(
+    const int8_t* w_rowmajor,
+    int8_t* w_tiled_interleaved,
+    int32_t N, int32_t K, hipStream_t stream,
+    bool preswizzle = false);
+
+// W0-A: Zero-scratch in-place B-tiled [Gate_F, Up_F] <-> [Gate_64, Up_64] permutation (preserves preswizzle;
+// also permutes optional scale [N] and bias [N] in-place when non-null).
+// Requires N == 2 * F, F % 128 == 0, K % 64 == 0.
+void launch_interleave_btiled_gate_up_64_inplace(
+    int8_t* w_tiled,
+    int32_t N, int32_t K, bool inverse, hipStream_t stream,
+    float* scale_opt = nullptr,
+    __hip_bfloat16* bias_opt = nullptr);
+
+// W0-A: Zero-scratch in-place row de-interleave [Gate_64, Up_64] -> [Gate_F, Up_F] for BF16 [M, ldc] (LoRA fallback).
+void launch_deinterleave_bf16_rows_64_inplace(
+    __hip_bfloat16* buf_bf16,
+    int32_t M, int32_t F, int64_t row_stride_elems, hipStream_t stream);
 
 // --- 3. Fused QK RMSNorm + Partial Split-Half RoPE & Segmented Gated Residual ---
 // qkv_bf16: [S, 3 * H * D] (updates Q and K in-place across the first 2*H*D columns; V is untouched)

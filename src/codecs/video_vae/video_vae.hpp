@@ -133,7 +133,7 @@ struct VideoVaeConfig {
     int32_t clip_length = 17;
     int32_t token_drop = 3;
     int32_t tile_size = 256;
-    int32_t tile_overlap_min = 64;
+    int32_t tile_overlap_min = 48;
 
     // 3D Causal CNN Encoder parameters (dynamically inferred)
     int32_t encoder_in_channels = 0;  // 3
@@ -266,7 +266,23 @@ struct SpatialTilePlan {
     std::vector<int32_t> lengths;
     std::vector<int32_t> overlaps;
 };
-SpatialTilePlan plan_spatial_tiles(int32_t pixel_len, int32_t tile_size = 256, int32_t min_overlap = 64, int32_t vae_ratio = 16);
+SpatialTilePlan plan_spatial_tiles(int32_t pixel_len, int32_t tile_size = 256, int32_t min_overlap = 48, int32_t vae_ratio = 16);
+
+// Active frame ranges inside a decoded temporal chunk (skips always-discarded edge frames).
+struct TemporalChunkFramePlan {
+    int32_t emit_start = 0;
+    int32_t emit_len = 0;
+    int32_t tail_start = 0;
+    int32_t prev_tail_frames = 0;
+    int32_t needed_tail_frames = 0;
+};
+TemporalChunkFramePlan plan_temporal_chunk_frames(
+    int32_t clip_frames,
+    int32_t chunk_dec,
+    int32_t frame_pre_pad,
+    int32_t out_num_frames,
+    int32_t write_cursor,
+    bool single_frame);
 
 // --- Native gfx1201 Wave32 HIP Kernel Launchers (implemented in video_vae.hip) ---
 struct SpatialTileGpuDesc {
@@ -466,7 +482,8 @@ void launch_blend_spatial_tiles_rgb_f32(
     const float* inv_wsum,
     float* chunk_acc,
     int32_t b_cur, int32_t clip_frames, int32_t py_len, int32_t px_len,
-    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, hipStream_t stream);
+    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, hipStream_t stream,
+    int32_t frame_start = 0, int32_t frame_count = -1);
 
 void launch_finalize_chunk_rgb_f32(
     const float* chunk_acc,

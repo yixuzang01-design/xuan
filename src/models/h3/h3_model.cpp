@@ -351,9 +351,11 @@ bool H3Model::restore_base_matrices_from_mmap(
 
     size_t max_raw_bytes = 0;
     struct RestoreBlockItem {
+        H3DiTBlock* blk = nullptr;
         const QuantWeightView* qv = nullptr;
         std::string w_key;
         std::string s_key;
+        bool is_fc1 = false;
     };
     struct RestoreRefinerItem {
         __hip_bfloat16* dst = nullptr;
@@ -371,22 +373,24 @@ bool H3Model::restore_base_matrices_from_mmap(
             const int layer_idx = std::atoi(prefix.substr(7, dot1 - 7).c_str());
             if (layer_idx < 0 || layer_idx >= cfg_.num_layers) continue;
             const std::string suffix = prefix.substr(dot1 + 1);
-            const auto& blk = blocks_[static_cast<size_t>(layer_idx)];
+            auto& blk = blocks_[static_cast<size_t>(layer_idx)];
             const auto keys = block_keys(layer_idx);
             const QuantWeightView* qv = nullptr;
             std::string wk, sk;
+            bool is_fc1 = false;
             if (suffix == "attn.qkv_proj") {
                 qv = &blk.qkv_weight(); wk = keys.qkv_weight; sk = keys.qkv_scale;
             } else if (suffix == "attn.out_proj") {
                 qv = &blk.out_weight(); wk = keys.out_weight; sk = keys.out_scale;
             } else if (suffix == "mlp.fc1") {
                 qv = &blk.fc1_weight(); wk = keys.fc1_weight; sk = keys.fc1_scale;
+                is_fc1 = true;
             } else if (suffix == "mlp.fc2") {
                 qv = &blk.fc2_weight(); wk = keys.fc2_weight; sk = keys.fc2_scale;
             }
             if (qv != nullptr && model_mmap_.has(wk) && model_mmap_.has(sk)) {
                 max_raw_bytes = std::max(max_raw_bytes, align256(model_mmap_.at(wk).nbytes()));
-                blk_items.push_back(RestoreBlockItem{qv, std::move(wk), std::move(sk)});
+                blk_items.push_back(RestoreBlockItem{&blk, qv, std::move(wk), std::move(sk), is_fc1});
             }
         } else if (prefix.rfind("token_refiner.blocks.", 0) == 0) {
             const size_t base_pos = std::strlen("token_refiner.blocks.");
@@ -444,6 +448,11 @@ bool H3Model::restore_base_matrices_from_mmap(
             if (err) *err = "Pinned H2D failed restoring scale " + item.s_key;
             return false;
         }
+        if (item.is_fc1 && item.blk && item.blk->fc1_interleaved()) {
+            kernels::launch_interleave_btiled_gate_up_64_inplace(
+                const_cast<int8_t*>(item.qv->qdata), item.qv->N, item.qv->K, /*inverse=*/false, stream_,
+                const_cast<float*>(item.qv->scale), nullptr);
+        }
     }
 
     for (const auto& item : ref_items) {
@@ -467,7 +476,11 @@ bool H3Model::apply_loras_inplace(
     StaticArena* scratch_arena)
 {
     for (auto& blk : blocks_) {
+        const bool had_fc1_bypass = blk.fc1_lora_bypass().active();
         blk.clear_lora_bypass();
+        if (had_fc1_bypass) {
+            (void)blk.set_fc1_interleaved(true, stream_);
+        }
     }
     lora_bypass_arena_.release();
     applied_inplace_loras_.clear();
@@ -502,6 +515,17 @@ bool H3Model::apply_loras_inplace(
 
     // 1. Fold high-rank / Turbo LoRAs in-place into INT8 ConvRot base weights.
     if (!inplace_loras.empty()) {
+        std::vector<uint8_t> fc1_was_interleaved(static_cast<size_t>(cfg_.num_layers), 0);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            auto& blk = blocks_[static_cast<size_t>(l)];
+            if (blk.fc1_interleaved()) {
+                fc1_was_interleaved[static_cast<size_t>(l)] = 1;
+                if (!blk.set_fc1_interleaved(false, stream_)) {
+                    if (err) *err = "Failed un-interleaving fc1 before LoRA fold";
+                    return false;
+                }
+            }
+        }
         std::vector<H3QuantLinearFoldTarget> targets;
         targets.reserve(static_cast<size_t>(cfg_.num_layers) * 4);
         for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -526,7 +550,14 @@ bool H3Model::apply_loras_inplace(
             }
         }
         H3LoRAFolder folder;
-        if (!folder.fold_targets_inplace(inplace_loras, blas_, targets, stream_, err, refiner_prefixes, scratch_arena)) {
+        const bool fold_ok = folder.fold_targets_inplace(
+            inplace_loras, blas_, targets, stream_, err, refiner_prefixes, scratch_arena);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            if (fc1_was_interleaved[static_cast<size_t>(l)]) {
+                (void)blocks_[static_cast<size_t>(l)].set_fc1_interleaved(true, stream_);
+            }
+        }
+        if (!fold_ok) {
             return false;
         }
     }
@@ -540,6 +571,9 @@ bool H3Model::apply_loras_inplace(
         }
         for (int l = 0; l < cfg_.num_layers; ++l) {
             const auto& bt = bypass_tables[static_cast<size_t>(l)];
+            if (bt.fc1.active()) {
+                (void)blocks_[static_cast<size_t>(l)].set_fc1_interleaved(false, stream_);
+            }
             blocks_[static_cast<size_t>(l)].set_lora_bypass(bt.qkv, bt.out, bt.fc1, bt.fc2);
         }
         std::fprintf(stderr,
@@ -597,9 +631,13 @@ bool H3Model::reconfigure_loras(
 
     const auto t0 = std::chrono::steady_clock::now();
     if (!applied_loras_.empty()) {
-        // Release any active runtime bypass tables immediately.
+        // Release any active runtime bypass tables immediately and restore PairedSwiGLU fc1 interleaving.
         for (auto& blk : blocks_) {
+            const bool had_fc1_bypass = blk.fc1_lora_bypass().active();
             blk.clear_lora_bypass();
+            if (had_fc1_bypass) {
+                (void)blk.set_fc1_interleaved(true, stream_);
+            }
         }
         lora_bypass_arena_.release();
         invalidate_graphs();
@@ -973,7 +1011,8 @@ bool H3Model::capture_backbone_graph(
                 if (!ctrl_->after_block(
                         ci, /*is_uncond=*/false, d_h_work_, d_cos_, d_sin_,
                         block_ws_[static_cast<size_t>(l)], blas_,
-                        use_spark, spark_topk, /*spark_sink_kv0=*/0, spark_sink_kv1, stream_, err)) {
+                        use_spark, spark_topk, /*spark_sink_kv0=*/0, spark_sink_kv1, stream_, err,
+                        d_spark_topk_ratio_)) {
                     (void)runner.end_capture_and_instantiate(stream_);
                     runner.reset();
                     return false;
@@ -1743,11 +1782,8 @@ bool H3Model::run_step_branch_device(
             : (ctrl_active ? (ctx.use_spark ? graph_ctrl_spark_ : graph_ctrl_dense_)
                            : (ctx.use_spark ? graph_spark_ : graph_dense_));
 
-        // Base Spark graph reads d_spark_topk_ratio_ on GPU (0 recapture on dynamic schedules).
-        // ControlNet Spark graph embeds spark_topk by value into ctrl_->after_block, so check delta only there.
-        const bool need_ctrl_topk_recapture = ctrl_active && ctx.use_spark &&
-                                              (std::abs(effective_topk - cap_topk) > 1e-6f);
-        if (!runner.valid() || need_ctrl_topk_recapture) {
+        // Both base and ControlNet Spark graphs read d_spark_topk_ratio_ on GPU (0 recapture on dynamic schedules).
+        if (!runner.valid()) {
             runner.reset();
             if (!runner.begin_capture(stream_)) {
                 if (err) *err = "GraphRunner::begin_capture failed for full-step graph";
@@ -1822,7 +1858,7 @@ bool H3Model::run_step_branch_device(
                         if (!ctrl_->after_block(
                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
-                                stream_, err)) {
+                                stream_, err, d_spark_topk_ratio_)) {
                             abort_capture();
                             return false;
                         }
@@ -2074,7 +2110,7 @@ bool H3Model::run_step_branch_device(
                     if (!ctrl_->after_block(
                             ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                             ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
-                            stream_, err)) {
+                            stream_, err, d_spark_topk_ratio_)) {
                         return false;
                     }
                 }

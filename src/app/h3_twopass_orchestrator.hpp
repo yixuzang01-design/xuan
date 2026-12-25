@@ -3,7 +3,9 @@
 #include "app/h3_parity_cli_args.hpp"
 #include "codecs/audio_vae/audio_vae_encoder_cpu.hpp"
 #include "codecs/video_vae/video_vae_multiframe_encoder.hpp"
+#include "models/h3/h3_cond_io.hpp"
 #include "models/h3/h3_mode_runtime.hpp"
+#include "r9700/paths.hpp"
 
 #include <array>
 #include <cstddef>
@@ -47,6 +49,8 @@ struct StageACondArtifacts {
     bool has_control_latent = false;
     std::array<int64_t, 5> control_latent_shape{1, 0, 0, 0, 0};
     std::vector<float> control_latent;
+    std::string prompt_cache_key;
+    std::string neg_prompt_cache_key;
 };
 
 struct DitPassInvokeContext {
@@ -129,6 +133,8 @@ struct TwoPassExecutionResult {
     std::vector<std::string> vmm_release_order;
     std::vector<TwoPassStageMetric> stage_metrics; // Always 5 entries (A, B1, C, B2, D)
     std::string muxed_output_path;
+    std::string saved_latent_path;
+    bool loaded_from_latent = false;
 };
 
 struct TwoPassBackendHooks {
@@ -199,5 +205,60 @@ bool run_cpu_euler_dit_pass(
     const models::h3::DualPassVelocityCallback& velocity_fn,
     DitPassResult& out_res,
     std::string* err = nullptr);
+
+// Controlled disk deduplication cache for VAE-encoded reference / ControlNet media latents.
+// Stored under r9700::default_cache_dir("latent_media") and bounded by 8 GiB LRU.
+struct LatentMediaCacheKeyInput {
+    std::string media_kind; // "ref_image", "ref_video", "control_video", "ref_audio"
+    std::string media_path;
+    std::string vae_path;
+    int32_t target_width = 0;
+    int32_t target_height = 0;
+    int32_t target_frames = 0;
+    bool extract_audio = false;
+    std::string extra_tag;
+};
+
+class LatentMediaCache {
+public:
+    explicit LatentMediaCache(
+        std::string cache_dir = {},
+        uint64_t max_bytes = r9700::kDefaultCacheMaxBytes,
+        bool enabled = true);
+
+    bool enabled() const noexcept { return enabled_; }
+    const std::string& cache_dir() const noexcept { return cache_dir_; }
+
+    static bool compute_key(
+        const LatentMediaCacheKeyInput& in,
+        std::string& out_hex,
+        std::string* err = nullptr);
+
+    bool get_video(
+        const std::string& key_hex,
+        EncodedRefVideoPayload& out_payload,
+        std::string* err = nullptr) const;
+
+    bool put_video(
+        const std::string& key_hex,
+        const EncodedRefVideoPayload& payload,
+        std::string* err = nullptr) const;
+
+    bool get_audio(
+        const std::string& key_hex,
+        EncodedRefAudioPayload& out_payload,
+        std::string* err = nullptr) const;
+
+    bool put_audio(
+        const std::string& key_hex,
+        const EncodedRefAudioPayload& payload,
+        std::string* err = nullptr) const;
+
+private:
+    std::string entry_path(const std::string& key_hex) const;
+    std::string cache_dir_;
+    uint64_t max_bytes_ = r9700::kDefaultCacheMaxBytes;
+    bool enabled_ = true;
+};
 
 } // namespace r9700::app

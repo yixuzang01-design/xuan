@@ -481,6 +481,7 @@ bool decode_video_vae_latents_core(
     std::map<GraphKey, GraphSlot> graph_cache;
 
     for (int32_t ci = 0; ci < num_chunks; ++ci) {
+        if (write_cursor >= out_num_frames) break;
         const int32_t t0 = ci * tok_chunk;
         const int32_t clip_t = single_frame ? tok_chunk : (std::min(t0 + tok_chunk + tok_overlap, z_len) - t0);
         if (clip_t > sess.max_chunk_t) {
@@ -488,6 +489,8 @@ bool decode_video_vae_latents_core(
             return false;
         }
         const int32_t clip_frames = clip_t * pt;
+        const TemporalChunkFramePlan fplan = plan_temporal_chunk_frames(
+            clip_frames, chunk_dec, frame_pre_pad, out_num_frames, write_cursor, single_frame);
 
         size_t t_cursor = 0;
         while (t_cursor < tile_jobs.size()) {
@@ -625,9 +628,27 @@ bool decode_video_vae_latents_core(
 
             const bool first_batch = (t_cursor == 0);
             const bool last_batch = (t_cursor + static_cast<size_t>(b_cur) >= tile_jobs.size());
-            kernels::launch_blend_spatial_tiles_rgb_f32(
-                sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
-                b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream);
+            // Skip always-discarded temporal edge frames (e.g. [0,3) and [20,23), 6/28 frames per chunk).
+            if (fplan.emit_len > 0 && fplan.needed_tail_frames > 0 &&
+                fplan.tail_start == fplan.emit_start + fplan.emit_len) {
+                kernels::launch_blend_spatial_tiles_rgb_f32(
+                    sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
+                    b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
+                    fplan.emit_start, fplan.emit_len + fplan.needed_tail_frames);
+            } else {
+                if (fplan.emit_len > 0) {
+                    kernels::launch_blend_spatial_tiles_rgb_f32(
+                        sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
+                        b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
+                        fplan.emit_start, fplan.emit_len);
+                }
+                if (fplan.needed_tail_frames > 0) {
+                    kernels::launch_blend_spatial_tiles_rgb_f32(
+                        sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
+                        b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
+                        fplan.tail_start, fplan.needed_tail_frames);
+                }
+            }
             if (prof && !check_hip(hipStreamSynchronize(stream), "sync_blend", err)) return false;
             auto ts4 = std::chrono::steady_clock::now();
             t_blend += std::chrono::duration<double>(ts4 - ts2).count();
@@ -652,19 +673,17 @@ bool decode_video_vae_latents_core(
         };
 
         if (single_frame) {
-            emit_len = std::max(0, std::min(1, out_num_frames - write_cursor));
-            if (!finalize_and_emit(d_chunk_acc, nullptr, emit_len, frame_pre_pad, 0)) return false;
+            emit_len = fplan.emit_len;
+            if (!finalize_and_emit(d_chunk_acc, nullptr, emit_len, fplan.emit_start, 0)) return false;
             prev_tail_frames = 0;
         } else {
-            const int32_t f0_len = std::max(0, std::min(chunk_dec, clip_frames) - frame_pre_pad);
-            emit_len = std::max(0, std::min(f0_len, out_num_frames - write_cursor));
-            if (!finalize_and_emit(d_chunk_acc, d_prev_tail, emit_len, frame_pre_pad, prev_tail_frames)) return false;
-            const int32_t f1_start = chunk_dec + frame_pre_pad;
-            prev_tail_frames = std::max(0, clip_frames - f1_start);
-            if (prev_tail_frames > 0 && (write_cursor + emit_len) < out_num_frames) {
+            emit_len = fplan.emit_len;
+            if (!finalize_and_emit(d_chunk_acc, d_prev_tail, emit_len, fplan.emit_start, prev_tail_frames)) return false;
+            prev_tail_frames = fplan.prev_tail_frames;
+            if (fplan.needed_tail_frames > 0) {
                 if (!check_hip(hipMemcpyAsync(
-                        d_prev_tail, d_chunk_acc + static_cast<size_t>(f1_start) * frame_elems,
-                        static_cast<size_t>(prev_tail_frames) * frame_elems * 4ULL,
+                        d_prev_tail, d_chunk_acc + static_cast<size_t>(fplan.tail_start) * frame_elems,
+                        static_cast<size_t>(fplan.needed_tail_frames) * frame_elems * 4ULL,
                         hipMemcpyDeviceToDevice, stream), "d2d_tail", err)) return false;
             }
         }

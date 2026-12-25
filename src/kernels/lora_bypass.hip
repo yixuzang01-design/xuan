@@ -9,12 +9,251 @@ namespace {
 
 using bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
 using f32x8  = float  __attribute__((ext_vector_type(8)));
+using i32x2  = int    __attribute__((ext_vector_type(2)));
+using i32x8  = int    __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
 #else
     __syncthreads();
+#endif
+}
+
+#if defined(__gfx1201__) || defined(__gfx1200__)
+__device__ __forceinline__ uint32_t pack_2xf32_to_bf16_u32(float a, float b) {
+    const uint32_t ua = __float_as_uint(a);
+    const uint32_t ub = __float_as_uint(b);
+    const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+    const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
+#else
+    return (ra >> 16) | (rb & 0xFFFF0000u);
+#endif
+}
+
+__device__ __forceinline__ ulong2 load_i8_row16_safe(
+    const int8_t* __restrict__ base,
+    int32_t row,
+    int32_t col,
+    int32_t max_rows,
+    int32_t K)
+{
+    if (row >= max_rows || col >= K) {
+        return ulong2{0ULL, 0ULL};
+    }
+    const int8_t* ptr = base + static_cast<int64_t>(row) * K + col;
+    if (col + 16 <= K && ((reinterpret_cast<uintptr_t>(ptr) & 15ULL) == 0ULL)) {
+        return *reinterpret_cast<const ulong2*>(ptr);
+    }
+    const int32_t rem = K - col;
+    const int32_t cnt = rem < 16 ? rem : 16;
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+    #pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+        if (i < cnt) {
+            lo |= static_cast<uint64_t>(static_cast<uint8_t>(ptr[i])) << (i * 8);
+        }
+        if (i + 8 < cnt) {
+            hi |= static_cast<uint64_t>(static_cast<uint8_t>(ptr[i + 8])) << (i * 8);
+        }
+    }
+    return ulong2{lo, hi};
+}
+
+template <int32_t ROWS>
+__device__ __forceinline__ void smem_store_i8_tile16(
+    uint64_t (&smem)[ROWS][8],
+    int32_t row,
+    int32_t c16,
+    ulong2 val)
+{
+    const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
+    const int32_t swap_lo  = (row >> 1) & 1;
+    const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
+    *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+}
+#endif
+
+// Hadamard-rotated INT8 Stage 1 zero-reread WMMA kernel:
+// Directly consumes act_q_i8 [M_pad, K] + act_scale_f32 [M] from the preceding convrot_quant_i8
+// kernel and computes lora_tmp_bf16[M, R_pad] = (act_q_i8 @ a_rot_i8^T) * act_scale * a_scale.
+// Macro-tile: BM=128, BR=32, BK=64. 8 Wave32s (8 M-waves x 1 R-wave -> 16x32 / wave, 1x2 WMMAs).
+// Direct coalesced b128 (uint4) store to lora_tmp_bf16[gm, r_base + wr*16 + half*8 .. +7] with zero epilogue LDS.
+template <bool A_TILED, bool A_PRESWIZ, bool K_ALIGNED64>
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
+void lora_stage1_rot_i8_wmma_kernel(
+    const int8_t* __restrict__ act_q_i8,
+    const float* __restrict__ act_scale_f32,
+    const int8_t* __restrict__ a_rot_i8,
+    const float* __restrict__ a_scale_f32,
+    __hip_bfloat16* __restrict__ lora_tmp_bf16,
+    int32_t M,
+    int32_t K,
+    int32_t R_pad,
+    int32_t num_k_tiles)
+{
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    struct alignas(16) SharedRotStage1 {
+        uint64_t sAct[128][8]; // 8,192 B
+        uint64_t sArot[32][8]; // 2,048 B
+    };
+    static_assert(sizeof(SharedRotStage1) == 10240, "SharedRotStage1 must be 10240 B");
+    __shared__ SharedRotStage1 sh;
+
+    const int32_t r_base = static_cast<int32_t>(blockIdx.x) * 32;
+    const int32_t pid_m  = static_cast<int32_t>(blockIdx.y);
+    const int32_t m_base = pid_m * 128;
+    const int32_t tid    = static_cast<int32_t>(threadIdx.x);
+    const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
+
+    const int32_t lin0 = tid;
+    const int32_t lin1 = tid + 256;
+    const int32_t r0   = lin0 >> 2; // 0..63
+    const int32_t r1   = lin1 >> 2; // 64..127
+    const int32_t c0   = lin0 & 3;  // 0..3
+    const int32_t c1   = lin1 & 3;  // 0..3
+
+    const int32_t ar   = tid >> 2;  // 0..31 when tid < 128
+    const int32_t ac   = tid & 3;
+    const int32_t gr_load = r_base + ar;
+
+    const int8_t* act_tile_kt = act_q_i8 + static_cast<int64_t>(pid_m) * num_k_tiles * 8192;
+
+    auto fetch_act = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
+        if constexpr (A_TILED && K_ALIGNED64) {
+            v0 = *reinterpret_cast<const ulong2*>(p_tile + v_off);
+            v1 = *reinterpret_cast<const ulong2*>(p_tile + v_off + 4096u);
+        } else if constexpr (K_ALIGNED64) {
+            const int32_t gm0 = m_base + r0;
+            const int32_t gm1 = m_base + r1;
+            const int32_t gk0 = kt * 64 + c0 * 16;
+            const int32_t gk1 = kt * 64 + c1 * 16;
+            v0 = (gm0 < M) ? *reinterpret_cast<const ulong2*>(act_q_i8 + static_cast<int64_t>(gm0) * K + gk0)
+                           : ulong2{0ULL, 0ULL};
+            v1 = (gm1 < M) ? *reinterpret_cast<const ulong2*>(act_q_i8 + static_cast<int64_t>(gm1) * K + gk1)
+                           : ulong2{0ULL, 0ULL};
+        } else {
+            v0 = load_i8_row16_safe(act_q_i8, m_base + r0, kt * 64 + c0 * 16, M, K);
+            v1 = load_i8_row16_safe(act_q_i8, m_base + r1, kt * 64 + c1 * 16, M, K);
+        }
+    };
+
+    auto fetch_arot = [&](int32_t kt) __attribute__((always_inline)) -> ulong2 {
+        if (tid >= 128) return ulong2{0ULL, 0ULL};
+        if constexpr (K_ALIGNED64) {
+            if (gr_load < R_pad) {
+                return *reinterpret_cast<const ulong2*>(a_rot_i8 + static_cast<int64_t>(gr_load) * K + kt * 64 + ac * 16);
+            }
+            return ulong2{0ULL, 0ULL};
+        } else {
+            return load_i8_row16_safe(a_rot_i8, gr_load, kt * 64 + ac * 16, R_pad, K);
+        }
+    };
+
+    auto store_tiles = [&](ulong2 v0, ulong2 v1, ulong2 va) __attribute__((always_inline)) {
+        if constexpr (A_TILED && A_PRESWIZ && K_ALIGNED64) {
+            uint8_t* smem = reinterpret_cast<uint8_t*>(sh.sAct);
+            *reinterpret_cast<ulong2*>(smem + v_off + 4096u) = v1;
+            *reinterpret_cast<ulong2*>(smem + v_off)         = v0;
+        } else {
+            smem_store_i8_tile16<128>(sh.sAct, r1, c1, v1);
+            smem_store_i8_tile16<128>(sh.sAct, r0, c0, v0);
+        }
+        if (tid < 128) {
+            smem_store_i8_tile16<32>(sh.sArot, ar, ac, va);
+        }
+    };
+
+    const int32_t wave_id = tid >> 5;         // 0..7 -> M-wave
+    const int32_t lane    = tid & 31;
+    const int32_t half    = lane >> 4;        // 0 or 1
+    const int32_t idx16   = lane & 15;        // 0..15
+    const int32_t rAct0   = wave_id * 16 + idx16;
+    const uint32_t sAct_base  = static_cast<uint32_t>(rAct0 * 64 + ((half ^ ((rAct0 >> 1) & 7)) << 3));
+    const uint32_t sArot_base = static_cast<uint32_t>(idx16 * 64 + ((half ^ ((idx16 >> 1) & 7)) << 3));
+
+    const bool has_wr1 = (r_base + 16 < R_pad);
+    i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    i32x8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    // Prologue: load kt = 0
+    {
+        ulong2 v0, v1;
+        fetch_act(0, act_tile_kt, v0, v1);
+        const ulong2 va = fetch_arot(0);
+        store_tiles(v0, v1, va);
+    }
+    lds_barrier_gfx12();
+
+    const uint8_t* smemAct  = reinterpret_cast<const uint8_t*>(sh.sAct);
+    const uint8_t* smemArot = reinterpret_cast<const uint8_t*>(sh.sArot);
+
+    for (int32_t kt = 0; kt < num_k_tiles; ++kt) {
+        const bool has_next = (kt + 1 < num_k_tiles);
+        const int32_t next_kt = has_next ? (kt + 1) : kt;
+        if constexpr (A_TILED && K_ALIGNED64) {
+            act_tile_kt += has_next ? 8192 : 0;
+        }
+        ulong2 nv0, nv1;
+        fetch_act(next_kt, act_tile_kt, nv0, nv1);
+        const ulong2 nva = fetch_arot(next_kt);
+        __builtin_amdgcn_sched_barrier(0);
+
+        // 4 WMMA K-steps of 16 bytes (BK=64)
+        // Arg0 = a_rot (R -> half*8 + 0..7), Arg1 = act (M -> idx16)
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            const uint32_t offAct  = sAct_base  ^ (kk << 4);
+            const uint32_t offArot = sArot_base ^ (kk << 4);
+            const i32x2 act_f = *reinterpret_cast<const i32x2*>(smemAct  + offAct);
+            const i32x2 a_f0  = *reinterpret_cast<const i32x2*>(smemArot + offArot);
+            acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_f0, true, act_f, acc0, false);
+            if (has_wr1) {
+                const i32x2 a_f1 = *reinterpret_cast<const i32x2*>(smemArot + offArot + 1024u);
+                acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_f1, true, act_f, acc1, false);
+            }
+        }
+        lds_barrier_gfx12();
+        if (has_next) {
+            store_tiles(nv0, nv1, nva);
+            lds_barrier_gfx12();
+        }
+    }
+
+    const int32_t gm = m_base + wave_id * 16 + idx16;
+    if (gm < M) {
+        const float act_s = act_scale_f32[gm];
+        __hip_bfloat16* dst = lora_tmp_bf16 + static_cast<int64_t>(gm) * R_pad;
+
+        auto store_vec8 = [&](int32_t gr0, const i32x8& acc) __attribute__((always_inline)) {
+            const float4 sc_lo = *reinterpret_cast<const float4*>(a_scale_f32 + gr0);
+            const float4 sc_hi = *reinterpret_cast<const float4*>(a_scale_f32 + gr0 + 4);
+            const uint4 pk = make_uint4(
+                pack_2xf32_to_bf16_u32(static_cast<float>(acc[0]) * (act_s * sc_lo.x),
+                                       static_cast<float>(acc[1]) * (act_s * sc_lo.y)),
+                pack_2xf32_to_bf16_u32(static_cast<float>(acc[2]) * (act_s * sc_lo.z),
+                                       static_cast<float>(acc[3]) * (act_s * sc_lo.w)),
+                pack_2xf32_to_bf16_u32(static_cast<float>(acc[4]) * (act_s * sc_hi.x),
+                                       static_cast<float>(acc[5]) * (act_s * sc_hi.y)),
+                pack_2xf32_to_bf16_u32(static_cast<float>(acc[6]) * (act_s * sc_hi.z),
+                                       static_cast<float>(acc[7]) * (act_s * sc_hi.w)));
+            *reinterpret_cast<uint4*>(dst + gr0) = pk;
+        };
+
+        const int32_t gr0 = r_base + half * 8;
+        if (gr0 + 8 <= R_pad) {
+            store_vec8(gr0, acc0);
+        }
+        if (has_wr1) {
+            const int32_t gr1 = r_base + 16 + half * 8;
+            if (gr1 + 8 <= R_pad) {
+                store_vec8(gr1, acc1);
+            }
+        }
+    }
 #endif
 }
 
@@ -507,6 +746,51 @@ void launch_lora_bypass_swiglu_bf16(
         w.a_bf16, w.scale_f32, tmp_bf16,
         M, w.K, w.R, in_stride, 0);
     dispatch_stage2(tmp_bf16, w, y_inout_bf16, M, out_row_stride_elems, gated_res, stream);
+}
+
+void launch_lora_stage1_rot_i8(
+    const int8_t* act_q_i8,
+    const float* act_scale_f32,
+    const LoraBypassView& w,
+    __hip_bfloat16* lora_tmp_bf16,
+    int32_t M,
+    bool a_tiled,
+    hipStream_t stream,
+    bool a_preswizzled)
+{
+    if (!w.rot_i8_active() || !act_q_i8 || !act_scale_f32 || !lora_tmp_bf16 || M <= 0) return;
+    const int32_t num_k_tiles = (w.K + 63) / 64;
+    const bool k_aligned64 = ((w.K & 63) == 0);
+    const dim3 grid(
+        static_cast<uint32_t>((w.R_pad + 31) / 32),
+        static_cast<uint32_t>((M + 127) / 128),
+        1u);
+    const dim3 block(256);
+    if (k_aligned64) {
+        if (a_tiled) {
+            if (a_preswizzled) {
+                hipLaunchKernelGGL(
+                    (lora_stage1_rot_i8_wmma_kernel<true, true, true>), grid, block, 0, stream,
+                    act_q_i8, act_scale_f32, w.a_rot_i8, w.a_scale, lora_tmp_bf16,
+                    M, w.K, w.R_pad, num_k_tiles);
+            } else {
+                hipLaunchKernelGGL(
+                    (lora_stage1_rot_i8_wmma_kernel<true, false, true>), grid, block, 0, stream,
+                    act_q_i8, act_scale_f32, w.a_rot_i8, w.a_scale, lora_tmp_bf16,
+                    M, w.K, w.R_pad, num_k_tiles);
+            }
+        } else {
+            hipLaunchKernelGGL(
+                (lora_stage1_rot_i8_wmma_kernel<false, false, true>), grid, block, 0, stream,
+                act_q_i8, act_scale_f32, w.a_rot_i8, w.a_scale, lora_tmp_bf16,
+                M, w.K, w.R_pad, num_k_tiles);
+        }
+    } else {
+        hipLaunchKernelGGL(
+            (lora_stage1_rot_i8_wmma_kernel<false, false, false>), grid, block, 0, stream,
+            act_q_i8, act_scale_f32, w.a_rot_i8, w.a_scale, lora_tmp_bf16,
+            M, w.K, w.R_pad, num_k_tiles);
+    }
 }
 
 } // namespace r9700::kernels

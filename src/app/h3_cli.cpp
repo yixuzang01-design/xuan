@@ -104,6 +104,7 @@ void print_usage() {
               << "    --mode <t2va|ref2va|fl2va|rv2v|h3_image> --prompt <text|@file> [--negative-prompt <text>]\n"
               << "    [--width W --height H | --resolution 544p|1088p|544p+1088p] [--frames 17k+5]\n"
               << "    [--twopass] [--pass2-width W --pass2-height H] [--pass2-steps N] [--pass2-denoise F] [--lock-audio 0|1]\n"
+              << "    [--save-latent [path|auto]] [--from-latent <path>]\n"
               << "    [--first-frame img] [--last-frame img] [--guide idx:path[:strength]]\n"
               << "    [--ref-image img] [--ref-image-size match|max|32N] [--ref-video mp4] [--ref-audio wav]\n"
               << "    [--lora path[:strength]] [--pass2-lora path[:strength]] [--cfg F] [--pass2-cfg F]\n"
@@ -224,6 +225,14 @@ bool parse_h3_cli_args(const std::vector<std::string>& args, ParsedCli& out, std
                 out.render.no_prompt_cache = true;
             } else if (a == "--keep-qwen-pagecache") {
                 out.render.keep_qwen_pagecache = true;
+            } else if (a == "--save-latent") {
+                if (i + 1 < args.size() && !args[i + 1].empty() && !args[i + 1].starts_with("--")) {
+                    out.render.save_latent_path = args[++i];
+                } else {
+                    out.render.save_latent_path = "auto";
+                }
+            } else if (a == "--from-latent") {
+                if (!need_val(i, a, out.render.from_latent_path) || out.render.from_latent_path.empty()) return set_err(err, "empty --from-latent");
             } else if (a == "--reuse-kv") {
                 if (!need_val(i, a, v) || (v != "0" && v != "1")) return set_err(err, "--reuse-kv expects 0 or 1");
                 out.render.reuse_kv = (v == "1");
@@ -237,7 +246,7 @@ bool parse_h3_cli_args(const std::vector<std::string>& args, ParsedCli& out, std
                 if (!need_val(i, a, out.render.models_dir) || out.render.models_dir.empty()) return set_err(err, "empty --models-dir");
             } else return set_err(err, "unknown render option: " + a);
         }
-        if (!has_prompt) return set_err(err, "render requires --prompt <text|@file>");
+        if (!has_prompt && out.render.from_latent_path.empty()) return set_err(err, "render requires --prompt <text|@file> (or --from-latent <path>)");
         if (!out.render.has_dense_steps && out.render.dense_steps > out.render.steps) out.render.dense_steps = out.render.steps;
         if (out.render.dense_steps > out.render.steps) return set_err(err, "--dense-steps cannot exceed --steps");
         return contains_forbidden_quant_token(out.render.models_dir, &hit) ? set_err(err, "INT4 redline in --models-dir: " + hit) : true;

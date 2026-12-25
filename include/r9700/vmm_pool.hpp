@@ -12,8 +12,10 @@ struct VmmSubRange {
     size_t size = 0;
 };
 
-// Pure CPU helpers for VMM granularity alignment and sub-range layout verification.
+// Pure CPU helpers for VMM granularity alignment, 64 MiB VA reservation alignment,
+// and sub-range layout verification.
 size_t vmm_align_up(size_t bytes, size_t granularity = (2ULL << 20));
+size_t vmm_virtual_reserve_alignment(size_t page_granularity = (2ULL << 20));
 bool vmm_plan_ranges(const std::vector<size_t>& request_sizes,
                      size_t sub_alignment,
                      size_t page_granularity,
@@ -30,7 +32,8 @@ bool vmm_validate_ranges(const std::vector<VmmSubRange>& ranges,
 // with automatic fallback to hipMalloc / hipFree when VMM is unsupported.
 class VmmPool {
 public:
-    static constexpr size_t kDefaultGranularity = 2ULL * 1024ULL * 1024ULL; // 2 MiB
+    static constexpr size_t kDefaultGranularity = 2ULL * 1024ULL * 1024ULL;      // 2 MiB physical pages
+    static constexpr size_t kVirtualReserveAlignment = 64ULL * 1024ULL * 1024ULL; // 64 MiB VA align (UTCL2 frag=14)
 
     VmmPool() = default;
     ~VmmPool();
@@ -64,8 +67,10 @@ public:
     bool has_active_stage() const { return stage_ptr_ != nullptr; }
     int device_id() const { return device_id_; }
     size_t granularity() const { return granularity_; }
+    size_t virtual_alignment() const { return va_alignment_; }
     void* stage_base() const { return stage_ptr_; }
     size_t stage_mapped_bytes() const { return mapped_bytes_; }
+    size_t stage_reserved_bytes() const { return reserved_bytes_; }
     size_t stage_requested_bytes() const { return requested_bytes_; }
     const std::string& last_status() const { return last_status_; }
 
@@ -76,9 +81,11 @@ private:
     bool using_vmm_ = false;
     bool stage_is_vmm_ = false;
     size_t granularity_ = kDefaultGranularity;
+    size_t va_alignment_ = kVirtualReserveAlignment;
 
     uint8_t* stage_ptr_ = nullptr;
     size_t mapped_bytes_ = 0;
+    size_t reserved_bytes_ = 0;
     size_t requested_bytes_ = 0;
     size_t sub_offset_ = 0;
     hipMemGenericAllocationHandle_t alloc_handle_{};

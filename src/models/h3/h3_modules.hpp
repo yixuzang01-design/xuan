@@ -375,6 +375,102 @@ void launch_writeback_audio_post_step_f64acc(
     bool lock_audio,
     hipStream_t stream);
 
+// W4-MODULES: Dual-Clock b-Exact ABM32-PEC fused single-step kernel (FP64 accumulation).
+// Computes: x^{(n+1)} = x^{(n)} + c0 * v^{(n)} + c1 * v^{(n-1)} + c2 * v^{(n-2)}
+// with optional fused CFG (when cfg_scale > 1.0f && d_v_uncond != nullptr) and optional
+// in-place history shift (d_v_hist2 <- d_v_hist1, d_v_hist1 <- v^{(n)}).
+// Red-team guardrail: whenever d_mask_t != nullptr and mask > 0.0f (FL2VA keyframes and
+// soft-feathered boundary pixels), strictly forces 1st-order Euler (c0 = dt_euler, c1 = c2 = 0).
+// Mask indexing: when mask_len == 0, reads d_mask_t[idx]; when mask_len > 0, reads
+// d_mask_t[(idx / mask_inner_stride) % mask_len] (e.g., mask_inner_stride=H*W, mask_len=T for video).
+void launch_cfg_abm32_pec_step_f64acc(
+    float* d_x_inout,
+    const float* d_x_model_in,
+    const float* d_v_cond,
+    const float* d_v_uncond,
+    float* d_v_hist1,
+    float* d_v_hist2,
+    size_t n,
+    float cfg_scale,
+    double c0,
+    double c1,
+    double c2,
+    double dt_euler,
+    bool update_history,
+    const float* d_mask_t,
+    size_t mask_inner_stride,
+    size_t mask_len,
+    uint32_t* d_nan_flag,
+    hipStream_t stream);
+
+// W4-MODULES: Build phase-aligned 4x4x4 (=64) 3D spatiotemporal cube permutation table on host.
+// Produces an exact bijection perm_idx[0..T*H*W-1] (gather: perm_pos -> linear_pos) such that
+// interior 4x4x4 cubes align to 64-token Spark Attention block boundaries given seg_offset.
+// Boundary shell tokens fill the leading phase prefix (64 - seg_offset % 64) % 64 and trailing tail.
+// Works for Cond/Uncond with independent seg_offset and RV2V multi-frame CondVideo segments.
+void build_cube4x4x4_perm_table_host(
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t seg_offset,
+    int32_t base_linear_index,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr);
+
+// W4-MODULES: 128-bit vectorized forward token permutation (out_perm[p] = in_linear[perm_idx[p]]).
+// Out-of-place (in_linear_bf16 != out_perm_bf16). Supports optional indirect linear d_ctrl_embed
+// residual addition: if d_ctrl_embed_linear_bf16 != nullptr and src < ctrl_tokens, adds
+// ctrl_scale * d_ctrl_embed_linear_bf16[perm_idx[p]].
+void launch_permute_tokens_bf16(
+    const __hip_bfloat16* in_linear_bf16,
+    __hip_bfloat16* out_perm_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t src_tokens,
+    int32_t hidden,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    int32_t ctrl_tokens,
+    float ctrl_scale,
+    hipStream_t stream);
+
+// W4-MODULES: 128-bit vectorized inverse token permutation (out_linear[perm_idx[p]] = in_perm[p]).
+// Out-of-place (in_perm_bf16 != out_linear_bf16). Supports optional linear d_ctrl_embed
+// residual addition at dst = perm_idx[p].
+void launch_unpermute_tokens_bf16(
+    const __hip_bfloat16* in_perm_bf16,
+    __hip_bfloat16* out_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t dst_tokens,
+    int32_t hidden,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    int32_t ctrl_tokens,
+    float ctrl_scale,
+    hipStream_t stream);
+
+// W4-MODULES: 128-bit vectorized in-place indirect linear residual addition on permuted tokens:
+// x_perm_bf16[p] += ctrl_scale * d_ctrl_embed_linear_bf16[perm_idx[p]] (skips if perm_idx[p] < 0 or >= ctrl_tokens).
+void launch_add_indexed_residual_bf16(
+    __hip_bfloat16* x_perm_bf16,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t ctrl_tokens,
+    int32_t hidden,
+    float ctrl_scale,
+    hipStream_t stream);
+
+// W4-MODULES: 128-bit vectorized forward permutation for F32 per-token rows (e.g. RoPE cos/sin).
+// out_perm_f32[p, :] = in_linear_f32[perm_idx[p], :]. Out-of-place.
+void launch_permute_rows_f32(
+    const float* in_linear_f32,
+    float* out_perm_f32,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t src_tokens,
+    int32_t row_dim,
+    hipStream_t stream);
+
 class H3NonBlockModules {
 public:
     // Chunk size for F32 patch projection / FinalLayer modulation to bound proj_f32 VRAM (~336 MiB max)

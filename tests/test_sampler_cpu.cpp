@@ -484,6 +484,306 @@ bool test_h3_cond_io_package() {
     return true;
 }
 
+bool test_track_a_1ulp_and_analytic_denoise() {
+    using namespace r9700::models::h3;
+
+    // 1. Verify exposed 1000-entry FP32 table matches build_simple_sigmas at 0-ULP, including idx=599 (end=0.40).
+    const auto table = build_discrete_flow_table_1000(12.0f);
+    CHECK(table.size() == 1000u, "DiscreteFlow table must have 1000 entries");
+    const auto sigs20 = build_simple_sigmas(20, 1.0f, 12.0f);
+    // Step 8 of 20 maps to idx = 1000 - (1 + 8*50) = 599 (t = 0.60, ControlNet end = 0.40 boundary).
+    CHECK(std::memcmp(&sigs20[8], &table[599], sizeof(float)) == 0,
+          "idx=599 (ControlNet end=0.40) must be 0-ULP identical to build_discrete_flow_table_1000");
+    CHECK_NEAR(table[599], 0.947368383f, 1e-9, "table[599] must match exact FP32 ComfyUI value");
+
+    // Confirm FP64 shift_sigma cast to float diverges at >= 500/1000 entries (the Track A 1-ULP bug).
+    int32_t ulp_diffs = 0;
+    for (int32_t i = 0; i < 1000; ++i) {
+        const double raw_t = static_cast<double>(i + 1) / 1000.0;
+        const float fp64_cast = static_cast<float>(sigma_from_base_clock(raw_t, 12.0));
+        if (std::memcmp(&fp64_cast, &table[static_cast<size_t>(i)], sizeof(float)) != 0) {
+            ++ulp_diffs;
+        }
+    }
+    CHECK(ulp_diffs >= 400, "Expected >=400 FP64-vs-FP32 1-ULP table differences documented by Track A");
+
+    // 2. Analytic b_0 = denoise eliminates int(steps / denoise) truncation bias for 3-step Pass-2.
+    for (float denoise : {0.40f, 0.50f, 0.55f}) {
+        const auto sigs3 = build_simple_sigmas(3, denoise, 12.0f, 1.0f);
+        CHECK(sigs3.size() == 4u, "3-step schedule must have 4 entries");
+        const float expected_s0 = time_snr_shift_f32(12.0f, denoise);
+        CHECK(std::memcmp(&sigs3[0], &expected_s0, sizeof(float)) == 0,
+              "3-step Pass-2 sigma[0] must match analytic b_0 = denoise at 0-ULP");
+        CHECK(sigs3[3] == 0.0f, "Final sigma must be 0.0f");
+        for (size_t i = 1; i < sigs3.size(); ++i) {
+            CHECK(sigs3[i] < sigs3[i - 1], "3-step sigmas must be strictly decreasing");
+        }
+    }
+
+    // 3. Pass-2 --fast-master power warp gamma = 1.25 shifts interior knots toward lower b while keeping b_0 exact.
+    const auto sigs3_lin = build_simple_sigmas(3, 0.50f, 12.0f, 1.0f);
+    const auto sigs3_pow = build_simple_sigmas(3, 0.50f, 12.0f, 1.25f);
+    CHECK(std::memcmp(&sigs3_lin[0], &sigs3_pow[0], sizeof(float)) == 0,
+          "gamma=1.25 must keep b_0 = denoise unchanged");
+    CHECK(sigs3_pow[1] < sigs3_lin[1] && sigs3_pow[2] < sigs3_lin[2],
+          "gamma=1.25 must concentrate interior knots toward finer low-sigma tail");
+    CHECK(sigs3_pow[3] == 0.0f, "gamma=1.25 terminal sigma must be 0.0f");
+
+    std::printf("[PASS] test_track_a_1ulp_and_analytic_denoise (fp64_vs_fp32_diffs=%d/1000)\n", ulp_diffs);
+    return true;
+}
+
+bool test_abm32_order_knot_pinning_and_guardrails() {
+    using namespace r9700::models::h3;
+
+    // Part A: Weight sum identity (c0 + c1 + c2 == dt_euler) & Red-team guardrail #1 (final k_p >= 2).
+    {
+        H3Abm32ScheduleConfig cfg;
+        cfg.steps = 12;
+        cfg.denoise = 1.0f;
+        cfg.shift_v = 12.0f;
+        cfg.shift_a = 3.0f;
+        cfg.gamma = 1.0f;
+        cfg.max_order = 3;
+        cfg.final_kp = 1; // Deliberately pass 1 to verify guardrail clamps final step k_p >= 2.
+
+        H3Abm32Schedule sched;
+        std::string err;
+        CHECK(build_abm32_schedule(cfg, sched, &err), err.c_str());
+        CHECK(sched.steps.size() == 12u, "ABM32 schedule steps size mismatch");
+
+        for (size_t n = 0; n < sched.steps.size(); ++n) {
+            const auto& st = sched.steps[n];
+            const double sum_v = static_cast<double>(st.video.c0) + static_cast<double>(st.video.c1) +
+                                 static_cast<double>(st.video.c2);
+            const double sum_a = static_cast<double>(st.audio.c0) + static_cast<double>(st.audio.c1) +
+                                 static_cast<double>(st.audio.c2);
+            CHECK_NEAR(sum_v, st.video.dt_euler, 1e-6, "Video ABM32 weights must sum to dt_euler");
+            CHECK_NEAR(sum_a, st.audio.dt_euler, 1e-6, "Audio ABM32 weights must sum to dt_euler");
+        }
+        // Guardrail #1: Final step (sigma_N = 0) must keep k_p >= 2.
+        CHECK(sched.steps.back().video.k_p >= 2, "Guardrail #1 violated: final video k_p dropped to 1");
+        CHECK(sched.steps.back().audio.k_p >= 2, "Guardrail #1 violated: final audio k_p dropped to 1");
+    }
+
+    // Part B: Smooth nonlinear dual-clock ODE convergence order verification (~3.0 vs Euler ~1.0).
+    // Solve dx_m / d(sigma_m) = f_m(b, x_m) where b = base_clock(sigma_m):
+    //   dx_m / db = f_m(b, x_m) * sigma_m'(b)
+    // Choose exact analytical solution x_m(b) = exp(alpha_m * (1 - b)) + beta_m * sin(omega_m * (1 - b))
+    // with nonlinear autonomous-coupled velocity f_m(b, x) = g_m(b) + lam_m * (x - x_exact(b)) + c_m * x^2 / (1 + x^2) ...
+    // Even simpler: genuine nonlinear ODE dx/d(sigma_m) = k_m * x + q_m * sin(x) + h_m(b) with exact closed-form
+    // solution x_exact_m(b) = 1.2 + 0.5 * cos(2.2 * b) + 0.3 * b^2, by setting:
+    //   v_m(b, x) = (x_exact_m'(b) / sigma_m'(b)) + lam_m * (x^2 - x_exact_m(b)^2) / (1.0 + x^2).
+    auto run_nonlinear_dual_clock = [](int32_t steps, int32_t max_order, int32_t final_kp,
+                                       double& err_v, double& err_a) -> bool {
+        constexpr float kShiftV = 12.0f;
+        constexpr float kShiftA = 3.0f;
+        auto x_exact_v = [](double b) { return 1.2 + 0.45 * std::cos(2.3 * b) + 0.25 * b * b; };
+        auto dx_db_v   = [](double b) { return -0.45 * 2.3 * std::sin(2.3 * b) + 0.50 * b; };
+        auto x_exact_a = [](double b) { return -0.6 + 0.55 * std::sin(2.7 * b) + 0.35 * b * b * b; };
+        auto dx_db_a   = [](double b) { return 0.55 * 2.7 * std::cos(2.7 * b) + 1.05 * b * b; };
+
+        H3SampleConfig scfg;
+        scfg.steps = steps;
+        scfg.denoise = 1.0f;
+        scfg.shift_v = kShiftV;
+        scfg.shift_a = kShiftA;
+        scfg.dense_steps = 1;
+
+        H3Abm32ScheduleConfig acfg;
+        acfg.steps = steps;
+        acfg.denoise = 1.0f;
+        acfg.shift_v = kShiftV;
+        acfg.shift_a = kShiftA;
+        acfg.gamma = 1.0f;
+        acfg.max_order = max_order;
+        acfg.final_kp = final_kp;
+
+        H3Abm32Schedule sched;
+        std::string err;
+        if (!build_abm32_schedule(acfg, sched, &err)) return false;
+
+        const float v_noise = static_cast<float>(x_exact_v(1.0));
+        const float a_noise = static_cast<float>(x_exact_a(1.0));
+        float v_out = 0.0f;
+        float a_out = 0.0f;
+        const bool ok = H3Sampler::sample_abm32_host(
+            scfg, acfg, &sched,
+            &v_noise, nullptr, &v_out, 1,
+            &a_noise, nullptr, &a_out, 1,
+            [&](const H3StepContext& ctx, const float* vx, const float* ax,
+                float* vpv, float* vpa, std::string*) -> bool {
+                const double b = sched.steps[static_cast<size_t>(ctx.step)].b;
+                const double xv = static_cast<double>(vx[0]);
+                const double xa = static_cast<double>(ax[0]);
+                const double xev = x_exact_v(b);
+                const double xea = x_exact_a(b);
+                const double dv = dx_db_v(b) / dsigma_db(b, static_cast<double>(kShiftV));
+                const double da = dx_db_a(b) / dsigma_db(b, static_cast<double>(kShiftA));
+                // Nonlinear feedback term vanishes along exact trajectory.
+                vpv[0] = static_cast<float>(dv + 0.35 * (xv * xv - xev * xev) / (1.0 + xv * xv));
+                vpa[0] = static_cast<float>(da + 0.35 * (xa * xa - xea * xea) / (1.0 + xa * xa));
+                return true;
+            },
+            &err);
+        if (!ok) return false;
+        err_v = std::fabs(static_cast<double>(v_out) - x_exact_v(0.0));
+        err_a = std::fabs(static_cast<double>(a_out) - x_exact_a(0.0));
+        return true;
+    };
+
+    double abm_v16 = 0.0, abm_a16 = 0.0;
+    double abm_v32 = 0.0, abm_a32 = 0.0;
+    double abm_v64 = 0.0, abm_a64 = 0.0;
+    double eul_v32 = 0.0, eul_a32 = 0.0;
+    double eul_v64 = 0.0, eul_a64 = 0.0;
+    CHECK(run_nonlinear_dual_clock(16, 3, 2, abm_v16, abm_a16), "ABM32 16-step ODE failed");
+    CHECK(run_nonlinear_dual_clock(32, 3, 2, abm_v32, abm_a32), "ABM32 32-step ODE failed");
+    CHECK(run_nonlinear_dual_clock(64, 3, 2, abm_v64, abm_a64), "ABM32 64-step ODE failed");
+    CHECK(run_nonlinear_dual_clock(32, 1, 1, eul_v32, eul_a32), "Euler 32-step ODE failed");
+    CHECK(run_nonlinear_dual_clock(64, 1, 1, eul_v64, eul_a64), "Euler 64-step ODE failed");
+
+    const double ord_v_16_32 = std::log2(abm_v16 / std::max(abm_v32, 1e-12));
+    const double ord_v_32_64 = std::log2(abm_v32 / std::max(abm_v64, 1e-12));
+    const double ord_a_16_32 = std::log2(abm_a16 / std::max(abm_a32, 1e-12));
+    const double ord_a_32_64 = std::log2(abm_a32 / std::max(abm_a64, 1e-12));
+    const double ord_eul_v   = std::log2(eul_v32 / std::max(eul_v64, 1e-12));
+    const double ord_eul_a   = std::log2(eul_a32 / std::max(eul_a64, 1e-12));
+
+    std::printf(
+        "[INFO] ABM32-b nonlinear ODE convergence: "
+        "video err(16/32/64)=%.3e/%.3e/%.3e order=%.2f/%.2f (Euler order=%.2f, err64=%.3e) | "
+        "audio err(16/32/64)=%.3e/%.3e/%.3e order=%.2f/%.2f (Euler order=%.2f, err64=%.3e)\n",
+        abm_v16, abm_v32, abm_v64, ord_v_16_32, ord_v_32_64, ord_eul_v, eul_v64,
+        abm_a16, abm_a32, abm_a64, ord_a_16_32, ord_a_32_64, ord_eul_a, eul_a64);
+
+    CHECK(ord_v_16_32 > 2.7 && ord_v_32_64 > 2.7, "Video ABM32-b convergence order must be ~3.0");
+    CHECK(ord_a_16_32 > 2.7 && ord_a_32_64 > 2.7, "Audio ABM32-b convergence order must be ~3.0");
+    CHECK(abm_v32 < eul_v32 * 0.05 && abm_a32 < eul_a32 * 0.05,
+          "ABM32-b must dramatically outperform 1st-order Euler");
+
+    // Part C: ControlNet Knot-Pinning (b_end = 1 - 0.40 = 0.60) + 1st-order restart across step jump.
+    {
+        H3Abm32ScheduleConfig cfg;
+        cfg.steps = 15;
+        cfg.denoise = 1.0f;
+        cfg.shift_v = 12.0f;
+        cfg.shift_a = 3.0f;
+        cfg.knot_pin_b_values = {0.60f}; // end = 0.40
+
+        H3Abm32Schedule sched;
+        std::string err;
+        CHECK(build_abm32_schedule(cfg, sched, &err), err.c_str());
+
+        int32_t pin_step = -1;
+        for (const auto& st : sched.steps) {
+            if (st.is_pinned_knot) {
+                pin_step = st.step;
+                CHECK_NEAR(st.b, 0.60, 1e-6, "Pinned knot must land exactly on b_end = 0.60");
+                CHECK(st.video.reset_history && st.audio.reset_history,
+                      "Pinned knot must trigger 1st-order history restart");
+                CHECK(st.video.c1 == 0.0f && st.video.c2 == 0.0f && st.video.k_p == 1 && st.video.k_c == 0,
+                      "Pinned knot must restart with pure 1st-order Euler predictor");
+                CHECK_NEAR(st.video.c0, st.video.dt_euler, 1e-7, "Restart step c0 must equal dt_euler");
+            }
+        }
+        CHECK(pin_step > 0 && pin_step < cfg.steps - 1, "Expected interior pinned knot at b = 0.60");
+        // Step right after restart must ramp up to k_c = 2, k_p = 2, then k_c = 3.
+        CHECK(sched.steps[static_cast<size_t>(pin_step + 1)].video.k_c == 2,
+              "Step after restart must ramp corrector to order 2");
+        if (pin_step + 2 < cfg.steps) {
+            CHECK(sched.steps[static_cast<size_t>(pin_step + 2)].video.k_c == 3,
+                  "Two steps after restart must recover order-3 AM3 corrector");
+        }
+
+        // Piecewise-constant-in-sigma velocity with huge jump at b_pin = 0.60f: exact when pinned & restarted!
+        const double b_pin = static_cast<double>(0.60f);
+        H3SampleConfig scfg;
+        scfg.steps = cfg.steps;
+        scfg.shift_v = 12.0f;
+        scfg.shift_a = 3.0f;
+        const float v_noise = 2.0f;
+        const float a_noise = -1.0f;
+        float v_out = 0.0f, a_out = 0.0f;
+        const bool ok = H3Sampler::sample_abm32_host(
+            scfg, cfg, &sched,
+            &v_noise, nullptr, &v_out, 1,
+            &a_noise, nullptr, &a_out, 1,
+            [&](const H3StepContext& ctx, const float*, const float*,
+                float* vpv, float* vpa, std::string*) -> bool {
+                const double b = sched.steps[static_cast<size_t>(ctx.step)].b;
+                // ControlNet active on (b_pin, 1.0], inactive on [0.0, b_pin].
+                vpv[0] = (b > b_pin + 1e-9) ? 4.0f : -2.5f;
+                vpa[0] = (b > b_pin + 1e-9) ? -3.0f : 1.5f;
+                return true;
+            },
+            &err);
+        CHECK(ok, err.c_str());
+        const double sv_pin = sigma_from_base_clock(b_pin, 12.0);
+        const double sa_pin = sigma_from_base_clock(b_pin, 3.0);
+        const double exp_v = 2.0 + 4.0 * (sv_pin - 1.0) + (-2.5) * (0.0 - sv_pin);
+        const double exp_a = -1.0 + (-3.0) * (sa_pin - 1.0) + 1.5 * (0.0 - sa_pin);
+        CHECK_NEAR(v_out, exp_v, 1e-5, "Knot-Pinned restart failed exact piecewise jump integration (video)");
+        CHECK_NEAR(a_out, exp_a, 1e-5, "Knot-Pinned restart failed exact piecewise jump integration (audio)");
+    }
+
+    // Part D: Pass-2 --fast-master 3-step denoise=0.50 gamma=1.25 ABM32 schedule sanity & final k_p>=2 check.
+    {
+        H3Abm32ScheduleConfig p2cfg;
+        p2cfg.steps = 3;
+        p2cfg.denoise = 0.50f;
+        p2cfg.shift_v = 12.0f;
+        p2cfg.shift_a = 3.0f;
+        p2cfg.gamma = 1.25f;
+        p2cfg.lock_audio = true;
+        p2cfg.final_kp = 1; // Must be clamped to >= 2 by guardrail #1.
+        H3Abm32Schedule p2sched;
+        std::string err;
+        CHECK(build_abm32_schedule(p2cfg, p2sched, &err), err.c_str());
+        CHECK(p2sched.steps.size() == 3u, "Pass-2 3-step ABM32 schedule size mismatch");
+        CHECK_NEAR(p2sched.base_clock_b[0], 0.50, 1e-9, "Pass-2 b_0 must equal analytic denoise=0.50");
+        CHECK(p2sched.steps[2].video.k_p >= 2, "Pass-2 final step must enforce k_p >= 2 guardrail");
+        for (const auto& st : p2sched.steps) {
+            const double sum_v = static_cast<double>(st.video.c0) + static_cast<double>(st.video.c1) +
+                                 static_cast<double>(st.video.c2);
+            CHECK_NEAR(sum_v, st.video.dt_euler, 1e-6, "Pass-2 gamma=1.25 weights must sum to dt_euler");
+        }
+    }
+
+    // Part D: Red-team guardrail #2: mask_t[i] > 0 forces 1st-order Euler while mask_t[i] == 0 runs ABM32.
+    {
+        H3Abm32ScheduleConfig acfg;
+        acfg.steps = 6;
+        acfg.shift_v = 12.0f;
+        acfg.shift_a = 3.0f;
+        H3Abm32Schedule sched;
+        std::string err;
+        CHECK(build_abm32_schedule(acfg, sched, &err), err.c_str());
+
+        std::vector<float> x_mixed = {1.0f, 1.0f, 1.0f};
+        std::vector<float> v1(3, 0.0f), v2(3, 0.0f);
+        const std::vector<float> mask = {0.0f, 0.25f, 1.0f};
+        float x_euler_ref = 1.0f;
+        float x_abm_ref = 1.0f;
+        float abm_v1 = 0.0f, abm_v2 = 0.0f;
+
+        for (int32_t s = 0; s < acfg.steps; ++s) {
+            const float v_val = 1.0f + 0.7f * static_cast<float>(s * s);
+            const std::vector<float> v_cur = {v_val, v_val, v_val};
+            abm32_step_host(x_mixed.data(), v_cur.data(), v1.data(), v2.data(), 3, sched.steps[static_cast<size_t>(s)].video, mask.data());
+            abm32_step_host(&x_abm_ref, &v_val, &abm_v1, &abm_v2, 1, sched.steps[static_cast<size_t>(s)].video, nullptr);
+            x_euler_ref += sched.steps[static_cast<size_t>(s)].video.dt_euler * v_val;
+        }
+        CHECK_NEAR(x_mixed[0], x_abm_ref, 1e-6, "Unmasked pixel (mask_t==0) must use full ABM32 update");
+        CHECK_NEAR(x_mixed[1], x_euler_ref, 1e-6, "Soft-masked pixel (mask_t=0.25) must fall back to Euler");
+        CHECK_NEAR(x_mixed[2], x_euler_ref, 1e-6, "Hard-masked pixel (mask_t=1.0) must fall back to Euler");
+        CHECK(std::fabs(x_abm_ref - x_euler_ref) > 1e-3f, "Test must distinguish ABM32 from Euler");
+    }
+
+    std::printf("[PASS] test_abm32_order_knot_pinning_and_guardrails\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -506,6 +806,8 @@ int main(int argc, char** argv) {
     if (!test_euler_ode_and_model_sampling_av_equivalence()) return 1;
     if (!test_denoise_half_and_lock_audio()) return 1;
     if (!test_h3_cond_io_package()) return 1;
-    std::printf("=== ALL 5 LANE 2 CPU UNIT TEST SUITES PASSED ===\n");
+    if (!test_track_a_1ulp_and_analytic_denoise()) return 1;
+    if (!test_abm32_order_knot_pinning_and_guardrails()) return 1;
+    std::printf("=== ALL 7 LANE 2 CPU UNIT TEST SUITES PASSED ===\n");
     return 0;
 }

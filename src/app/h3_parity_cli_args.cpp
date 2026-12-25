@@ -1,4 +1,5 @@
 #include "app/h3_parity_cli_args.hpp"
+#include "models/h3/h3_cond_io.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -254,6 +255,23 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--prompt-cache-dir") { r.prompt_cache_dir = std::string(v); return true; }
     if (f == "--no-prompt-cache") { r.no_prompt_cache = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--keep-qwen-pagecache") { r.keep_qwen_pagecache = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
+    if (f == "--save-latent") {
+        if (from_http_json) {
+            set_err(err, "--save-latent path is forbidden in HTTP requests");
+            return false;
+        }
+        r.save_latent_path = v.empty() ? std::string("auto") : std::string(v);
+        return true;
+    }
+    if (f == "--from-latent") {
+        if (from_http_json) {
+            set_err(err, "--from-latent path is forbidden in HTTP requests");
+            return false;
+        }
+        if (v.empty()) { set_err(err, "empty --from-latent"); return false; }
+        r.from_latent_path = std::string(v);
+        return true;
+    }
     if (f == "--reuse-kv") { r.reuse_kv = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--lock-audio") { r.lock_audio = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--ref-video-audio") {
@@ -397,6 +415,18 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             }
             continue;
         }
+        if (a == "--save-latent") {
+            if (from_http_json) {
+                set_err(err, "--save-latent is forbidden in HTTP requests");
+                return false;
+            }
+            if (i + 1 < args.size() && !args[i + 1].empty() && !args[i + 1].starts_with("--")) {
+                req.save_latent_path = args[++i];
+            } else {
+                req.save_latent_path = "auto";
+            }
+            continue;
+        }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -444,6 +474,8 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (k == "control_image_path") return std::string("--control-image");
         if (k == "control_inpaint_mask_path") return std::string("--control-inpaint-mask");
         if (k == "control_source_video_path") return std::string("--control-source-video");
+        if (k == "save_latent_path" || k == "save_latent") return std::string("--save-latent");
+        if (k == "from_latent_path" || k == "from_latent") return std::string("--from-latent");
         for (char& ch : k) if (ch == '_') ch = '-';
         return "--" + k;
     };
@@ -505,6 +537,53 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
 
 bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExecutionPlan& out_plan, std::string* err) {
     ParityCliRequest req = in_req;
+    const bool from_latent = !req.from_latent_path.empty();
+    H3TwoPassLatentMetadata probed_lmeta{};
+    bool has_probed_lmeta = false;
+    if (from_latent) {
+        req.twopass = true;
+        std::error_code fec;
+        if (std::filesystem::exists(req.from_latent_path, fec)) {
+            if (!H3CondIO::probe_twopass_latent_bundle_meta(req.from_latent_path, probed_lmeta, err)) {
+                return false;
+            }
+            has_probed_lmeta = true;
+            if (!req.mode_explicit && !probed_lmeta.mode.empty()) {
+                H3GenerationMode parsed_mode = req.mode;
+                if (parse_h3_generation_mode(probed_lmeta.mode, parsed_mode)) {
+                    req.mode = parsed_mode;
+                    req.mode_explicit = true;
+                }
+            }
+            if (!req.width_explicit && probed_lmeta.width > 0) {
+                req.width = probed_lmeta.width;
+                req.width_explicit = true;
+            }
+            if (!req.height_explicit && probed_lmeta.height > 0) {
+                req.height = probed_lmeta.height;
+                req.height_explicit = true;
+            }
+            if (!req.frames_explicit && probed_lmeta.frames > 0) {
+                req.frames = probed_lmeta.frames;
+                req.frames_explicit = true;
+            }
+            if (req.prompt.empty() && !probed_lmeta.prompt.empty()) {
+                req.prompt = probed_lmeta.prompt;
+            }
+            if (req.negative_prompt.empty() && !probed_lmeta.negative_prompt.empty()) {
+                req.negative_prompt = probed_lmeta.negative_prompt;
+            }
+            if (probed_lmeta.text_tokens > 0 && req.text_len == 128) {
+                req.text_len = probed_lmeta.text_tokens;
+            }
+            if (probed_lmeta.neg_text_tokens > 0 && req.neg_text_len == 32) {
+                req.neg_text_len = probed_lmeta.neg_text_tokens;
+            }
+        } else if (!req.plan_only && !req.dry_run) {
+            set_err(err, "--from-latent file does not exist: " + req.from_latent_path);
+            return false;
+        }
+    }
     if (req.twopass && !req.width_explicit && !req.height_explicit) { req.width = 960; req.height = 544; }
     bool has_guides = !req.first_frame_path.empty() || !req.last_frame_path.empty() || !req.guides.empty();
     bool has_refs = !req.ref_images.empty() || !req.ref_videos.empty() || !req.ref_audios.empty();
@@ -526,7 +605,9 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         !clean_p(req.control_video_path, "control-video") || !clean_p(req.control_image_path, "control-image") ||
         !clean_p(req.control_inpaint_mask_path, "control-inpaint-mask") ||
         !clean_p(req.control_source_video_path, "control-source-video") ||
-        !clean_p(req.prompt_cache_dir, "prompt-cache-dir")) {
+        !clean_p(req.prompt_cache_dir, "prompt-cache-dir") ||
+        !clean_p(req.save_latent_path, "save-latent") ||
+        !clean_p(req.from_latent_path, "from-latent")) {
         return false;
     }
     for (const auto& l : req.loras) if (!clean_p(l.path, "lora")) return false;
@@ -577,6 +658,33 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     for (const auto& vd : req.ref_videos) sp.ref_videos.push_back({vd.width > 0 ? vd.width : req.width, vd.height > 0 ? vd.height : req.height, vd.frame_count > 0 ? vd.frame_count : req.frames, vd.has_soundtrack, vd.soundtrack_audio_latent_t, nullptr, 0, nullptr, 0});
     int32_t def_at = temporal_shape(req.frames).audio_latent_t;
     for (const auto& au : req.ref_audios) sp.ref_audios.push_back({au.audio_latent_t > 0 ? au.audio_latent_t : def_at, nullptr, 0});
+    if (from_latent && has_probed_lmeta) {
+        auto align32 = [](int32_t v, int32_t fallback) -> int32_t {
+            int32_t x = v > 0 ? v : fallback;
+            x = std::max<int32_t>(32, x);
+            return ((x + 31) / 32) * 32;
+        };
+        if (sp.ref_images.empty() && sp.ref_videos.empty() && sp.ref_audios.empty()) {
+            for (const auto& vm : probed_lmeta.mm_video_metas) {
+                const int32_t vw = align32(static_cast<int32_t>(vm.shape[4]) * 16, req.width);
+                const int32_t vh = align32(static_cast<int32_t>(vm.shape[3]) * 16, req.height);
+                const bool is_pic = vm.prompt_tag.starts_with("<Picture") ||
+                                    vm.comfy_kind == static_cast<int32_t>(H3ComfySegmentKind::RefImg);
+                if (is_pic) {
+                    sp.ref_images.push_back({vw, vh, nullptr, 0});
+                } else {
+                    sp.ref_videos.push_back({vw, vh, req.frames, false, 0, nullptr, 0, nullptr, 0});
+                }
+            }
+            for (const auto& am : probed_lmeta.mm_audio_metas) {
+                const int32_t at = am.shape[3] > 0 ? static_cast<int32_t>(am.shape[3]) : def_at;
+                sp.ref_audios.push_back({at, nullptr, 0});
+            }
+        }
+        if (sp.mode == H3GenerationMode::FL2VA && sp.guides.empty()) {
+            sp.guides.push_back(H3GuideSpec::first_frame());
+        }
+    }
     if (!req.controlnet_path.empty()) {
         sp.controlnet.enabled = true;
         sp.controlnet.model_patch_path = req.controlnet_path;
@@ -620,8 +728,8 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     if (!validate_h3_full_mode_spec(sp, val, err)) return false;
     bool is_tp = val.twopass_plan.has_value();
     out_plan = {std::move(req), std::move(sp), std::move(val), {
-        {H3PipelineStageId::StageA_EncodeCond, "A", "StageA_EncodeCond", true, 11400.0, kParityVmmPostFreeGateMiB},
-        {H3PipelineStageId::StageB1_Pass1DiT, "B1", "StageB1_Pass1DiT", true, 22900.0, kParityVmmPostFreeGateMiB},
+        {H3PipelineStageId::StageA_EncodeCond, "A", "StageA_EncodeCond", !from_latent, 11400.0, kParityVmmPostFreeGateMiB},
+        {H3PipelineStageId::StageB1_Pass1DiT, "B1", "StageB1_Pass1DiT", !from_latent, 22900.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageC_LatentUpscale3D, "C", "StageC_LatentUpscale3D", is_tp, 23900.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageB2_Pass2DiT, "B2", "StageB2_Pass2DiT", is_tp, 24500.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageD_DecodeMux, "D", "StageD_DecodeMux", true, 7400.0, kParityVmmPostFreeGateMiB},
@@ -649,6 +757,12 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
        << ",\"video_vae_mode\":\"" << json_esc(r.video_vae_mode) << "\""
        << ",\"loras_count\":" << v.loras.size() << ",\"keyframes_count\":" << v.keyframes.size()
        << ",\"refs_count\":" << v.ref_blocks.size() << ",\"out_path\":\"" << json_esc(r.out_path) << "\"";
+    if (!r.save_latent_path.empty()) {
+        os << ",\"save_latent_path\":\"" << json_esc(resolve_save_latent_output_path(r)) << "\"";
+    }
+    if (!r.from_latent_path.empty()) {
+        os << ",\"from_latent_path\":\"" << json_esc(r.from_latent_path) << "\"";
+    }
     if (v.twopass_plan.has_value()) {
         const auto& tp = *v.twopass_plan;
         os << ",\"pass2\":{\"width\":" << tp.stage2_width << ",\"height\":" << tp.stage2_height << ",\"steps\":" << tp.stage2_sample_cfg.steps
@@ -657,6 +771,16 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
            << ",\"loras_count\":" << tp.stage2_loras.size() << "}";
     }
     os << "}"; return os.str();
+}
+
+std::string resolve_save_latent_output_path(const ParityCliRequest& req) {
+    if (req.save_latent_path.empty()) return {};
+    if (req.save_latent_path != "auto") return req.save_latent_path;
+    const std::filesystem::path out_p(req.out_path.empty() ? std::string("h3_out.mp4") : req.out_path);
+    const std::filesystem::path stem_p = out_p.has_parent_path()
+        ? (out_p.parent_path() / out_p.stem())
+        : out_p.stem();
+    return stem_p.string() + ".latent.safetensors";
 }
 
 } // namespace r9700::app

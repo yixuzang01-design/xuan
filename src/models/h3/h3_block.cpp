@@ -49,7 +49,8 @@ SparkMaskOffsets compute_full_spark_mask_offsets(
     off += align256(h * nq * d * sizeof(float));                               // q_blk_mean
     off += align256(h * nk * d * sizeof(float));                               // k_blk_mean
     off += align256(h * nk * d * sizeof(float));                               // v_blk_sum
-    off += align256(h * nq * nk * sizeof(uint16_t));                           // spark_scores
+    const size_t scores_stride = (nk + 7u) & ~size_t(7u);
+    off += align256(h * nq * scores_stride * sizeof(uint16_t));                // spark_scores
 
     SparkMaskOffsets res{};
     res.exact_idx_stride = stride;
@@ -77,7 +78,8 @@ SparkMaskOffsets compute_qchunk_spark_mask_offsets(
     off += align256(h * q_s_pad * d * sizeof(int8_t)); // q_i8
     off += align256(h * q_s_pad * sizeof(float));      // q_scale
     off += align256(h * nq * d * sizeof(float));       // q_blk_mean
-    off += align256(h * nq * nk * sizeof(uint16_t));   // spark_scores
+    const size_t scores_stride = (nk + 7u) & ~size_t(7u);
+    off += align256(h * nq * scores_stride * sizeof(uint16_t)); // spark_scores
 
     SparkMaskOffsets res{};
     res.exact_idx_stride = stride;
@@ -110,7 +112,9 @@ struct BlockWsLayout {
     size_t  adaln_bytes = 0;
     size_t  one_mod_bytes = 0;
     size_t  act_scale_bytes = 0;
+    size_t  lora_tmp_bytes = 0;
     size_t  act_q_bytes = 0;
+    size_t  mlp_act_q_bytes = 0;
     size_t  qkv_bytes = 0;
     size_t  stage_k_bytes = 0;
     size_t  kv_ws_bytes = 0;
@@ -161,12 +165,17 @@ BlockWsLayout compute_block_ws_layout(
             6ull * l.one_mod_bytes;
     }
 
-    l.act_scale_bytes = align256(static_cast<size_t>(l.scale_rows) * sizeof(float));
+    auto mlp_chunk_slab_bytes = [&](int32_t cs) -> std::pair<size_t, size_t> {
+        const size_t fc1_b = align256(static_cast<size_t>(cs) * static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16));
+        const size_t mq_b  = align256(static_cast<size_t>(kernels::tiled_a_padded_rows(cs)) * std::max(hidden, ffn));
+        return {fc1_b, mq_b};
+    };
 
     if (l.chunked_attn) {
-        l.act_q_bytes = align256(std::max(
-            static_cast<size_t>(kernels::tiled_a_padded_rows(l.attn_chunk)) * std::max(hidden, inner),
-            static_cast<size_t>(kernels::tiled_a_padded_rows(l.chunk_s)) * ffn));
+        // Attention-phase act_q only needs [attn_chunk, max(hidden, inner)].
+        // Separating mlp_act_q_bytes lets MLP expand chunk_s to fill existing slab0 at ZERO extra VRAM.
+        l.act_q_bytes = align256(
+            static_cast<size_t>(kernels::tiled_a_padded_rows(l.attn_chunk)) * std::max(hidden, inner));
         l.kv_ws_bytes = align256(kernels::attn_kv_workspace_bytes(max_s, cfg.num_heads, cfg.head_dim, true));
         l.q_ws_bytes  = align256(kernels::attn_q_chunk_workspace_bytes(
             l.attn_chunk, max_s, cfg.num_heads, cfg.head_dim, true, l.exact_stride_cap));
@@ -191,7 +200,6 @@ BlockWsLayout compute_block_ws_layout(
             ctrl_chunk, max_s, cfg.num_heads, cfg.head_dim, true, 0));
         const size_t ctrl_slab0 = l.kv_ws_bytes + ctrl_qkv_bytes + std::max(ctrl_q_ws_bytes, l.act_q_bytes);
 
-        l.fc1_bytes  = align256(static_cast<size_t>(l.chunk_s) * static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16));
         l.proj_bytes = align256(static_cast<size_t>(l.attn_chunk) * hidden * sizeof(__hip_bfloat16));
 
         size_t attn_slab0 = 0;
@@ -205,11 +213,40 @@ BlockWsLayout compute_block_ws_layout(
             attn_slab0 = l.kv_ws_bytes + l.qkv_bytes + std::max(l.q_ws_bytes, l.act_q_bytes);
         }
 
-        l.slab0_bytes = align256(std::max({
+        const size_t baseline_slab0 = align256(std::max({
             attn_slab0,
             ctrl_slab0,
-            l.fc1_bytes + l.act_q_bytes,
             l.proj_bytes + l.act_q_bytes
+        }));
+
+        // W0-A: When auto-chunked (mlp_chunk_tokens <= 0), expand chunk_s up to 73216 tokens
+        // strictly within baseline_slab0 (zero extra VRAM, safe even for non-paired LoRA fallback).
+        if (mlp_chunk_tokens <= 0 && max_s > 84000) {
+            const size_t bytes_per_tok =
+                static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16) + std::max(hidden, ffn);
+            int32_t max_fit = (bytes_per_tok > 0)
+                                  ? static_cast<int32_t>(std::min<size_t>(baseline_slab0 / bytes_per_tok, static_cast<size_t>(max_s)))
+                                  : l.chunk_s;
+            max_fit = (max_fit / 128) * 128;
+            if (max_fit > 73216) max_fit = 73216;
+            if (max_fit > max_s) max_fit = max_s;
+            while (max_fit > 16384) {
+                auto [fb, mq] = mlp_chunk_slab_bytes(max_fit);
+                if (fb + mq <= baseline_slab0) break;
+                max_fit -= 128;
+            }
+            l.chunk_s = std::max<int32_t>(16384, std::min<int32_t>(max_fit, max_s));
+        }
+
+        auto [fc1_b, mq_b] = mlp_chunk_slab_bytes(l.chunk_s);
+        l.fc1_bytes = fc1_b;
+        l.mlp_act_q_bytes = mq_b;
+        l.scale_rows = std::max(l.attn_chunk, l.chunk_s);
+        l.act_scale_bytes = align256(static_cast<size_t>(l.scale_rows) * sizeof(float));
+
+        l.slab0_bytes = align256(std::max({
+            baseline_slab0,
+            l.fc1_bytes + l.mlp_act_q_bytes
         }));
         l.slab1_bytes = align256(static_cast<size_t>(l.attn_chunk) * std::max(inner, hidden) * sizeof(__hip_bfloat16));
 
@@ -227,15 +264,54 @@ BlockWsLayout compute_block_ws_layout(
                 static_cast<size_t>(cfg.num_heads) * static_cast<size_t>(nq_total) * sizeof(int32_t));
         }
     } else {
-        l.act_q_bytes = align256(std::max(
-            static_cast<size_t>(kernels::tiled_a_padded_rows(max_s)) * std::max(hidden, inner),
-            static_cast<size_t>(kernels::tiled_a_padded_rows(l.chunk_s)) * ffn));
+        l.scale_rows = max_s;
+        l.act_scale_bytes = align256(static_cast<size_t>(l.scale_rows) * sizeof(float));
+        l.act_q_bytes = align256(
+            static_cast<size_t>(kernels::tiled_a_padded_rows(max_s)) * std::max(hidden, inner));
         l.qkv_bytes     = align256(static_cast<size_t>(max_s) * 3ull * inner * sizeof(__hip_bfloat16));
         l.attn_ws_bytes = align256(kernels::attn_workspace_bytes(
             max_s, cfg.num_heads, cfg.head_dim, true, l.exact_stride_cap));
-        l.fc1_bytes     = align256(static_cast<size_t>(l.chunk_s) * static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16));
         l.proj_bytes    = align256(static_cast<size_t>(max_s) * hidden * sizeof(__hip_bfloat16));
         l.attn_ws_off   = l.qkv_bytes;
+
+        const size_t baseline_slab0 = align256(std::max({
+            l.attn_ws_off + std::max(l.attn_ws_bytes, l.act_q_bytes),
+            l.proj_bytes + l.act_q_bytes
+        }));
+        if (mlp_chunk_tokens <= 0 && max_s > 84000) {
+            const size_t bytes_per_tok =
+                static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16) + std::max(hidden, ffn);
+            int32_t max_fit = (bytes_per_tok > 0)
+                                  ? static_cast<int32_t>(std::min<size_t>(baseline_slab0 / bytes_per_tok, static_cast<size_t>(max_s)))
+                                  : l.chunk_s;
+            max_fit = (max_fit / 128) * 128;
+            if (max_fit > 73216) max_fit = 73216;
+            if (max_fit > max_s) max_fit = max_s;
+            if (l.preserve_spark_mask) {
+                const SparkMaskOffsets mo = compute_full_spark_mask_offsets(
+                    max_s, cfg.num_heads, cfg.head_dim, l.exact_stride_cap);
+                const size_t max_fc1 = l.qkv_bytes + mo.exact_idx_off;
+                const size_t max_mq = (baseline_slab0 > l.qkv_bytes + mo.exact_end_off)
+                                          ? (baseline_slab0 - (l.qkv_bytes + mo.exact_end_off))
+                                          : 0ull;
+                while (max_fit > 16384) {
+                    auto [fb, mq] = mlp_chunk_slab_bytes(max_fit);
+                    if (fb <= max_fc1 && mq <= max_mq && fb + mq <= baseline_slab0) break;
+                    max_fit -= 128;
+                }
+            } else {
+                while (max_fit > 16384) {
+                    auto [fb, mq] = mlp_chunk_slab_bytes(max_fit);
+                    if (fb + mq <= baseline_slab0) break;
+                    max_fit -= 128;
+                }
+            }
+            l.chunk_s = std::max<int32_t>(16384, std::min<int32_t>(max_fit, max_s));
+        }
+
+        auto [fc1_b, mq_b] = mlp_chunk_slab_bytes(l.chunk_s);
+        l.fc1_bytes     = fc1_b;
+        l.mlp_act_q_bytes = mq_b;
 
         size_t mask_guard_slab0 = 0;
         if (l.preserve_spark_mask) {
@@ -244,20 +320,24 @@ BlockWsLayout compute_block_ws_layout(
             if (l.fc1_bytes > l.attn_ws_off + mo.exact_idx_off) {
                 l.attn_ws_off = align256(l.fc1_bytes - mo.exact_idx_off);
             }
-            // Ensure act_q_i8 (at slab0_bytes - act_q_bytes) never overwrites spark_exact_idx/cnt
-            mask_guard_slab0 = l.attn_ws_off + mo.exact_end_off + l.act_q_bytes;
+            // Ensure mlp_act_q_i8 (at slab0_bytes - mlp_act_q_bytes) never overwrites spark_exact_idx/cnt
+            mask_guard_slab0 = l.attn_ws_off + mo.exact_end_off + std::max(l.act_q_bytes, l.mlp_act_q_bytes);
         }
 
         l.slab0_bytes = align256(std::max({
             l.attn_ws_off + std::max(l.attn_ws_bytes, l.act_q_bytes),
-            l.fc1_bytes + l.act_q_bytes,
+            l.fc1_bytes + l.mlp_act_q_bytes,
             l.proj_bytes + l.act_q_bytes,
             mask_guard_slab0
         }));
         l.slab1_bytes = align256(static_cast<size_t>(max_s) * std::max(inner, hidden) * sizeof(__hip_bfloat16));
     }
 
-    l.total_bytes = l.adaln_bytes + l.act_scale_bytes + l.slab0_bytes + l.slab1_bytes +
+    constexpr size_t kLoraTmpMaxCols = 128ull;
+    l.lora_tmp_bytes = align256(
+        static_cast<size_t>(std::max<int32_t>(l.scale_rows, 1)) * kLoraTmpMaxCols * sizeof(__hip_bfloat16));
+
+    l.total_bytes = l.adaln_bytes + l.act_scale_bytes + l.lora_tmp_bytes + l.slab0_bytes + l.slab1_bytes +
                     l.chunked_mask_idx_bytes + l.chunked_mask_cnt_bytes;
     return l;
 }
@@ -422,6 +502,40 @@ bool load_tiled_i8_linear(
     return true;
 }
 
+inline bool run_gemm_maybe_rot_lora(
+    const int8_t* act_q_i8,
+    const QuantWeightView& w,
+    const kernels::LoraBypassView& lora,
+    const H3BlockWorkspace& ws,
+    __hip_bfloat16* out_bf16,
+    int32_t M,
+    hipStream_t compute_stream,
+    const kernels::GemmFusedGatedResidualDesc* fused_res = nullptr,
+    int64_t out_row_stride_elems = 0)
+{
+    if (lora.rot_i8_active() &&
+        w.convrot_group == 256 &&
+        ws.lora_tmp_bf16 != nullptr &&
+        static_cast<size_t>(M) * static_cast<size_t>(lora.R_pad) <= ws.lora_tmp_elems) {
+        kernels::launch_lora_stage1_rot_i8(
+            act_q_i8, ws.act_scale_f32, lora, ws.lora_tmp_bf16,
+            M, /*a_tiled=*/true, compute_stream, /*a_preswizzled=*/w.weight_preswizzled);
+        const kernels::GemmFusedLoraDesc ldesc{
+            ws.lora_tmp_bf16, lora.b_pad_bf16, lora.R_pad
+        };
+        kernels::launch_gemm_i8_bf16_lora(
+            act_q_i8, w, ws.act_scale_f32, out_bf16,
+            M, /*a_tiled=*/true, compute_stream, fused_res,
+            /*a_preswizzled=*/w.weight_preswizzled, out_row_stride_elems, &ldesc);
+        return true;
+    }
+    kernels::launch_gemm_i8_bf16(
+        act_q_i8, w, ws.act_scale_f32, out_bf16,
+        M, /*a_tiled=*/true, compute_stream, fused_res,
+        /*a_preswizzled=*/w.weight_preswizzled, out_row_stride_elems);
+    return false;
+}
+
 } // namespace
 
 H3AdaLNPacketLayout H3DiTBlock::compute_adaln_packet_layout(const H3Config& cfg) {
@@ -488,7 +602,8 @@ bool H3DiTBlock::load_weights(
     bool alloc_adaln_slots,
     PinnedStagingBuffer* h2d_stage,
     PipelinedWeightStreamer* streamer,
-    bool preswizzle)
+    bool preswizzle,
+    bool interleave_fc1)
 {
     if (cfg.adaln_is_pruned && alloc_adaln_slots) {
         if (err) *err = "Phase 0 H3DiTBlock requires unpruned AdaLN model";
@@ -540,6 +655,19 @@ bool H3DiTBlock::load_weights(
                               weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, out_w_, err)) return false;
     if (!load_tiled_i8_linear(st, keys.fc1_weight, keys.fc1_scale, keys.fc1_bias, keys.fc1_quant, 256,
                               weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, fc1_w_, err)) return false;
+    fc1_interleaved_ = false;
+    if (interleave_fc1 && fc1_w_.weight_tiled && (fc1_w_.N & 255) == 0 && (fc1_w_.K & 63) == 0) {
+        // Ensure batched scale/bias H2D copies from streamer are flushed before in-place permutation.
+        if (streamer != nullptr && !streamer->flush(err)) {
+            return false;
+        }
+        // W0-A: Pack fc1_w_ (qdata/scale/bias) into 64-row interleaved [Gate_64, Up_64] layout in-place
+        // on init_stream (eliminates +73.5 MiB Gate/Up cross-page stride in PairedSwiGLU).
+        kernels::launch_interleave_btiled_gate_up_64_inplace(
+            const_cast<int8_t*>(fc1_w_.qdata), fc1_w_.N, fc1_w_.K, /*inverse=*/false, init_stream,
+            const_cast<float*>(fc1_w_.scale), const_cast<__hip_bfloat16*>(fc1_w_.bias));
+        fc1_interleaved_ = true;
+    }
     if (!load_tiled_i8_linear(st, keys.fc2_weight, keys.fc2_scale, keys.fc2_bias, keys.fc2_quant, 256,
                               weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, fc2_w_, err)) return false;
 
@@ -604,14 +732,29 @@ bool H3DiTBlock::load_weights(
     return true;
 }
 
+bool H3DiTBlock::set_fc1_interleaved(bool enable, hipStream_t stream) {
+    if (enable == fc1_interleaved_) {
+        return true;
+    }
+    if (!fc1_w_.qdata || !fc1_w_.weight_tiled || (fc1_w_.N & 255) != 0 || (fc1_w_.K & 63) != 0) {
+        return !enable;
+    }
+    kernels::launch_interleave_btiled_gate_up_64_inplace(
+        const_cast<int8_t*>(fc1_w_.qdata), fc1_w_.N, fc1_w_.K, /*inverse=*/!enable, stream,
+        const_cast<float*>(fc1_w_.scale), const_cast<__hip_bfloat16*>(fc1_w_.bias));
+    fc1_interleaved_ = enable;
+    return true;
+}
+
 int32_t H3DiTBlock::resolve_mlp_chunk_tokens(int32_t max_s, int32_t mlp_chunk_tokens) noexcept {
     if (max_s <= 0) return 0;
     if (mlp_chunk_tokens > 0) {
         int32_t aligned = ((mlp_chunk_tokens + 127) / 128) * 128;
         return (aligned >= max_s) ? 0 : aligned;
     }
-    // Auto policy: unchunked for standard <= 84K tokens; 16384-token row-chunked MLP for ultra-long sequences.
-    return (max_s > 84000) ? 16384 : 0;
+    // Auto policy: unchunked for standard <= 84K tokens; >= 32768-token chunk baseline for long sequences
+    // (further expanded up to 73216 in compute_block_ws_layout within existing slab0 budget at 0 extra VRAM).
+    return (max_s > 84000) ? std::min<int32_t>(max_s, 32768) : 0;
 }
 
 int32_t H3DiTBlock::resolve_attn_chunk_tokens(int32_t seq_len) noexcept {
@@ -672,7 +815,7 @@ bool H3DiTBlock::allocate_workspace(
     ws = H3BlockWorkspace{};
     ws.max_s = max_s;
     ws.max_m = max_m;
-    ws.mlp_chunk_tokens = resolve_mlp_chunk_tokens(max_s, mlp_chunk_tokens);
+    ws.mlp_chunk_tokens = (l.chunk_s >= max_s) ? 0 : l.chunk_s;
     ws.attn_chunk_tokens = l.attn_chunk;
     ws.fc1_row_stride = l.fc1_row_stride;
     ws.exact_stride_cap = l.exact_stride_cap;
@@ -699,6 +842,8 @@ bool H3DiTBlock::allocate_workspace(
     }
 
     ws.act_scale_f32 = static_cast<float*>(act_arena.alloc(l.act_scale_bytes, 256));
+    ws.lora_tmp_bf16 = static_cast<__hip_bfloat16*>(act_arena.alloc(l.lora_tmp_bytes, 256));
+    ws.lora_tmp_elems = ws.lora_tmp_bf16 ? (l.lora_tmp_bytes / sizeof(__hip_bfloat16)) : 0ull;
 
     auto* slab0 = static_cast<uint8_t*>(act_arena.alloc(l.slab0_bytes, 256));
     if (slab0) {
@@ -714,13 +859,15 @@ bool H3DiTBlock::allocate_workspace(
             ws.proj_out_bf16  = reinterpret_cast<__hip_bfloat16*>(slab0);
             ws.fc1_bf16       = reinterpret_cast<__hip_bfloat16*>(slab0);
             ws.act_q_i8       = reinterpret_cast<int8_t*>(slab0 + l.slab0_bytes - l.act_q_bytes);
+            ws.mlp_act_q_i8   = reinterpret_cast<int8_t*>(slab0 + l.slab0_bytes - l.mlp_act_q_bytes);
         } else {
-            // Standard slab0: [qkv_bf16 | attn_workspace] aliases [fc1_bf16 | act_q_i8]
+            // Standard slab0: [qkv_bf16 | attn_workspace] aliases [fc1_bf16 | mlp_act_q_i8]
             ws.qkv_bf16       = reinterpret_cast<__hip_bfloat16*>(slab0);
             ws.attn_workspace = slab0 + l.attn_ws_off;
             ws.proj_out_bf16  = reinterpret_cast<__hip_bfloat16*>(slab0);
             ws.fc1_bf16       = reinterpret_cast<__hip_bfloat16*>(slab0);
             ws.act_q_i8       = reinterpret_cast<int8_t*>(slab0 + l.slab0_bytes - l.act_q_bytes);
+            ws.mlp_act_q_i8   = reinterpret_cast<int8_t*>(slab0 + l.slab0_bytes - l.mlp_act_q_bytes);
         }
     }
 
@@ -738,7 +885,7 @@ bool H3DiTBlock::allocate_workspace(
     const bool adaln_ok = !alloc_adaln_ws || (ws.t_q_i8 && ws.t_scale_f32 && ws.adaln_raw_bf16 && mod_base);
     const bool mask_ok = !(l.chunked_attn && l.preserve_spark_mask) ||
                          (ws.chunked_spark_exact_idx && ws.chunked_spark_exact_cnt);
-    if (!adaln_ok || !ws.act_scale_f32 || !slab0 || !slab1 || !mask_ok) {
+    if (!adaln_ok || !ws.act_scale_f32 || !ws.lora_tmp_bf16 || !slab0 || !slab1 || !mask_ok) {
         if (err) *err = "Activation StaticArena OOM in allocate_workspace";
         return false;
     }
@@ -830,11 +977,9 @@ bool H3DiTBlock::forward_qkv_rope(
         S_act, hidden, qkv_w_.convrot_group, cfg_.norm_eps,
         /*tiled_a=*/true, compute_stream, /*row_offset=*/q_row_start,
         /*preswizzle_a=*/qkv_w_.weight_preswizzled);
-    kernels::launch_gemm_i8_bf16(
-        ws.act_q_i8, qkv_w_, ws.act_scale_f32, qkv_act,
-        S_act, /*a_tiled=*/true, compute_stream, nullptr,
-        /*a_preswizzled=*/qkv_w_.weight_preswizzled);
-    if (qkv_lora_.active()) {
+    const bool qkv_lora_fused = run_gemm_maybe_rot_lora(
+        ws.act_q_i8, qkv_w_, qkv_lora_, ws, qkv_act, S_act, compute_stream);
+    if (!qkv_lora_fused && qkv_lora_.active()) {
         kernels::launch_lora_bypass_rmsnorm_mod_bf16(
             x_act, norm1_w_, ws.shift_msa, ws.scale_msa,
             segments_dev, n_segments, qkv_lora_,
@@ -912,11 +1057,9 @@ bool H3DiTBlock::forward_attn_mlp(
     const kernels::GemmFusedGatedResidualDesc out_res{
         x_act, ws.gate_msa, segments_dev, n_segments, /*row_offset=*/q_row_start
     };
-    kernels::launch_gemm_i8_bf16(
-        ws.act_q_i8, out_w_, ws.act_scale_f32, nullptr,
-        S_act, /*a_tiled=*/true, compute_stream, &out_res,
-        /*a_preswizzled=*/out_w_.weight_preswizzled);
-    if (out_lora_.active()) {
+    const bool out_lora_fused = run_gemm_maybe_rot_lora(
+        ws.act_q_i8, out_w_, out_lora_, ws, nullptr, S_act, compute_stream, &out_res);
+    if (!out_lora_fused && out_lora_.active()) {
         kernels::launch_lora_bypass_plain_bf16(
             attn_out_act, out_lora_,
             reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
@@ -941,6 +1084,7 @@ bool H3DiTBlock::forward_attn_mlp(
                                    ? static_cast<int64_t>(ffn + 128)
                                    : static_cast<int64_t>(ffn);
 
+    int8_t* mlp_act_q = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
     for (int32_t r0 = q_row_start; r0 < S; r0 += chunk_s) {
         const int32_t c_len = std::min(chunk_s, S - r0);
         __hip_bfloat16* x_chunk = x_inout_bf16 + static_cast<int64_t>(r0) * hidden;
@@ -948,39 +1092,46 @@ bool H3DiTBlock::forward_attn_mlp(
         kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
             x_chunk, norm2_w_, ws.shift_mlp, ws.scale_mlp,
             segments_dev, n_segments,
-            ws.act_q_i8, ws.act_scale_f32,
+            mlp_act_q, ws.act_scale_f32,
             c_len, hidden, fc1_w_.convrot_group, cfg_.norm_eps,
             /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
             /*preswizzle_a=*/fc1_w_.weight_preswizzled);
 
         if (run_paired) {
             kernels::launch_gemm_i8_paired_swiglu_bf16(
-                ws.act_q_i8, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
+                mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
                 c_len, /*a_tiled=*/true, compute_stream,
                 /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                /*out_row_stride_elems=*/mid_stride);
+                /*out_row_stride_elems=*/mid_stride,
+                /*interleaved_gate_up=*/fc1_interleaved_);
             kernels::launch_convrot_quant_i8(
-                ws.fc1_bf16, ws.act_q_i8, ws.act_scale_f32,
+                ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
                 /*apply_silu=*/false, /*tiled_a=*/true, compute_stream,
                 /*in_row_stride_elems=*/mid_stride,
                 /*preswizzle_a=*/fc2_w_.weight_preswizzled);
         } else {
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                /*out_row_stride_elems=*/fc1_stride);
-            if (fc1_lora_.active()) {
+            const bool fc1_lora_fused = (!fc1_interleaved_) && run_gemm_maybe_rot_lora(
+                mlp_act_q, fc1_w_, fc1_lora_, ws, ws.fc1_bf16, c_len, compute_stream, nullptr, fc1_stride);
+            if (fc1_interleaved_) {
+                kernels::launch_gemm_i8_bf16(
+                    mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                    /*a_preswizzled=*/fc1_w_.weight_preswizzled,
+                    /*out_row_stride_elems=*/fc1_stride);
+                kernels::launch_deinterleave_bf16_rows_64_inplace(
+                    ws.fc1_bf16, c_len, ffn, fc1_stride, compute_stream);
+            }
+            if (!fc1_lora_fused && fc1_lora_.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm2_w_, ws.shift_mlp, ws.scale_mlp,
                     segments_dev, n_segments, fc1_lora_,
-                    ws.act_scale_f32, reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), ws.fc1_bf16,
+                    ws.act_scale_f32, reinterpret_cast<__hip_bfloat16*>(mlp_act_q), ws.fc1_bf16,
                     c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0,
                     /*out_row_stride_elems=*/fc1_stride);
             }
             kernels::launch_fused_swiglu_convrot_quant_i8(
-                ws.fc1_bf16, ws.act_q_i8, ws.act_scale_f32,
+                ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
                 /*tiled_a=*/true, compute_stream,
                 /*in_row_stride_elems=*/fc1_stride,
@@ -990,20 +1141,18 @@ bool H3DiTBlock::forward_attn_mlp(
         const kernels::GemmFusedGatedResidualDesc mlp_res{
             x_chunk, ws.gate_mlp, segments_dev, n_segments, /*row_offset=*/r0
         };
-        kernels::launch_gemm_i8_bf16(
-            ws.act_q_i8, fc2_w_, ws.act_scale_f32, nullptr,
-            c_len, /*a_tiled=*/true, compute_stream, &mlp_res,
-            /*a_preswizzled=*/fc2_w_.weight_preswizzled);
-        if (fc2_lora_.active()) {
+        const bool fc2_lora_fused = run_gemm_maybe_rot_lora(
+            mlp_act_q, fc2_w_, fc2_lora_, ws, nullptr, c_len, compute_stream, &mlp_res);
+        if (!fc2_lora_fused && fc2_lora_.active()) {
             if (run_paired) {
                 kernels::launch_lora_bypass_plain_bf16(
                     ws.fc1_bf16, fc2_lora_,
-                    reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
+                    reinterpret_cast<__hip_bfloat16*>(mlp_act_q), nullptr,
                     c_len, compute_stream, /*in_row_stride_elems=*/mid_stride, 0, &mlp_res);
             } else {
                 kernels::launch_lora_bypass_swiglu_bf16(
                     ws.fc1_bf16, fc2_lora_,
-                    reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
+                    reinterpret_cast<__hip_bfloat16*>(mlp_act_q), nullptr,
                     c_len, compute_stream, /*in_row_stride_elems=*/fc1_stride, 0, &mlp_res);
             }
         }
@@ -1098,11 +1247,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, w_v.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/w_v.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, w_v, ws.act_scale_f32, v_chunk_buf,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/w_v.weight_preswizzled);
-            if (l_v.active()) {
+            const bool lv_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_v, l_v, ws, v_chunk_buf, c_len, compute_stream);
+            if (!lv_fused && l_v.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, l_v,
@@ -1130,11 +1277,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, w_k.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/w_k.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, w_k, ws.act_scale_f32, k_dst,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/w_k.weight_preswizzled);
-            if (l_k.active()) {
+            const bool lk_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_k, l_k, ws, k_dst, c_len, compute_stream);
+            if (!lk_fused && l_k.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, l_k,
@@ -1163,11 +1308,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, w_v.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/w_v.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, w_v, ws.act_scale_f32, v_chunk_buf,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/w_v.weight_preswizzled);
-            if (l_v.active()) {
+            const bool lv_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_v, l_v, ws, v_chunk_buf, c_len, compute_stream);
+            if (!lv_fused && l_v.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, l_v,
@@ -1197,11 +1340,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, w_kv.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/w_kv.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, w_kv, ws.act_scale_f32, ws.qkv_bf16,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/w_kv.weight_preswizzled);
-            if (l_kv.active()) {
+            const bool lkv_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_kv, l_kv, ws, ws.qkv_bf16, c_len, compute_stream);
+            if (!lkv_fused && l_kv.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, l_kv,
@@ -1234,11 +1375,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, w_kv.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/w_kv.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, w_kv, ws.act_scale_f32, ws.qkv_bf16,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/w_kv.weight_preswizzled);
-            if (l_kv.active()) {
+            const bool lkv_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_kv, l_kv, ws, ws.qkv_bf16, c_len, compute_stream);
+            if (!lkv_fused && l_kv.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, l_kv,
@@ -1269,11 +1408,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, qkv_w_.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/qkv_w_.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, qkv_w_, ws.act_scale_f32, ws.qkv_bf16,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/qkv_w_.weight_preswizzled);
-            if (qkv_lora_.active()) {
+            const bool lqkv_fb_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, qkv_w_, qkv_lora_, ws, ws.qkv_bf16, c_len, compute_stream);
+            if (!lqkv_fb_fused && qkv_lora_.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, qkv_lora_,
@@ -1304,11 +1441,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, hidden, qkv_w_.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/qkv_w_.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, qkv_w_, ws.act_scale_f32, ws.qkv_bf16,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/qkv_w_.weight_preswizzled);
-            if (qkv_lora_.active()) {
+            const bool lqkv_fb_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, qkv_w_, qkv_lora_, ws, ws.qkv_bf16, c_len, compute_stream);
+            if (!lqkv_fb_fused && qkv_lora_.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                     segments_dev, n_segments, qkv_lora_,
@@ -1352,12 +1487,10 @@ bool H3DiTBlock::forward_body_chunked(
             q_len, hidden, q_weight.convrot_group, cfg_.norm_eps,
             /*tiled_a=*/true, compute_stream, /*row_offset=*/q0,
             /*preswizzle_a=*/q_weight.weight_preswizzled);
-        kernels::launch_gemm_i8_bf16(
-            ws.act_q_i8, q_weight, ws.act_scale_f32, ws.qkv_bf16,
-            q_len, /*a_tiled=*/true, compute_stream, nullptr,
-            /*a_preswizzled=*/q_weight.weight_preswizzled);
         const kernels::LoraBypassView& q_lora = can_slice_qkv ? l_q : qkv_lora_;
-        if (q_lora.active()) {
+        const bool lq_fused = run_gemm_maybe_rot_lora(
+            ws.act_q_i8, q_weight, q_lora, ws, ws.qkv_bf16, q_len, compute_stream);
+        if (!lq_fused && q_lora.active()) {
             kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                 x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
                 segments_dev, n_segments, q_lora,
@@ -1455,11 +1588,9 @@ bool H3DiTBlock::forward_body_chunked(
         const kernels::GemmFusedGatedResidualDesc out_res{
             x_chunk, ws.gate_msa, segments_dev, n_segments, /*row_offset=*/q0
         };
-        kernels::launch_gemm_i8_bf16(
-            ws.act_q_i8, out_w_, ws.act_scale_f32, nullptr,
-            q_len, /*a_tiled=*/true, compute_stream, &out_res,
-            /*a_preswizzled=*/out_w_.weight_preswizzled);
-        if (out_lora_.active()) {
+        const bool out_c_fused = run_gemm_maybe_rot_lora(
+            ws.act_q_i8, out_w_, out_lora_, ws, nullptr, q_len, compute_stream, &out_res);
+        if (!out_c_fused && out_lora_.active()) {
             kernels::launch_lora_bypass_plain_bf16(
                 ws.attn_out_bf16, out_lora_,
                 reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
@@ -1486,6 +1617,7 @@ bool H3DiTBlock::forward_body_chunked(
                                    ? static_cast<int64_t>(ffn + 128)
                                    : static_cast<int64_t>(ffn);
 
+    int8_t* mlp_act_q = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
     for (int32_t r0 = q_row_start; r0 < S; r0 += chunk_s) {
         const int32_t c_len = std::min(chunk_s, S - r0);
         __hip_bfloat16* x_chunk = x_inout_bf16 + static_cast<int64_t>(r0) * hidden;
@@ -1493,39 +1625,46 @@ bool H3DiTBlock::forward_body_chunked(
         kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
             x_chunk, norm2_w_, ws.shift_mlp, ws.scale_mlp,
             segments_dev, n_segments,
-            ws.act_q_i8, ws.act_scale_f32,
+            mlp_act_q, ws.act_scale_f32,
             c_len, hidden, fc1_w_.convrot_group, cfg_.norm_eps,
             /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
             /*preswizzle_a=*/fc1_w_.weight_preswizzled);
 
         if (run_paired) {
             kernels::launch_gemm_i8_paired_swiglu_bf16(
-                ws.act_q_i8, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
+                mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
                 c_len, /*a_tiled=*/true, compute_stream,
                 /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                /*out_row_stride_elems=*/mid_stride);
+                /*out_row_stride_elems=*/mid_stride,
+                /*interleaved_gate_up=*/fc1_interleaved_);
             kernels::launch_convrot_quant_i8(
-                ws.fc1_bf16, ws.act_q_i8, ws.act_scale_f32,
+                ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
                 /*apply_silu=*/false, /*tiled_a=*/true, compute_stream,
                 /*in_row_stride_elems=*/mid_stride,
                 /*preswizzle_a=*/fc2_w_.weight_preswizzled);
         } else {
-            kernels::launch_gemm_i8_bf16(
-                ws.act_q_i8, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
-                c_len, /*a_tiled=*/true, compute_stream, nullptr,
-                /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                /*out_row_stride_elems=*/fc1_stride);
-            if (fc1_lora_.active()) {
+            const bool fc1_lora_fused = (!fc1_interleaved_) && run_gemm_maybe_rot_lora(
+                mlp_act_q, fc1_w_, fc1_lora_, ws, ws.fc1_bf16, c_len, compute_stream, nullptr, fc1_stride);
+            if (fc1_interleaved_) {
+                kernels::launch_gemm_i8_bf16(
+                    mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                    /*a_preswizzled=*/fc1_w_.weight_preswizzled,
+                    /*out_row_stride_elems=*/fc1_stride);
+                kernels::launch_deinterleave_bf16_rows_64_inplace(
+                    ws.fc1_bf16, c_len, ffn, fc1_stride, compute_stream);
+            }
+            if (!fc1_lora_fused && fc1_lora_.active()) {
                 kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                     x_chunk, norm2_w_, ws.shift_mlp, ws.scale_mlp,
                     segments_dev, n_segments, fc1_lora_,
-                    ws.act_scale_f32, reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), ws.fc1_bf16,
+                    ws.act_scale_f32, reinterpret_cast<__hip_bfloat16*>(mlp_act_q), ws.fc1_bf16,
                     c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0,
                     /*out_row_stride_elems=*/fc1_stride);
             }
             kernels::launch_fused_swiglu_convrot_quant_i8(
-                ws.fc1_bf16, ws.act_q_i8, ws.act_scale_f32,
+                ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
                 /*tiled_a=*/true, compute_stream,
                 /*in_row_stride_elems=*/fc1_stride,
@@ -1535,20 +1674,18 @@ bool H3DiTBlock::forward_body_chunked(
         const kernels::GemmFusedGatedResidualDesc mlp_res{
             x_chunk, ws.gate_mlp, segments_dev, n_segments, /*row_offset=*/r0
         };
-        kernels::launch_gemm_i8_bf16(
-            ws.act_q_i8, fc2_w_, ws.act_scale_f32, nullptr,
-            c_len, /*a_tiled=*/true, compute_stream, &mlp_res,
-            /*a_preswizzled=*/fc2_w_.weight_preswizzled);
-        if (fc2_lora_.active()) {
+        const bool fc2_lora_fused = run_gemm_maybe_rot_lora(
+            mlp_act_q, fc2_w_, fc2_lora_, ws, nullptr, c_len, compute_stream, &mlp_res);
+        if (!fc2_lora_fused && fc2_lora_.active()) {
             if (run_paired) {
                 kernels::launch_lora_bypass_plain_bf16(
                     ws.fc1_bf16, fc2_lora_,
-                    reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
+                    reinterpret_cast<__hip_bfloat16*>(mlp_act_q), nullptr,
                     c_len, compute_stream, /*in_row_stride_elems=*/mid_stride, 0, &mlp_res);
             } else {
                 kernels::launch_lora_bypass_swiglu_bf16(
                     ws.fc1_bf16, fc2_lora_,
-                    reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
+                    reinterpret_cast<__hip_bfloat16*>(mlp_act_q), nullptr,
                     c_len, compute_stream, /*in_row_stride_elems=*/fc1_stride, 0, &mlp_res);
             }
         }
@@ -1596,11 +1733,9 @@ bool H3DiTBlock::forward_body(
             S, hidden, qkv_w_.convrot_group, cfg_.norm_eps,
             /*tiled_a=*/true, compute_stream, /*row_offset=*/0,
             /*preswizzle_a=*/qkv_w_.weight_preswizzled);
-        kernels::launch_gemm_i8_bf16(
-            ws.act_q_i8, qkv_w_, ws.act_scale_f32, ws.qkv_bf16,
-            S, /*a_tiled=*/true, compute_stream, nullptr,
-            /*a_preswizzled=*/qkv_w_.weight_preswizzled);
-        if (qkv_lora_.active()) {
+        const bool qkv_body_fused = run_gemm_maybe_rot_lora(
+            ws.act_q_i8, qkv_w_, qkv_lora_, ws, ws.qkv_bf16, S, compute_stream);
+        if (!qkv_body_fused && qkv_lora_.active()) {
             kernels::launch_lora_bypass_rmsnorm_mod_bf16(
                 x_inout_bf16, norm1_w_, ws.shift_msa, ws.scale_msa,
                 segments_dev, n_segments, qkv_lora_,

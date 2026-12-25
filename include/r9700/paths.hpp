@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace r9700 {
 
@@ -31,6 +34,64 @@ inline std::string default_tokenizer_dir() {
         return (std::filesystem::path(home) / "ComfyUI" / "comfy" / "text_encoders" / "qwen25_tokenizer").string();
     }
     return "./tokenizer/qwen25_tokenizer";
+}
+
+inline constexpr uint64_t kDefaultCacheMaxBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL; // 8 GiB LRU ceiling
+
+inline std::filesystem::path default_cache_dir(const char* subdir = "") {
+    auto append_sub = [&](const std::filesystem::path& root) {
+        if (subdir && subdir[0] != '\0') {
+            return root / subdir;
+        }
+        return root;
+    };
+    if (const char* env = std::getenv("H3_CACHE_DIR"); env && env[0] != '\0') {
+        return append_sub(std::filesystem::path(env));
+    }
+    if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
+        return append_sub(std::filesystem::path(xdg) / "xuan");
+    }
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        return append_sub(std::filesystem::path(home) / ".cache" / "xuan");
+    }
+    return append_sub(std::filesystem::path(".cache") / "xuan");
+}
+
+inline uint64_t enforce_cache_lru_budget(
+    const std::filesystem::path& cache_root,
+    uint64_t max_bytes = kDefaultCacheMaxBytes) {
+    std::error_code ec;
+    if (!std::filesystem::exists(cache_root, ec)) return 0;
+    struct CacheEntry {
+        std::filesystem::path path;
+        uint64_t size = 0;
+        std::filesystem::file_time_type mtime{};
+    };
+    std::vector<CacheEntry> entries;
+    uint64_t total_bytes = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             cache_root, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const uint64_t sz = it->file_size(ec);
+        if (ec) { ec.clear(); continue; }
+        const auto mt = it->last_write_time(ec);
+        if (ec) { ec.clear(); continue; }
+        entries.push_back(CacheEntry{it->path(), sz, mt});
+        total_bytes += sz;
+    }
+    if (total_bytes <= max_bytes) return total_bytes;
+    std::sort(entries.begin(), entries.end(),
+              [](const CacheEntry& a, const CacheEntry& b) { return a.mtime < b.mtime; });
+    for (const auto& e : entries) {
+        if (total_bytes <= max_bytes) break;
+        std::error_code rec;
+        if (std::filesystem::remove(e.path, rec) && !rec) {
+            total_bytes = (total_bytes >= e.size) ? (total_bytes - e.size) : 0;
+        }
+    }
+    return total_bytes;
 }
 
 inline std::filesystem::path default_scratch_dir(const char* subdir = "r9700_h3_scratch") {

@@ -24,22 +24,35 @@
 
 namespace r9700::models::h3 {
 
-// Contiguous 256B-aligned packet layout for one ControlNet block's streamed BF16 weights
-// (qkv_proj, out_proj, mlp.fc1, mlp.fc2, after_proj.{weight,bias} ~= 790.14 MiB/block).
+// Contiguous 256B-aligned packet layout for one ControlNet block's ConvRot(G=256) INT8
+// preswizzled weights (qkv_proj, out_proj, mlp.fc1, mlp.fc2, after_proj.{weight,scale,bias} ~= 395 MiB/block).
 struct H3ControlNetBlockPacketLayout {
-    size_t qkv_off     = 0;
-    size_t qkv_bytes   = 0;
-    size_t out_off     = 0;
-    size_t out_bytes   = 0;
-    size_t fc1_off     = 0;
-    size_t fc1_bytes   = 0;
-    size_t fc2_off     = 0;
-    size_t fc2_bytes   = 0;
-    size_t after_w_off = 0;
-    size_t after_w_bytes = 0;
-    size_t after_b_off = 0;
-    size_t after_b_bytes = 0;
-    size_t total_bytes = 0;
+    size_t qkv_off         = 0;
+    size_t qkv_bytes       = 0;
+    size_t qkv_scale_off   = 0;
+    size_t qkv_scale_bytes = 0;
+    size_t out_off         = 0;
+    size_t out_bytes       = 0;
+    size_t out_scale_off   = 0;
+    size_t out_scale_bytes = 0;
+    size_t fc1_off         = 0;
+    size_t fc1_bytes       = 0;
+    size_t fc1_scale_off   = 0;
+    size_t fc1_scale_bytes = 0;
+    size_t fc2_off         = 0;
+    size_t fc2_bytes       = 0;
+    size_t fc2_scale_off   = 0;
+    size_t fc2_scale_bytes = 0;
+    size_t after_w_off     = 0;
+    size_t after_w_bytes   = 0;
+    size_t after_s_off     = 0;
+    size_t after_s_bytes   = 0;
+    size_t after_b_off     = 0;
+    size_t after_b_bytes   = 0;
+    size_t total_bytes     = 0;
+    int16_t convrot_group  = 256;
+    bool    weight_tiled   = true;
+    bool    weight_preswizzled = true;
 };
 
 struct H3ControlNetRowSpan {
@@ -59,13 +72,19 @@ struct H3ControlNetBranchState {
     H3ControlNetBranchState& operator=(H3ControlNetBranchState&& other) noexcept;
 
     void release() noexcept;
+    // Explicit pre-Stage-B2 VRAM teardown aliases (guarantees post-free VRAM <= 32 MiB).
+    void release_weights() noexcept { release(); }
+    void release_gpu() noexcept { release(); }
 
     bool ready = false;
     int32_t seq_len = 0;
     int32_t num_mod_segments = 0;
     int32_t video_start = 0;
     int32_t video_stop  = 0;
+    int32_t non_audio_tokens = 0;
+    int32_t last_block_q_row_start = 0; // 128-aligned leading zero-mask audio skip for k == num_blocks-1
     std::vector<H3ControlNetRowSpan> zero_cond_img_spans;
+    std::vector<H3ControlNetRowSpan> active_non_audio_spans; // maximal contiguous spans where non_audio_mask == 1
 
     static constexpr size_t kModSegRingSlots = 64;
 
@@ -91,7 +110,10 @@ struct H3ControlNetGpuStats {
     size_t embed_vram_bytes      = 0;
     int32_t active_step_count     = 0;
     int32_t unique_active_t_count = 0;
-    bool pinned_blocks_mode = false;
+    bool pinned_blocks_mode       = false;
+    bool resident_blocks_mode     = false; // true => all 10 INT8 blocks resident in VRAM (~3.89 GiB), 0 DMA
+    bool convrot_i8_mode          = true;
+    size_t quant_vram_bytes       = 0;     // total INT8 block weight VRAM (10 blocks resident or 2 slots)
 };
 
 // --- Wave32 gfx1201 device kernels (implemented in h3_controlnet_gpu.hip) ---
@@ -152,7 +174,7 @@ void launch_ctrl_rmsnorm_mod_bf16(
     int32_t row_offset,
     hipStream_t stream);
 
-// Audio-masked scaled residual injection: dst[r, c] += strength * skip[r, c] iff non_audio_mask[r] != 0.
+// Audio-masked scaled residual injection: dst[r, c] += strength * skip[r, c] iff non_audio_mask == nullptr || non_audio_mask[r] != 0.
 void launch_ctrl_masked_scale_add_bf16(
     __hip_bfloat16* dst_bf16,
     const __hip_bfloat16* skip_bf16,
@@ -162,7 +184,16 @@ void launch_ctrl_masked_scale_add_bf16(
     int32_t K,
     hipStream_t stream);
 
-// Native RDNA4 (gfx1201) Fun-ControlNet Union 2.0 GPU Engine (Design A: 2-slot async pinned BF16 streaming).
+// Fill a 1D BF16 vector with a scalar float value (used for strength-scaled fused residual gate).
+void launch_ctrl_fill_bf16(
+    __hip_bfloat16* dst_bf16,
+    float value,
+    int32_t N,
+    hipStream_t stream);
+
+// Native RDNA4 (gfx1201) Fun-ControlNet Union 2.0 GPU Engine:
+// Online ConvRot(G=256) INT8 preswizzled weights with adaptive 10-block VRAM residency (~3.89 GiB)
+// or automatic 2-slot INT8 streaming fallback (~790 MiB VRAM) under VRAM guardrail (<28 GiB peak).
 class H3ControlNetGpu {
 public:
     H3ControlNetGpu() = default;
@@ -172,6 +203,9 @@ public:
     H3ControlNetGpu& operator=(const H3ControlNetGpu&) = delete;
 
     void release() noexcept;
+    // Explicit pre-Stage-B2 VRAM teardown aliases (guarantees post-free VRAM <= 32 MiB).
+    void release_weights() noexcept { release(); }
+    void release_gpu() noexcept { release(); }
 
     static H3ControlNetBlockPacketLayout compute_block_packet_layout(
         int32_t hidden,
@@ -274,8 +308,8 @@ public:
         hipStream_t compute_stream,
         std::string* err = nullptr);
 
-    // Stage 3c: Run ControlDiTBlock(ctrl_idx), prefetch (ctrl_idx + 1) % num_blocks into slot ^ 1,
-    // compute skip = after_proj(d_ctrl_stream), and inject d_h_work += strength * mask_non_audio(skip).
+    // Stage 3c: Run ControlDiTBlock(ctrl_idx), prefetch (ctrl_idx + 1) % num_blocks into slot ^ 1 (streaming mode),
+    // compute skip = after_proj(d_ctrl_stream) on active non-audio spans only, and inject d_h_work += strength * skip.
     bool after_block(
         int32_t ctrl_idx,
         H3ControlNetBranchState& branch,
@@ -289,7 +323,8 @@ public:
         int32_t spark_sink_kv0,
         int32_t spark_sink_kv1,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        const float* d_topk_ratio = nullptr);
 
     bool after_block(
         int32_t ctrl_idx,
@@ -304,7 +339,8 @@ public:
         int32_t spark_sink_kv0,
         int32_t spark_sink_kv1,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        const float* d_topk_ratio = nullptr);
 
     // Stage 3d: Rejoin forked ctrl_dma_stream_ wrap-around prefetch onto compute_stream after base.blocks[49]
     // and BEFORE hipStreamEndCapture (prevents hipErrorStreamCaptureUnjoined).
@@ -314,7 +350,8 @@ public:
 
     bool enabled() const noexcept { return enabled_; }
     bool embed_ready() const noexcept { return embed_ready_; }
-    bool supports_graph_capture() const noexcept { return enabled_ && pinned_blocks_mode_; }
+    bool resident_blocks_mode() const noexcept { return resident_blocks_mode_; }
+    bool supports_graph_capture() const noexcept { return enabled_ && (resident_blocks_mode_ || pinned_blocks_mode_); }
     bool is_step_active(int32_t step) const noexcept;
     int32_t control_index_for_base_layer(int32_t base_layer) const noexcept;
 
@@ -350,15 +387,16 @@ private:
     };
 
     struct StreamedBlockView {
-        const __hip_bfloat16* qkv_w   = nullptr;
-        const __hip_bfloat16* out_w   = nullptr;
-        const __hip_bfloat16* fc1_w   = nullptr;
-        const __hip_bfloat16* fc2_w   = nullptr;
-        const __hip_bfloat16* after_w = nullptr;
-        const __hip_bfloat16* after_b = nullptr;
+        QuantWeightView qkv{};
+        QuantWeightView out{};
+        QuantWeightView fc1{};
+        QuantWeightView fc2{};
+        QuantWeightView after{};
     };
 
+    StreamedBlockView block_view_from_base(const uint8_t* base) const noexcept;
     StreamedBlockView slot_view(int slot) const noexcept;
+    StreamedBlockView resident_block_view(int32_t ctrl_idx) const noexcept;
     const uint8_t* pinned_block_ptr(int32_t ctrl_idx) const noexcept;
     bool stage_block_to_slot_fallback(int32_t ctrl_idx, int slot, hipStream_t stream, std::string* err);
 
@@ -369,11 +407,11 @@ private:
         const float* d_cos,
         const float* d_sin,
         const H3BlockWorkspace& ws,
-        const kernels::BlasLtContext& blas,
         bool use_spark,
         float spark_topk,
         int32_t spark_sink_kv0,
         int32_t spark_sink_kv1,
+        const float* d_topk_ratio,
         hipStream_t compute_stream,
         std::string* err) const;
 
@@ -384,22 +422,24 @@ private:
         const float* d_cos,
         const float* d_sin,
         const H3BlockWorkspace& ws,
-        const kernels::BlasLtContext& blas,
         bool use_spark,
         float spark_topk,
         int32_t spark_sink_kv0,
         int32_t spark_sink_kv1,
+        const float* d_topk_ratio,
         hipStream_t compute_stream,
         std::string* err) const;
 
     bool enabled_ = false;
     bool embed_ready_ = false;
+    bool resident_blocks_mode_ = false;
     bool pinned_blocks_mode_ = false;
     bool block0_preloaded_ = false;
     bool dma_forked_in_step_ = false;
     int  last_prefetched_slot_ = 0;
 
     float strength_ = 0.0f;
+    mutable float cached_strength_gate_val_ = 0.0f;
     int32_t num_blocks_ = 0;
     int32_t hidden_ = 0;
     int32_t num_heads_ = 0;
@@ -430,23 +470,26 @@ private:
     StaticArena ctrl_adaln_arena_;
     H3AdalnTable ctrl_adaln_table_{};
 
-    // Resident weights (~59.39 MiB)
+    // Resident weights (~31 MiB: control_proj_in F32, before_proj ConvRot INT8, 10x norms, fused strength gate)
     StaticArena resident_arena_;
     const float* d_control_proj_in_w_ = nullptr; // F32 [5376, 196]
     const float* d_control_proj_in_b_ = nullptr; // F32 [5376]
-    const __hip_bfloat16* d_before_proj_w_ = nullptr; // BF16 [5376, 5376]
-    const __hip_bfloat16* d_before_proj_b_ = nullptr; // BF16 [5376]
+    QuantWeightView before_proj_w_{};            // ConvRot(G=256) INT8 preswizzled [5376, 5376] + bias
+    __hip_bfloat16* d_strength_gate_bf16_ = nullptr; // [hidden] filled with strength_ for fused after_proj residual
+    const ModSegment* d_unit_seg_ = nullptr;         // single ModSegment{0, INT32_MAX, 0}
     std::vector<ResidentBlockNorms> resident_norms_;
 
-    // 2-slot BF16 device weight streamer (~1,580.3 MiB)
+    // Adaptive INT8 block storage: 10-block VRAM residency (~3.59 GiB) OR 2-slot INT8 streamer (~718 MiB)
     StaticArena slot_arena_;
     uint8_t* d_slot_[2] = {nullptr, nullptr};
+    std::vector<uint8_t*> d_resident_blocks_;
 
-    // Host backing: 10 contiguous blocks in hipHostMalloc (default) OR mmap + DoublePinnedStagingBuffer fallback
+    // Host backing: 10 contiguous INT8 blocks in hipHostMalloc (streaming) OR mmap + DoublePinnedStagingBuffer fallback
     uint8_t* h_blocks_pinned_ = nullptr;
     size_t h_blocks_pinned_bytes_ = 0;
     SafetensorsMmap fallback_st_;
     DoublePinnedStagingBuffer fallback_stage_;
+    StaticArena fallback_quant_arena_;
 
     // Shared step-invariant stem embeddings (~214.1 MiB @ 544p 124f)
     StaticArena embed_arena_;

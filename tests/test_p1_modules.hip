@@ -484,6 +484,10 @@ int main() {
             HIP_CHECK(hipMalloc(&d_rm_i8[i], static_cast<size_t>(t.N) * t.K));
         }
 
+        if (!blk0.set_fc1_interleaved(false, stream)) {
+            std::fprintf(stderr, "[FATAL] blk0.set_fc1_interleaved(false) failed\n");
+            return 1;
+        }
         if (!folder.fold_single_block_inplace(st_lora, blas, b0_targets, /*strength=*/1.0f, &d_rm_i8, stream, &err)) {
             std::fprintf(stderr, "[FATAL] fold_single_block_inplace failed: %s\n", err.c_str());
             return 1;
@@ -539,6 +543,11 @@ int main() {
                         100.0 * static_cast<double>(exact_i8) / static_cast<double>(total_q),
                         100.0 * static_cast<double>(within1_i8) / static_cast<double>(total_q));
             all_pass = all_pass && p;
+        }
+
+        if (!blk0.set_fc1_interleaved(true, stream)) {
+            std::fprintf(stderr, "[FATAL] blk0.set_fc1_interleaved(true) failed\n");
+            return 1;
         }
 
         // Run full H3DiTBlock::forward on folded blocks.0 vs PyTorch LoRA reference!

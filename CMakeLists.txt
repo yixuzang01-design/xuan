@@ -461,6 +461,7 @@ endif()
 
 r9700_add_hip_executable(test_upscaler_3d_gpu
     src/kernels/bf16_gemm.hip
+    src/kernels/conv3d_wmma.hip
     src/codecs/upscaler_3d/upscaler_3d.hip
     src/codecs/upscaler_3d/upscaler_3d.cpp
     src/codecs/upscaler_3d/upscaler_3d_gpu.cpp
@@ -494,6 +495,7 @@ r9700_add_hip_executable(test_qwen3vl_gpu
     src/kernels/bf16_gemm.hip
     src/kernels/convrot_quant.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/codecs/qwen3vl/qwen3vl_encoder.hip
     src/codecs/qwen3vl/qwen3vl_encoder.cpp
     src/codecs/qwen3vl/qwen3vl_cpu_ref.cpp
@@ -506,6 +508,7 @@ endif()
 
 r9700_add_hip_executable(test_gpu_encoders_gpu
     src/kernels/bf16_gemm.hip
+    src/kernels/conv3d_wmma.hip
     src/codecs/audio_vae/audio_vae_encoder_gpu.hip
     src/codecs/audio_vae/audio_vae_encoder_gpu.cpp
     src/codecs/video_vae/video_vae_encoder_gpu.hip
@@ -680,6 +683,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/kernels/residual.hip
         src/kernels/gemm_i8_wmma.hip
         src/kernels/gemm_i8_paired_swiglu.hip
+        src/kernels/conv3d_wmma.hip
         src/kernels/attn_dense_wmma.hip
         src/kernels/attn_spark_wmma.hip
         src/kernels/lora_bypass.hip

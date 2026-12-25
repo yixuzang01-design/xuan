@@ -124,7 +124,7 @@ __device__ __forceinline__ void smem_store_tile16_rt(
 // 24-VGPR ping-pong ds_load, 1-barrier-exposed kk=3 pipeline, FastDivmod 2D L3 swizzle,
 // and wave-private BF16x8 coalesced epilogue.
 // Macro-tile: BM=128, BN=64 (64 Gate + 64 Up), BK=64. 8 Wave32s (4 in M x 2 in N).
-template <bool A_TILED, bool B_TILED, bool BOTH_PRESWIZ>
+template <bool A_TILED, bool B_TILED, bool BOTH_PRESWIZ, bool INTERLEAVED = false>
 __global__ __launch_bounds__(256, 4)
 void gemm_i8_paired_swiglu_128x64x64_kernel(
     const int8_t* __restrict__ a_i8,
@@ -170,13 +170,20 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
     const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
 
     const int8_t* a_tile_kt = a_i8 + static_cast<int64_t>(pid_m) * num_k_tiles * 8192;
-    const int32_t gate_n_blk = pid_n >> 1;
-    const int32_t up_n_blk   = (F >> 7) + gate_n_blk;
-    const int64_t half_n_off = static_cast<int64_t>(pid_n & 1) * 4096;
-    const int8_t* bg_tile_kt =
-        b_i8 + static_cast<int64_t>(gate_n_blk) * num_k_tiles * 8192 + half_n_off;
-    const int8_t* bu_tile_kt =
-        b_i8 + static_cast<int64_t>(up_n_blk) * num_k_tiles * 8192 + half_n_off;
+    const int8_t* bg_tile_kt = nullptr;
+    const int8_t* bu_tile_kt = nullptr;
+    if constexpr (INTERLEAVED) {
+        bg_tile_kt = b_i8 + static_cast<int64_t>(pid_n) * num_k_tiles * 8192;
+        bu_tile_kt = bg_tile_kt + 4096;
+    } else {
+        const int32_t gate_n_blk = pid_n >> 1;
+        const int32_t up_n_blk   = (F >> 7) + gate_n_blk;
+        const int64_t half_n_off = static_cast<int64_t>(pid_n & 1) * 4096;
+        bg_tile_kt =
+            b_i8 + static_cast<int64_t>(gate_n_blk) * num_k_tiles * 8192 + half_n_off;
+        bu_tile_kt =
+            b_i8 + static_cast<int64_t>(up_n_blk) * num_k_tiles * 8192 + half_n_off;
+    }
 
     auto fetch_a = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
         if constexpr (A_TILED) {
@@ -197,13 +204,18 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
 
     auto fetch_b_gu = [&](int32_t kt, const int8_t* pg, const int8_t* pu, ulong2& vg, ulong2& vu) __attribute__((always_inline)) {
         if constexpr (B_TILED) {
-            vg = *reinterpret_cast<const ulong2*>(pg + v_off);
-            vu = *reinterpret_cast<const ulong2*>(pu + v_off);
+            if constexpr (INTERLEAVED) {
+                vg = *reinterpret_cast<const ulong2*>(pg + v_off);
+                vu = *reinterpret_cast<const ulong2*>(pg + v_off + 4096u);
+            } else {
+                vg = *reinterpret_cast<const ulong2*>(pg + v_off);
+                vu = *reinterpret_cast<const ulong2*>(pu + v_off);
+            }
         } else {
             const int32_t r0 = tid >> 2;
             const int32_t c0 = tid & 3;
-            const int32_t gng = pid_n * 64 + r0;
-            const int32_t gnu = F + gng;
+            const int32_t gng = INTERLEAVED ? (pid_n * 128 + r0) : (pid_n * 64 + r0);
+            const int32_t gnu = INTERLEAVED ? (gng + 64) : (F + gng);
             const int32_t gk  = kt * 64 + c0 * 16;
             vg = *reinterpret_cast<const ulong2*>(b_i8 + static_cast<int64_t>(gng) * K + gk);
             vu = *reinterpret_cast<const ulong2*>(b_i8 + static_cast<int64_t>(gnu) * K + gk);
@@ -411,15 +423,17 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
         #pragma nounroll
         for (int wn = 0; wn < 2; ++wn) {
             const int32_t gn = tile_n_base + wn * 16 + idx16;
+            const int32_t s_idx_g = INTERLEAVED ? (gn + pid_n * 64) : gn;
+            const int32_t s_idx_u = INTERLEAVED ? (s_idx_g + 64) : (F + gn);
             uint16_t raw_bg = 0u;
             uint16_t raw_bu = 0u;
             if (bias != nullptr) {
-                raw_bg = reinterpret_cast<const uint16_t*>(bias)[gn];
-                raw_bu = reinterpret_cast<const uint16_t*>(bias)[F + gn];
+                raw_bg = reinterpret_cast<const uint16_t*>(bias)[s_idx_g];
+                raw_bu = reinterpret_cast<const uint16_t*>(bias)[s_idx_u];
             }
             __builtin_amdgcn_sched_barrier(0);
-            const float sg = b_scale[gn];
-            const float su = b_scale[F + gn];
+            const float sg = b_scale[s_idx_g];
+            const float su = b_scale[s_idx_u];
             __builtin_amdgcn_sched_barrier(0);
             const float zg = __uint_as_float(static_cast<uint32_t>(raw_bg) << 16);
             const float zu = __uint_as_float(static_cast<uint32_t>(raw_bu) << 16);
@@ -574,7 +588,8 @@ void gemm_i8_paired_swiglu_fallback_kernel(
     bool a_tiled,
     bool b_tiled,
     bool a_preswizzled,
-    bool b_preswizzled)
+    bool b_preswizzled,
+    bool interleaved_gate_up)
 {
     const int32_t wave_id = static_cast<int32_t>(threadIdx.x) >> 5;
     const int32_t lane    = static_cast<int32_t>(threadIdx.x) & 31;
@@ -583,6 +598,8 @@ void gemm_i8_paired_swiglu_fallback_kernel(
     if (m >= M || fn >= F) return;
 
     const int32_t num_k_tiles = (K + 63) >> 6;
+    const int32_t g_row = interleaved_gate_up ? (((fn >> 6) << 7) | (fn & 63)) : fn;
+    const int32_t u_row = interleaved_gate_up ? (g_row + 64) : (F + fn);
 
     int32_t acc_g = 0;
     int32_t acc_u = 0;
@@ -591,17 +608,17 @@ void gemm_i8_paired_swiglu_fallback_kernel(
                            (b_tiled || ((reinterpret_cast<uintptr_t>(b_i8) & 15ULL) == 0ULL));
     if (aligned16) {
         const int8_t* a_row  = a_i8 + static_cast<int64_t>(m) * K;
-        const int8_t* bg_row = b_i8 + static_cast<int64_t>(fn) * K;
-        const int8_t* bu_row = b_i8 + static_cast<int64_t>(F + fn) * K;
+        const int8_t* bg_row = b_i8 + static_cast<int64_t>(g_row) * K;
+        const int8_t* bu_row = b_i8 + static_cast<int64_t>(u_row) * K;
         for (int32_t k = lane * 16; k < K; k += 32 * 16) {
             const ulong2 va = a_tiled
                 ? load_tiled_logical16(a_i8, m, k, num_k_tiles, a_preswizzled)
                 : *reinterpret_cast<const ulong2*>(a_row + k);
             const ulong2 vbg = b_tiled
-                ? load_tiled_logical16(b_i8, fn, k, num_k_tiles, b_preswizzled)
+                ? load_tiled_logical16(b_i8, g_row, k, num_k_tiles, b_preswizzled)
                 : *reinterpret_cast<const ulong2*>(bg_row + k);
             const ulong2 vbu = b_tiled
-                ? load_tiled_logical16(b_i8, F + fn, k, num_k_tiles, b_preswizzled)
+                ? load_tiled_logical16(b_i8, u_row, k, num_k_tiles, b_preswizzled)
                 : *reinterpret_cast<const ulong2*>(bu_row + k);
             acc_g = sdot4_u64_pair(va.x, vbg.x, acc_g);
             acc_g = sdot4_u64_pair(va.y, vbg.y, acc_g);
@@ -611,8 +628,8 @@ void gemm_i8_paired_swiglu_fallback_kernel(
     } else {
         for (int32_t k = lane; k < K; k += 32) {
             const int32_t av  = static_cast<int32_t>(load_i8_elem(a_i8, m, k, K, num_k_tiles, a_tiled, a_preswizzled));
-            const int32_t bgv = static_cast<int32_t>(load_i8_elem(b_i8, fn, k, K, num_k_tiles, b_tiled, b_preswizzled));
-            const int32_t buv = static_cast<int32_t>(load_i8_elem(b_i8, F + fn, k, K, num_k_tiles, b_tiled, b_preswizzled));
+            const int32_t bgv = static_cast<int32_t>(load_i8_elem(b_i8, g_row, k, K, num_k_tiles, b_tiled, b_preswizzled));
+            const int32_t buv = static_cast<int32_t>(load_i8_elem(b_i8, u_row, k, K, num_k_tiles, b_tiled, b_preswizzled));
             acc_g += av * bgv;
             acc_u += av * buv;
         }
@@ -622,16 +639,281 @@ void gemm_i8_paired_swiglu_fallback_kernel(
 
     if (lane == 0) {
         const float as = a_scale[m];
-        const float bzg = (bias != nullptr) ? __bfloat162float(bias[fn]) : 0.0f;
-        const float bzu = (bias != nullptr) ? __bfloat162float(bias[F + fn]) : 0.0f;
-        const float g = round_to_bf16_f32(static_cast<float>(acc_g) * (as * b_scale[fn]) + bzg);
-        const float u = round_to_bf16_f32(static_cast<float>(acc_u) * (as * b_scale[F + fn]) + bzu);
+        const float bzg = (bias != nullptr) ? __bfloat162float(bias[g_row]) : 0.0f;
+        const float bzu = (bias != nullptr) ? __bfloat162float(bias[u_row]) : 0.0f;
+        const float g = round_to_bf16_f32(static_cast<float>(acc_g) * (as * b_scale[g_row]) + bzg);
+        const float u = round_to_bf16_f32(static_cast<float>(acc_u) * (as * b_scale[u_row]) + bzu);
         out_mid_bf16[static_cast<int64_t>(m) * ldc + fn] =
             fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
     }
 }
 
+// W0-A: Direct row-major [2*F, K] -> 64-row interleaved [Gate_64, Up_64] B-tiled repack.
+template <bool PRESWIZZLE>
+__global__ __launch_bounds__(256)
+void repack_weight_i8_paired_interleaved_kernel(
+    const int8_t* __restrict__ w_rowmajor,
+    int8_t* __restrict__ w_tiled,
+    int32_t F,
+    int32_t K,
+    int32_t num_k_tiles)
+{
+    const int32_t n_blk = static_cast<int32_t>(blockIdx.y); // 0 .. F/64 - 1
+    const int32_t k_blk = static_cast<int32_t>(blockIdx.x);
+    const int64_t tile_base =
+        (static_cast<int64_t>(n_blk) * num_k_tiles + k_blk) * (128LL * 64LL);
+    ulong2* __restrict__ dst16 = reinterpret_cast<ulong2*>(w_tiled + tile_base);
+
+    #pragma unroll
+    for (int32_t p = 0; p < 2; ++p) {
+        const int32_t lin16 = static_cast<int32_t>(threadIdx.x) + p * 256; // 0..511
+        const int32_t r = lin16 >> 2;  // 0..127: 0..63 = Gate, 64..127 = Up
+        const int32_t c16 = lin16 & 3; // 0..3
+        const int32_t src_row = (r < 64) ? (n_blk * 64 + r) : (F + n_blk * 64 + (r - 64));
+        const int32_t gk = k_blk * 64 + c16 * 16;
+        ulong2 val{0ULL, 0ULL};
+        if (src_row < 2 * F && gk + 16 <= K) {
+            val = *reinterpret_cast<const ulong2*>(w_rowmajor + static_cast<int64_t>(src_row) * K + gk);
+        } else if (src_row < 2 * F) {
+            int8_t tmp[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                tmp[i] = (gk + i < K) ? w_rowmajor[static_cast<int64_t>(src_row) * K + gk + i] : int8_t(0);
+            }
+            val = *reinterpret_cast<const ulong2*>(tmp);
+        }
+        if constexpr (PRESWIZZLE) {
+            const int32_t phys_c16 = c16 ^ ((r >> 2) & 3);
+            const int32_t swap_lo = (r >> 1) & 1;
+            const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
+            dst16[r * 4 + phys_c16] = sv;
+        } else {
+            dst16[lin16] = val;
+        }
+    }
+}
+
+// W0-A: Zero-scratch in-place B-tiled [Gate_F, Up_F] <-> [Gate_64, Up_64] riffle permutation.
+// Grid: (num_k_tiles, 4), Block: 64 -> each CTA owns 1024 B slice of the 4096 B half-tile.
+__global__ __launch_bounds__(64)
+void interleave_btiled_gate_up_64_inplace_kernel(
+    int8_t* __restrict__ w_tiled,
+    int32_t G,
+    int32_t num_k_tiles,
+    bool inverse)
+{
+    const int32_t kb = static_cast<int32_t>(blockIdx.x);
+    const int32_t slice = static_cast<int32_t>(blockIdx.y); // 0..3
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);  // 0..63
+    const int32_t byte_in_half = (slice * 64 + tid) * 16;    // 0..4080
+    const int32_t total_halves = 2 * G;
+
+    // Up to 2048 half-tiles (F <= 65536)
+    __shared__ uint32_t visited[64];
+    visited[tid] = 0u;
+    lds_barrier_gfx12();
+
+    auto half_ptr = [&](int32_t h_idx) __attribute__((always_inline)) -> ulong2* {
+        const int64_t off =
+            (static_cast<int64_t>(h_idx >> 1) * num_k_tiles + kb) * 8192LL +
+            static_cast<int64_t>(h_idx & 1) * 4096LL + byte_in_half;
+        return reinterpret_cast<ulong2*>(w_tiled + off);
+    };
+    // prev_idx(cur) returns the source index whose value moves into cur.
+    auto prev_idx = [&](int32_t cur) __attribute__((always_inline)) -> int32_t {
+        if (!inverse) {
+            // Forward: dst = (src < G) ? 2*src : 2*(src-G)+1 => src = (cur&1)==0 ? cur>>1 : G+(cur>>1)
+            return ((cur & 1) == 0) ? (cur >> 1) : (G + (cur >> 1));
+        } else {
+            // Inverse: dst = (src&1)==0 ? src>>1 : G+(src>>1) => src = (cur < G) ? 2*cur : 2*(cur-G)+1
+            return (cur < G) ? (cur << 1) : (((cur - G) << 1) | 1);
+        }
+    };
+
+    for (int32_t start = 0; start < total_halves; ++start) {
+        if ((visited[start >> 5] >> (start & 31)) & 1u) continue;
+        const int32_t p0 = prev_idx(start);
+        if (p0 == start) {
+            if (tid == 0) visited[start >> 5] |= (1u << (start & 31));
+            lds_barrier_gfx12();
+            continue;
+        }
+        const ulong2 saved = *half_ptr(start);
+        int32_t cur = start;
+        for (;;) {
+            if (tid == 0) visited[cur >> 5] |= (1u << (cur & 31));
+            const int32_t prev = prev_idx(cur);
+            if (prev == start) {
+                *half_ptr(cur) = saved;
+                break;
+            }
+            *half_ptr(cur) = *half_ptr(prev);
+            cur = prev;
+        }
+        lds_barrier_gfx12();
+    }
+}
+
+// W0-A: Zero-scratch in-place row de-interleave [Gate_64, Up_64] -> [Gate_F, Up_F] for BF16 [M, ldc].
+// 1 Wave32 per row (8 rows per 256-thread CTA); each lane handles 4 B (2 BF16) of a 128 B (64 BF16) block.
+__global__ __launch_bounds__(256)
+void deinterleave_bf16_rows_64_inplace_kernel(
+    __hip_bfloat16* __restrict__ buf,
+    int32_t M,
+    int32_t G,
+    int64_t ldc)
+{
+    const int32_t wave_id = static_cast<int32_t>(threadIdx.x) >> 5;
+    const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;
+    const int32_t m = static_cast<int32_t>(blockIdx.x) * 8 + wave_id;
+    if (m >= M) return;
+
+    const int32_t total_blocks = 2 * G;
+    __shared__ uint32_t visited[8][64]; // up to 2048 blocks (F <= 65536)
+    visited[wave_id][lane] = 0u;
+    visited[wave_id][lane + 32] = 0u;
+    wave_lds_fence_gfx12();
+
+    uint32_t* row_u32 = reinterpret_cast<uint32_t*>(buf + static_cast<int64_t>(m) * ldc);
+    auto prev_idx = [&](int32_t cur) __attribute__((always_inline)) -> int32_t {
+        // Inverse riffle: dst[cur] = src[prev], where src is [Gate_64, Up_64] and dst is [Gate_F, Up_F].
+        return (cur < G) ? (cur << 1) : (((cur - G) << 1) | 1);
+    };
+
+    for (int32_t start = 0; start < total_blocks; ++start) {
+        if ((visited[wave_id][start >> 5] >> (start & 31)) & 1u) continue;
+        const int32_t p0 = prev_idx(start);
+        if (p0 == start) {
+            if (lane == 0) visited[wave_id][start >> 5] |= (1u << (start & 31));
+            wave_lds_fence_gfx12();
+            continue;
+        }
+        const uint32_t saved = row_u32[start * 32 + lane];
+        int32_t cur = start;
+        for (;;) {
+            if (lane == 0) visited[wave_id][cur >> 5] |= (1u << (cur & 31));
+            const int32_t prev = prev_idx(cur);
+            if (prev == start) {
+                row_u32[cur * 32 + lane] = saved;
+                break;
+            }
+            row_u32[cur * 32 + lane] = row_u32[prev * 32 + lane];
+            cur = prev;
+        }
+        wave_lds_fence_gfx12();
+    }
+}
+
+// W0-A: Zero-scratch in-place 1D [Gate_F, Up_F] <-> [Gate_64, Up_64] permutation for scale [2*F] and bias [2*F].
+__global__ __launch_bounds__(64)
+void interleave_1d_gate_up_64_inplace_kernel(
+    float* __restrict__ scale_opt,
+    __hip_bfloat16* __restrict__ bias_opt,
+    int32_t G,
+    bool inverse)
+{
+    const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..63
+    const int32_t total_blocks = 2 * G;
+    __shared__ uint32_t visited[64];
+    visited[tid] = 0u;
+    lds_barrier_gfx12();
+
+    auto prev_idx = [&](int32_t cur) __attribute__((always_inline)) -> int32_t {
+        if (!inverse) {
+            return ((cur & 1) == 0) ? (cur >> 1) : (G + (cur >> 1));
+        } else {
+            return (cur < G) ? (cur << 1) : (((cur - G) << 1) | 1);
+        }
+    };
+
+    for (int32_t start = 0; start < total_blocks; ++start) {
+        if ((visited[start >> 5] >> (start & 31)) & 1u) continue;
+        const int32_t p0 = prev_idx(start);
+        if (p0 == start) {
+            if (tid == 0) visited[start >> 5] |= (1u << (start & 31));
+            lds_barrier_gfx12();
+            continue;
+        }
+        const float saved_s = scale_opt ? scale_opt[start * 64 + tid] : 0.0f;
+        const __hip_bfloat16 saved_b = bias_opt ? bias_opt[start * 64 + tid] : __hip_bfloat16{};
+        int32_t cur = start;
+        for (;;) {
+            if (tid == 0) visited[cur >> 5] |= (1u << (cur & 31));
+            const int32_t prev = prev_idx(cur);
+            if (prev == start) {
+                if (scale_opt) scale_opt[cur * 64 + tid] = saved_s;
+                if (bias_opt) bias_opt[cur * 64 + tid] = saved_b;
+                break;
+            }
+            if (scale_opt) scale_opt[cur * 64 + tid] = scale_opt[prev * 64 + tid];
+            if (bias_opt) bias_opt[cur * 64 + tid] = bias_opt[prev * 64 + tid];
+            cur = prev;
+        }
+        lds_barrier_gfx12();
+    }
+}
+
 } // namespace
+
+void launch_repack_weight_i8_paired_interleaved(
+    const int8_t* w_rowmajor,
+    int8_t* w_tiled_interleaved,
+    int32_t N, int32_t K, hipStream_t stream,
+    bool preswizzle)
+{
+    if (!w_rowmajor || !w_tiled_interleaved || N <= 0 || K <= 0 || (N & 127) != 0) {
+        return;
+    }
+    const int32_t F = N >> 1;
+    if ((F & 63) != 0) return;
+    const int32_t num_n_tiles = F / 64;
+    const int32_t num_k_tiles = (K + kTileK - 1) / kTileK;
+    const dim3 grid(static_cast<uint32_t>(num_k_tiles), static_cast<uint32_t>(num_n_tiles), 1);
+    if (preswizzle) {
+        hipLaunchKernelGGL((repack_weight_i8_paired_interleaved_kernel<true>), grid, dim3(256), 0, stream,
+                           w_rowmajor, w_tiled_interleaved, F, K, num_k_tiles);
+    } else {
+        hipLaunchKernelGGL((repack_weight_i8_paired_interleaved_kernel<false>), grid, dim3(256), 0, stream,
+                           w_rowmajor, w_tiled_interleaved, F, K, num_k_tiles);
+    }
+}
+
+void launch_interleave_btiled_gate_up_64_inplace(
+    int8_t* w_tiled,
+    int32_t N, int32_t K, bool inverse, hipStream_t stream,
+    float* scale_opt,
+    __hip_bfloat16* bias_opt)
+{
+    if (!w_tiled || N <= 0 || K <= 0 || (N & 255) != 0 || (K & 63) != 0) {
+        return;
+    }
+    const int32_t F = N >> 1;
+    const int32_t G = F >> 6;
+    if (G <= 1 || G > 1024) return;
+    const int32_t num_k_tiles = K >> 6;
+    const dim3 grid(static_cast<uint32_t>(num_k_tiles), 4u, 1u);
+    hipLaunchKernelGGL(interleave_btiled_gate_up_64_inplace_kernel, grid, dim3(64), 0, stream,
+                       w_tiled, G, num_k_tiles, inverse);
+    if (scale_opt != nullptr || bias_opt != nullptr) {
+        hipLaunchKernelGGL(interleave_1d_gate_up_64_inplace_kernel, dim3(1u), dim3(64), 0, stream,
+                           scale_opt, bias_opt, G, inverse);
+    }
+}
+
+void launch_deinterleave_bf16_rows_64_inplace(
+    __hip_bfloat16* buf_bf16,
+    int32_t M, int32_t F, int64_t row_stride_elems, hipStream_t stream)
+{
+    if (!buf_bf16 || M <= 0 || F <= 0 || (F & 127) != 0) {
+        return;
+    }
+    const int32_t G = F >> 6;
+    if (G <= 1 || G > 1024) return;
+    const int64_t ldc = (row_stride_elems > 0) ? row_stride_elems : static_cast<int64_t>(2 * F);
+    const dim3 grid(static_cast<uint32_t>((M + 7) / 8), 1u, 1u);
+    hipLaunchKernelGGL(deinterleave_bf16_rows_64_inplace_kernel, grid, dim3(256), 0, stream,
+                       buf_bf16, M, G, ldc);
+}
 
 void launch_gemm_i8_paired_swiglu_bf16(
     const int8_t* a_i8,
@@ -640,7 +922,8 @@ void launch_gemm_i8_paired_swiglu_bf16(
     __hip_bfloat16* out_mid_bf16,
     int32_t M, bool a_tiled, hipStream_t stream,
     bool a_preswizzled,
-    int64_t out_row_stride_elems)
+    int64_t out_row_stride_elems,
+    bool interleaved_gate_up)
 {
     if (M <= 0 || w_gate_up.N <= 0 || (w_gate_up.N & 1) != 0 || w_gate_up.K <= 0 ||
         a_i8 == nullptr || w_gate_up.qdata == nullptr || a_scale_f32 == nullptr ||
@@ -675,30 +958,38 @@ void launch_gemm_i8_paired_swiglu_bf16(
         swizzle.fd_gm = FastDivmod::make(static_cast<uint32_t>(group_m));
         swizzle.fd_tail_gm = FastDivmod::make(static_cast<uint32_t>(tail_group_m));
         swizzle.group_m = static_cast<uint32_t>(group_m);
-        swizzle.n_full_strips = (grid_n >= 4) ? (static_cast<uint32_t>(grid_n) & ~3u) : 0u;
+        // W0-A: Lower N-strip threshold from 24576 to 12288 on F (so H3 F=14336 enables 4-wide N-strips)
+        swizzle.n_full_strips = (F >= 12288 && grid_n >= 4) ? (static_cast<uint32_t>(grid_n) & ~3u) : 0u;
 
-        if (a_tiled_eff && w_gate_up.weight_tiled) {
-            if (a_preswiz_eff && b_preswiz_eff) {
-                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, true>), grid, block, 0, stream,
+        auto launch_wmma = [&]<bool ILV>() {
+            if (a_tiled_eff && w_gate_up.weight_tiled) {
+                if (a_preswiz_eff && b_preswiz_eff) {
+                    hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, true, ILV>), grid, block, 0, stream,
+                        a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
+                        M, F, K, ldc, grid_m, num_k_tiles, swizzle, true, true);
+                } else {
+                    hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, false, ILV>), grid, block, 0, stream,
+                        a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
+                        M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, b_preswiz_eff);
+                }
+            } else if (!a_tiled_eff && w_gate_up.weight_tiled) {
+                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, true, false, ILV>), grid, block, 0, stream,
                     a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, true, true);
+                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, b_preswiz_eff);
+            } else if (a_tiled_eff && !w_gate_up.weight_tiled) {
+                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, false, false, ILV>), grid, block, 0, stream,
+                    a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
+                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, false);
             } else {
-                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, false>), grid, block, 0, stream,
+                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, false, false, ILV>), grid, block, 0, stream,
                     a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, b_preswiz_eff);
+                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, false);
             }
-        } else if (!a_tiled_eff && w_gate_up.weight_tiled) {
-            hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, true, false>), grid, block, 0, stream,
-                a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, b_preswiz_eff);
-        } else if (a_tiled_eff && !w_gate_up.weight_tiled) {
-            hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, false, false>), grid, block, 0, stream,
-                a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, false);
+        };
+        if (interleaved_gate_up) {
+            launch_wmma.template operator()<true>();
         } else {
-            hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, false, false>), grid, block, 0, stream,
-                a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, false);
+            launch_wmma.template operator()<false>();
         }
         return;
     }
@@ -706,7 +997,8 @@ void launch_gemm_i8_paired_swiglu_bf16(
     const dim3 fb_grid(static_cast<uint32_t>((F + 7) / 8), static_cast<uint32_t>(M));
     hipLaunchKernelGGL(gemm_i8_paired_swiglu_fallback_kernel, fb_grid, dim3(256), 0, stream,
         a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-        M, F, K, ldc, a_tiled_eff, w_gate_up.weight_tiled, a_preswiz_eff, b_preswiz_eff);
+        M, F, K, ldc, a_tiled_eff, w_gate_up.weight_tiled, a_preswiz_eff, b_preswiz_eff,
+        interleaved_gate_up);
 }
 
 } // namespace r9700::kernels

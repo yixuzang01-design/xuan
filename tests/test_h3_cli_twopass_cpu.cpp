@@ -351,6 +351,209 @@ bool test_7_multilora_cfg_and_rejections(const std::filesystem::path& dir) {
     return true;
 }
 
+bool test_8_self_contained_latent_bundle_and_from_latent(const std::filesystem::path& dir) {
+    const std::string out_mp4 = (dir / "ref2va_twopass.mp4").string();
+    const std::string latent_path = (dir / "ref2va_b1.latent.safetensors").string();
+    const std::string refine_mp4 = (dir / "ref2va_refined.mp4").string();
+
+    std::vector<std::string> save_args = {
+        "--mode", "ref2va", "--width", "640", "--height", "384", "--frames", "22",
+        "--steps", "4", "--dense-steps", "1", "--seed", "777",
+        "--cfg", "2.0", "--prompt", "<Picture 1> <Audio 1><Video 1> walking in neon rain",
+        "--negative-prompt", "blurry",
+        "--ref-image", "pic1.png", "--ref-video", "clip1.mp4", "--ref-audio", "voice1.wav",
+        "--twopass", "--pass2-width", "1280", "--pass2-height", "768",
+        "--pass2-steps", "3", "--pass2-denoise", "0.4", "--pass2-seed", "909",
+        "--pass2-lora", "turbo_bf16.safetensors:1.0",
+        "--save-latent", latent_path, "--out", out_mp4
+    };
+    ParityCliRequest req1{};
+    std::string err;
+    CHECK_TRUE(parse_parity_cli_args(save_args, req1, &err), err);
+    CHECK_TRUE(req1.save_latent_path == latent_path, "parsed --save-latent explicit path");
+
+    // Check --save-latent auto expansion.
+    ParityCliRequest auto_req{};
+    CHECK_TRUE(parse_parity_cli_args(std::vector<std::string>{"--save-latent", "--out", out_mp4}, auto_req, &err), err);
+    CHECK_TRUE(resolve_save_latent_output_path(auto_req) == (dir / "ref2va_twopass.latent.safetensors").string(),
+               "--save-latent auto expands to <out_stem>.latent.safetensors");
+
+    MockBackendState st1{};
+    TwoPassBackendHooks h1 = make_mock_hooks(st1);
+    // Enrich Stage A artifacts with BF16 embeddings, token tags, prompt_cache_key, keyframes & control latent.
+    auto orig_stage_a = h1.run_stage_a;
+    h1.run_stage_a = [&](const FullModeExecutionPlan& plan, StageACondArtifacts& cond, std::string* e) -> bool {
+        if (!orig_stage_a(plan, cond, e)) return false;
+        cond.text_dim = 64;
+        cond.text_embed_bf16.resize(static_cast<size_t>(cond.text_tokens) * 64);
+        for (size_t i = 0; i < cond.text_embed_bf16.size(); ++i) {
+            cond.text_embed_bf16[i] = static_cast<uint16_t>((i * 131u + 17u) & 0xFFFFu);
+        }
+        cond.text_token_tags.resize(static_cast<size_t>(cond.text_tokens), 1);
+        cond.neg_text_dim = 64;
+        cond.neg_text_embed_bf16.resize(static_cast<size_t>(cond.neg_text_tokens) * 64, 0x3C00u);
+        cond.neg_text_token_tags.resize(static_cast<size_t>(cond.neg_text_tokens), 0);
+        cond.prompt_cache_key = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        cond.neg_prompt_cache_key = "9999888877776666555544443333222211110000aaaabbbbccccddddeeeeffff";
+        cond.has_control_latent = true;
+        cond.control_latent_shape = {1, 24, 2, 2, 2};
+        cond.control_latent.assign(24 * 2 * 2 * 2, 0.375f);
+        return true;
+    };
+
+    TwoPassExecutionResult res1{};
+    CHECK_TRUE(execute_parity_pipeline(req1, h1, res1, &err), err);
+    CHECK_TRUE(res1.completed && res1.saved_latent_path == latent_path, "saved_latent_path populated");
+    CHECK_TRUE(std::filesystem::exists(latent_path), ".latent.safetensors written to disk");
+    CHECK_TRUE(st1.stage_a_calls == 1 && st1.dit_calls.size() == 2, "pass1+pass2 ran A, B1, C, B2, D");
+
+    // Direct roundtrip probe + bit-exact bundle check.
+    H3TwoPassLatentMetadata probed{};
+    CHECK_TRUE(H3CondIO::probe_twopass_latent_bundle_meta(latent_path, probed, &err), err);
+    CHECK_TRUE(probed.format_version == "h3_twopass_latent_v1" && probed.mode == "ref2va",
+               "probed bundle format_version and mode");
+    CHECK_TRUE(probed.width == 640 && probed.height == 384 && probed.frames == 22, "probed dims");
+    CHECK_TRUE(probed.prompt_cache_key == res1.stage_a.prompt_cache_key, "probed prompt_cache_key");
+    CHECK_TRUE(probed.neg_prompt_cache_key == res1.stage_a.neg_prompt_cache_key, "probed neg_prompt_cache_key");
+    CHECK_TRUE(probed.mm_video_metas.size() == res1.stage_a.mm_bundle.video_metas.size() &&
+               probed.mm_audio_metas.size() == res1.stage_a.mm_bundle.audio_metas.size() &&
+               probed.mm_ordered_items.size() == res1.stage_a.mm_bundle.ordered_items.size(),
+               "probed mm_bundle metas count");
+
+    H3TwoPassLatentBundle loaded{};
+    CHECK_TRUE(H3CondIO::load_twopass_latent_bundle(latent_path, loaded, &err), err);
+    CHECK_TRUE(loaded.b1_video_latent.size() == res1.b1_video_latent.size() &&
+               std::memcmp(loaded.b1_video_latent.data(), res1.b1_video_latent.data(), res1.b1_video_latent.size() * sizeof(float)) == 0,
+               "b1_video_latent bit-exact memcmp == 0");
+    CHECK_TRUE(loaded.b1_audio_latent.size() == res1.b1_audio_latent.size() &&
+               std::memcmp(loaded.b1_audio_latent.data(), res1.b1_audio_latent.data(), res1.b1_audio_latent.size() * sizeof(float)) == 0,
+               "b1_audio_latent bit-exact memcmp == 0");
+    CHECK_TRUE(loaded.mm_cond_videos_flat.size() == res1.stage_a.mm_bundle.cond_videos_flat.size() &&
+               std::memcmp(loaded.mm_cond_videos_flat.data(), res1.stage_a.mm_bundle.cond_videos_flat.data(),
+                           res1.stage_a.mm_bundle.cond_videos_flat.size() * sizeof(float)) == 0,
+               "mm_bundle.cond_videos_flat bit-exact memcmp == 0");
+    CHECK_TRUE(loaded.mm_cond_audios_flat.size() == res1.stage_a.mm_bundle.cond_audios_flat.size() &&
+               std::memcmp(loaded.mm_cond_audios_flat.data(), res1.stage_a.mm_bundle.cond_audios_flat.data(),
+                           res1.stage_a.mm_bundle.cond_audios_flat.size() * sizeof(float)) == 0,
+               "mm_bundle.cond_audios_flat bit-exact memcmp == 0");
+    CHECK_TRUE(loaded.text_embed_bf16.size() == res1.stage_a.text_embed_bf16.size() &&
+               std::memcmp(loaded.text_embed_bf16.data(), res1.stage_a.text_embed_bf16.data(),
+                           res1.stage_a.text_embed_bf16.size() * sizeof(uint16_t)) == 0,
+               "text_embed_bf16 bit-exact memcmp == 0");
+    CHECK_TRUE(loaded.control_latent.size() == res1.stage_a.control_latent.size() &&
+               std::memcmp(loaded.control_latent.data(), res1.stage_a.control_latent.data(),
+                           res1.stage_a.control_latent.size() * sizeof(float)) == 0,
+               "control_latent bit-exact memcmp == 0");
+
+    // Now run --from-latent: MUST strictly skip Stage A & Stage B1 and enter C -> B2 -> D with bit-exact outputs.
+    std::vector<std::string> refine_args = {
+        "--from-latent", latent_path,
+        "--pass2-width", "1280", "--pass2-height", "768",
+        "--pass2-steps", "3", "--pass2-denoise", "0.4", "--pass2-seed", "909",
+        "--pass2-lora", "turbo_bf16.safetensors:1.0",
+        "--out", refine_mp4
+    };
+    ParityCliRequest req2{};
+    CHECK_TRUE(parse_parity_cli_args(refine_args, req2, &err), err);
+    MockBackendState st2{};
+    TwoPassExecutionResult res2{};
+    CHECK_TRUE(execute_parity_pipeline(req2, make_mock_hooks(st2), res2, &err), err);
+    CHECK_TRUE(res2.completed && res2.loaded_from_latent, "--from-latent completed");
+    CHECK_TRUE(st2.stage_a_calls == 0 && st2.ref_video_enc_calls == 0 && st2.ref_audio_enc_calls == 0,
+               "--from-latent strictly skips Stage A and ref encoders");
+    CHECK_TRUE(st2.dit_calls.size() == 1 && st2.dit_calls[0].pass_index == 2 && st2.dit_calls[0].stage_code == "B2",
+               "--from-latent strictly skips Stage B1 and runs only Stage B2");
+    CHECK_TRUE(st2.upscale_calls == 1 && st2.mux_calls == 1, "Stage C and Stage D executed");
+    CHECK_TRUE(res2.stage_order == (std::vector<std::string>{"C", "B2", "D"}), "stage_order == {C, B2, D}");
+    CHECK_TRUE(!res2.stage_metrics[0].executed && !res2.stage_metrics[1].executed &&
+               res2.stage_metrics[2].executed && res2.stage_metrics[3].executed && res2.stage_metrics[4].executed,
+               "stage_metrics reflect A/B1 skipped, C/B2/D executed");
+    CHECK_TRUE(res2.b2_video_latent.size() == res1.b2_video_latent.size() &&
+               std::memcmp(res2.b2_video_latent.data(), res1.b2_video_latent.data(), res1.b2_video_latent.size() * sizeof(float)) == 0,
+               "--from-latent Stage B2 video latent bit-exact vs in-process --twopass");
+    CHECK_TRUE(res2.b2_audio_latent.size() == res1.b2_audio_latent.size() &&
+               std::memcmp(res2.b2_audio_latent.data(), res1.b2_audio_latent.data(), res1.b2_audio_latent.size() * sizeof(float)) == 0,
+               "--from-latent Stage B2 audio latent bit-exact vs in-process --twopass");
+    CHECK_TRUE(res2.stage_a.prompt_cache_key == res1.stage_a.prompt_cache_key,
+               "restored stage_a.prompt_cache_key matches");
+    CHECK_TRUE(res2.stage_a.mm_bundle.video_metas.size() == res1.stage_a.mm_bundle.video_metas.size() &&
+               res2.stage_a.mm_bundle.canonical_tag_prefix == res1.stage_a.mm_bundle.canonical_tag_prefix,
+               "restored mm_bundle matches");
+
+    std::cout << "[PASS 8] Self-contained .latent.safetensors (mm_bundle + prompt_cache_key) bit-exact roundtrip & --from-latent C->B2->D PASSED!\n";
+    return true;
+}
+
+bool test_9_latent_media_cache_hit_and_lru(const std::filesystem::path& dir) {
+    const std::filesystem::path cache_dir = dir / "latent_media_cache";
+    const std::filesystem::path media_a = dir / "ref_a.bin";
+    const std::filesystem::path media_b = dir / "ref_b.bin";
+    const std::filesystem::path fake_vae = dir / "vae_fp16.safetensors";
+    { std::ofstream f(media_a, std::ios::binary); f << "AAAA_VIDEO_BYTES_0001"; }
+    { std::ofstream f(media_b, std::ios::binary); f << "BBBB_VIDEO_BYTES_0002"; }
+    { std::ofstream f(fake_vae, std::ios::binary); f << "FAKE_VAE_HEADER"; }
+
+    LatentMediaCache cache(cache_dir.string(), 64ULL * 1024ULL, true);
+    LatentMediaCacheKeyInput ka{"ref_video", media_a.string(), fake_vae.string(), 640, 384, 22, true, "audio_vae"};
+    LatentMediaCacheKeyInput kb{"ref_video", media_b.string(), fake_vae.string(), 640, 384, 22, true, "audio_vae"};
+    std::string key_a, key_b, err;
+    CHECK_TRUE(LatentMediaCache::compute_key(ka, key_a, &err), err);
+    CHECK_TRUE(LatentMediaCache::compute_key(kb, key_b, &err), err);
+    CHECK_TRUE(key_a.size() == 64 && key_a != key_b, "distinct media produces distinct SHA-256 keys");
+
+    EncodedRefVideoPayload pay_a{};
+    pay_a.video_shape = {1, 24, 2, 4, 4};
+    pay_a.video_latent.resize(24 * 2 * 4 * 4);
+    for (size_t i = 0; i < pay_a.video_latent.size(); ++i) pay_a.video_latent[i] = 0.01f * static_cast<float>(i);
+    pay_a.has_audio = true;
+    pay_a.audio_shape = {1, 32, 2, 8};
+    pay_a.audio_latent.assign(32 * 2 * 8, -0.25f);
+
+    EncodedRefVideoPayload got_a{};
+    CHECK_TRUE(!cache.get_video(key_a, got_a, nullptr), "initial cache miss");
+    CHECK_TRUE(cache.put_video(key_a, pay_a, &err), err);
+    CHECK_TRUE(cache.get_video(key_a, got_a, &err), err);
+    CHECK_TRUE(got_a.video_shape == pay_a.video_shape && got_a.has_audio == pay_a.has_audio &&
+               got_a.audio_shape == pay_a.audio_shape,
+               "cached video+audio shapes match");
+    CHECK_TRUE(std::memcmp(got_a.video_latent.data(), pay_a.video_latent.data(), pay_a.video_latent.size() * sizeof(float)) == 0,
+               "LatentMediaCache video payload bit-exact hit");
+    CHECK_TRUE(std::memcmp(got_a.audio_latent.data(), pay_a.audio_latent.data(), pay_a.audio_latent.size() * sizeof(float)) == 0,
+               "LatentMediaCache audio payload bit-exact hit");
+
+    // Audio-only cache hit test.
+    EncodedRefAudioPayload apay{};
+    apay.audio_shape = {1, 32, 2, 10};
+    apay.audio_latent.assign(32 * 2 * 10, 0.75f);
+    LatentMediaCacheKeyInput kaud{"ref_audio", media_a.string(), fake_vae.string(), 0, 0, 0, false, ""};
+    std::string key_aud;
+    CHECK_TRUE(LatentMediaCache::compute_key(kaud, key_aud, &err), err);
+    CHECK_TRUE(cache.put_audio(key_aud, apay, &err), err);
+    EncodedRefAudioPayload got_aud{};
+    CHECK_TRUE(cache.get_audio(key_aud, got_aud, &err), err);
+    CHECK_TRUE(std::memcmp(got_aud.audio_latent.data(), apay.audio_latent.data(), apay.audio_latent.size() * sizeof(float)) == 0,
+               "LatentMediaCache standalone audio bit-exact hit");
+
+    // Tight LRU budget eviction test: budget smaller than 2 entries -> oldest gets evicted.
+    const std::filesystem::path lru_dir = dir / "latent_media_lru";
+    LatentMediaCache tight_cache(lru_dir.string(), 8192ULL, true);
+    CHECK_TRUE(tight_cache.put_video(key_a, pay_a, &err), err);
+    // Make key_a strictly older than key_b.
+    std::error_code ec;
+    auto old_t = std::filesystem::file_time_type::clock::now() - std::chrono::seconds(10);
+    std::filesystem::last_write_time(lru_dir / (key_a + ".safetensors"), old_t, ec);
+    CHECK_TRUE(tight_cache.put_video(key_b, pay_a, &err), err);
+    CHECK_TRUE(!std::filesystem::exists(lru_dir / (key_a + ".safetensors")), "LRU evicted oldest entry under tight budget");
+    CHECK_TRUE(std::filesystem::exists(lru_dir / (key_b + ".safetensors")), "LRU retained newest entry");
+
+    // Disabled cache test.
+    LatentMediaCache disabled_cache(cache_dir.string(), 64ULL * 1024ULL, false);
+    CHECK_TRUE(!disabled_cache.get_video(key_a, got_a, nullptr), "disabled cache never hits");
+
+    std::cout << "[PASS 9] LatentMediaCache SHA-256 key sensitivity, bit-exact hit & LRU budget PASSED!\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -365,7 +568,9 @@ int main() {
               test_3_full_twopass_b1_c_b2_d(scratch) &&
               test_4_fl2va_first_last_and_guides(scratch) &&
               test_5_and_6_rv2v_and_locked_ref_audio(scratch) &&
-              test_7_multilora_cfg_and_rejections(scratch);
+              test_7_multilora_cfg_and_rejections(scratch) &&
+              test_8_self_contained_latent_bundle_and_from_latent(scratch) &&
+              test_9_latent_media_cache_hit_and_lru(scratch);
 
     std::filesystem::remove_all(scratch, ec);
     if (!ok) return 1;

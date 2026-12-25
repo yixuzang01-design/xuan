@@ -1,4 +1,5 @@
 #include "codecs/qwen3vl/qwen3vl_prompt_cache.hpp"
+#include "r9700/paths.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/safetensors_writer.hpp"
 #include <algorithm>
@@ -361,6 +362,7 @@ bool Qwen3VLPromptCache::put(const CachedPromptEmbedding& entry, std::string* er
     stored.cache_key_hex = norm_key;
     upsert_lru_locked(std::move(stored));
     ++puts_;
+    (void)r9700::enforce_cache_lru_budget(cache_dir_);
     return true;
 }
 

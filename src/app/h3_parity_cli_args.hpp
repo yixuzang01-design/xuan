@@ -117,6 +117,10 @@ struct ParityCliRequest {
     bool no_prompt_cache = false;
     bool keep_qwen_pagecache = false;
 
+    // v0.4 Self-contained B1 .latent.safetensors handoff (--save-latent / --from-latent)
+    std::string save_latent_path;
+    std::string from_latent_path;
+
     bool plan_only = false;
     bool dry_run = false;
     bool json_output = false;
@@ -190,5 +194,8 @@ bool parse_and_plan_server_parity_json(
 
 // Canonical deterministic JSON serialization of FullModeExecutionPlan.
 std::string format_parity_plan_json(const FullModeExecutionPlan& plan);
+
+// Resolve --save-latent path (expands "auto" -> <out_stem>.latent.safetensors).
+std::string resolve_save_latent_output_path(const ParityCliRequest& req);
 
 } // namespace r9700::app

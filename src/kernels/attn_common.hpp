@@ -199,12 +199,13 @@ struct AttnWorkspacePtrs {
     float*    q_blk_mean;      // [H, NQ, 128]
     float*    k_blk_mean;      // [H, NK, 128] (centered by k_mean)
     float*    v_blk_sum;       // [H, NK, 128]
-    uint16_t* spark_scores;    // [H, NQ, NK] (ordered FP16 uint16)
+    uint16_t* spark_scores;    // [H, NQ, spark_scores_stride] (ordered FP16 uint16)
     uint16_t* spark_exact_idx; // [H, NQ, exact_idx_stride] (NK <= 65535)
-    int32_t*  spark_exact_cnt; // [H, NQ]
+    int32_t*  spark_exact_cnt; // [H, NQ] (< 0 sentinel = full dense over all NK blocks)
     float*    spark_tail_ml;   // [H, NQ, 2] -> (m_tail, l_tail)
     float*    spark_tail_o;    // [H, NQ, 128] -> pooled tail numerator
-    int32_t   exact_idx_stride = 0;
+    int32_t   exact_idx_stride    = 0;
+    int32_t   spark_scores_stride = 0; // padded to multiple of 8 (>= NK); 0 falls back to NK
     size_t    total_bytes;
 };
 
@@ -264,15 +265,18 @@ inline AttnWorkspacePtrs bind_attn_q_chunk_workspace(
         const int32_t stride = (exact_stride_cap > 0 && static_cast<size_t>(exact_stride_cap) < nk)
                                    ? exact_stride_cap
                                    : static_cast<int32_t>(nk);
-        ws.exact_idx_stride = stride;
-        ws.q_blk_mean       = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
-        ws.spark_scores     = static_cast<uint16_t*>(alloc(h * nq * nk * sizeof(uint16_t)));
-        ws.spark_exact_idx  = static_cast<uint16_t*>(alloc(h * nq * static_cast<size_t>(stride) * sizeof(uint16_t)));
-        ws.spark_exact_cnt  = static_cast<int32_t*>(alloc(h * nq * sizeof(int32_t)));
-        ws.spark_tail_ml    = static_cast<float*>(alloc(h * nq * 2 * sizeof(float)));
-        ws.spark_tail_o     = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
+        const size_t scores_stride = (nk + 7u) & ~size_t(7u);
+        ws.exact_idx_stride    = stride;
+        ws.spark_scores_stride = static_cast<int32_t>(scores_stride);
+        ws.q_blk_mean          = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
+        ws.spark_scores        = static_cast<uint16_t*>(alloc(h * nq * scores_stride * sizeof(uint16_t)));
+        ws.spark_exact_idx     = static_cast<uint16_t*>(alloc(h * nq * static_cast<size_t>(stride) * sizeof(uint16_t)));
+        ws.spark_exact_cnt     = static_cast<int32_t*>(alloc(h * nq * sizeof(int32_t)));
+        ws.spark_tail_ml       = static_cast<float*>(alloc(h * nq * 2 * sizeof(float)));
+        ws.spark_tail_o        = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
     } else {
-        ws.exact_idx_stride = 0;
+        ws.exact_idx_stride    = 0;
+        ws.spark_scores_stride = 0;
     }
     ws.total_bytes = off;
     return ws;
@@ -310,17 +314,20 @@ inline AttnWorkspacePtrs bind_attn_workspace(
         const int32_t stride = (exact_stride_cap > 0 && static_cast<size_t>(exact_stride_cap) < nk)
                                    ? exact_stride_cap
                                    : static_cast<int32_t>(nk);
-        ws.exact_idx_stride = stride;
-        ws.q_blk_mean       = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
-        ws.k_blk_mean       = static_cast<float*>(alloc(h * nk * d * sizeof(float)));
-        ws.v_blk_sum        = static_cast<float*>(alloc(h * nk * d * sizeof(float)));
-        ws.spark_scores     = static_cast<uint16_t*>(alloc(h * nq * nk * sizeof(uint16_t)));
-        ws.spark_exact_idx  = static_cast<uint16_t*>(alloc(h * nq * static_cast<size_t>(stride) * sizeof(uint16_t)));
-        ws.spark_exact_cnt  = static_cast<int32_t*>(alloc(h * nq * sizeof(int32_t)));
-        ws.spark_tail_ml    = static_cast<float*>(alloc(h * nq * 2 * sizeof(float)));
-        ws.spark_tail_o     = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
+        const size_t scores_stride = (nk + 7u) & ~size_t(7u);
+        ws.exact_idx_stride    = stride;
+        ws.spark_scores_stride = static_cast<int32_t>(scores_stride);
+        ws.q_blk_mean          = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
+        ws.k_blk_mean          = static_cast<float*>(alloc(h * nk * d * sizeof(float)));
+        ws.v_blk_sum           = static_cast<float*>(alloc(h * nk * d * sizeof(float)));
+        ws.spark_scores        = static_cast<uint16_t*>(alloc(h * nq * scores_stride * sizeof(uint16_t)));
+        ws.spark_exact_idx     = static_cast<uint16_t*>(alloc(h * nq * static_cast<size_t>(stride) * sizeof(uint16_t)));
+        ws.spark_exact_cnt     = static_cast<int32_t*>(alloc(h * nq * sizeof(int32_t)));
+        ws.spark_tail_ml       = static_cast<float*>(alloc(h * nq * 2 * sizeof(float)));
+        ws.spark_tail_o        = static_cast<float*>(alloc(h * nq * d * sizeof(float)));
     } else {
-        ws.exact_idx_stride = 0;
+        ws.exact_idx_stride    = 0;
+        ws.spark_scores_stride = 0;
     }
     ws.total_bytes = off;
     return ws;
@@ -366,7 +373,8 @@ void launch_attn_spark_select(
     bool include_tail, hipStream_t stream,
     int32_t q_row_start = 0,
     int32_t qb_diag_offset = 0,
-    const float* d_topk_ratio = nullptr);
+    const float* d_topk_ratio = nullptr,
+    int32_t boundary_qb = -1);
 
 void launch_attn_spark_tail_from_mask(
     const AttnWorkspacePtrs& ws,

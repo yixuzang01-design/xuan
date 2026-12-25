@@ -18,6 +18,98 @@ namespace r9700::models::h3 {
 
 namespace {
 
+uint16_t f32_to_bf16_u16_rne(float f) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &f, sizeof(uint32_t));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(r >> 16);
+}
+
+float bf16_u16_to_f32(uint16_t h) {
+    const uint32_t u = static_cast<uint32_t>(h) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(float));
+    return f;
+}
+
+float f16_u16_to_f32(uint16_t h) {
+    __half hh{};
+    std::memcpy(&hh, &h, sizeof(__half));
+    return __half2float(hh);
+}
+
+bool is_supported_lora_weight_dtype(DType dt) {
+    return dt == DType::BF16 || dt == DType::F16;
+}
+
+void copy_lora_tensor_to_bf16(
+    const void* src,
+    DType src_dtype,
+    uint16_t* dst_bf16,
+    size_t count)
+{
+    if (src_dtype == DType::BF16) {
+        std::memcpy(dst_bf16, src, count * sizeof(uint16_t));
+        return;
+    }
+    const auto* src_u16 = static_cast<const uint16_t*>(src);
+    for (size_t i = 0; i < count; ++i) {
+        dst_bf16[i] = f32_to_bf16_u16_rne(f16_u16_to_f32(src_u16[i]));
+    }
+}
+
+void lora_row_to_f32(
+    const void* src,
+    DType src_dtype,
+    float* dst_f32,
+    size_t count)
+{
+    const auto* src_u16 = static_cast<const uint16_t*>(src);
+    if (src_dtype == DType::BF16) {
+        for (size_t i = 0; i < count; ++i) {
+            dst_f32[i] = bf16_u16_to_f32(src_u16[i]);
+        }
+    } else {
+        for (size_t i = 0; i < count; ++i) {
+            dst_f32[i] = f16_u16_to_f32(src_u16[i]);
+        }
+    }
+}
+
+// In-place Regular Hadamard transform matching wave32_convrot_256 (H^T = H, H^T H = I_K).
+void apply_regular_hadamard_row_f32(float* row, int32_t K, int32_t group_size) {
+    if ((group_size != 64 && group_size != 256) || K <= 0 || (K % group_size) != 0) {
+        return;
+    }
+    const float norm = (group_size == 256) ? 0.0625f : 0.125f;
+    for (int32_t g0 = 0; g0 < K; g0 += group_size) {
+        float* blk = row + g0;
+        for (int32_t stride = 1; stride < group_size; stride <<= 2) {
+            const int32_t step = stride << 2;
+            for (int32_t base = 0; base < group_size; base += step) {
+                for (int32_t j = 0; j < stride; ++j) {
+                    float* p0 = blk + base + j;
+                    float* p1 = p0 + stride;
+                    float* p2 = p1 + stride;
+                    float* p3 = p2 + stride;
+                    const float a0 = *p0, a1 = *p1, a2 = *p2, a3 = *p3;
+                    const float s = a0 + a1 + a2 + a3;
+                    *p0 = s - 2.0f * a3;
+                    *p1 = s - 2.0f * a2;
+                    *p2 = s - 2.0f * a1;
+                    *p3 = s - 2.0f * a0;
+                }
+            }
+        }
+        for (int32_t i = 0; i < group_size; ++i) {
+            blk[i] *= norm;
+        }
+    }
+}
+
 size_t align256(size_t x) {
     return (x + 255ull) & ~255ull;
 }
@@ -152,9 +244,9 @@ bool find_lora_pair(
         }
         const auto& ea = lora_st.at(found_a);
         const auto& eb = lora_st.at(found_b);
-        if (ea.dtype != DType::BF16 || eb.dtype != DType::BF16) {
+        if (!is_supported_lora_weight_dtype(ea.dtype) || !is_supported_lora_weight_dtype(eb.dtype)) {
             if (err) {
-                *err = "LoRA A/B weights must be BF16 for " + p +
+                *err = "LoRA A/B weights must be BF16 or F16 for " + p +
                        " (got a_dtype=" + std::to_string(static_cast<int>(ea.dtype)) +
                        ", b_dtype=" + std::to_string(static_cast<int>(eb.dtype)) + ")";
             }
@@ -468,8 +560,16 @@ bool fold_opened_loras_targets_inplace(
         if (step_idx >= 2) {
             if (hipEventSynchronize(slot_free[slot]) != hipSuccess) return false;
         }
-        std::memcpy(h_pinned_slots[slot], ps.match.lora_a->host_ptr, ps.a_bytes);
-        std::memcpy(h_pinned_slots[slot] + ps.b_off, ps.match.lora_b->host_ptr, ps.b_bytes);
+        copy_lora_tensor_to_bf16(
+            ps.match.lora_a->host_ptr,
+            ps.match.lora_a->dtype,
+            reinterpret_cast<uint16_t*>(h_pinned_slots[slot]),
+            ps.a_bytes / sizeof(uint16_t));
+        copy_lora_tensor_to_bf16(
+            ps.match.lora_b->host_ptr,
+            ps.match.lora_b->dtype,
+            reinterpret_cast<uint16_t*>(h_pinned_slots[slot] + ps.b_off),
+            ps.b_bytes / sizeof(uint16_t));
         if (hipMemcpyAsync(d_lora_slots[slot], h_pinned_slots[slot], ps.packet_bytes,
                            hipMemcpyHostToDevice, dma_stream) != hipSuccess) {
             return false;
@@ -638,8 +738,24 @@ bool fold_opened_loras_bf16_inplace(
     }
     for (size_t idx = 0; ok && idx < matches.size(); ++idx) {
         const auto& item = matches[idx];
-        ok = stage.h2d(d_a, item.match.lora_a->host_ptr, item.match.lora_a->nbytes(), stream) &&
-             stage.h2d(d_b, item.match.lora_b->host_ptr, item.match.lora_b->nbytes(), stream);
+        std::vector<uint16_t> h_a_bf16;
+        std::vector<uint16_t> h_b_bf16;
+        const void* src_a = item.match.lora_a->host_ptr;
+        const void* src_b = item.match.lora_b->host_ptr;
+        if (item.match.lora_a->dtype == DType::F16) {
+            const size_t cnt = item.match.lora_a->nbytes() / sizeof(uint16_t);
+            h_a_bf16.resize(cnt);
+            copy_lora_tensor_to_bf16(src_a, DType::F16, h_a_bf16.data(), cnt);
+            src_a = h_a_bf16.data();
+        }
+        if (item.match.lora_b->dtype == DType::F16) {
+            const size_t cnt = item.match.lora_b->nbytes() / sizeof(uint16_t);
+            h_b_bf16.resize(cnt);
+            copy_lora_tensor_to_bf16(src_b, DType::F16, h_b_bf16.data(), cnt);
+            src_b = h_b_bf16.data();
+        }
+        ok = stage.h2d(d_a, src_a, item.match.lora_a->nbytes(), stream) &&
+             stage.h2d(d_b, src_b, item.match.lora_b->nbytes(), stream);
         if (ok) {
             const float scale_factor = (item.match.alpha / static_cast<float>(item.match.rank)) * item.strength;
             const float beta = (idx == 0) ? 0.0f : 1.0f;
@@ -922,7 +1038,7 @@ bool H3LoRAFolder::partition_loras_for_bypass(
             const std::string norm = strip_lora_key_to_module_prefix(key);
             if (norm.rfind("blocks.", 0) != 0) continue;
             const auto& ea = st.at(key);
-            if (ea.dtype != DType::BF16 || ea.shape.size() != 2) {
+            if (!is_supported_lora_weight_dtype(ea.dtype) || ea.shape.size() != 2) {
                 if (err) *err = "Unsupported LoRA A tensor dtype/shape for " + key;
                 return false;
             }
@@ -946,7 +1062,8 @@ bool H3LoRAFolder::build_block_bypass_tables(
     std::vector<H3BlockLoraBypass>& out_blocks,
     hipStream_t stream,
     std::string* err,
-    std::span<const std::string> extra_known_prefixes)
+    std::span<const std::string> extra_known_prefixes,
+    int32_t convrot_group)
 {
     out_blocks.clear();
     out_blocks.resize(static_cast<size_t>(cfg.num_layers));
@@ -1031,11 +1148,18 @@ bool H3LoRAFolder::build_block_bypass_tables(
     size_t total_bytes = 0;
     size_t max_buf_bytes = 0;
     for (const auto& s : specs) {
+        const int32_t r_pad = ((s.total_rank + 15) / 16) * 16;
         const size_t a_bytes = static_cast<size_t>(s.total_rank) * static_cast<size_t>(s.K) * sizeof(__hip_bfloat16);
         const size_t b_bytes = static_cast<size_t>(s.N) * static_cast<size_t>(s.total_rank) * sizeof(__hip_bfloat16);
         const size_t sc_bytes = static_cast<size_t>(s.total_rank) * sizeof(float);
-        total_bytes += align256(a_bytes) + align256(b_bytes) + align256(sc_bytes);
-        max_buf_bytes = std::max({max_buf_bytes, a_bytes, b_bytes, sc_bytes});
+        const size_t a_rot_bytes = static_cast<size_t>(r_pad) * static_cast<size_t>(s.K) * sizeof(int8_t);
+        const size_t a_sc_bytes = static_cast<size_t>(r_pad) * sizeof(float);
+        const size_t b_pad_bytes = (r_pad == s.total_rank)
+            ? 0ull
+            : (static_cast<size_t>(s.N) * static_cast<size_t>(r_pad) * sizeof(__hip_bfloat16));
+        total_bytes += align256(a_bytes) + align256(b_bytes) + align256(sc_bytes) +
+                       align256(a_rot_bytes) + align256(a_sc_bytes) + align256(b_pad_bytes);
+        max_buf_bytes = std::max({max_buf_bytes, a_bytes, b_bytes, sc_bytes, a_rot_bytes, a_sc_bytes, b_pad_bytes});
     }
     total_bytes += 4096ull;
 
@@ -1055,63 +1179,127 @@ bool H3LoRAFolder::build_block_bypass_tables(
     }
 
     std::vector<uint16_t> h_b_concat;
+    std::vector<uint16_t> h_b_pad_concat;
     std::vector<uint16_t> h_a_concat;
     std::vector<float>    h_scales;
+    std::vector<int8_t>   h_a_rot_i8;
+    std::vector<float>    h_a_rot_scale;
+    std::vector<float>    h_row_f32;
 
     for (const auto& s : specs) {
+        const int32_t r_pad = ((s.total_rank + 15) / 16) * 16;
         const size_t a_elems = static_cast<size_t>(s.total_rank) * static_cast<size_t>(s.K);
         const size_t b_elems = static_cast<size_t>(s.N) * static_cast<size_t>(s.total_rank);
         const size_t a_bytes = a_elems * sizeof(__hip_bfloat16);
         const size_t b_bytes = b_elems * sizeof(__hip_bfloat16);
         const size_t sc_bytes = static_cast<size_t>(s.total_rank) * sizeof(float);
+        const size_t a_rot_elems = static_cast<size_t>(r_pad) * static_cast<size_t>(s.K);
+        const size_t a_rot_bytes = a_rot_elems * sizeof(int8_t);
+        const size_t a_sc_bytes = static_cast<size_t>(r_pad) * sizeof(float);
+        const bool need_b_pad = (r_pad != s.total_rank);
+        const size_t b_pad_elems = static_cast<size_t>(s.N) * static_cast<size_t>(r_pad);
+        const size_t b_pad_bytes = b_pad_elems * sizeof(__hip_bfloat16);
 
         auto* d_a = static_cast<__hip_bfloat16*>(bypass_arena.alloc(a_bytes, 256));
         auto* d_b = static_cast<__hip_bfloat16*>(bypass_arena.alloc(b_bytes, 256));
         auto* d_sc = static_cast<float*>(bypass_arena.alloc(sc_bytes, 256));
-        if (!d_a || !d_b || !d_sc) {
+        auto* d_a_rot = static_cast<int8_t*>(bypass_arena.alloc(a_rot_bytes, 256));
+        auto* d_a_sc = static_cast<float*>(bypass_arena.alloc(a_sc_bytes, 256));
+        auto* d_b_pad = need_b_pad
+            ? static_cast<__hip_bfloat16*>(bypass_arena.alloc(b_pad_bytes, 256))
+            : d_b;
+        if (!d_a || !d_b || !d_sc || !d_a_rot || !d_a_sc || !d_b_pad) {
             bypass_arena.release();
             if (err) *err = "lora_bypass_arena OOM for " + s.prefix;
             return false;
         }
 
-        // Concatenate A[R_total, K] vertically and B[N, R_total] horizontally, plus per-rank scale[R_total].
+        // Concatenate A[R_total, K] vertically and B[N, R_total] horizontally (converting F16 -> BF16 if needed),
+        // plus Regular-Hadamard pre-rotated per-row INT8 A_rot[R_pad, K] + combined a_scale[R_pad].
         h_a_concat.resize(a_elems);
         h_b_concat.resize(b_elems);
         h_scales.resize(static_cast<size_t>(s.total_rank));
+        h_a_rot_i8.assign(a_rot_elems, 0);
+        h_a_rot_scale.assign(static_cast<size_t>(r_pad), 0.0f);
+        h_row_f32.resize(static_cast<size_t>(s.K));
+        if (need_b_pad) {
+            h_b_pad_concat.assign(b_pad_elems, 0u);
+        }
 
         int32_t r_off = 0;
         for (const auto& item : s.items) {
             const int32_t ri = item.match.rank;
             const float scale_i = (item.match.alpha / static_cast<float>(ri)) * item.strength;
-            for (int32_t r = 0; r < ri; ++r) {
-                h_scales[static_cast<size_t>(r_off + r)] = scale_i;
-            }
-            std::memcpy(
-                h_a_concat.data() + static_cast<size_t>(r_off) * static_cast<size_t>(s.K),
-                item.match.lora_a->host_ptr,
-                static_cast<size_t>(ri) * static_cast<size_t>(s.K) * sizeof(uint16_t));
+            const DType dt_a = item.match.lora_a->dtype;
+            const DType dt_b = item.match.lora_b->dtype;
+            const auto* src_a_u16 = static_cast<const uint16_t*>(item.match.lora_a->host_ptr);
+            const auto* src_b_u16 = static_cast<const uint16_t*>(item.match.lora_b->host_ptr);
 
-            const auto* src_b = static_cast<const uint16_t*>(item.match.lora_b->host_ptr);
+            copy_lora_tensor_to_bf16(
+                src_a_u16,
+                dt_a,
+                h_a_concat.data() + static_cast<size_t>(r_off) * static_cast<size_t>(s.K),
+                static_cast<size_t>(ri) * static_cast<size_t>(s.K));
+
+            for (int32_t r = 0; r < ri; ++r) {
+                const int32_t gr = r_off + r;
+                h_scales[static_cast<size_t>(gr)] = scale_i;
+                lora_row_to_f32(
+                    src_a_u16 + static_cast<size_t>(r) * static_cast<size_t>(s.K),
+                    dt_a,
+                    h_row_f32.data(),
+                    static_cast<size_t>(s.K));
+                apply_regular_hadamard_row_f32(h_row_f32.data(), s.K, convrot_group);
+                float absmax = 0.0f;
+                for (int32_t k = 0; k < s.K; ++k) {
+                    absmax = std::max(absmax, std::fabs(h_row_f32[static_cast<size_t>(k)]));
+                }
+                int8_t* dst_rot_row = h_a_rot_i8.data() + static_cast<size_t>(gr) * static_cast<size_t>(s.K);
+                if (absmax > 0.0f && scale_i != 0.0f) {
+                    const float q_scale = std::max(absmax / 127.0f, 1e-30f);
+                    const float inv_q_scale = 1.0f / q_scale;
+                    for (int32_t k = 0; k < s.K; ++k) {
+                        const float q = std::clamp(std::nearbyint(h_row_f32[static_cast<size_t>(k)] * inv_q_scale), -127.0f, 127.0f);
+                        dst_rot_row[k] = static_cast<int8_t>(static_cast<int32_t>(q));
+                    }
+                    h_a_rot_scale[static_cast<size_t>(gr)] = q_scale * scale_i;
+                } else {
+                    h_a_rot_scale[static_cast<size_t>(gr)] = 0.0f;
+                }
+            }
+
             const size_t r_tot = static_cast<size_t>(s.total_rank);
             const size_t ri_sz = static_cast<size_t>(ri);
             for (int32_t n = 0; n < s.N; ++n) {
-                std::memcpy(
-                    h_b_concat.data() + static_cast<size_t>(n) * r_tot + static_cast<size_t>(r_off),
-                    src_b + static_cast<size_t>(n) * ri_sz,
-                    ri_sz * sizeof(uint16_t));
+                uint16_t* dst_b_row = h_b_concat.data() + static_cast<size_t>(n) * r_tot + static_cast<size_t>(r_off);
+                copy_lora_tensor_to_bf16(src_b_u16 + static_cast<size_t>(n) * ri_sz, dt_b, dst_b_row, ri_sz);
+                if (need_b_pad) {
+                    std::memcpy(
+                        h_b_pad_concat.data() + static_cast<size_t>(n) * static_cast<size_t>(r_pad) + static_cast<size_t>(r_off),
+                        dst_b_row,
+                        ri_sz * sizeof(uint16_t));
+                }
             }
             r_off += ri;
         }
 
-        if (!stage.h2d(d_a, h_a_concat.data(), a_bytes, stream) ||
-            !stage.h2d(d_b, h_b_concat.data(), b_bytes, stream) ||
-            !stage.h2d(d_sc, h_scales.data(), sc_bytes, stream)) {
+        const bool h2d_ok =
+            stage.h2d(d_a, h_a_concat.data(), a_bytes, stream) &&
+            stage.h2d(d_b, h_b_concat.data(), b_bytes, stream) &&
+            stage.h2d(d_sc, h_scales.data(), sc_bytes, stream) &&
+            stage.h2d(d_a_rot, h_a_rot_i8.data(), a_rot_bytes, stream) &&
+            stage.h2d(d_a_sc, h_a_rot_scale.data(), a_sc_bytes, stream) &&
+            (!need_b_pad || stage.h2d(d_b_pad, h_b_pad_concat.data(), b_pad_bytes, stream));
+        if (!h2d_ok) {
             bypass_arena.release();
             if (err) *err = "H2D upload failed in build_block_bypass_tables for " + s.prefix;
             return false;
         }
 
-        kernels::LoraBypassView view{d_a, d_b, d_sc, s.N, s.K, s.total_rank};
+        kernels::LoraBypassView view{
+            d_a, d_b, d_sc, s.N, s.K, s.total_rank,
+            d_a_rot, d_a_sc, d_b_pad, r_pad
+        };
         auto& blk = out_blocks[static_cast<size_t>(s.layer)];
         if (s.slot == 0) blk.qkv = view;
         else if (s.slot == 1) blk.out = view;

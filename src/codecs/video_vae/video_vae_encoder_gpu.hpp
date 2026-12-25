@@ -116,7 +116,8 @@ void launch_video_enc_repack_weight_oikdhw_to_ok(
     int32_t k_t,
     int32_t k_h,
     int32_t k_w,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t dst_c_in = 0);
 
 void launch_video_enc_ncthw_to_ndhwc(
     const float* in_ncthw,
@@ -127,7 +128,9 @@ void launch_video_enc_ncthw_to_ndhwc(
     int32_t h,
     int32_t w,
     bool apply_imagenet_norm,
-    hipStream_t stream);
+    hipStream_t stream,
+    uint32_t* nonfinite_flag = nullptr,
+    int32_t out_channels_pad = 0);
 
 void launch_video_enc_ndhwc_to_ncthw_f32(
     const void* in_ndhwc,
@@ -200,6 +203,58 @@ void launch_video_enc_f32_bias_residual_to_ndhwc(
     void* out_ndhwc_row,
     int32_t num_rows,
     int32_t c_out,
+    hipStream_t stream);
+
+void launch_video_enc_feather_place_tile_f32(
+    const float* raw_tile_ncthw,
+    const float* top_strip_ncthw,
+    const float* left_strip_ncthw,
+    float* out_canvas_ncthw,
+    const float* latents_mean_f32,
+    const float* latents_inv_std_f32,
+    uint32_t* nonfinite_flag,
+    int32_t c_keep,
+    int32_t m_t,
+    int32_t th,
+    int32_t tw,
+    int32_t top_saved_h,
+    int32_t left_saved_w,
+    int32_t ext_top,
+    int32_t ext_left,
+    int32_t copy_h,
+    int32_t copy_w,
+    int32_t lh,
+    int32_t lw,
+    int32_t ty0,
+    int32_t tx0,
+    hipStream_t stream);
+
+void launch_video_enc_save_tile_strips_f32(
+    const float* raw_tile_ncthw,
+    float* out_top_strip_ncthw,
+    float* out_left_strip_ncthw,
+    int32_t c_keep,
+    int32_t m_t,
+    int32_t th,
+    int32_t tw,
+    int32_t save_bot_h,
+    int32_t save_right_w,
+    hipStream_t stream);
+
+void launch_video_enc_latent_norm_isfinite_f32(
+    const float* moments_ncthw,
+    const float* latents_mean_f32,
+    const float* latents_inv_std_f32,
+    float* out_latent_ncthw,
+    uint32_t* nonfinite_flag,
+    int32_t z_channels,
+    int64_t l_thw,
+    hipStream_t stream);
+
+void launch_video_enc_check_isfinite_f32(
+    const float* data_f32,
+    int64_t numel,
+    uint32_t* nonfinite_flag,
     hipStream_t stream);
 
 } // namespace gpu_enc_kernels

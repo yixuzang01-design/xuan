@@ -1,4 +1,5 @@
 #include "models/h3/h3_mode_runtime.hpp"
+#include "models/h3/h3_sampler.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1579,29 +1580,7 @@ bool H3DualPassScheduler::build_schedule(
         }
     }
 
-    static constexpr int32_t kDiscreteTimesteps = 1000;
-    std::array<double, kDiscreteTimesteps> table_sigmas{};
-    for (int32_t i = 0; i < kDiscreteTimesteps; ++i) {
-        const double raw_t = static_cast<double>(i + 1) / static_cast<double>(kDiscreteTimesteps);
-        table_sigmas[static_cast<size_t>(i)] = shift_sigma(raw_t, 1.0, static_cast<double>(cfg.shift_v));
-    }
-
-    const int32_t expanded_steps = (cfg.denoise >= 0.9999f)
-        ? cfg.steps
-        : std::max<int32_t>(cfg.steps, static_cast<int32_t>(cfg.steps / cfg.denoise));
-
-    std::vector<float> full_sigmas;
-    full_sigmas.reserve(static_cast<size_t>(expanded_steps) + 1u);
-    const double step_factor = static_cast<double>(kDiscreteTimesteps) / static_cast<double>(expanded_steps);
-    for (int32_t s = 0; s < expanded_steps; ++s) {
-        const int32_t table_idx = kDiscreteTimesteps - 1 - static_cast<int32_t>(s * step_factor);
-        const int32_t clamped = std::clamp(table_idx, 0, kDiscreteTimesteps - 1);
-        full_sigmas.push_back(static_cast<float>(table_sigmas[static_cast<size_t>(clamped)]));
-    }
-    full_sigmas.push_back(0.0f);
-
-    const size_t start_offset = full_sigmas.size() - static_cast<size_t>(cfg.steps + 1);
-    out_table.sigmas_v.assign(full_sigmas.begin() + static_cast<ptrdiff_t>(start_offset), full_sigmas.end());
+    out_table.sigmas_v = build_simple_sigmas(cfg.steps, cfg.denoise, cfg.shift_v, 1.0f);
 
     out_table.sigmas_a.resize(out_table.sigmas_v.size(), 0.0f);
     for (size_t i = 0; i < out_table.sigmas_v.size(); ++i) {

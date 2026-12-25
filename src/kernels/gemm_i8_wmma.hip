@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/lora_bypass.hpp"
 
 #include <algorithm>
 
@@ -10,8 +11,10 @@ constexpr int32_t kTileM = 128;
 constexpr int32_t kTileN = 128;
 constexpr int32_t kTileK = 64;
 
-using i32x2 = int __attribute__((ext_vector_type(2)));
-using i32x8 = int __attribute__((ext_vector_type(8)));
+using i32x2  = int    __attribute__((ext_vector_type(2)));
+using i32x8  = int    __attribute__((ext_vector_type(8)));
+using bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
+using f32x8  = float  __attribute__((ext_vector_type(8)));
 
 struct alignas(16) BF16x8 {
     __hip_bfloat16 v[8];
@@ -64,6 +67,10 @@ union GemmSharedStorage {
         alignas(16) uint64_t sA[128][8];
         alignas(16) uint64_t sB[128][8];
     } main;
+    struct {
+        alignas(16) __bf16 sTmp[128][16];   // 4,096 B: retired-LDS LoRA Stage 2 tmp[BM=128, BR=16]
+        alignas(16) __bf16 sLoraB[128][16]; // 4,096 B: retired-LDS LoRA Stage 2 B[BN=128, BR=16]
+    } lora;
     alignas(16) BF16x8 epilogue[8][16][8]; // 8 waves x 16 rows x 64 bf16 (2 KiB/wave = 16 KiB)
 };
 static_assert(sizeof(GemmSharedStorage) == 16384, "GemmSharedStorage must stay exactly 16384 B");
@@ -380,11 +387,11 @@ __device__ __forceinline__ void smem_store_tile16_rt(
 
 // Native gfx1201 Wave32 WMMA 16x16x16 INT8 GEMM with single-stage 16 KiB LDS,
 // 24-VGPR ping-pong ds_load, 1-barrier-exposed kk=3 pipeline, FastDivmod 2D L3 swizzle,
-// and compact vectorized epilogue.
+// optional retired-LDS in-place LoRA Stage 2 fusion (HAS_LORA=true), and compact vectorized epilogue.
 // Macro-tile: BM=128, BN=128, BK=64. 8 Wave32s (4 in M x 2 in N) -> each wave 32x64 (2x4 WMMAs).
-template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false, bool BOTH_PRESWIZ = false>
-__global__ __launch_bounds__(256, 4)
-void gemm_i8_wmma_128x128x64_kernel(
+template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false, bool BOTH_PRESWIZ = false, bool HAS_LORA = false>
+__device__ __forceinline__
+void gemm_i8_wmma_128x128x64_impl(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
     const float* __restrict__ a_scale,
@@ -400,7 +407,8 @@ void gemm_i8_wmma_128x128x64_kernel(
     CtaSwizzleDesc swizzle,
     bool a_preswiz_rt,
     bool b_preswiz_rt,
-    GemmFusedGatedResidualDesc res_desc)
+    GemmFusedGatedResidualDesc res_desc,
+    GemmFusedLoraDesc lora_desc)
 {
     __builtin_assume(num_k_tiles > 0);
     __shared__ GemmSharedStorage sh;
@@ -672,46 +680,143 @@ void gemm_i8_wmma_128x128x64_kernel(
         ? reinterpret_cast<const uint16_t*>(bias)
         : reinterpret_cast<const uint16_t*>(b_scale);
 
-    // Non-unrolled wm=0..1 + wn=0..3 epilogue: consumes acc[0][0..3] in-place (<= 128 VGPRs, 0 scratch).
-    #pragma nounroll
-    for (int wm = 0; wm < 2; ++wm) {
-        // Broadcast 32-row wave a_scale through wave-private LDS -> 2x float4 (ds_load_b128) for all M.
+    // Retired-LDS in-place LoRA Stage 2 fusion when HAS_LORA=true.
+    // Converts acc[2][4] -> facc[2][4] in-place, synchronizes all waves after reading lds_as,
+    // then accumulates (lora_tmp @ lora_b^T) via BF16 WMMA into isomorphic facc[2][4] registers.
+    f32x8 facc[2][4];
+    if constexpr (HAS_LORA) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        // Broadcast 32-row wave a_scale through wave-private LDS -> read both wm=0 and wm=1 slices.
         float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
         lds_as[lane] = my_a_scale;
         wave_lds_fence_gfx12();
-        const float4 a0 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8);
-        const float4 a1 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8 + 4);
-        wave_lds_fence_gfx12();
-        const float as[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+        const float4 a00 = *reinterpret_cast<const float4*>(lds_as + half * 8);
+        const float4 a01 = *reinterpret_cast<const float4*>(lds_as + half * 8 + 4);
+        const float4 a10 = *reinterpret_cast<const float4*>(lds_as + 16 + half * 8);
+        const float4 a11 = *reinterpret_cast<const float4*>(lds_as + 16 + half * 8 + 4);
+        const float as0[8] = {a00.x, a00.y, a00.z, a00.w, a01.x, a01.y, a01.z, a01.w};
+        const float as1[8] = {a10.x, a10.y, a10.z, a10.w, a11.x, a11.y, a11.z, a11.w};
 
-        #pragma nounroll
+        #pragma unroll
         for (int wn = 0; wn < 4; ++wn) {
             const int32_t gn = tile_n_base + wn * 16 + idx16;
             const bool valid_n = (gn < N);
             const int32_t gn_safe = valid_n ? gn : n_last;
             const float raw_s = b_scale[gn_safe];
             const uint16_t raw_b_u16 = bias_u16[gn_safe];
-            __builtin_amdgcn_sched_barrier(0);
-            const float w_bias  = (valid_n && has_bias)
+            const float w_bias = (valid_n && has_bias)
                 ? __uint_as_float(static_cast<uint32_t>(raw_b_u16) << 16)
                 : 0.0f;
             const float w_scale = valid_n ? raw_s : 0.0f;
-            const i32x8 cv = acc[0][0];
-            const int32_t wn_xor = base_vec8 ^ (wn << 1);
             #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const float val = static_cast<float>(cv[r]) * (as[r] * w_scale) + w_bias;
-                wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(val);
+            for (int r = 0; r < 8; ++r) {
+                facc[0][wn][r] = static_cast<float>(acc[0][wn][r]) * (as0[r] * w_scale) + w_bias;
+                facc[1][wn][r] = static_cast<float>(acc[1][wn][r]) * (as1[r] * w_scale) + w_bias;
             }
-            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        // Guardrail #1: CTA-wide barrier after all waves finish reading lds_as before writing sTmp/sLoraB.
+        lds_barrier_gfx12();
+
+        const int32_t R_pad = lora_desc.R_pad;
+        const int32_t l_row = ep_tid >> 1;      // 0..127
+        const int32_t l_c8  = (ep_tid & 1) * 8; // 0 or 8
+        // Guardrail #2: XOR column index by (((row & 1) ^ ((row >> 2) & 1)) * 8) -> 0-way bank conflict
+        // on both b128 LDS store and b128 WMMA fragment load across all 128 rows.
+        const int32_t l_phys_c8 = l_c8 ^ (((l_row ^ (l_row >> 2)) & 1) * 8);
+        const int32_t gm_lora = cta_m0 + l_row;
+        const int32_t gn_lora = pid_n * 128 + l_row;
+        const int32_t rM0 = wave_m_base + idx16;
+        const int32_t rN0 = wave_n_base + idx16;
+        // Invariant under +16 row offset because bit 0 and bit 2 are unchanged.
+        const int32_t c_swiz_m = (half * 8) ^ (((rM0 ^ (rM0 >> 2)) & 1) * 8);
+        const int32_t c_swiz_n = (half * 8) ^ (((rN0 ^ (rN0 >> 2)) & 1) * 8);
+
+        for (int32_t rb = 0; rb < R_pad; rb += 16) {
+            const uint4 v_tmp = (gm_lora < M)
+                ? *reinterpret_cast<const uint4*>(lora_desc.tmp_bf16 + static_cast<int64_t>(gm_lora) * R_pad + rb + l_c8)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v_lb = (gn_lora < N)
+                ? *reinterpret_cast<const uint4*>(lora_desc.b_bf16 + static_cast<int64_t>(gn_lora) * R_pad + rb + l_c8)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sh.lora.sTmp[l_row][l_phys_c8]) = v_tmp;
+            *reinterpret_cast<uint4*>(&sh.lora.sLoraB[l_row][l_phys_c8]) = v_lb;
+            lds_barrier_gfx12();
+
+            const bf16x8 t0 = *reinterpret_cast<const bf16x8*>(&sh.lora.sTmp[rM0][c_swiz_m]);
+            const bf16x8 t1 = *reinterpret_cast<const bf16x8*>(&sh.lora.sTmp[rM0 + 16][c_swiz_m]);
             #pragma unroll
-            for (int r = 4; r < 8; ++r) {
-                const float val = static_cast<float>(cv[r]) * (as[r] * w_scale) + w_bias;
-                wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(val);
+            for (int wn = 0; wn < 4; ++wn) {
+                const bf16x8 lb = *reinterpret_cast<const bf16x8*>(&sh.lora.sLoraB[rN0 + wn * 16][c_swiz_n]);
+                // Swapped operand order (t_frag[wm], lb_frag[wn]) preserves M=half*8+r, N=idx16 layout.
+                facc[0][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(t0, lb, facc[0][wn]);
+                facc[1][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(t1, lb, facc[1][wn]);
             }
-            acc[0][0] = acc[0][1];
-            acc[0][1] = acc[0][2];
-            acc[0][2] = acc[0][3];
+            lds_barrier_gfx12();
+        }
+#endif
+    }
+
+    // Non-unrolled wm=0..1 + wn=0..3 epilogue: consumes acc[0][0..3] (or facc[0][0..3]) in-place.
+    #pragma nounroll
+    for (int wm = 0; wm < 2; ++wm) {
+        if constexpr (HAS_LORA) {
+            #pragma nounroll
+            for (int wn = 0; wn < 4; ++wn) {
+                const f32x8 fv = facc[0][0];
+                const int32_t wn_xor = base_vec8 ^ (wn << 1);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(fv[r]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int r = 4; r < 8; ++r) {
+                    wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(fv[r]);
+                }
+                facc[0][0] = facc[0][1];
+                facc[0][1] = facc[0][2];
+                facc[0][2] = facc[0][3];
+            }
+        } else {
+            // Broadcast 32-row wave a_scale through wave-private LDS -> 2x float4 (ds_load_b128) for all M.
+            float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
+            lds_as[lane] = my_a_scale;
+            wave_lds_fence_gfx12();
+            const float4 a0 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8);
+            const float4 a1 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8 + 4);
+            wave_lds_fence_gfx12();
+            const float as[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+
+            #pragma nounroll
+            for (int wn = 0; wn < 4; ++wn) {
+                const int32_t gn = tile_n_base + wn * 16 + idx16;
+                const bool valid_n = (gn < N);
+                const int32_t gn_safe = valid_n ? gn : n_last;
+                const float raw_s = b_scale[gn_safe];
+                const uint16_t raw_b_u16 = bias_u16[gn_safe];
+                __builtin_amdgcn_sched_barrier(0);
+                const float w_bias  = (valid_n && has_bias)
+                    ? __uint_as_float(static_cast<uint32_t>(raw_b_u16) << 16)
+                    : 0.0f;
+                const float w_scale = valid_n ? raw_s : 0.0f;
+                const i32x8 cv = acc[0][0];
+                const int32_t wn_xor = base_vec8 ^ (wn << 1);
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float val = static_cast<float>(cv[r]) * (as[r] * w_scale) + w_bias;
+                    wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(val);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+                #pragma unroll
+                for (int r = 4; r < 8; ++r) {
+                    const float val = static_cast<float>(cv[r]) * (as[r] * w_scale) + w_bias;
+                    wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(val);
+                }
+                acc[0][0] = acc[0][1];
+                acc[0][1] = acc[0][2];
+                acc[0][2] = acc[0][3];
+            }
         }
         wave_lds_fence_gfx12();
 
@@ -800,13 +905,100 @@ void gemm_i8_wmma_128x128x64_kernel(
             }
         }
         if (wm == 0) {
-            acc[0][0] = acc[1][0];
-            acc[0][1] = acc[1][1];
-            acc[0][2] = acc[1][2];
-            acc[0][3] = acc[1][3];
+            if constexpr (HAS_LORA) {
+                facc[0][0] = facc[1][0];
+                facc[0][1] = facc[1][1];
+                facc[0][2] = facc[1][2];
+                facc[0][3] = facc[1][3];
+            } else {
+                acc[0][0] = acc[1][0];
+                acc[0][1] = acc[1][1];
+                acc[0][2] = acc[1][2];
+                acc[0][3] = acc[1][3];
+            }
             wave_lds_fence_gfx12();
         }
     }
+}
+
+template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false, bool BOTH_PRESWIZ = false>
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
+void gemm_i8_wmma_128x128x64_kernel(
+    const int8_t* __restrict__ a_i8,
+    const int8_t* __restrict__ b_i8,
+    const float* __restrict__ a_scale,
+    const float* __restrict__ b_scale,
+    const __hip_bfloat16* __restrict__ bias,
+    __hip_bfloat16* __restrict__ out_bf16,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int64_t ldc,
+    int32_t grid_m,
+    int32_t num_k_tiles,
+    CtaSwizzleDesc swizzle,
+    bool a_preswiz_rt,
+    bool b_preswiz_rt,
+    GemmFusedGatedResidualDesc res_desc)
+{
+    gemm_i8_wmma_128x128x64_impl<A_TILED, B_TILED, K_ALIGNED64, FUSED_RES, BOTH_PRESWIZ, false>(
+        a_i8, b_i8, a_scale, b_scale, bias, out_bf16,
+        M, N, K, ldc, grid_m, num_k_tiles, swizzle,
+        a_preswiz_rt, b_preswiz_rt, res_desc, GemmFusedLoraDesc{});
+}
+
+// Cold fallback for K % 64 != 0: relaxed to 10 waves/EU so load_row16_safe keeps vgpr_spill_count == 0.
+template <bool B_TILED, bool FUSED_RES = false>
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 10)))
+void gemm_i8_wmma_128x128x64_unaligned_kernel(
+    const int8_t* __restrict__ a_i8,
+    const int8_t* __restrict__ b_i8,
+    const float* __restrict__ a_scale,
+    const float* __restrict__ b_scale,
+    const __hip_bfloat16* __restrict__ bias,
+    __hip_bfloat16* __restrict__ out_bf16,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int64_t ldc,
+    int32_t grid_m,
+    int32_t num_k_tiles,
+    CtaSwizzleDesc swizzle,
+    bool a_preswiz_rt,
+    bool b_preswiz_rt,
+    GemmFusedGatedResidualDesc res_desc)
+{
+    gemm_i8_wmma_128x128x64_impl<false, B_TILED, false, FUSED_RES, false, false>(
+        a_i8, b_i8, a_scale, b_scale, bias, out_bf16,
+        M, N, K, ldc, grid_m, num_k_tiles, swizzle,
+        a_preswiz_rt, b_preswiz_rt, res_desc, GemmFusedLoraDesc{});
+}
+
+template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false, bool BOTH_PRESWIZ = false>
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 10)))
+void gemm_i8_wmma_128x128x64_lora_kernel(
+    const int8_t* __restrict__ a_i8,
+    const int8_t* __restrict__ b_i8,
+    const float* __restrict__ a_scale,
+    const float* __restrict__ b_scale,
+    const __hip_bfloat16* __restrict__ bias,
+    __hip_bfloat16* __restrict__ out_bf16,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int64_t ldc,
+    int32_t grid_m,
+    int32_t num_k_tiles,
+    CtaSwizzleDesc swizzle,
+    bool a_preswiz_rt,
+    bool b_preswiz_rt,
+    GemmFusedGatedResidualDesc res_desc,
+    GemmFusedLoraDesc lora_desc)
+{
+    gemm_i8_wmma_128x128x64_impl<A_TILED, B_TILED, K_ALIGNED64, FUSED_RES, BOTH_PRESWIZ, true>(
+        a_i8, b_i8, a_scale, b_scale, bias, out_bf16,
+        M, N, K, ldc, grid_m, num_k_tiles, swizzle,
+        a_preswiz_rt, b_preswiz_rt, res_desc, lora_desc);
 }
 
 } // namespace
@@ -846,7 +1038,7 @@ void launch_repack_weight_i8_tiled(
     }
 }
 
-void launch_gemm_i8_bf16(
+void launch_gemm_i8_bf16_lora(
     const int8_t* a_i8,
     const QuantWeightView& w,
     const float* a_scale_f32,
@@ -854,7 +1046,8 @@ void launch_gemm_i8_bf16(
     int32_t M, bool a_tiled, hipStream_t stream,
     const GemmFusedGatedResidualDesc* fused_res,
     bool a_preswizzled,
-    int64_t out_row_stride_elems)
+    int64_t out_row_stride_elems,
+    const GemmFusedLoraDesc* lora_desc)
 {
     if (M <= 0 || w.N <= 0 || w.K <= 0) return;
 
@@ -871,12 +1064,19 @@ void launch_gemm_i8_bf16(
         return;
     }
 
+    const bool has_lora = (lora_desc != nullptr && lora_desc->active() && ((lora_desc->R_pad & 15) == 0));
+    GemmFusedLoraDesc l_desc{};
+    if (has_lora) {
+        l_desc = *lora_desc;
+    }
+
     const int64_t ldc = (out_row_stride_elems > 0) ? out_row_stride_elems : static_cast<int64_t>(w.N);
     const bool k_aligned64 = ((w.K & 63) == 0);
     const bool a_preswiz_eff = a_tiled && k_aligned64 && a_preswizzled;
     const bool b_preswiz_eff = w.weight_tiled && w.weight_preswizzled;
 
     const bool can_use_gemv =
+        !has_lora &&
         (M <= 8) &&
         !((a_tiled || w.weight_tiled) && (((w.K & 15) != 0) || (a_tiled && !k_aligned64)));
     if (can_use_gemv) {
@@ -903,12 +1103,16 @@ void launch_gemm_i8_bf16(
     const dim3 grid(static_cast<uint32_t>(grid_m * grid_n));
     const dim3 block(256);
 
-    // Dimension-aware L3 swizzle parameters + host-precomputed FastDivmod
+    // 192-CTA dimension-aware L3 swizzle parameters + host-precomputed FastDivmod
     int32_t group_m = 8;
     if (grid_m < 32 || grid_n < 16) {
         group_m = 8;
+    } else if (w.K >= 20480) {
+        group_m = 8;
     } else if (w.K >= 12288) {
         group_m = 16;
+    } else if (w.K <= 5376) {
+        group_m = std::min<int32_t>(64, grid_m);
     } else if (w.K <= 6144 && grid_n >= 42) {
         group_m = std::min<int32_t>(48, grid_m);
     } else {
@@ -927,40 +1131,42 @@ void launch_gemm_i8_bf16(
     swizzle.group_m = static_cast<uint32_t>(group_m);
     swizzle.n_full_strips = (w.N >= 24576 && grid_n >= 4) ? (static_cast<uint32_t>(grid_n) & ~3u) : 0u;
 
+    auto launch_variant = [&]<bool AT, bool BT, bool KA, bool FUSED, bool PRESWIZ>(bool ap_rt, bool bp_rt) {
+        if (has_lora) {
+            hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_lora_kernel<AT, BT, KA, FUSED, PRESWIZ>), grid, block, 0, stream,
+                a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
+                grid_m, num_k_tiles, swizzle, ap_rt, bp_rt, res_desc, l_desc);
+        } else if constexpr (!KA) {
+            hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_unaligned_kernel<BT, FUSED>), grid, block, 0, stream,
+                a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
+                grid_m, num_k_tiles, swizzle, ap_rt, bp_rt, res_desc);
+        } else {
+            hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<AT, BT, KA, FUSED, PRESWIZ>), grid, block, 0, stream,
+                a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
+                grid_m, num_k_tiles, swizzle, ap_rt, bp_rt, res_desc);
+        }
+    };
+
     auto dispatch_wmma = [&]<bool FUSED>() {
         if (k_aligned64) {
             if (a_tiled && w.weight_tiled) {
                 if (a_preswiz_eff && b_preswiz_eff) {
-                    hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<true, true, true, FUSED, true>), grid, block, 0, stream,
-                        a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                        grid_m, num_k_tiles, swizzle, true, true, res_desc);
+                    launch_variant.template operator()<true, true, true, FUSED, true>(true, true);
                 } else {
-                    hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<true, true, true, FUSED, false>), grid, block, 0, stream,
-                        a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                        grid_m, num_k_tiles, swizzle, a_preswiz_eff, b_preswiz_eff, res_desc);
+                    launch_variant.template operator()<true, true, true, FUSED, false>(a_preswiz_eff, b_preswiz_eff);
                 }
             } else if (!a_tiled && w.weight_tiled) {
-                hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<false, true, true, FUSED, false>), grid, block, 0, stream,
-                    a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                    grid_m, num_k_tiles, swizzle, false, b_preswiz_eff, res_desc);
+                launch_variant.template operator()<false, true, true, FUSED, false>(false, b_preswiz_eff);
             } else if (a_tiled && !w.weight_tiled) {
-                hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<true, false, true, FUSED, false>), grid, block, 0, stream,
-                    a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                    grid_m, num_k_tiles, swizzle, a_preswiz_eff, false, res_desc);
+                launch_variant.template operator()<true, false, true, FUSED, false>(a_preswiz_eff, false);
             } else {
-                hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<false, false, true, FUSED, false>), grid, block, 0, stream,
-                    a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                    grid_m, num_k_tiles, swizzle, false, false, res_desc);
+                launch_variant.template operator()<false, false, true, FUSED, false>(false, false);
             }
         } else {
             if (w.weight_tiled) {
-                hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<false, true, false, FUSED, false>), grid, block, 0, stream,
-                    a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                    grid_m, num_k_tiles, swizzle, false, b_preswiz_eff, res_desc);
+                launch_variant.template operator()<false, true, false, FUSED, false>(false, b_preswiz_eff);
             } else {
-                hipLaunchKernelGGL((gemm_i8_wmma_128x128x64_kernel<false, false, false, FUSED, false>), grid, block, 0, stream,
-                    a_i8, w.qdata, a_scale_f32, w.scale, w.bias, out_bf16, M, w.N, w.K, ldc,
-                    grid_m, num_k_tiles, swizzle, false, false, res_desc);
+                launch_variant.template operator()<false, false, false, FUSED, false>(false, false);
             }
         }
     };
@@ -970,6 +1176,21 @@ void launch_gemm_i8_bf16(
     } else {
         dispatch_wmma.template operator()<false>();
     }
+}
+
+void launch_gemm_i8_bf16(
+    const int8_t* a_i8,
+    const QuantWeightView& w,
+    const float* a_scale_f32,
+    __hip_bfloat16* out_bf16,
+    int32_t M, bool a_tiled, hipStream_t stream,
+    const GemmFusedGatedResidualDesc* fused_res,
+    bool a_preswizzled,
+    int64_t out_row_stride_elems)
+{
+    launch_gemm_i8_bf16_lora(
+        a_i8, w, a_scale_f32, out_bf16, M, a_tiled, stream,
+        fused_res, a_preswizzled, out_row_stride_elems, nullptr);
 }
 
 } // namespace r9700::kernels

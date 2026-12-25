@@ -287,6 +287,16 @@ void launch_group_norm_finalize_stats(
     int64_t elems_per_group, float eps,
     hipStream_t stream);
 
+void launch_precompute_mod_gn_affine_bf16(
+    const __hip_bfloat16* norm_weight,
+    const __hip_bfloat16* norm_bias,
+    const __hip_bfloat16* mod_scale,
+    const __hip_bfloat16* mod_shift,
+    __hip_bfloat16* out_eff_weight,
+    __hip_bfloat16* out_eff_bias,
+    int32_t channels,
+    hipStream_t stream);
+
 void launch_fused_group_norm_mod_silu_ndhwc(
     const __hip_bfloat16* x_ndhwc_slab,
     const __hip_bfloat16* norm_weight,
@@ -423,6 +433,21 @@ public:
     //   d_in_ncthw:  F32 [batch, 24, t, in_h, in_w] (device pointer)
     //   d_out_ncthw: F32 [batch, 24, t, out_h, out_w] (device pointer)
     bool upscale_gpu(
+        const float* d_in_ncthw,
+        float* d_out_ncthw,
+        int32_t batch,
+        int32_t t,
+        int32_t in_h,
+        int32_t in_w,
+        int32_t out_h,
+        int32_t out_w,
+        hipStream_t stream,
+        std::string* err = nullptr);
+
+    // Zero-host-roundtrip device-to-device 3D Latent Upscaler forward.
+    //   d_in_ncthw:  F32 [batch, 24, t, in_h, in_w] (device pointer)
+    //   d_out_ncthw: F32 [batch, 24, t, out_h, out_w] (device pointer)
+    bool upscale_device_to_device(
         const float* d_in_ncthw,
         float* d_out_ncthw,
         int32_t batch,

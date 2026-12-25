@@ -88,35 +88,83 @@ size_t query_host_mem_available_bytes() noexcept {
     return 0;
 }
 
-// Multi-threaded host memcpy into pinned memory (used once at init to stage 10 blocks fast).
-void parallel_memcpy_host(void* dst, const void* src, size_t nbytes, int num_threads) {
-    if (nbytes == 0) return;
-    if (num_threads <= 1 || nbytes < (4ULL << 20)) {
-        std::memcpy(dst, src, nbytes);
-        return;
-    }
-    const int threads = std::min(num_threads, 8);
-    const size_t chunk = ((nbytes + static_cast<size_t>(threads) - 1ULL) /
-                          static_cast<size_t>(threads) + 4095ULL) & ~4095ULL;
-    auto* d = static_cast<uint8_t*>(dst);
-    const auto* s = static_cast<const uint8_t*>(src);
-    std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(threads - 1));
-    for (int t = 1; t < threads; ++t) {
-        const size_t begin = static_cast<size_t>(t) * chunk;
-        if (begin >= nbytes) break;
-        const size_t len = std::min(chunk, nbytes - begin);
-        pool.emplace_back([d, s, begin, len]() { std::memcpy(d + begin, s + begin, len); });
-    }
-    const size_t len0 = std::min(chunk, nbytes);
-    std::memcpy(d, s, len0);
-    for (auto& th : pool) {
-        if (th.joinable()) th.join();
-    }
+// Choose ConvRot group size dynamically (prefers G=256 for linear layers, falls back cleanly).
+constexpr int16_t pick_convrot_group(int32_t K, int16_t preferred) noexcept {
+    if (preferred == 256 && (K % 256) == 0) return 256;
+    if ((preferred == 256 || preferred == 64) && (K % 64) == 0) return 64;
+    return 0;
 }
 
-// Pack one ControlNet block's streamed BF16 tensors into a contiguous 256B-aligned host packet.
-bool pack_block_host_packet(
+struct ScopedQuantScratch {
+    DoublePinnedStagingBuffer stage;
+    StaticArena dev_arena;
+    __hip_bfloat16* d_bf16 = nullptr;
+    int8_t* d_q_rm = nullptr;
+    size_t max_bf16_bytes = 0;
+    size_t max_q_bytes = 0;
+
+    bool init(size_t max_n, size_t max_k) {
+        max_bf16_bytes = max_n * max_k * sizeof(__hip_bfloat16);
+        max_q_bytes = max_n * max_k * sizeof(int8_t);
+        const size_t cap = align256(max_bf16_bytes) + align256(max_q_bytes) + 4096ULL;
+        if (!stage.init(DoublePinnedStagingBuffer::kDefaultSlotBytes) || !dev_arena.init(cap)) {
+            return false;
+        }
+        d_bf16 = static_cast<__hip_bfloat16*>(dev_arena.alloc(max_bf16_bytes, 256));
+        d_q_rm = static_cast<int8_t*>(dev_arena.alloc(max_q_bytes, 256));
+        return d_bf16 != nullptr && d_q_rm != nullptr;
+    }
+};
+
+// Online GPU ConvRot + INT8 + optional preswizzled 128x64 B-tile quantization from host BF16.
+bool quantize_bf16_weight_online_gpu(
+    DoublePinnedStagingBuffer& stage,
+    __hip_bfloat16* d_tmp_bf16,
+    int8_t* d_tmp_q_rm,
+    const void* host_bf16,
+    int32_t N,
+    int32_t K,
+    int16_t convrot_group,
+    bool tiled,
+    bool preswizzle,
+    bool swap_halves,
+    int8_t* d_out_q,
+    float* d_out_scale,
+    hipStream_t stream,
+    std::string* err)
+{
+    const size_t bf16_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__hip_bfloat16);
+    if (!swap_halves) {
+        if (!stage.h2d_async(d_tmp_bf16, host_bf16, bf16_bytes, stream) || !stage.flush()) {
+            set_err(err, "Pinned H2D failed during online ConvRot INT8 quantization");
+            return false;
+        }
+    } else {
+        const size_t half_bytes = bf16_bytes / 2ULL;
+        const auto* src = static_cast<const uint8_t*>(host_bf16);
+        auto* dst = reinterpret_cast<uint8_t*>(d_tmp_bf16);
+        if (!stage.h2d_async(dst, src + half_bytes, half_bytes, stream) ||
+            !stage.h2d_async(dst + half_bytes, src, half_bytes, stream) ||
+            !stage.flush()) {
+            set_err(err, "Pinned H2D failed during swapped-halves online ConvRot INT8 quantization");
+            return false;
+        }
+    }
+    int8_t* q_target = tiled ? d_tmp_q_rm : d_out_q;
+    kernels::launch_convrot_quant_i8(
+        d_tmp_bf16, q_target, d_out_scale,
+        N, K, convrot_group,
+        /*apply_silu=*/false, /*tiled_a=*/false, stream,
+        /*in_row_stride_elems=*/0, /*preswizzle_a=*/false);
+    if (tiled) {
+        kernels::launch_repack_weight_i8_tiled(
+            d_tmp_q_rm, d_out_q, N, K, stream, preswizzle);
+    }
+    return true;
+}
+
+// Quantize one full ControlNet block (qkv, out, fc1, fc2, after_proj) into a contiguous GPU packet.
+bool quantize_block_to_gpu_packet(
     const SafetensorsMmap& st,
     int32_t k,
     int32_t hidden,
@@ -124,8 +172,11 @@ bool pack_block_host_packet(
     int32_t ffn,
     bool fc1_swiglu_swapped,
     const H3ControlNetBlockPacketLayout& layout,
-    uint8_t* dst_packet,
-    int copy_threads,
+    DoublePinnedStagingBuffer& stage,
+    __hip_bfloat16* d_tmp_bf16,
+    int8_t* d_tmp_q_rm,
+    uint8_t* d_dst_packet,
+    hipStream_t stream,
     std::string* err)
 {
     const std::string pfx = "control_blocks." + std::to_string(k) + ".";
@@ -145,34 +196,67 @@ bool pack_block_host_packet(
         return false;
     }
 
-    parallel_memcpy_host(dst_packet + layout.qkv_off, e_qkv->host_ptr, layout.qkv_bytes, copy_threads);
-    parallel_memcpy_host(dst_packet + layout.out_off, e_out->host_ptr, layout.out_bytes, copy_threads);
+    const int16_t g_h   = pick_convrot_group(hidden, layout.convrot_group);
+    const int16_t g_in  = pick_convrot_group(inner, layout.convrot_group);
+    const int16_t g_ffn = pick_convrot_group(ffn, layout.convrot_group);
+    const bool t_h      = layout.weight_tiled && ((hidden & 63) == 0);
+    const bool t_in     = layout.weight_tiled && ((inner & 63) == 0);
+    const bool t_ffn    = layout.weight_tiled && ((ffn & 63) == 0);
+    const bool p_h      = t_h && layout.weight_preswizzled;
+    const bool p_in     = t_in && layout.weight_preswizzled;
+    const bool p_ffn    = t_ffn && layout.weight_preswizzled;
 
-    if (fc1_swiglu_swapped) {
-        // Disk layout is ALREADY [gate(:ffn), up(ffn:)] matching launch_swiglu_bf16.
-        parallel_memcpy_host(dst_packet + layout.fc1_off, e_fc1->host_ptr, layout.fc1_bytes, copy_threads);
-    } else {
-        // Official unswapped diffusers layout [up(:ffn), gate(ffn:)] -> swap halves on host staging.
-        const size_t half_bytes = layout.fc1_bytes / 2ULL;
-        const auto* src_fc1 = static_cast<const uint8_t*>(e_fc1->host_ptr);
-        parallel_memcpy_host(dst_packet + layout.fc1_off, src_fc1 + half_bytes, half_bytes, copy_threads);
-        parallel_memcpy_host(dst_packet + layout.fc1_off + half_bytes, src_fc1, half_bytes, copy_threads);
+    if (!quantize_bf16_weight_online_gpu(
+            stage, d_tmp_bf16, d_tmp_q_rm, e_qkv->host_ptr, 3 * inner, hidden,
+            g_h, t_h, p_h, /*swap_halves=*/false,
+            reinterpret_cast<int8_t*>(d_dst_packet + layout.qkv_off),
+            reinterpret_cast<float*>(d_dst_packet + layout.qkv_scale_off),
+            stream, err) ||
+        !quantize_bf16_weight_online_gpu(
+            stage, d_tmp_bf16, d_tmp_q_rm, e_out->host_ptr, hidden, inner,
+            g_in, t_in, p_in, /*swap_halves=*/false,
+            reinterpret_cast<int8_t*>(d_dst_packet + layout.out_off),
+            reinterpret_cast<float*>(d_dst_packet + layout.out_scale_off),
+            stream, err) ||
+        !quantize_bf16_weight_online_gpu(
+            stage, d_tmp_bf16, d_tmp_q_rm, e_fc1->host_ptr, 2 * ffn, hidden,
+            g_h, t_h, p_h, /*swap_halves=*/!fc1_swiglu_swapped,
+            reinterpret_cast<int8_t*>(d_dst_packet + layout.fc1_off),
+            reinterpret_cast<float*>(d_dst_packet + layout.fc1_scale_off),
+            stream, err) ||
+        !quantize_bf16_weight_online_gpu(
+            stage, d_tmp_bf16, d_tmp_q_rm, e_fc2->host_ptr, hidden, ffn,
+            g_ffn, t_ffn, p_ffn, /*swap_halves=*/false,
+            reinterpret_cast<int8_t*>(d_dst_packet + layout.fc2_off),
+            reinterpret_cast<float*>(d_dst_packet + layout.fc2_scale_off),
+            stream, err) ||
+        !quantize_bf16_weight_online_gpu(
+            stage, d_tmp_bf16, d_tmp_q_rm, e_aw->host_ptr, hidden, hidden,
+            g_h, t_h, p_h, /*swap_halves=*/false,
+            reinterpret_cast<int8_t*>(d_dst_packet + layout.after_w_off),
+            reinterpret_cast<float*>(d_dst_packet + layout.after_s_off),
+            stream, err)) {
+        return false;
     }
-
-    parallel_memcpy_host(dst_packet + layout.fc2_off, e_fc2->host_ptr, layout.fc2_bytes, copy_threads);
-    parallel_memcpy_host(dst_packet + layout.after_w_off, e_aw->host_ptr, layout.after_w_bytes, copy_threads);
-    std::memcpy(dst_packet + layout.after_b_off, e_ab->host_ptr, layout.after_b_bytes);
+    if (!stage.h2d_async(d_dst_packet + layout.after_b_off, e_ab->host_ptr, layout.after_b_bytes, stream) ||
+        !stage.flush()) {
+        set_err(err, "Pinned H2D failed for ControlNet after_proj.bias");
+        return false;
+    }
     return true;
 }
 
 struct ScopedAdalnTemp {
     DoublePinnedStagingBuffer stage;
     StaticArena dev_arena;
-    __hip_bfloat16* d_w = nullptr;
+    __hip_bfloat16* d_w_bf16 = nullptr;
+    int8_t* d_w_q = nullptr;
+    float* d_w_scale = nullptr;
     __hip_bfloat16* d_b = nullptr;
     int32_t* d_indices = nullptr;
     __hip_bfloat16* d_t_gather = nullptr;
-    __hip_bfloat16* d_t_silu = nullptr;
+    int8_t* d_t_q = nullptr;
+    float* d_t_scale = nullptr;
     __hip_bfloat16* d_adaln_raw = nullptr;
 };
 
@@ -196,7 +280,10 @@ H3ControlNetBranchState::H3ControlNetBranchState(H3ControlNetBranchState&& other
       num_mod_segments(other.num_mod_segments),
       video_start(other.video_start),
       video_stop(other.video_stop),
+      non_audio_tokens(other.non_audio_tokens),
+      last_block_q_row_start(other.last_block_q_row_start),
       zero_cond_img_spans(std::move(other.zero_cond_img_spans)),
+      active_non_audio_spans(std::move(other.active_non_audio_spans)),
       arena(std::move(other.arena)),
       d_ctrl_stream(other.d_ctrl_stream),
       d_non_audio_mask(other.d_non_audio_mask),
@@ -253,6 +340,8 @@ H3ControlNetBranchState& H3ControlNetBranchState::operator=(H3ControlNetBranchSt
         other.num_mod_segments = 0;
         other.video_start = 0;
         other.video_stop = 0;
+        other.non_audio_tokens = 0;
+        other.last_block_q_row_start = 0;
         other.d_ctrl_stream = nullptr;
         other.d_non_audio_mask = nullptr;
         other.d_row_kind = nullptr;
@@ -281,11 +370,14 @@ void H3ControlNetBranchState::release() noexcept {
     d_row_kind = nullptr;
     d_mod_segments = nullptr;
     zero_cond_img_spans.clear();
+    active_non_audio_spans.clear();
     ready = false;
     seq_len = 0;
     num_mod_segments = 0;
     video_start = 0;
     video_stop = 0;
+    non_audio_tokens = 0;
+    last_block_q_row_start = 0;
 }
 
 // =============================================================================
@@ -302,27 +394,54 @@ H3ControlNetBlockPacketLayout H3ControlNetGpu::compute_block_packet_layout(
     const size_t h = static_cast<size_t>(hidden);
     const size_t in = static_cast<size_t>(inner);
     const size_t f = static_cast<size_t>(ffn);
+    const bool t_h   = ((hidden & 63) == 0);
+    const bool t_in  = ((inner & 63) == 0);
+    const bool t_ffn = ((ffn & 63) == 0);
+    l.convrot_group = 256;
+    l.weight_tiled = (t_h && t_in && t_ffn);
+    l.weight_preswizzled = l.weight_tiled;
+
+    auto qbytes = [](int32_t N, int32_t K, bool tiled) -> size_t {
+        return tiled ? kernels::tiled_weight_i8_bytes(N, K)
+                     : (static_cast<size_t>(N) * static_cast<size_t>(K));
+    };
+
     size_t off = 0;
 
     l.qkv_off = off;
-    l.qkv_bytes = 3ULL * in * h * sizeof(__hip_bfloat16);
+    l.qkv_bytes = qbytes(3 * inner, hidden, t_h && l.weight_tiled);
     off = align256(off + l.qkv_bytes);
+    l.qkv_scale_off = off;
+    l.qkv_scale_bytes = 3ULL * in * sizeof(float);
+    off = align256(off + l.qkv_scale_bytes);
 
     l.out_off = off;
-    l.out_bytes = h * in * sizeof(__hip_bfloat16);
+    l.out_bytes = qbytes(hidden, inner, t_in && l.weight_tiled);
     off = align256(off + l.out_bytes);
+    l.out_scale_off = off;
+    l.out_scale_bytes = h * sizeof(float);
+    off = align256(off + l.out_scale_bytes);
 
     l.fc1_off = off;
-    l.fc1_bytes = 2ULL * f * h * sizeof(__hip_bfloat16);
+    l.fc1_bytes = qbytes(2 * ffn, hidden, t_h && l.weight_tiled);
     off = align256(off + l.fc1_bytes);
+    l.fc1_scale_off = off;
+    l.fc1_scale_bytes = 2ULL * f * sizeof(float);
+    off = align256(off + l.fc1_scale_bytes);
 
     l.fc2_off = off;
-    l.fc2_bytes = h * f * sizeof(__hip_bfloat16);
+    l.fc2_bytes = qbytes(hidden, ffn, t_ffn && l.weight_tiled);
     off = align256(off + l.fc2_bytes);
+    l.fc2_scale_off = off;
+    l.fc2_scale_bytes = h * sizeof(float);
+    off = align256(off + l.fc2_scale_bytes);
 
     l.after_w_off = off;
-    l.after_w_bytes = h * h * sizeof(__hip_bfloat16);
+    l.after_w_bytes = qbytes(hidden, hidden, t_h && l.weight_tiled);
     off = align256(off + l.after_w_bytes);
+    l.after_s_off = off;
+    l.after_s_bytes = h * sizeof(float);
+    off = align256(off + l.after_s_bytes);
 
     l.after_b_off = off;
     l.after_b_bytes = h * sizeof(__hip_bfloat16);
@@ -362,6 +481,7 @@ void H3ControlNetGpu::release() noexcept {
     d_ctrl_embed_ = nullptr;
     d_ctrl_zero_bias_ = nullptr;
 
+    fallback_quant_arena_.release();
     fallback_stage_.release();
     fallback_st_.close();
     if (h_blocks_pinned_) {
@@ -373,12 +493,15 @@ void H3ControlNetGpu::release() noexcept {
     slot_arena_.release();
     d_slot_[0] = nullptr;
     d_slot_[1] = nullptr;
+    d_resident_blocks_.clear();
 
     resident_arena_.release();
     d_control_proj_in_w_ = nullptr;
     d_control_proj_in_b_ = nullptr;
-    d_before_proj_w_ = nullptr;
-    d_before_proj_b_ = nullptr;
+    before_proj_w_ = QuantWeightView{};
+    d_strength_gate_bf16_ = nullptr;
+    d_unit_seg_ = nullptr;
+    cached_strength_gate_val_ = 0.0f;
     resident_norms_.clear();
 
     ctrl_adaln_arena_.release();
@@ -394,6 +517,7 @@ void H3ControlNetGpu::release() noexcept {
 
     enabled_ = false;
     embed_ready_ = false;
+    resident_blocks_mode_ = false;
     pinned_blocks_mode_ = false;
     block0_preloaded_ = false;
     dma_forked_in_step_ = false;
@@ -432,17 +556,52 @@ int32_t H3ControlNetGpu::control_index_for_base_layer(int32_t base_layer) const 
     return -1;
 }
 
-H3ControlNetGpu::StreamedBlockView H3ControlNetGpu::slot_view(int slot) const noexcept {
-    const uint8_t* base = d_slot_[slot & 1];
+H3ControlNetGpu::StreamedBlockView H3ControlNetGpu::block_view_from_base(const uint8_t* base) const noexcept {
     if (!base) return StreamedBlockView{};
-    return StreamedBlockView{
-        reinterpret_cast<const __hip_bfloat16*>(base + block_layout_.qkv_off),
-        reinterpret_cast<const __hip_bfloat16*>(base + block_layout_.out_off),
-        reinterpret_cast<const __hip_bfloat16*>(base + block_layout_.fc1_off),
-        reinterpret_cast<const __hip_bfloat16*>(base + block_layout_.fc2_off),
-        reinterpret_cast<const __hip_bfloat16*>(base + block_layout_.after_w_off),
+    const int16_t g_h   = pick_convrot_group(hidden_, block_layout_.convrot_group);
+    const int16_t g_in  = pick_convrot_group(inner_, block_layout_.convrot_group);
+    const int16_t g_ffn = pick_convrot_group(ffn_, block_layout_.convrot_group);
+    const bool t_h   = block_layout_.weight_tiled && ((hidden_ & 63) == 0);
+    const bool t_in  = block_layout_.weight_tiled && ((inner_ & 63) == 0);
+    const bool t_ffn = block_layout_.weight_tiled && ((ffn_ & 63) == 0);
+    const bool p_h   = t_h && block_layout_.weight_preswizzled;
+    const bool p_in  = t_in && block_layout_.weight_preswizzled;
+    const bool p_ffn = t_ffn && block_layout_.weight_preswizzled;
+
+    StreamedBlockView v{};
+    v.qkv = QuantWeightView{
+        reinterpret_cast<const int8_t*>(base + block_layout_.qkv_off),
+        reinterpret_cast<const float*>(base + block_layout_.qkv_scale_off),
+        nullptr, 3 * inner_, hidden_, g_h, t_h, p_h};
+    v.out = QuantWeightView{
+        reinterpret_cast<const int8_t*>(base + block_layout_.out_off),
+        reinterpret_cast<const float*>(base + block_layout_.out_scale_off),
+        nullptr, hidden_, inner_, g_in, t_in, p_in};
+    v.fc1 = QuantWeightView{
+        reinterpret_cast<const int8_t*>(base + block_layout_.fc1_off),
+        reinterpret_cast<const float*>(base + block_layout_.fc1_scale_off),
+        nullptr, 2 * ffn_, hidden_, g_h, t_h, p_h};
+    v.fc2 = QuantWeightView{
+        reinterpret_cast<const int8_t*>(base + block_layout_.fc2_off),
+        reinterpret_cast<const float*>(base + block_layout_.fc2_scale_off),
+        nullptr, hidden_, ffn_, g_ffn, t_ffn, p_ffn};
+    v.after = QuantWeightView{
+        reinterpret_cast<const int8_t*>(base + block_layout_.after_w_off),
+        reinterpret_cast<const float*>(base + block_layout_.after_s_off),
         reinterpret_cast<const __hip_bfloat16*>(base + block_layout_.after_b_off),
-    };
+        hidden_, hidden_, g_h, t_h, p_h};
+    return v;
+}
+
+H3ControlNetGpu::StreamedBlockView H3ControlNetGpu::slot_view(int slot) const noexcept {
+    return block_view_from_base(d_slot_[slot & 1]);
+}
+
+H3ControlNetGpu::StreamedBlockView H3ControlNetGpu::resident_block_view(int32_t ctrl_idx) const noexcept {
+    if (ctrl_idx < 0 || static_cast<size_t>(ctrl_idx) >= d_resident_blocks_.size()) {
+        return StreamedBlockView{};
+    }
+    return block_view_from_base(d_resident_blocks_[static_cast<size_t>(ctrl_idx)]);
 }
 
 const uint8_t* H3ControlNetGpu::pinned_block_ptr(int32_t ctrl_idx) const noexcept {
@@ -460,53 +619,27 @@ bool H3ControlNetGpu::stage_block_to_slot_fallback(
         set_err(err, "Invalid fallback stage arguments in H3ControlNetGpu");
         return false;
     }
-    uint8_t* dst = d_slot_[slot & 1];
-    const std::string pfx = "control_blocks." + std::to_string(ctrl_idx) + ".";
-    const SafetensorEntry* e_qkv = nullptr;
-    const SafetensorEntry* e_out = nullptr;
-    const SafetensorEntry* e_fc1 = nullptr;
-    const SafetensorEntry* e_fc2 = nullptr;
-    const SafetensorEntry* e_aw  = nullptr;
-    const SafetensorEntry* e_ab  = nullptr;
-
-    if (!require_tensor(fallback_st_, pfx + "attn.qkv_proj.weight", DType::BF16, {3LL * inner_, hidden_}, e_qkv, err) ||
-        !require_tensor(fallback_st_, pfx + "attn.out_proj.weight", DType::BF16, {hidden_, inner_}, e_out, err) ||
-        !require_tensor(fallback_st_, pfx + "mlp.fc1.weight", DType::BF16, {2LL * ffn_, hidden_}, e_fc1, err) ||
-        !require_tensor(fallback_st_, pfx + "mlp.fc2.weight", DType::BF16, {hidden_, ffn_}, e_fc2, err) ||
-        !require_tensor(fallback_st_, pfx + "after_proj.weight", DType::BF16, {hidden_, hidden_}, e_aw, err) ||
-        !require_tensor(fallback_st_, pfx + "after_proj.bias", DType::BF16, {hidden_}, e_ab, err)) {
-        return false;
-    }
-
-    if (!fallback_stage_.h2d_async(dst + block_layout_.qkv_off, e_qkv->host_ptr, block_layout_.qkv_bytes, stream) ||
-        !fallback_stage_.h2d_async(dst + block_layout_.out_off, e_out->host_ptr, block_layout_.out_bytes, stream)) {
-        set_err(err, "Fallback pinned H2D failed for ControlNet qkv/out");
-        return false;
-    }
-
-    if (schema_.fc1_swiglu_swapped) {
-        if (!fallback_stage_.h2d_async(dst + block_layout_.fc1_off, e_fc1->host_ptr, block_layout_.fc1_bytes, stream)) {
-            set_err(err, "Fallback pinned H2D failed for ControlNet fc1");
-            return false;
-        }
-    } else {
-        const size_t half_bytes = block_layout_.fc1_bytes / 2ULL;
-        const auto* src_fc1 = static_cast<const uint8_t*>(e_fc1->host_ptr);
-        if (!fallback_stage_.h2d_async(dst + block_layout_.fc1_off, src_fc1 + half_bytes, half_bytes, stream) ||
-            !fallback_stage_.h2d_async(dst + block_layout_.fc1_off + half_bytes, src_fc1, half_bytes, stream)) {
-            set_err(err, "Fallback pinned H2D failed for swapped ControlNet fc1");
+    const size_t max_elems = std::max<size_t>({
+        3ULL * static_cast<size_t>(inner_) * static_cast<size_t>(hidden_),
+        2ULL * static_cast<size_t>(ffn_) * static_cast<size_t>(hidden_),
+        static_cast<size_t>(hidden_) * static_cast<size_t>(ffn_),
+        static_cast<size_t>(hidden_) * static_cast<size_t>(hidden_)});
+    const size_t bf16_bytes = max_elems * sizeof(__hip_bfloat16);
+    const size_t q_bytes = max_elems * sizeof(int8_t);
+    if (fallback_quant_arena_.capacity() < align256(bf16_bytes) + align256(q_bytes) + 4096ULL) {
+        fallback_quant_arena_.release();
+        if (!fallback_quant_arena_.init(align256(bf16_bytes) + align256(q_bytes) + 4096ULL)) {
+            set_err(err, "Failed allocating fallback online INT8 quantization scratch arena");
             return false;
         }
     }
-
-    if (!fallback_stage_.h2d_async(dst + block_layout_.fc2_off, e_fc2->host_ptr, block_layout_.fc2_bytes, stream) ||
-        !fallback_stage_.h2d_async(dst + block_layout_.after_w_off, e_aw->host_ptr, block_layout_.after_w_bytes, stream) ||
-        !fallback_stage_.h2d_async(dst + block_layout_.after_b_off, e_ab->host_ptr, block_layout_.after_b_bytes, stream) ||
-        !fallback_stage_.flush()) {
-        set_err(err, "Fallback pinned H2D failed for ControlNet fc2/after_proj");
-        return false;
-    }
-    return true;
+    fallback_quant_arena_.reset();
+    auto* d_tmp_bf16 = static_cast<__hip_bfloat16*>(fallback_quant_arena_.alloc(bf16_bytes, 256));
+    auto* d_tmp_q_rm = static_cast<int8_t*>(fallback_quant_arena_.alloc(q_bytes, 256));
+    return quantize_block_to_gpu_packet(
+        fallback_st_, ctrl_idx, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
+        block_layout_, fallback_stage_, d_tmp_bf16, d_tmp_q_rm,
+        d_slot_[slot & 1], stream, err);
 }
 
 bool H3ControlNetGpu::load_and_precompute_adaln(
@@ -627,26 +760,37 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
 
     {
         ScopedAdalnTemp tmp;
-        const size_t w_bytes = static_cast<size_t>(adaln_out_features_) * static_cast<size_t>(adaln_in_dim_) * sizeof(__hip_bfloat16);
+        const int16_t adaln_group = pick_convrot_group(adaln_in_dim_, 64);
+        const size_t w_bf16_bytes = static_cast<size_t>(adaln_out_features_) * static_cast<size_t>(adaln_in_dim_) * sizeof(__hip_bfloat16);
+        const size_t w_q_bytes = static_cast<size_t>(adaln_out_features_) * static_cast<size_t>(adaln_in_dim_) * sizeof(int8_t);
+        const size_t w_scale_bytes = static_cast<size_t>(adaln_out_features_) * sizeof(float);
         const size_t b_bytes = static_cast<size_t>(adaln_out_features_) * sizeof(__hip_bfloat16);
         const size_t idx_bytes = align256(static_cast<size_t>(M_ctrl_) * sizeof(int32_t));
-        const size_t t_bytes = align256(static_cast<size_t>(M_ctrl_) * static_cast<size_t>(adaln_in_dim_) * sizeof(__hip_bfloat16));
+        const size_t t_bf16_bytes = align256(static_cast<size_t>(M_ctrl_) * static_cast<size_t>(adaln_in_dim_) * sizeof(__hip_bfloat16));
+        const size_t t_q_bytes = align256(static_cast<size_t>(M_ctrl_) * static_cast<size_t>(adaln_in_dim_) * sizeof(int8_t));
+        const size_t t_scale_bytes = align256(static_cast<size_t>(M_ctrl_) * sizeof(float));
         const size_t raw_bytes = align256(static_cast<size_t>(M_ctrl_) * static_cast<size_t>(adaln_out_features_) * sizeof(__hip_bfloat16));
-        const size_t tmp_dev_cap = align256(w_bytes) + align256(b_bytes) + idx_bytes + 2ULL * t_bytes + raw_bytes + 4096ULL;
+        const size_t tmp_dev_cap =
+            align256(w_bf16_bytes) + align256(w_q_bytes) + align256(w_scale_bytes) + align256(b_bytes) +
+            idx_bytes + t_bf16_bytes + t_q_bytes + t_scale_bytes + raw_bytes + 4096ULL;
 
         if (!tmp.stage.init(DoublePinnedStagingBuffer::kDefaultSlotBytes) ||
             !tmp.dev_arena.init(tmp_dev_cap)) {
-            set_err(err, "Failed allocating temporary AdaLN precompute buffers (~496 MiB)");
+            set_err(err, "Failed allocating temporary AdaLN INT8 precompute buffers");
             release();
             return false;
         }
-        tmp.d_w = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(w_bytes, 256));
-        tmp.d_b = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(b_bytes, 256));
-        tmp.d_indices = static_cast<int32_t*>(tmp.dev_arena.alloc(idx_bytes, 256));
-        tmp.d_t_gather = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(t_bytes, 256));
-        tmp.d_t_silu = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(t_bytes, 256));
+        tmp.d_w_bf16    = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(w_bf16_bytes, 256));
+        tmp.d_w_q       = static_cast<int8_t*>(tmp.dev_arena.alloc(w_q_bytes, 256));
+        tmp.d_w_scale   = static_cast<float*>(tmp.dev_arena.alloc(w_scale_bytes, 256));
+        tmp.d_b         = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(b_bytes, 256));
+        tmp.d_indices   = static_cast<int32_t*>(tmp.dev_arena.alloc(idx_bytes, 256));
+        tmp.d_t_gather  = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(t_bf16_bytes, 256));
+        tmp.d_t_q       = static_cast<int8_t*>(tmp.dev_arena.alloc(t_q_bytes, 256));
+        tmp.d_t_scale   = static_cast<float*>(tmp.dev_arena.alloc(t_scale_bytes, 256));
         tmp.d_adaln_raw = static_cast<__hip_bfloat16*>(tmp.dev_arena.alloc(raw_bytes, 256));
-        if (!tmp.d_w || !tmp.d_b || !tmp.d_indices || !tmp.d_t_gather || !tmp.d_t_silu || !tmp.d_adaln_raw) {
+        if (!tmp.d_w_bf16 || !tmp.d_w_q || !tmp.d_w_scale || !tmp.d_b || !tmp.d_indices ||
+            !tmp.d_t_gather || !tmp.d_t_q || !tmp.d_t_scale || !tmp.d_adaln_raw) {
             set_err(err, "ScopedAdalnTemp arena allocation failed");
             release();
             return false;
@@ -658,8 +802,12 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
             release();
             return false;
         }
+        // Gather unique active t_emb rows, fuse SiLU + ConvRot(G=64) + INT8 quantization once.
         launch_ctrl_gather_rows_bf16(d_t_emb_all_bf16, tmp.d_indices, tmp.d_t_gather, M_ctrl_, adaln_in_dim_, compute_stream);
-        launch_silu_bf16(tmp.d_t_gather, tmp.d_t_silu, static_cast<int64_t>(M_ctrl_) * adaln_in_dim_, compute_stream);
+        kernels::launch_convrot_quant_i8(
+            tmp.d_t_gather, tmp.d_t_q, tmp.d_t_scale,
+            M_ctrl_, adaln_in_dim_, adaln_group,
+            /*apply_silu=*/true, /*tiled_a=*/false, compute_stream);
 
         const int32_t mod_rows = M_ctrl_ * n_modalities_;
         for (int32_t k = 0; k < num_blocks_; ++k) {
@@ -671,18 +819,24 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
                 release();
                 return false;
             }
-            if (!tmp.stage.h2d_async(tmp.d_w, ew->host_ptr, w_bytes, compute_stream) ||
+            if (!tmp.stage.h2d_async(tmp.d_w_bf16, ew->host_ptr, w_bf16_bytes, compute_stream) ||
                 !tmp.stage.h2d_async(tmp.d_b, eb->host_ptr, b_bytes, compute_stream) ||
                 !tmp.stage.flush()) {
                 set_err(err, "Pinned H2D failed for ControlNet adaln_proj block " + std::to_string(k));
                 release();
                 return false;
             }
-            if (!blas.linear_bf16(tmp.d_t_silu, tmp.d_w, tmp.d_b, tmp.d_adaln_raw,
-                                  M_ctrl_, adaln_out_features_, adaln_in_dim_, compute_stream, err)) {
-                release();
-                return false;
-            }
+            kernels::launch_convrot_quant_i8(
+                tmp.d_w_bf16, tmp.d_w_q, tmp.d_w_scale,
+                adaln_out_features_, adaln_in_dim_, adaln_group,
+                /*apply_silu=*/false, /*tiled_a=*/false, compute_stream);
+            const QuantWeightView adaln_w{
+                tmp.d_w_q, tmp.d_w_scale, tmp.d_b,
+                adaln_out_features_, adaln_in_dim_, adaln_group,
+                /*weight_tiled=*/false, /*weight_preswizzled=*/false};
+            kernels::launch_gemm_i8_bf16(
+                tmp.d_t_q, adaln_w, tmp.d_t_scale, tmp.d_adaln_raw,
+                M_ctrl_, /*a_tiled=*/false, compute_stream);
             const auto ptrs = ctrl_adaln_table_.layer_ptrs(k);
             launch_split_adaln_6_bf16(
                 tmp.d_adaln_raw,
@@ -694,14 +848,15 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
             release();
             return false;
         }
-    } // ScopedAdalnTemp frees temporary ~496.3 MiB VRAM + 64 MiB pinned staging here.
+    } // ScopedAdalnTemp frees temporary VRAM + 64 MiB pinned staging here.
 
     const auto t_adaln1 = std::chrono::steady_clock::now();
     stats_.adaln_precomp_ms = std::chrono::duration<double, std::milli>(t_adaln1 - t_adaln0).count();
 
     // -------------------------------------------------------------------------
-    // 2. Stage permanently resident weights (~59.39 MiB):
-    //    control_proj_in.{w,b} F32, before_proj.{w,b} BF16, 10x {norm1,norm2,q_norm,k_norm} BF16
+    // 2. Stage permanently resident weights (~31 MiB):
+    //    control_proj_in.{w,b} F32, before_proj ConvRot(G=256) INT8 + bias,
+    //    10x {norm1,norm2,q_norm,k_norm} BF16, and fused strength gate buffer.
     // -------------------------------------------------------------------------
     const auto t_wt0 = std::chrono::steady_clock::now();
     const SafetensorEntry* e_proj_w = nullptr;
@@ -716,13 +871,23 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         return false;
     }
 
+    const int16_t bef_group = pick_convrot_group(hidden_, block_layout_.convrot_group);
+    const bool bef_tiled    = block_layout_.weight_tiled && ((hidden_ & 63) == 0);
+    const bool bef_preswiz  = bef_tiled && block_layout_.weight_preswizzled;
+    const size_t bef_q_bytes = bef_tiled
+        ? kernels::tiled_weight_i8_bytes(hidden_, hidden_)
+        : (static_cast<size_t>(hidden_) * static_cast<size_t>(hidden_));
+    const size_t bef_s_bytes = static_cast<size_t>(hidden_) * sizeof(float);
+    const size_t gate_bytes  = static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16);
+
     std::vector<const SafetensorEntry*> e_n1(static_cast<size_t>(num_blocks_), nullptr);
     std::vector<const SafetensorEntry*> e_n2(static_cast<size_t>(num_blocks_), nullptr);
     std::vector<const SafetensorEntry*> e_qn(static_cast<size_t>(num_blocks_), nullptr);
     std::vector<const SafetensorEntry*> e_kn(static_cast<size_t>(num_blocks_), nullptr);
     size_t resident_cap =
         align256(e_proj_w->nbytes()) + align256(e_proj_b->nbytes()) +
-        align256(e_bef_w->nbytes()) + align256(e_bef_b->nbytes()) + 4096ULL;
+        align256(bef_q_bytes) + align256(bef_s_bytes) + align256(e_bef_b->nbytes()) +
+        align256(gate_bytes) + align256(sizeof(ModSegment)) + 4096ULL;
 
     for (int32_t k = 0; k < num_blocks_; ++k) {
         const std::string pfx = "control_blocks." + std::to_string(k) + ".";
@@ -744,9 +909,13 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         release();
         return false;
     }
-    PinnedStagingBuffer res_stage;
-    if (!res_stage.init(PinnedStagingBuffer::kDefaultChunkBytes)) {
-        set_err(err, "Failed allocating PinnedStagingBuffer for ControlNet resident weights");
+
+    // Temporary online GPU ConvRot INT8 scratch (shared across before_proj + all 10 blocks, freed before return).
+    const size_t max_q_n = static_cast<size_t>(std::max({3 * inner_, 2 * ffn_, hidden_}));
+    const size_t max_q_k = static_cast<size_t>(std::max({hidden_, inner_, ffn_}));
+    ScopedQuantScratch qscratch;
+    if (!qscratch.init(max_q_n, max_q_k)) {
+        set_err(err, "Failed allocating temporary online ConvRot INT8 quantization scratch");
         release();
         return false;
     }
@@ -754,7 +923,10 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     auto upload_resident = [&](const SafetensorEntry* e, const void** out_ptr) -> bool {
         void* d = resident_arena_.alloc(e->nbytes(), 256);
         if (!d) return false;
-        if (!res_stage.h2d(d, e->host_ptr, e->nbytes(), compute_stream)) return false;
+        if (!qscratch.stage.h2d_async(d, e->host_ptr, e->nbytes(), compute_stream) ||
+            !qscratch.stage.flush()) {
+            return false;
+        }
         *out_ptr = d;
         return true;
     };
@@ -764,10 +936,42 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     d_control_proj_in_w_ = static_cast<const float*>(p_tmp);
     if (!upload_resident(e_proj_b, &p_tmp)) { set_err(err, "Upload control_proj_in.bias failed"); release(); return false; }
     d_control_proj_in_b_ = static_cast<const float*>(p_tmp);
-    if (!upload_resident(e_bef_w, &p_tmp)) { set_err(err, "Upload before_proj.weight failed"); release(); return false; }
-    d_before_proj_w_ = static_cast<const __hip_bfloat16*>(p_tmp);
-    if (!upload_resident(e_bef_b, &p_tmp)) { set_err(err, "Upload before_proj.bias failed"); release(); return false; }
-    d_before_proj_b_ = static_cast<const __hip_bfloat16*>(p_tmp);
+
+    auto* d_bef_q = static_cast<int8_t*>(resident_arena_.alloc(bef_q_bytes, 256));
+    auto* d_bef_s = static_cast<float*>(resident_arena_.alloc(bef_s_bytes, 256));
+    if (!d_bef_q || !d_bef_s || !upload_resident(e_bef_b, &p_tmp)) {
+        set_err(err, "Allocate/upload before_proj INT8 failed");
+        release();
+        return false;
+    }
+    const auto* d_bef_b = static_cast<const __hip_bfloat16*>(p_tmp);
+    if (!quantize_bf16_weight_online_gpu(
+            qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm, e_bef_w->host_ptr,
+            hidden_, hidden_, bef_group, bef_tiled, bef_preswiz, /*swap_halves=*/false,
+            d_bef_q, d_bef_s, compute_stream, err)) {
+        release();
+        return false;
+    }
+    before_proj_w_ = QuantWeightView{
+        d_bef_q, d_bef_s, d_bef_b, hidden_, hidden_, bef_group, bef_tiled, bef_preswiz};
+
+    d_strength_gate_bf16_ = static_cast<__hip_bfloat16*>(resident_arena_.alloc(gate_bytes, 256));
+    auto* d_unit_seg_mut = static_cast<ModSegment*>(resident_arena_.alloc(sizeof(ModSegment), 256));
+    if (!d_strength_gate_bf16_ || !d_unit_seg_mut) {
+        set_err(err, "Allocate strength gate / unit segment failed");
+        release();
+        return false;
+    }
+    const ModSegment h_unit_seg{0, 0x7FFFFFFF, 0};
+    if (!qscratch.stage.h2d_async(d_unit_seg_mut, &h_unit_seg, sizeof(ModSegment), compute_stream) ||
+        !qscratch.stage.flush()) {
+        set_err(err, "Upload unit ModSegment failed");
+        release();
+        return false;
+    }
+    d_unit_seg_ = d_unit_seg_mut;
+    launch_ctrl_fill_bf16(d_strength_gate_bf16_, strength_, hidden_, compute_stream);
+    cached_strength_gate_val_ = strength_;
 
     resident_norms_.resize(static_cast<size_t>(num_blocks_));
     for (int32_t k = 0; k < num_blocks_; ++k) {
@@ -781,82 +985,141 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         if (!upload_resident(e_kn[static_cast<size_t>(k)], &p_tmp)) { set_err(err, "Upload k_norm failed"); release(); return false; }
         rn.k_norm_w = static_cast<const __hip_bfloat16*>(p_tmp);
     }
-    res_stage.release();
     stats_.resident_weight_bytes = resident_arena_.used();
 
     // -------------------------------------------------------------------------
-    // 3. Allocate 2 x 790.14 MiB device BF16 block slots & stage 10 blocks
-    //    into pinned host RAM (with automatic DoublePinnedStagingBuffer fallback
-    //    if host MemAvailable < 12 GiB).
+    // 3. Red-team VRAM guardrail: adaptive 10-block INT8 VRAM residency (~3.89 GiB)
+    //    vs automatic 2-slot INT8 streaming fallback (~790 MiB VRAM).
+    //    Accounts for lora_bypass_arena (~430 MiB) + act_arena + embeds so global
+    //    peak VRAM stays strictly < 28 GiB on 32 GiB R9700.
     // -------------------------------------------------------------------------
-    const size_t slot_cap = 2ULL * align256(block_layout_.total_bytes) + 4096ULL;
-    if (!slot_arena_.init(slot_cap)) {
-        set_err(err, "Failed allocating 2-slot ControlNet BF16 device arena (~1.54 GiB)");
-        release();
-        return false;
-    }
-    d_slot_[0] = static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
-    d_slot_[1] = static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
-    if (!d_slot_[0] || !d_slot_[1]) {
-        set_err(err, "ControlNet slot_arena_ alloc failed");
-        release();
-        return false;
-    }
-    stats_.slot_vram_bytes = slot_arena_.used();
+    const size_t full_10_cap = static_cast<size_t>(num_blocks_) * align256(block_layout_.total_bytes) + 4096ULL;
+    const size_t two_slot_cap = 2ULL * align256(block_layout_.total_bytes) + 4096ULL;
 
-    const size_t total_host_bytes = static_cast<size_t>(num_blocks_) * block_layout_.total_bytes;
-    const size_t mem_avail = query_host_mem_available_bytes();
-    constexpr size_t kMinHostFreeForPinnedBytes = 12ULL << 30; // 12 GiB
-    const bool try_full_pinned =
-        (mem_avail == 0 || (mem_avail >= kMinHostFreeForPinnedBytes && mem_avail >= total_host_bytes + (4ULL << 30)));
+    size_t vram_free = 0;
+    size_t vram_total = 0;
+    const bool got_vram = (hipMemGetInfo(&vram_free, &vram_total) == hipSuccess && vram_total > 0);
+    // Safety headroom covers post-load allocations only: init_branch() (~0.75 GiB at 544p 124f) + margin.
+    // (DiT weight_arena, lora_bypass_arena, and act_arena are already reflected in steady_used.)
+    constexpr size_t kSafetyHeadroomBytes = (1ULL << 30) + (256ULL << 20); // 1.25 GiB
+    constexpr size_t kGlobalPeakCeiling   = 29ULL << 30;                   // 29.0 GiB guardrail (32.6 GiB R9700)
+    const size_t used_now = (got_vram && vram_total >= vram_free) ? (vram_total - vram_free) : 0ULL;
+    const size_t transient_qscratch = qscratch.dev_arena.capacity();
+    const size_t steady_used = (used_now > transient_qscratch) ? (used_now - transient_qscratch) : 0ULL;
+    const bool allow_full_resident =
+        got_vram &&
+        (vram_free >= full_10_cap + kSafetyHeadroomBytes) &&
+        (vram_total <= kGlobalPeakCeiling || (steady_used + full_10_cap + kSafetyHeadroomBytes) <= kGlobalPeakCeiling);
 
+    resident_blocks_mode_ = false;
     pinned_blocks_mode_ = false;
-    if (try_full_pinned) {
-        void* ptr = nullptr;
-        if (hipHostMalloc(&ptr, total_host_bytes, hipHostMallocDefault) == hipSuccess && ptr != nullptr) {
-            h_blocks_pinned_ = static_cast<uint8_t*>(ptr);
-            h_blocks_pinned_bytes_ = total_host_bytes;
-            pinned_blocks_mode_ = true;
-        }
-    }
+    stats_.convrot_i8_mode = true;
 
-    if (pinned_blocks_mode_) {
-        const int copy_threads = 6;
+    if (allow_full_resident && slot_arena_.init(full_10_cap)) {
+        d_resident_blocks_.assign(static_cast<size_t>(num_blocks_), nullptr);
+        bool all_ok = true;
         for (int32_t k = 0; k < num_blocks_; ++k) {
-            uint8_t* dst_pkt = h_blocks_pinned_ + static_cast<size_t>(k) * block_layout_.total_bytes;
-            if (!pack_block_host_packet(
+            d_resident_blocks_[static_cast<size_t>(k)] =
+                static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
+            if (!d_resident_blocks_[static_cast<size_t>(k)] ||
+                !quantize_block_to_gpu_packet(
                     st, k, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
-                    block_layout_, dst_pkt, copy_threads, err)) {
-                release();
-                return false;
+                    block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
+                    d_resident_blocks_[static_cast<size_t>(k)], compute_stream, err)) {
+                all_ok = false;
+                break;
             }
         }
-        stats_.pinned_host_bytes = h_blocks_pinned_bytes_;
-        stats_.pinned_blocks_mode = true;
-    } else {
-        // Clean fallback: keep mmap open + chunked DoublePinnedStagingBuffer (NEVER hipMemcpyAsync on pageable mmap!).
-        if (!fallback_st_.open(safetensors_path, err) ||
-            !fallback_stage_.init(DoublePinnedStagingBuffer::kDefaultSlotBytes)) {
-            set_err(err, "Failed initializing ControlNet fallback staging buffer");
+        if (!all_ok || hipStreamSynchronize(compute_stream) != hipSuccess) {
+            set_err(err, (err && !err->empty()) ? *err : "Online ConvRot INT8 quantization failed for resident ControlNet blocks");
             release();
             return false;
         }
-        stats_.pinned_host_bytes = 2ULL * fallback_stage_.slot_capacity();
+        resident_blocks_mode_ = true;
+        block0_preloaded_ = true;
+        stats_.resident_blocks_mode = true;
         stats_.pinned_blocks_mode = false;
-    }
+        stats_.slot_vram_bytes = slot_arena_.used();
+        stats_.quant_vram_bytes = slot_arena_.used();
+        stats_.pinned_host_bytes = 0;
+    } else {
+        // Automatic 2-slot INT8 streaming fallback (~790 MiB VRAM).
+        slot_arena_.release();
+        d_resident_blocks_.clear();
+        if (!slot_arena_.init(two_slot_cap)) {
+            set_err(err, "Failed allocating 2-slot ControlNet INT8 device arena (~790 MiB)");
+            release();
+            return false;
+        }
+        d_slot_[0] = static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
+        d_slot_[1] = static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
+        if (!d_slot_[0] || !d_slot_[1]) {
+            set_err(err, "ControlNet 2-slot INT8 arena alloc failed");
+            release();
+            return false;
+        }
+        stats_.slot_vram_bytes = slot_arena_.used();
+        stats_.quant_vram_bytes = slot_arena_.used();
 
-    // -------------------------------------------------------------------------
-    // 4. Create non-blocking ctrl_dma_stream_ + cross-stream HIP events
-    // -------------------------------------------------------------------------
-    if (hipStreamCreateWithFlags(&ctrl_dma_stream_, hipStreamNonBlocking) != hipSuccess ||
-        hipEventCreateWithFlags(&dma_fork_ev_, hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&slot_ready_ev_[0], hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&slot_ready_ev_[1], hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&slot_done_ev_[0], hipEventDisableTiming) != hipSuccess ||
-        hipEventCreateWithFlags(&slot_done_ev_[1], hipEventDisableTiming) != hipSuccess) {
-        set_err(err, "Failed creating ControlNet async DMA stream or events");
-        release();
-        return false;
+        const size_t total_host_bytes = static_cast<size_t>(num_blocks_) * block_layout_.total_bytes;
+        const size_t mem_avail = query_host_mem_available_bytes();
+        constexpr size_t kMinHostFreeForPinnedBytes = 8ULL << 30;
+        const bool try_full_pinned =
+            (mem_avail == 0 || (mem_avail >= kMinHostFreeForPinnedBytes && mem_avail >= total_host_bytes + (3ULL << 30)));
+
+        if (try_full_pinned) {
+            void* ptr = nullptr;
+            if (hipHostMalloc(&ptr, total_host_bytes, hipHostMallocDefault) == hipSuccess && ptr != nullptr) {
+                h_blocks_pinned_ = static_cast<uint8_t*>(ptr);
+                h_blocks_pinned_bytes_ = total_host_bytes;
+                pinned_blocks_mode_ = true;
+            }
+        }
+
+        if (pinned_blocks_mode_) {
+            for (int32_t k = 0; k < num_blocks_; ++k) {
+                if (!quantize_block_to_gpu_packet(
+                        st, k, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
+                        block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
+                        d_slot_[0], compute_stream, err)) {
+                    release();
+                    return false;
+                }
+                uint8_t* dst_pkt = h_blocks_pinned_ + static_cast<size_t>(k) * block_layout_.total_bytes;
+                if (hipMemcpyAsync(dst_pkt, d_slot_[0], block_layout_.total_bytes,
+                                   hipMemcpyDeviceToHost, compute_stream) != hipSuccess ||
+                    hipStreamSynchronize(compute_stream) != hipSuccess) {
+                    set_err(err, "D2H copy failed staging INT8 ControlNet block " + std::to_string(k));
+                    release();
+                    return false;
+                }
+            }
+            stats_.pinned_host_bytes = h_blocks_pinned_bytes_;
+            stats_.pinned_blocks_mode = true;
+        } else {
+            if (!fallback_st_.open(safetensors_path, err) ||
+                !fallback_stage_.init(DoublePinnedStagingBuffer::kDefaultSlotBytes)) {
+                set_err(err, "Failed initializing ControlNet INT8 fallback staging buffer");
+                release();
+                return false;
+            }
+            stats_.pinned_host_bytes = 2ULL * fallback_stage_.slot_capacity();
+            stats_.pinned_blocks_mode = false;
+        }
+
+        // ---------------------------------------------------------------------
+        // 4. Create non-blocking ctrl_dma_stream_ + cross-stream HIP events
+        // ---------------------------------------------------------------------
+        if (hipStreamCreateWithFlags(&ctrl_dma_stream_, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&dma_fork_ev_, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&slot_ready_ev_[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&slot_ready_ev_[1], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&slot_done_ev_[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&slot_done_ev_[1], hipEventDisableTiming) != hipSuccess) {
+            set_err(err, "Failed creating ControlNet async DMA stream or events");
+            release();
+            return false;
+        }
     }
 
     const auto t_wt1 = std::chrono::steady_clock::now();
@@ -973,6 +1236,12 @@ bool H3ControlNetGpu::init_control_embed(
 
 bool H3ControlNetGpu::preload_block0(hipStream_t compute_stream, std::string* err) {
     if (!enabled_) return true;
+    if (resident_blocks_mode_) {
+        block0_preloaded_ = true;
+        dma_forked_in_step_ = false;
+        last_prefetched_slot_ = 0;
+        return true;
+    }
     if (dma_forked_in_step_) {
         if (!join_dma_on_compute_stream(compute_stream, err)) return false;
     }
@@ -1058,6 +1327,27 @@ bool H3ControlNetGpu::init_branch(
         set_err(err, "ControlNet video segment length mismatch against d_ctrl_embed_ token count");
         return false;
     }
+
+    // Extract maximal contiguous spans where non_audio_mask == 1 for lossless zero-mask skip.
+    branch.active_non_audio_spans.clear();
+    branch.non_audio_tokens = 0;
+    int32_t span_begin = -1;
+    for (int32_t r = 0; r < seq_len; ++r) {
+        if (h_non_audio_mask[static_cast<size_t>(r)] != 0u) {
+            if (span_begin < 0) span_begin = r;
+        } else if (span_begin >= 0) {
+            branch.active_non_audio_spans.push_back(H3ControlNetRowSpan{span_begin, r});
+            branch.non_audio_tokens += (r - span_begin);
+            span_begin = -1;
+        }
+    }
+    if (span_begin >= 0) {
+        branch.active_non_audio_spans.push_back(H3ControlNetRowSpan{span_begin, seq_len});
+        branch.non_audio_tokens += (seq_len - span_begin);
+    }
+    branch.last_block_q_row_start = branch.active_non_audio_spans.empty()
+        ? seq_len
+        : ((branch.active_non_audio_spans.front().start / 128) * 128);
 
     const size_t stream_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16);
     const size_t mask_bytes = static_cast<size_t>(seq_len) * sizeof(uint8_t);
@@ -1227,31 +1517,44 @@ bool H3ControlNetGpu::before_block0(
         return false;
     }
 
-    // Build c_init in shared_block_ws without allocating a separate pristine_stream buffer:
+    // Build c_init in slab1 (shared_block_ws.attn_out_bf16, strictly disjoint from slab0 act_q_i8):
     //   text/audio -> d_h_work, cond/ref_img -> d_ctrl_zero_bias_, video -> d_ctrl_embed_.
-    // Then branch.d_ctrl_stream = BF16(before_proj(c_init)) + d_h_work.
+    // Then branch.d_ctrl_stream = BF16(before_proj(c_init)) + d_h_work via ConvRot(G=256) INT8.
+    (void)blas;
     if (!shared_block_ws.chunked_attn) {
-        __hip_bfloat16* d_c_init = shared_block_ws.qkv_bf16;
+        __hip_bfloat16* d_c_init = shared_block_ws.attn_out_bf16;
         launch_ctrl_scatter_init_stream_bf16(
             d_h_work, d_ctrl_embed_, d_ctrl_zero_bias_, branch.d_row_kind,
             d_c_init, S, hidden_, /*row_offset=*/0, branch.video_start, compute_stream);
-        if (!blas.linear_bf16(d_c_init, d_before_proj_w_, d_before_proj_b_,
-                              branch.d_ctrl_stream, S, hidden_, hidden_, compute_stream, err)) {
-            return false;
-        }
+        kernels::launch_convrot_quant_i8(
+            d_c_init, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
+            S, hidden_, before_proj_w_.convrot_group,
+            /*apply_silu=*/false, /*tiled_a=*/before_proj_w_.weight_tiled, compute_stream,
+            /*in_row_stride_elems=*/0, /*preswizzle_a=*/before_proj_w_.weight_preswizzled);
+        kernels::launch_gemm_i8_bf16(
+            shared_block_ws.act_q_i8, before_proj_w_, shared_block_ws.act_scale_f32,
+            branch.d_ctrl_stream, S, /*a_tiled=*/before_proj_w_.weight_tiled, compute_stream,
+            nullptr, /*a_preswizzled=*/before_proj_w_.weight_preswizzled);
     } else {
-        const int32_t chunk = std::min(shared_block_ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
-        __hip_bfloat16* d_c_init = shared_block_ws.proj_out_bf16;
+        const int32_t chunk = (shared_block_ws.attn_chunk_tokens > 0)
+            ? shared_block_ws.attn_chunk_tokens
+            : std::min(shared_block_ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
+        __hip_bfloat16* d_c_init = shared_block_ws.attn_out_bf16;
         for (int32_t r0 = 0; r0 < S; r0 += chunk) {
             const int32_t c_len = std::min(chunk, S - r0);
             launch_ctrl_scatter_init_stream_bf16(
                 d_h_work, d_ctrl_embed_, d_ctrl_zero_bias_, branch.d_row_kind,
                 d_c_init, c_len, hidden_, r0, branch.video_start, compute_stream);
-            if (!blas.linear_bf16(d_c_init, d_before_proj_w_, d_before_proj_b_,
-                                  branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_,
-                                  c_len, hidden_, hidden_, compute_stream, err)) {
-                return false;
-            }
+            kernels::launch_convrot_quant_i8(
+                d_c_init, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
+                c_len, hidden_, before_proj_w_.convrot_group,
+                /*apply_silu=*/false, /*tiled_a=*/before_proj_w_.weight_tiled, compute_stream,
+                /*in_row_stride_elems=*/0, /*preswizzle_a=*/before_proj_w_.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                shared_block_ws.act_q_i8, before_proj_w_, shared_block_ws.act_scale_f32,
+                branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_,
+                c_len, /*a_tiled=*/before_proj_w_.weight_tiled, compute_stream,
+                nullptr, /*a_preswizzled=*/before_proj_w_.weight_preswizzled);
         }
     }
     launch_add_inplace_bf16(
@@ -1277,32 +1580,53 @@ bool H3ControlNetGpu::forward_block_body_standard(
     const float* d_cos,
     const float* d_sin,
     const H3BlockWorkspace& ws,
-    const kernels::BlasLtContext& blas,
     bool use_spark,
     float spark_topk,
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
+    const float* d_topk_ratio,
     hipStream_t compute_stream,
     std::string* err) const
 {
+    (void)err;
     const int32_t S = branch.seq_len;
+    const bool is_last_block = (ctrl_idx == num_blocks_ - 1);
+    if (is_last_block && branch.active_non_audio_spans.empty()) {
+        return true;
+    }
+    const int32_t q_row_start = is_last_block ? branch.last_block_q_row_start : 0;
     const auto& norms = resident_norms_[static_cast<size_t>(ctrl_idx)];
     const auto adaln = ctrl_adaln_table_.layer_ptrs(ctrl_idx);
 
-    // 1. Norm1 + Segmented AdaLN Modulation -> ws.attn_out_bf16 (slab1), QKV GEMM -> ws.qkv_bf16 (slab0)
-    launch_ctrl_rmsnorm_mod_bf16(
+    // 1. Fused Norm1 + Segmented AdaLN Modulation + ConvRot(G=256) + INT8 Quant -> QKV INT8 WMMA GEMM
+    kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
         branch.d_ctrl_stream, norms.norm1_w, adaln[0], adaln[1],
         branch.d_mod_segments, branch.num_mod_segments,
-        ws.attn_out_bf16, S, hidden_, norm_eps_, /*row_offset=*/0, compute_stream);
-    if (!blas.linear_bf16(ws.attn_out_bf16, bw.qkv_w, nullptr, ws.qkv_bf16,
-                          S, 3 * inner_, hidden_, compute_stream, err)) {
-        return false;
-    }
+        ws.act_q_i8, ws.act_scale_f32,
+        S, hidden_, bw.qkv.convrot_group, norm_eps_,
+        /*tiled_a=*/bw.qkv.weight_tiled, compute_stream, /*row_offset=*/0,
+        /*preswizzle_a=*/bw.qkv.weight_preswizzled);
+    kernels::launch_gemm_i8_bf16(
+        ws.act_q_i8, bw.qkv, ws.act_scale_f32, ws.qkv_bf16,
+        S, /*a_tiled=*/bw.qkv.weight_tiled, compute_stream, nullptr,
+        /*a_preswizzled=*/bw.qkv.weight_preswizzled);
 
-    // 2. Per-head QK RMSNorm + 3-axis Split-Half RoPE in-place on ws.qkv_bf16
-    kernels::launch_qk_rmsnorm_rope_split_half_inplace(
-        ws.qkv_bf16, norms.q_norm_w, norms.k_norm_w, d_cos, d_sin,
-        S, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+    // 2. Per-head QK RMSNorm + 3-axis Split-Half RoPE (+ 1-pass Q/KV quant & stats when D == 128)
+    kernels::SparkExecOpts sopts{};
+    sopts.d_topk_ratio = d_topk_ratio;
+    sopts.exact_stride_cap = ws.exact_stride_cap;
+    if (head_dim_ == 128) {
+        kernels::launch_qk_rmsnorm_rope_quant_stats(
+            ws.qkv_bf16, norms.q_norm_w, norms.k_norm_w, d_cos, d_sin,
+            ws.attn_workspace, S, num_heads_, head_dim_, rot_dim_, qk_norm_eps_,
+            /*write_q_blk_mean=*/use_spark, compute_stream, q_row_start);
+        sopts.q_already_quantized = true;
+        sopts.kv_stats_ready = true;
+    } else {
+        kernels::launch_qk_rmsnorm_rope_split_half_inplace(
+            ws.qkv_bf16, norms.q_norm_w, norms.k_norm_w, d_cos, d_sin,
+            S, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+    }
 
     // 3. Native gfx1201 Wave32 WMMA Attention (Dense or Spark) -> ws.attn_out_bf16 (slab1)
     const kernels::AttnQKVDesc qkv_desc{
@@ -1316,57 +1640,106 @@ bool H3ControlNetGpu::forward_block_body_standard(
         kernels::launch_attn_spark_wmma(
             qkv_desc, ws.attn_out_bf16, ws.attn_workspace,
             S, num_heads_, head_dim_, attn_scale, spark_topk,
-            spark_sink_kv0, spark_sink_kv1, /*include_tail=*/true, compute_stream, /*q_row_start=*/0);
+            spark_sink_kv0, spark_sink_kv1, /*include_tail=*/true,
+            compute_stream, q_row_start, &sopts);
     } else {
         kernels::launch_attn_dense_wmma(
             qkv_desc, ws.attn_out_bf16, ws.attn_workspace,
-            S, num_heads_, head_dim_, attn_scale, compute_stream, /*q_row_start=*/0);
+            S, num_heads_, head_dim_, attn_scale,
+            compute_stream, q_row_start, &sopts);
     }
 
-    // 4. Out Projection -> ws.proj_out_bf16 (slab0) + Segmented Gated Residual 1
-    if (!blas.linear_bf16(ws.attn_out_bf16, bw.out_w, nullptr, ws.proj_out_bf16,
-                          S, hidden_, inner_, compute_stream, err)) {
-        return false;
+    // 4. Out Projection (ConvRot INT8 + Fused Segmented Gated Residual 1)
+    //    On final block (k == num_blocks - 1), losslessly skip pure-audio zero-mask spans.
+    auto run_out_span = [&](int32_t span_start, int32_t span_stop) {
+        const int32_t len = span_stop - span_start;
+        if (len <= 0) return;
+        const __hip_bfloat16* attn_ptr = ws.attn_out_bf16 + static_cast<int64_t>(span_start) * inner_;
+        __hip_bfloat16* x_ptr = branch.d_ctrl_stream + static_cast<int64_t>(span_start) * hidden_;
+        kernels::launch_convrot_quant_i8(
+            attn_ptr, ws.act_q_i8, ws.act_scale_f32,
+            len, inner_, bw.out.convrot_group,
+            /*apply_silu=*/false, /*tiled_a=*/bw.out.weight_tiled, compute_stream,
+            /*in_row_stride_elems=*/0, /*preswizzle_a=*/bw.out.weight_preswizzled);
+        const kernels::GemmFusedGatedResidualDesc out_res{
+            x_ptr, adaln[2], branch.d_mod_segments, branch.num_mod_segments, /*row_offset=*/span_start
+        };
+        kernels::launch_gemm_i8_bf16(
+            ws.act_q_i8, bw.out, ws.act_scale_f32, nullptr,
+            len, /*a_tiled=*/bw.out.weight_tiled, compute_stream, &out_res,
+            /*a_preswizzled=*/bw.out.weight_preswizzled);
+    };
+    if (is_last_block) {
+        for (const auto& sp : branch.active_non_audio_spans) {
+            run_out_span(sp.start, sp.stop);
+        }
+    } else {
+        run_out_span(0, S);
     }
-    kernels::launch_segmented_gated_residual_inplace(
-        branch.d_ctrl_stream, ws.proj_out_bf16, adaln[2],
-        branch.d_mod_segments, branch.num_mod_segments,
-        S, hidden_, compute_stream, /*row_offset=*/0);
 
-    // 5. BF16 SwiGLU MLP reusing slab0 (fc1/proj_out) & slab1 (attn_out/swiglu_mid) with 0 extra VRAM.
-    //    slab1 holds [ws.max_s, max(inner, hidden)] BF16 -> fits (ws.max_s * max(inner, hidden) / ffn) SwiGLU rows.
-    const int32_t base_chunk = (ws.mlp_chunk_tokens > 0 && ws.mlp_chunk_tokens < S) ? ws.mlp_chunk_tokens : S;
-    const int64_t slab1_ffn_rows =
-        (static_cast<int64_t>(ws.max_s) * std::max(inner_, hidden_)) / static_cast<int64_t>(ffn_);
-    const bool use_slab1_swiglu = (slab1_ffn_rows >= 1);
-    const int32_t mlp_chunk = use_slab1_swiglu
-        ? std::min<int32_t>(base_chunk, static_cast<int32_t>(std::min<int64_t>(slab1_ffn_rows, S)))
-        : std::min<int32_t>(base_chunk, 64); // act_q_i8 holds >= 128*ffn bytes = 64*ffn BF16 elems
-    __hip_bfloat16* swiglu_buf = use_slab1_swiglu
-        ? ws.attn_out_bf16
-        : reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8);
+    // 5. INT8 PairedSwiGLU MLP + Fused Segmented Gated Residual 2 (zero extra VRAM)
+    const int32_t chunk_s = (ws.mlp_chunk_tokens > 0 && ws.mlp_chunk_tokens < S) ? ws.mlp_chunk_tokens : S;
+    const bool run_paired = ws.use_paired_swiglu && ((ffn_ & 127) == 0) && ((hidden_ & 63) == 0);
+    const int64_t fc1_stride = (ws.fc1_row_stride >= 2 * ffn_)
+                                   ? static_cast<int64_t>(ws.fc1_row_stride)
+                                   : (2LL * static_cast<int64_t>(ffn_));
+    const int64_t mid_stride = ((ffn_ % 4096) == 0)
+                                   ? static_cast<int64_t>(ffn_ + 128)
+                                   : static_cast<int64_t>(ffn_);
 
-    for (int32_t r0 = 0; r0 < S; r0 += mlp_chunk) {
-        const int32_t c_len = std::min(mlp_chunk, S - r0);
-        __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+    int8_t* mlp_q_i8 = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
+    auto run_mlp_span = [&](int32_t span_start, int32_t span_stop) {
+        for (int32_t r0 = span_start; r0 < span_stop; r0 += chunk_s) {
+            const int32_t c_len = std::min(chunk_s, span_stop - r0);
+            __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
 
-        launch_ctrl_rmsnorm_mod_bf16(
-            x_chunk, norms.norm2_w, adaln[3], adaln[4],
-            branch.d_mod_segments, branch.num_mod_segments,
-            ws.attn_out_bf16, c_len, hidden_, norm_eps_, r0, compute_stream);
-        if (!blas.linear_bf16(ws.attn_out_bf16, bw.fc1_w, nullptr, ws.fc1_bf16,
-                              c_len, 2 * ffn_, hidden_, compute_stream, err)) {
-            return false;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm2_w, adaln[3], adaln[4],
+                branch.d_mod_segments, branch.num_mod_segments,
+                mlp_q_i8, ws.act_scale_f32,
+                c_len, hidden_, bw.fc1.convrot_group, norm_eps_,
+                /*tiled_a=*/bw.fc1.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/bw.fc1.weight_preswizzled);
+            if (run_paired) {
+                kernels::launch_gemm_i8_paired_swiglu_bf16(
+                    mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream,
+                    /*a_preswizzled=*/bw.fc1.weight_preswizzled,
+                    /*out_row_stride_elems=*/mid_stride);
+                kernels::launch_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
+                    c_len, ffn_, bw.fc2.convrot_group,
+                    /*apply_silu=*/false, /*tiled_a=*/bw.fc2.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/mid_stride,
+                    /*preswizzle_a=*/bw.fc2.weight_preswizzled);
+            } else {
+                kernels::launch_gemm_i8_bf16(
+                    mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream, nullptr,
+                    /*a_preswizzled=*/bw.fc1.weight_preswizzled,
+                    /*out_row_stride_elems=*/fc1_stride);
+                kernels::launch_fused_swiglu_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
+                    c_len, ffn_, bw.fc2.convrot_group,
+                    /*tiled_a=*/bw.fc2.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/fc1_stride,
+                    /*preswizzle_a=*/bw.fc2.weight_preswizzled);
+            }
+            const kernels::GemmFusedGatedResidualDesc mlp_res{
+                x_chunk, adaln[5], branch.d_mod_segments, branch.num_mod_segments, /*row_offset=*/r0
+            };
+            kernels::launch_gemm_i8_bf16(
+                mlp_q_i8, bw.fc2, ws.act_scale_f32, nullptr,
+                c_len, /*a_tiled=*/bw.fc2.weight_tiled, compute_stream, &mlp_res,
+                /*a_preswizzled=*/bw.fc2.weight_preswizzled);
         }
-        launch_swiglu_bf16(ws.fc1_bf16, swiglu_buf, c_len, ffn_, compute_stream);
-        if (!blas.linear_bf16(swiglu_buf, bw.fc2_w, nullptr, ws.proj_out_bf16,
-                              c_len, hidden_, ffn_, compute_stream, err)) {
-            return false;
+    };
+    if (is_last_block) {
+        for (const auto& sp : branch.active_non_audio_spans) {
+            run_mlp_span(sp.start, sp.stop);
         }
-        kernels::launch_segmented_gated_residual_inplace(
-            x_chunk, ws.proj_out_bf16, adaln[5],
-            branch.d_mod_segments, branch.num_mod_segments,
-            c_len, hidden_, compute_stream, r0);
+    } else {
+        run_mlp_span(0, S);
     }
     return true;
 }
@@ -1378,158 +1751,373 @@ bool H3ControlNetGpu::forward_block_body_chunked(
     const float* d_cos,
     const float* d_sin,
     const H3BlockWorkspace& ws,
-    const kernels::BlasLtContext& blas,
     bool use_spark,
     float spark_topk,
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
+    const float* d_topk_ratio,
     hipStream_t compute_stream,
     std::string* err) const
 {
     const int32_t S = branch.seq_len;
+    const bool is_last_block = (ctrl_idx == num_blocks_ - 1);
+    if (is_last_block && branch.active_non_audio_spans.empty()) {
+        return true;
+    }
     const int32_t half_rot = rot_dim_ / 2;
-    const int32_t attn_chunk = std::min(ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
+    const int32_t attn_chunk = (ws.attn_chunk_tokens > 0)
+        ? ws.attn_chunk_tokens
+        : std::min(ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
     const int32_t n_chunks = (S + attn_chunk - 1) / attn_chunk;
     if (n_chunks <= 0 || n_chunks > 128) {
         set_err(err, "Invalid chunk count in H3ControlNetGpu::forward_block_body_chunked");
         return false;
     }
     const int32_t slots_per_chunk = std::max<int32_t>(1, 128 / n_chunks);
-    const int64_t qkv_stride = 3 * static_cast<int64_t>(inner_);
-    const size_t qkv_bytes = align256(static_cast<size_t>(attn_chunk) * 3ULL * static_cast<size_t>(inner_) * sizeof(__hip_bfloat16));
     void* kv_workspace = ws.attn_workspace;
-    void* q_workspace = reinterpret_cast<uint8_t*>(ws.qkv_bf16) + qkv_bytes;
 
     const auto& norms = resident_norms_[static_cast<size_t>(ctrl_idx)];
     const auto adaln = ctrl_adaln_table_.layer_ptrs(ctrl_idx);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
 
-    // KV Pass 1: chunked global K-mean & V-max statistics across [0, S)
-    for (int32_t ci = 0; ci < n_chunks; ++ci) {
-        const int32_t r0 = ci * attn_chunk;
-        const int32_t c_len = std::min(attn_chunk, S - r0);
-        const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
-        const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
-        const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+    // Zero-copy 128-row-aligned slices of QKV INT8 weight: eliminates 3.0x full-QKV recomputation!
+    const QuantWeightView w_q  = slice_quant_weight_rows(bw.qkv, 0, inner_);
+    const QuantWeightView w_k  = slice_quant_weight_rows(bw.qkv, inner_, inner_);
+    const QuantWeightView w_v  = slice_quant_weight_rows(bw.qkv, 2 * inner_, inner_);
+    const QuantWeightView w_kv = slice_quant_weight_rows(bw.qkv, inner_, 2 * inner_);
+    const bool can_slice_qkv =
+        (w_q.qdata != nullptr && w_k.qdata != nullptr && w_v.qdata != nullptr && w_kv.qdata != nullptr);
+    const bool use_stage_k = can_slice_qkv && (ws.stage_k_bf16 != nullptr);
 
-        launch_ctrl_rmsnorm_mod_bf16(
-            x_chunk, norms.norm1_w, adaln[0], adaln[1],
-            branch.d_mod_segments, branch.num_mod_segments,
-            ws.attn_out_bf16, c_len, hidden_, norm_eps_, r0, compute_stream);
-        if (!blas.linear_bf16(ws.attn_out_bf16, bw.qkv_w, nullptr, ws.qkv_bf16,
-                              c_len, 3 * inner_, hidden_, compute_stream, err)) {
-            return false;
+    if (use_stage_k) {
+        // Mode 1 (S <= 170k): 1x Norm1+ConvRot in Pass 1 for (w_v + w_k), 1.0x K-RoPE staged in ws.stage_k_bf16,
+        // then w_v in Pass 2 and w_q in Pass 3 -> 1.33x sliced GEMM (down from 3.0x full QKV, 0 extra VRAM).
+        __hip_bfloat16* v_chunk_buf = ws.attn_out_bf16;
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            const int32_t r0 = ci * attn_chunk;
+            const int32_t c_len = std::min(attn_chunk, S - r0);
+            const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+            __hip_bfloat16* k_dst = ws.stage_k_bf16 + static_cast<int64_t>(r0) * inner_;
+
+            // Single Norm1 + AdaLN + ConvRot INT8 quant shared by both w_v and w_k!
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, w_v.convrot_group, norm_eps_,
+                /*tiled_a=*/w_v.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/w_v.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, w_v, ws.act_scale_f32, v_chunk_buf,
+                c_len, /*a_tiled=*/w_v.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/w_v.weight_preswizzled);
+            kernels::launch_attn_kv_stats_chunk(
+                v_chunk_buf, v_chunk_buf, static_cast<int64_t>(inner_),
+                kv_workspace, c_len, num_heads_, head_dim_,
+                ci * slots_per_chunk, slots_per_chunk, compute_stream);
+
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, w_k, ws.act_scale_f32, k_dst,
+                c_len, /*a_tiled=*/w_k.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/w_k.weight_preswizzled);
+            if (head_dim_ == 128) {
+                kernels::launch_single_k_rmsnorm_rope_stats_chunk(
+                    k_dst, static_cast<int64_t>(inner_), norms.k_norm_w, cos_chunk, sin_chunk,
+                    kv_workspace, c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_,
+                    ci * slots_per_chunk, slots_per_chunk, compute_stream);
+            } else {
+                kernels::launch_single_rmsnorm_rope_split_half_inplace(
+                    k_dst, static_cast<int64_t>(inner_), norms.k_norm_w, cos_chunk, sin_chunk,
+                    c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+                kernels::launch_attn_kv_stats_chunk(
+                    k_dst, v_chunk_buf, static_cast<int64_t>(inner_),
+                    kv_workspace, c_len, num_heads_, head_dim_,
+                    ci * slots_per_chunk, slots_per_chunk, compute_stream);
+            }
         }
-        kernels::launch_single_rmsnorm_rope_split_half_inplace(
-            ws.qkv_bf16 + inner_, qkv_stride, norms.k_norm_w, cos_chunk, sin_chunk,
-            c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
-        kernels::launch_attn_kv_stats_chunk(
-            ws.qkv_bf16 + inner_, ws.qkv_bf16 + 2 * inner_, qkv_stride,
-            kv_workspace, c_len, num_heads_, head_dim_,
-            ci * slots_per_chunk, slots_per_chunk, compute_stream);
-    }
-    kernels::launch_attn_kv_reduce_stats(
-        kv_workspace, S, num_heads_, head_dim_, n_chunks * slots_per_chunk, compute_stream);
+        kernels::launch_attn_kv_reduce_stats(
+            kv_workspace, S, num_heads_, head_dim_, n_chunks * slots_per_chunk, compute_stream);
 
-    // KV Pass 2: chunked K INT8 + V FP8 quantize & optional Spark block stats
-    for (int32_t ci = 0; ci < n_chunks; ++ci) {
-        const int32_t r0 = ci * attn_chunk;
-        const int32_t c_len = std::min(attn_chunk, S - r0);
-        const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
-        const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
-        const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+        // KV Pass 2: w_v + quantize staged K_rope & V into kv_workspace
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            const int32_t r0 = ci * attn_chunk;
+            const int32_t c_len = std::min(attn_chunk, S - r0);
+            const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            const __hip_bfloat16* k_src = ws.stage_k_bf16 + static_cast<int64_t>(r0) * inner_;
 
-        launch_ctrl_rmsnorm_mod_bf16(
-            x_chunk, norms.norm1_w, adaln[0], adaln[1],
-            branch.d_mod_segments, branch.num_mod_segments,
-            ws.attn_out_bf16, c_len, hidden_, norm_eps_, r0, compute_stream);
-        if (!blas.linear_bf16(ws.attn_out_bf16, bw.qkv_w, nullptr, ws.qkv_bf16,
-                              c_len, 3 * inner_, hidden_, compute_stream, err)) {
-            return false;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, w_v.convrot_group, norm_eps_,
+                /*tiled_a=*/w_v.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/w_v.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, w_v, ws.act_scale_f32, v_chunk_buf,
+                c_len, /*a_tiled=*/w_v.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/w_v.weight_preswizzled);
+            kernels::launch_attn_preprocess_kv_chunk(
+                k_src, v_chunk_buf, static_cast<int64_t>(inner_),
+                kv_workspace, c_len, S, num_heads_, head_dim_,
+                r0, /*write_block_stats=*/use_spark, compute_stream);
         }
-        kernels::launch_single_rmsnorm_rope_split_half_inplace(
-            ws.qkv_bf16 + inner_, qkv_stride, norms.k_norm_w, cos_chunk, sin_chunk,
-            c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
-        kernels::launch_attn_preprocess_kv_chunk(
-            ws.qkv_bf16 + inner_, ws.qkv_bf16 + 2 * inner_, qkv_stride,
-            kv_workspace, c_len, S, num_heads_, head_dim_,
-            r0, /*write_block_stats=*/use_spark, compute_stream);
+    } else if (can_slice_qkv) {
+        // Mode 2 (S > 170k, zero stage_k): sliced w_kv (2/3) x2 + w_q (1/3) = 1.67x (down from 3.0x).
+        const int64_t kv_stride = 2 * static_cast<int64_t>(inner_);
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            const int32_t r0 = ci * attn_chunk;
+            const int32_t c_len = std::min(attn_chunk, S - r0);
+            const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, w_kv.convrot_group, norm_eps_,
+                /*tiled_a=*/w_kv.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/w_kv.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, w_kv, ws.act_scale_f32, ws.qkv_bf16,
+                c_len, /*a_tiled=*/w_kv.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/w_kv.weight_preswizzled);
+            kernels::launch_single_rmsnorm_rope_split_half_inplace(
+                ws.qkv_bf16, kv_stride, norms.k_norm_w, cos_chunk, sin_chunk,
+                c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+            kernels::launch_attn_kv_stats_chunk(
+                ws.qkv_bf16, ws.qkv_bf16 + inner_, kv_stride,
+                kv_workspace, c_len, num_heads_, head_dim_,
+                ci * slots_per_chunk, slots_per_chunk, compute_stream);
+        }
+        kernels::launch_attn_kv_reduce_stats(
+            kv_workspace, S, num_heads_, head_dim_, n_chunks * slots_per_chunk, compute_stream);
+
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            const int32_t r0 = ci * attn_chunk;
+            const int32_t c_len = std::min(attn_chunk, S - r0);
+            const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, w_kv.convrot_group, norm_eps_,
+                /*tiled_a=*/w_kv.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/w_kv.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, w_kv, ws.act_scale_f32, ws.qkv_bf16,
+                c_len, /*a_tiled=*/w_kv.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/w_kv.weight_preswizzled);
+            kernels::launch_single_rmsnorm_rope_split_half_inplace(
+                ws.qkv_bf16, kv_stride, norms.k_norm_w, cos_chunk, sin_chunk,
+                c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+            kernels::launch_attn_preprocess_kv_chunk(
+                ws.qkv_bf16, ws.qkv_bf16 + inner_, kv_stride,
+                kv_workspace, c_len, S, num_heads_, head_dim_,
+                r0, /*write_block_stats=*/use_spark, compute_stream);
+        }
+    } else {
+        // Non-128-multiple inner fallback (dynamic model decoupling)
+        const int64_t qkv_stride = 3 * static_cast<int64_t>(inner_);
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            const int32_t r0 = ci * attn_chunk;
+            const int32_t c_len = std::min(attn_chunk, S - r0);
+            const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, bw.qkv.convrot_group, norm_eps_,
+                /*tiled_a=*/bw.qkv.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/bw.qkv.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, bw.qkv, ws.act_scale_f32, ws.qkv_bf16,
+                c_len, /*a_tiled=*/bw.qkv.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/bw.qkv.weight_preswizzled);
+            kernels::launch_single_rmsnorm_rope_split_half_inplace(
+                ws.qkv_bf16 + inner_, qkv_stride, norms.k_norm_w, cos_chunk, sin_chunk,
+                c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+            kernels::launch_attn_kv_stats_chunk(
+                ws.qkv_bf16 + inner_, ws.qkv_bf16 + 2 * inner_, qkv_stride,
+                kv_workspace, c_len, num_heads_, head_dim_,
+                ci * slots_per_chunk, slots_per_chunk, compute_stream);
+        }
+        kernels::launch_attn_kv_reduce_stats(
+            kv_workspace, S, num_heads_, head_dim_, n_chunks * slots_per_chunk, compute_stream);
+        for (int32_t ci = 0; ci < n_chunks; ++ci) {
+            const int32_t r0 = ci * attn_chunk;
+            const int32_t c_len = std::min(attn_chunk, S - r0);
+            const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, bw.qkv.convrot_group, norm_eps_,
+                /*tiled_a=*/bw.qkv.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/bw.qkv.weight_preswizzled);
+            kernels::launch_gemm_i8_bf16(
+                ws.act_q_i8, bw.qkv, ws.act_scale_f32, ws.qkv_bf16,
+                c_len, /*a_tiled=*/bw.qkv.weight_tiled, compute_stream, nullptr,
+                /*a_preswizzled=*/bw.qkv.weight_preswizzled);
+            kernels::launch_single_rmsnorm_rope_split_half_inplace(
+                ws.qkv_bf16 + inner_, qkv_stride, norms.k_norm_w, cos_chunk, sin_chunk,
+                c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
+            kernels::launch_attn_preprocess_kv_chunk(
+                ws.qkv_bf16 + inner_, ws.qkv_bf16 + 2 * inner_, qkv_stride,
+                kv_workspace, c_len, S, num_heads_, head_dim_,
+                r0, /*write_block_stats=*/use_spark, compute_stream);
+        }
     }
 
-    // Q + Attention + OutProj + Gated Residual 1 (writes OutProj into ws.qkv_bf16 to preserve kv_workspace!)
+    // Q Pass 3: sliced w_q + fused Q-RoPE-Quant + Attention + OutProj + Fused Residual 1
+    const size_t q_buf_bytes = can_slice_qkv
+        ? align256(static_cast<size_t>(attn_chunk) * static_cast<size_t>(inner_) * sizeof(__hip_bfloat16))
+        : align256(static_cast<size_t>(attn_chunk) * 3ULL * static_cast<size_t>(inner_) * sizeof(__hip_bfloat16));
+    void* q_workspace = reinterpret_cast<uint8_t*>(ws.qkv_bf16) + q_buf_bytes;
+    const int64_t q_stride = can_slice_qkv ? static_cast<int64_t>(inner_) : (3 * static_cast<int64_t>(inner_));
+    const QuantWeightView& q_weight = can_slice_qkv ? w_q : bw.qkv;
+
+    auto chunk_overlaps_non_audio = [&](int32_t c_start, int32_t c_stop) -> bool {
+        for (const auto& sp : branch.active_non_audio_spans) {
+            if (sp.start < c_stop && sp.stop > c_start) return true;
+        }
+        return false;
+    };
+
     for (int32_t r0 = 0; r0 < S; r0 += attn_chunk) {
         const int32_t c_len = std::min(attn_chunk, S - r0);
+        if (is_last_block && !chunk_overlaps_non_audio(r0, r0 + c_len)) {
+            continue; // Losslessly skip pure-audio Q/Attn/Out chunks on final block (k == num_blocks - 1)
+        }
         __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
         const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
         const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
 
-        launch_ctrl_rmsnorm_mod_bf16(
+        kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
             x_chunk, norms.norm1_w, adaln[0], adaln[1],
             branch.d_mod_segments, branch.num_mod_segments,
-            ws.attn_out_bf16, c_len, hidden_, norm_eps_, r0, compute_stream);
-        if (!blas.linear_bf16(ws.attn_out_bf16, bw.qkv_w, nullptr, ws.qkv_bf16,
-                              c_len, 3 * inner_, hidden_, compute_stream, err)) {
-            return false;
+            ws.act_q_i8, ws.act_scale_f32,
+            c_len, hidden_, q_weight.convrot_group, norm_eps_,
+            /*tiled_a=*/q_weight.weight_tiled, compute_stream, /*row_offset=*/r0,
+            /*preswizzle_a=*/q_weight.weight_preswizzled);
+        kernels::launch_gemm_i8_bf16(
+            ws.act_q_i8, q_weight, ws.act_scale_f32, ws.qkv_bf16,
+            c_len, /*a_tiled=*/q_weight.weight_tiled, compute_stream, nullptr,
+            /*a_preswizzled=*/q_weight.weight_preswizzled);
+
+        kernels::SparkExecOpts chunk_opts{};
+        chunk_opts.d_topk_ratio = d_topk_ratio;
+        chunk_opts.exact_stride_cap = ws.exact_stride_cap;
+        if (head_dim_ == 128) {
+            kernels::launch_single_q_rmsnorm_rope_quant(
+                ws.qkv_bf16, q_stride, norms.q_norm_w, cos_chunk, sin_chunk, q_workspace,
+                c_len, S, num_heads_, head_dim_, rot_dim_, qk_norm_eps_,
+                /*write_q_blk_mean=*/use_spark, compute_stream);
+            chunk_opts.q_already_quantized = true;
+        } else {
+            kernels::launch_single_rmsnorm_rope_split_half_inplace(
+                ws.qkv_bf16, q_stride, norms.q_norm_w, cos_chunk, sin_chunk,
+                c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
         }
-        kernels::launch_single_rmsnorm_rope_split_half_inplace(
-            ws.qkv_bf16, qkv_stride, norms.q_norm_w, cos_chunk, sin_chunk,
-            c_len, num_heads_, head_dim_, rot_dim_, qk_norm_eps_, compute_stream);
         if (use_spark) {
             kernels::launch_attn_spark_wmma_qchunk(
-                ws.qkv_bf16, qkv_stride, kv_workspace, q_workspace, ws.attn_out_bf16,
+                ws.qkv_bf16, q_stride, kv_workspace, q_workspace, ws.attn_out_bf16,
                 c_len, S, num_heads_, head_dim_, attn_scale, spark_topk,
                 spark_sink_kv0, spark_sink_kv1, /*include_tail=*/true,
-                /*qb_diag_offset=*/r0 / 64, compute_stream);
+                /*qb_diag_offset=*/r0 / 64, compute_stream, &chunk_opts);
         } else {
             kernels::launch_attn_dense_wmma_qchunk(
-                ws.qkv_bf16, qkv_stride, kv_workspace, q_workspace, ws.attn_out_bf16,
-                c_len, S, num_heads_, head_dim_, attn_scale, compute_stream);
+                ws.qkv_bf16, q_stride, kv_workspace, q_workspace, ws.attn_out_bf16,
+                c_len, S, num_heads_, head_dim_, attn_scale, compute_stream, &chunk_opts);
         }
-        if (!blas.linear_bf16(ws.attn_out_bf16, bw.out_w, nullptr, ws.qkv_bf16,
-                              c_len, hidden_, inner_, compute_stream, err)) {
-            return false;
-        }
-        kernels::launch_segmented_gated_residual_inplace(
-            x_chunk, ws.qkv_bf16, adaln[2],
-            branch.d_mod_segments, branch.num_mod_segments,
-            c_len, hidden_, compute_stream, r0);
+        kernels::launch_convrot_quant_i8(
+            ws.attn_out_bf16, ws.act_q_i8, ws.act_scale_f32,
+            c_len, inner_, bw.out.convrot_group,
+            /*apply_silu=*/false, /*tiled_a=*/bw.out.weight_tiled, compute_stream,
+            /*in_row_stride_elems=*/0, /*preswizzle_a=*/bw.out.weight_preswizzled);
+        const kernels::GemmFusedGatedResidualDesc out_res{
+            x_chunk, adaln[2], branch.d_mod_segments, branch.num_mod_segments, /*row_offset=*/r0
+        };
+        kernels::launch_gemm_i8_bf16(
+            ws.act_q_i8, bw.out, ws.act_scale_f32, nullptr,
+            c_len, /*a_tiled=*/bw.out.weight_tiled, compute_stream, &out_res,
+            /*a_preswizzled=*/bw.out.weight_preswizzled);
     }
 
-    // Chunked MLP (kv_workspace is no longer live -> full slab0 & slab1 available)
-    const int32_t base_chunk = (ws.mlp_chunk_tokens > 0 && ws.mlp_chunk_tokens < attn_chunk)
-                                   ? ws.mlp_chunk_tokens
-                                   : attn_chunk;
-    const int64_t slab1_ffn_rows =
-        (static_cast<int64_t>(attn_chunk) * std::max(inner_, hidden_)) / static_cast<int64_t>(ffn_);
-    const bool use_slab1_swiglu = (slab1_ffn_rows >= 1);
-    const int32_t mlp_chunk = use_slab1_swiglu
-        ? std::min<int32_t>(base_chunk, static_cast<int32_t>(std::min<int64_t>(slab1_ffn_rows, S)))
-        : std::min<int32_t>(base_chunk, 64);
-    __hip_bfloat16* swiglu_buf = use_slab1_swiglu
-        ? ws.attn_out_bf16
-        : reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8);
+    // Chunked INT8 PairedSwiGLU MLP + Fused Residual 2 (kv_workspace no longer live)
+    const int32_t mlp_chunk = (ws.mlp_chunk_tokens > 0 && ws.mlp_chunk_tokens < S)
+                                  ? ws.mlp_chunk_tokens
+                                  : attn_chunk;
+    const bool run_paired = ws.use_paired_swiglu && ((ffn_ & 127) == 0) && ((hidden_ & 63) == 0);
+    const int64_t fc1_stride = (ws.fc1_row_stride >= 2 * ffn_)
+                                   ? static_cast<int64_t>(ws.fc1_row_stride)
+                                   : (2LL * static_cast<int64_t>(ffn_));
+    const int64_t mid_stride = ((ffn_ % 4096) == 0)
+                                   ? static_cast<int64_t>(ffn_ + 128)
+                                   : static_cast<int64_t>(ffn_);
 
-    for (int32_t r0 = 0; r0 < S; r0 += mlp_chunk) {
-        const int32_t c_len = std::min(mlp_chunk, S - r0);
-        __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+    int8_t* mlp_q_i8 = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
+    auto run_mlp_span = [&](int32_t span_start, int32_t span_stop) {
+        for (int32_t r0 = span_start; r0 < span_stop; r0 += mlp_chunk) {
+            const int32_t c_len = std::min(mlp_chunk, span_stop - r0);
+            __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
 
-        launch_ctrl_rmsnorm_mod_bf16(
-            x_chunk, norms.norm2_w, adaln[3], adaln[4],
-            branch.d_mod_segments, branch.num_mod_segments,
-            ws.attn_out_bf16, c_len, hidden_, norm_eps_, r0, compute_stream);
-        if (!blas.linear_bf16(ws.attn_out_bf16, bw.fc1_w, nullptr, ws.fc1_bf16,
-                              c_len, 2 * ffn_, hidden_, compute_stream, err)) {
-            return false;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm2_w, adaln[3], adaln[4],
+                branch.d_mod_segments, branch.num_mod_segments,
+                mlp_q_i8, ws.act_scale_f32,
+                c_len, hidden_, bw.fc1.convrot_group, norm_eps_,
+                /*tiled_a=*/bw.fc1.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/bw.fc1.weight_preswizzled);
+            if (run_paired) {
+                kernels::launch_gemm_i8_paired_swiglu_bf16(
+                    mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream,
+                    /*a_preswizzled=*/bw.fc1.weight_preswizzled,
+                    /*out_row_stride_elems=*/mid_stride);
+                kernels::launch_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
+                    c_len, ffn_, bw.fc2.convrot_group,
+                    /*apply_silu=*/false, /*tiled_a=*/bw.fc2.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/mid_stride,
+                    /*preswizzle_a=*/bw.fc2.weight_preswizzled);
+            } else {
+                kernels::launch_gemm_i8_bf16(
+                    mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream, nullptr,
+                    /*a_preswizzled=*/bw.fc1.weight_preswizzled,
+                    /*out_row_stride_elems=*/fc1_stride);
+                kernels::launch_fused_swiglu_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
+                    c_len, ffn_, bw.fc2.convrot_group,
+                    /*tiled_a=*/bw.fc2.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/fc1_stride,
+                    /*preswizzle_a=*/bw.fc2.weight_preswizzled);
+            }
+            const kernels::GemmFusedGatedResidualDesc mlp_res{
+                x_chunk, adaln[5], branch.d_mod_segments, branch.num_mod_segments, /*row_offset=*/r0
+            };
+            kernels::launch_gemm_i8_bf16(
+                mlp_q_i8, bw.fc2, ws.act_scale_f32, nullptr,
+                c_len, /*a_tiled=*/bw.fc2.weight_tiled, compute_stream, &mlp_res,
+                /*a_preswizzled=*/bw.fc2.weight_preswizzled);
         }
-        launch_swiglu_bf16(ws.fc1_bf16, swiglu_buf, c_len, ffn_, compute_stream);
-        if (!blas.linear_bf16(swiglu_buf, bw.fc2_w, nullptr, ws.proj_out_bf16,
-                              c_len, hidden_, ffn_, compute_stream, err)) {
-            return false;
+    };
+    if (is_last_block) {
+        for (const auto& sp : branch.active_non_audio_spans) {
+            run_mlp_span(sp.start, sp.stop);
         }
-        kernels::launch_segmented_gated_residual_inplace(
-            x_chunk, ws.proj_out_bf16, adaln[5],
-            branch.d_mod_segments, branch.num_mod_segments,
-            c_len, hidden_, compute_stream, r0);
+    } else {
+        run_mlp_span(0, S);
     }
     return true;
 }
@@ -1547,10 +2135,12 @@ bool H3ControlNetGpu::after_block(
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    const float* d_topk_ratio)
 {
+    (void)blas;
     if (!enabled_) return true;
-    if (!branch.ready || !d_h_work || !d_cos || !d_sin || !blas.valid() ||
+    if (!branch.ready || !d_h_work || !d_cos || !d_sin ||
         ctrl_idx < 0 || ctrl_idx >= num_blocks_) {
         set_err(err, "Invalid arguments to H3ControlNetGpu::after_block");
         return false;
@@ -1560,88 +2150,110 @@ bool H3ControlNetGpu::after_block(
     const int next_slot = slot ^ 1;
     const int32_t next_k = (ctrl_idx + 1) % num_blocks_;
 
-    if (pinned_blocks_mode_) {
-        // Cross-stream HIP-Graph-safe double-buffered async PCIe Gen5 DMA:
-        // - At ctrl_idx == 0: slot[0] is ALREADY preloaded before step start (from preload_block0 or
-        //   prior step's joined wrap-around prefetch). Fork ctrl_dma_stream_ from compute_stream via dma_fork_ev_.
-        // - At ctrl_idx > 0: wait on slot_ready_ev_[slot] (recorded inside THIS step/capture), and
-        //   gate ctrl_dma_stream_ on slot_done_ev_[next_slot] (also recorded inside THIS step/capture).
-        if (ctrl_idx > 0) {
-            if (hipStreamWaitEvent(compute_stream, slot_ready_ev_[slot], 0) != hipSuccess) {
-                set_err(err, "hipStreamWaitEvent(slot_ready_ev_) failed");
-                return false;
-            }
-        }
-        if (num_blocks_ > 1) {
-            if (ctrl_idx == 0) {
-                if (hipEventRecord(dma_fork_ev_, compute_stream) != hipSuccess ||
-                    hipStreamWaitEvent(ctrl_dma_stream_, dma_fork_ev_, 0) != hipSuccess) {
-                    set_err(err, "Failed forking ctrl_dma_stream_ from compute_stream");
-                    return false;
-                }
-            } else {
-                if (hipStreamWaitEvent(ctrl_dma_stream_, slot_done_ev_[next_slot], 0) != hipSuccess) {
-                    set_err(err, "hipStreamWaitEvent(slot_done_ev_) failed on ctrl_dma_stream_");
-                    return false;
-                }
-            }
-            if (hipMemcpyAsync(d_slot_[next_slot], pinned_block_ptr(next_k), block_layout_.total_bytes,
-                               hipMemcpyHostToDevice, ctrl_dma_stream_) != hipSuccess ||
-                hipEventRecord(slot_ready_ev_[next_slot], ctrl_dma_stream_) != hipSuccess) {
-                set_err(err, "Async ControlNet block H2D prefetch failed for block " + std::to_string(next_k));
-                return false;
-            }
-            dma_forked_in_step_ = true;
-            last_prefetched_slot_ = next_slot;
-        }
+    StreamedBlockView bw{};
+    if (resident_blocks_mode_) {
+        // All 10 INT8 blocks are resident in VRAM: 0 DMA, 0 stream fork/join, 0 PCIe power draw.
+        bw = resident_block_view(ctrl_idx);
     } else {
-        // Low-RAM fallback: stage current block synchronously via DoublePinnedStagingBuffer.
-        if (ctrl_idx > 0 || !block0_preloaded_) {
-            if (!stage_block_to_slot_fallback(ctrl_idx, slot, compute_stream, err)) {
-                return false;
+        if (pinned_blocks_mode_) {
+            if (ctrl_idx > 0) {
+                if (hipStreamWaitEvent(compute_stream, slot_ready_ev_[slot], 0) != hipSuccess) {
+                    set_err(err, "hipStreamWaitEvent(slot_ready_ev_) failed");
+                    return false;
+                }
+            }
+            if (num_blocks_ > 1) {
+                if (ctrl_idx == 0) {
+                    if (hipEventRecord(dma_fork_ev_, compute_stream) != hipSuccess ||
+                        hipStreamWaitEvent(ctrl_dma_stream_, dma_fork_ev_, 0) != hipSuccess) {
+                        set_err(err, "Failed forking ctrl_dma_stream_ from compute_stream");
+                        return false;
+                    }
+                } else {
+                    if (hipStreamWaitEvent(ctrl_dma_stream_, slot_done_ev_[next_slot], 0) != hipSuccess) {
+                        set_err(err, "hipStreamWaitEvent(slot_done_ev_) failed on ctrl_dma_stream_");
+                        return false;
+                    }
+                }
+                if (hipMemcpyAsync(d_slot_[next_slot], pinned_block_ptr(next_k), block_layout_.total_bytes,
+                                   hipMemcpyHostToDevice, ctrl_dma_stream_) != hipSuccess ||
+                    hipEventRecord(slot_ready_ev_[next_slot], ctrl_dma_stream_) != hipSuccess) {
+                    set_err(err, "Async ControlNet INT8 block H2D prefetch failed for block " + std::to_string(next_k));
+                    return false;
+                }
+                dma_forked_in_step_ = true;
+                last_prefetched_slot_ = next_slot;
+            }
+        } else {
+            if (ctrl_idx > 0 || !block0_preloaded_) {
+                if (!stage_block_to_slot_fallback(ctrl_idx, slot, compute_stream, err)) {
+                    return false;
+                }
             }
         }
+        bw = slot_view(slot);
     }
 
-    const StreamedBlockView bw = slot_view(slot);
     const bool ok = shared_block_ws.chunked_attn
         ? forward_block_body_chunked(
-              ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws, blas,
-              use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1, compute_stream, err)
+              ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws,
+              use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+              d_topk_ratio, compute_stream, err)
         : forward_block_body_standard(
-              ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws, blas,
-              use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1, compute_stream, err);
+              ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws,
+              use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+              d_topk_ratio, compute_stream, err);
     if (!ok) return false;
 
-    // Skip projection: skip = after_proj(branch.d_ctrl_stream), inject d_h_work += strength * mask_non_audio(skip)
-    const int32_t S = branch.seq_len;
-    if (!shared_block_ws.chunked_attn) {
-        if (!blas.linear_bf16(branch.d_ctrl_stream, bw.after_w, bw.after_b,
-                              shared_block_ws.attn_out_bf16, S, hidden_, hidden_, compute_stream, err)) {
-            return false;
+    // Fused after_proj + strength * non_audio_mask residual injection:
+    //   Losslessly skip ALL pure-audio zero-mask tokens (k=0..9) by iterating active_non_audio_spans only.
+    if (strength_ != 0.0f && !branch.active_non_audio_spans.empty()) {
+        const int32_t max_chunk = shared_block_ws.chunked_attn
+            ? ((shared_block_ws.attn_chunk_tokens > 0)
+                   ? shared_block_ws.attn_chunk_tokens
+                   : std::min(shared_block_ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows))
+            : shared_block_ws.max_s;
+        const bool exact_bf16_strength =
+            (d_strength_gate_bf16_ != nullptr && d_unit_seg_ != nullptr) &&
+            (std::fabs(__bfloat162float(__float2bfloat16(strength_)) - strength_) <= 1e-6f);
+        if (exact_bf16_strength && strength_ != cached_strength_gate_val_) {
+            launch_ctrl_fill_bf16(d_strength_gate_bf16_, strength_, hidden_, compute_stream);
+            cached_strength_gate_val_ = strength_;
         }
-        launch_ctrl_masked_scale_add_bf16(
-            d_h_work, shared_block_ws.attn_out_bf16, branch.d_non_audio_mask,
-            strength_, S, hidden_, compute_stream);
-    } else {
-        const int32_t chunk = std::min(shared_block_ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
-        for (int32_t r0 = 0; r0 < S; r0 += chunk) {
-            const int32_t c_len = std::min(chunk, S - r0);
-            if (!blas.linear_bf16(
-                    branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_,
-                    bw.after_w, bw.after_b, shared_block_ws.attn_out_bf16,
-                    c_len, hidden_, hidden_, compute_stream, err)) {
-                return false;
+        for (const auto& sp : branch.active_non_audio_spans) {
+            for (int32_t r0 = sp.start; r0 < sp.stop; r0 += max_chunk) {
+                const int32_t c_len = std::min(max_chunk, sp.stop - r0);
+                const __hip_bfloat16* ctrl_ptr = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+                __hip_bfloat16* h_ptr = d_h_work + static_cast<int64_t>(r0) * hidden_;
+                kernels::launch_convrot_quant_i8(
+                    ctrl_ptr, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
+                    c_len, hidden_, bw.after.convrot_group,
+                    /*apply_silu=*/false, /*tiled_a=*/bw.after.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/0, /*preswizzle_a=*/bw.after.weight_preswizzled);
+                if (exact_bf16_strength) {
+                    // Single-kernel fused GEMM epilogue: d_h_work += strength * after_proj(d_ctrl_stream)
+                    const kernels::GemmFusedGatedResidualDesc after_res{
+                        h_ptr, d_strength_gate_bf16_, d_unit_seg_, 1, /*row_offset=*/0
+                    };
+                    kernels::launch_gemm_i8_bf16(
+                        shared_block_ws.act_q_i8, bw.after, shared_block_ws.act_scale_f32, nullptr,
+                        c_len, /*a_tiled=*/bw.after.weight_tiled, compute_stream, &after_res,
+                        /*a_preswizzled=*/bw.after.weight_preswizzled);
+                } else {
+                    kernels::launch_gemm_i8_bf16(
+                        shared_block_ws.act_q_i8, bw.after, shared_block_ws.act_scale_f32,
+                        shared_block_ws.attn_out_bf16,
+                        c_len, /*a_tiled=*/bw.after.weight_tiled, compute_stream, nullptr,
+                        /*a_preswizzled=*/bw.after.weight_preswizzled);
+                    launch_ctrl_masked_scale_add_bf16(
+                        h_ptr, shared_block_ws.attn_out_bf16, /*non_audio_mask=*/nullptr,
+                        strength_, c_len, hidden_, compute_stream);
+                }
             }
-            launch_ctrl_masked_scale_add_bf16(
-                d_h_work + static_cast<int64_t>(r0) * hidden_,
-                shared_block_ws.attn_out_bf16,
-                branch.d_non_audio_mask + r0,
-                strength_, c_len, hidden_, compute_stream);
         }
     }
 
-    if (pinned_blocks_mode_) {
+    if (!resident_blocks_mode_ && pinned_blocks_mode_) {
         if (hipEventRecord(slot_done_ev_[slot], compute_stream) != hipSuccess) {
             set_err(err, "hipEventRecord(slot_done_ev_) failed");
             return false;
@@ -1663,18 +2275,19 @@ bool H3ControlNetGpu::after_block(
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    const float* d_topk_ratio)
 {
     return after_block(
         ctrl_idx, branch(is_uncond), d_h_work, d_cos, d_sin, shared_block_ws, blas,
-        use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1, compute_stream, err);
+        use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1, compute_stream, err, d_topk_ratio);
 }
 
 bool H3ControlNetGpu::join_dma_on_compute_stream(
     hipStream_t compute_stream,
     std::string* err)
 {
-    if (!enabled_ || !pinned_blocks_mode_ || !dma_forked_in_step_) {
+    if (!enabled_ || resident_blocks_mode_ || !pinned_blocks_mode_ || !dma_forked_in_step_) {
         return true;
     }
     if (hipStreamWaitEvent(compute_stream, slot_ready_ev_[last_prefetched_slot_], 0) != hipSuccess) {

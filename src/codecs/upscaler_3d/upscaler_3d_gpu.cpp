@@ -1,4 +1,5 @@
 #include "codecs/upscaler_3d/upscaler_3d.hpp"
+#include "r9700/conv3d_wmma.hpp"
 #include "r9700/pinned_copy.hpp"
 
 #include <algorithm>
@@ -81,46 +82,61 @@ bool run_conv3d_rows(
     const ::r9700::kernels::BlasLtContext& blas,
     const __hip_bfloat16* in_ndhwc,
     const DevConv3d& conv,
-    __hip_bfloat16* col_buf,
-    size_t col_cap_bytes,
     __hip_bfloat16* out_ndhwc,
+    const __hip_bfloat16* residual_ndhwc,
     int32_t t_in, int32_t h, int32_t w,
-    int32_t row_start, int32_t num_rows,
+    int32_t t_start, int32_t t_count,
     hipStream_t stream, std::string* err,
     StageProfile* prof = nullptr)
 {
-    if (num_rows <= 0) return true;
+    if (t_count <= 0) return true;
     if (conv.k_t == 1 && conv.k_h == 1 && conv.k_w == 1 &&
-        conv.pad_t == 0 && conv.pad_h == 0 && conv.pad_w == 0) {
-        const __hip_bfloat16* src = in_ndhwc + static_cast<int64_t>(row_start) * conv.c_in;
+        conv.pad_t == 0 && conv.pad_h == 0 && conv.pad_w == 0 &&
+        residual_ndhwc == nullptr) {
+        const int32_t num_rows = t_count * h * w;
+        const __hip_bfloat16* src = in_ndhwc + static_cast<int64_t>(t_start) * h * w * conv.c_in;
         if (prof) { prof->begin(stream); ++prof->gemm1x1_calls; }
         bool ok = blas.linear_bf16(src, conv.w_ok, conv.bias, out_ndhwc,
                                    num_rows, conv.c_out, conv.c_in, stream, err);
         if (prof) prof->end(stream, prof->gemm1x1_ms);
         return ok;
     }
-    const int32_t k_dim = conv.c_in * conv.k_t * conv.k_h * conv.k_w;
-    const size_t row_bytes = static_cast<size_t>(k_dim) * sizeof(__hip_bfloat16);
-    size_t max_rows = row_bytes > 0 ? (col_cap_bytes / row_bytes) : 1;
-    if (max_rows >= 64) max_rows = (max_rows / 64) * 64;
-    if (max_rows == 0) max_rows = 1;
-    const int32_t tile_m = static_cast<int32_t>(std::min<size_t>(static_cast<size_t>(num_rows), max_rows));
-    for (int32_t r = 0; r < num_rows; r += tile_m) {
-        const int32_t cur_m = std::min(tile_m, num_rows - r);
-        if (prof) prof->begin(stream);
-        kernels::launch_im2col3d_bf16_tile(
-            in_ndhwc, col_buf, t_in, h, w, conv.c_in,
-            conv.k_t, conv.k_h, conv.k_w, conv.pad_t, conv.pad_h, conv.pad_w,
-            row_start + r, cur_m, stream);
-        if (prof) { prof->end(stream, prof->im2col_ms); prof->begin(stream); ++prof->gemm3d_calls; }
-        if (!blas.linear_bf16(col_buf, conv.w_ok, conv.bias,
-                              out_ndhwc + static_cast<int64_t>(r) * conv.c_out,
-                              cur_m, conv.c_out, k_dim, stream, err)) {
-            return false;
-        }
-        if (prof) prof->end(stream, prof->gemm3d_ms);
-    }
-    return true;
+    ::r9700::kernels::Conv3dWmmaDesc desc{};
+    desc.input = in_ndhwc;
+    desc.weight = conv.w_ok;
+    desc.bias = conv.bias;
+    desc.residual = residual_ndhwc;
+    desc.output = out_ndhwc;
+    desc.dtype = DType::BF16;
+    desc.bias_dtype = DType::BF16;
+    desc.batch = 1;
+    desc.in_t = t_in;
+    desc.in_h = h;
+    desc.in_w = w;
+    desc.c_in = conv.c_in;
+    desc.c_out = conv.c_out;
+    desc.k_t = conv.k_t;
+    desc.k_h = conv.k_h;
+    desc.k_w = conv.k_w;
+    desc.stride_t = 1;
+    desc.stride_h = 1;
+    desc.stride_w = 1;
+    desc.pad_t_before = conv.pad_t;
+    desc.pad_t_after = conv.pad_t;
+    desc.pad_h_before = conv.pad_h;
+    desc.pad_h_after = conv.pad_h;
+    desc.pad_w_before = conv.pad_w;
+    desc.pad_w_after = conv.pad_w;
+    desc.out_t_start = t_start;
+    desc.out_t_count = t_count;
+    desc.pad_mode = ::r9700::kernels::Conv3dPadMode::Zero;
+    // Preserve exact two-step BF16 residual rounding matching PyTorch latent_upscaler.py:69.
+    desc.round_before_residual = (residual_ndhwc != nullptr);
+    if (prof) { prof->begin(stream); ++prof->gemm3d_calls; }
+    const bool ok = ::r9700::kernels::launch_conv3d_wmma(desc, stream);
+    if (prof) prof->end(stream, prof->gemm3d_ms);
+    if (!ok && err) *err = "launch_conv3d_wmma failed in LatentUpscaler3D";
+    return ok;
 }
 
 void compute_clip_stats(
@@ -153,7 +169,8 @@ struct LatentUpscaler3D::GpuState {
     std::vector<DevTempBlock> in_temp, out_temp;
 
     __hip_bfloat16 *d_x_clip = nullptr, *d_h_clip = nullptr;
-    __hip_bfloat16 *d_slab0 = nullptr, *d_slab1 = nullptr, *d_col_buf = nullptr;
+    __hip_bfloat16 *d_slab0 = nullptr, *d_slab1 = nullptr, *d_repack_buf = nullptr;
+    __hip_bfloat16 *d_eff_gn_w = nullptr, *d_eff_gn_b = nullptr;
     float *d_gn_sum = nullptr, *d_gn_sq = nullptr, *d_gn_mean = nullptr, *d_gn_rstd = nullptr;
     __hip_bfloat16 *d_emb_in = nullptr, *d_emb_mid = nullptr, *d_emb_out = nullptr, *d_all_mod = nullptr;
     float *d_io_in = nullptr, *d_io_out = nullptr;
@@ -193,26 +210,39 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
     gpu_->max_batch = max_batch; gpu_->max_t = max_t; gpu_->max_hw = max_hw;
     gpu_->max_slab_t = max_slab_t;
     const size_t max_conv_w_bytes = max_conv_weight_bytes();
-    gpu_->col_cap_bytes = ((std::max(budget.l3_im2col_col_bytes, max_conv_w_bytes) + 255ULL) & ~255ULL);
     gpu_->total_res_blocks = total_res;
 
     auto alloc_bf16 = [&](size_t n) { return static_cast<__hip_bfloat16*>(pool.sub_alloc(n * 2, 256)); };
     auto alloc_f32 = [&](size_t n) { return static_cast<float*>(pool.sub_alloc(n * 4, 256)); };
 
-    gpu_->d_col_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(gpu_->col_cap_bytes, 256));
     void* blas_ws = pool.sub_alloc(budget.blas_workspace_bytes, 256);
-    if (!gpu_->d_col_buf || !blas_ws) {
-        if (err) *err = "VmmPool sub_alloc failed for d_col_buf or BlasLt workspace";
+    if (!blas_ws) {
+        if (err) *err = "VmmPool sub_alloc failed for BlasLt workspace";
         return false;
     }
     if (!gpu_->blas.init(budget.blas_workspace_bytes, blas_ws, err)) return false;
 
     const size_t clip_elems = static_cast<size_t>(max_batch) * max_t * max_hw * C;
     const size_t slab_elems = static_cast<size_t>(max_slab_t) * max_hw * C;
+    const size_t slab_bytes = slab_elems * sizeof(__hip_bfloat16);
     gpu_->d_x_clip = alloc_bf16(clip_elems);
     gpu_->d_h_clip = alloc_bf16(clip_elems);
     gpu_->d_slab0 = alloc_bf16(slab_elems);
     gpu_->d_slab1 = alloc_bf16(slab_elems);
+    if (slab_bytes >= max_conv_w_bytes) {
+        gpu_->d_repack_buf = gpu_->d_slab0;
+        gpu_->col_cap_bytes = slab_bytes;
+    } else {
+        gpu_->col_cap_bytes = (max_conv_w_bytes + 255ULL) & ~255ULL;
+        gpu_->d_repack_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(gpu_->col_cap_bytes, 256));
+    }
+    gpu_->d_eff_gn_w = alloc_bf16(static_cast<size_t>(C));
+    gpu_->d_eff_gn_b = alloc_bf16(static_cast<size_t>(C));
+    if (!gpu_->d_x_clip || !gpu_->d_h_clip || !gpu_->d_slab0 || !gpu_->d_slab1 ||
+        !gpu_->d_repack_buf || !gpu_->d_eff_gn_w || !gpu_->d_eff_gn_b) {
+        if (err) *err = "VmmPool sub_alloc failed for Upscaler3D buffers";
+        return false;
+    }
     gpu_->d_io_in = alloc_f32(static_cast<size_t>(max_batch) * cfg_.in_channels * max_t * max_hw);
     gpu_->d_io_out = alloc_f32(static_cast<size_t>(max_batch) * cfg_.out_channels * max_t * max_hw);
     gpu_->d_gn_sum = alloc_f32(static_cast<size_t>(max_batch) * G);
@@ -260,13 +290,13 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
         if (n * 2 > gpu_->col_cap_bytes) {
             if (err) {
                 *err = "Conv3D weight bytes (" + std::to_string(n * 2) +
-                       ") exceed col_cap_bytes (" + std::to_string(gpu_->col_cap_bytes) + ")";
+                       ") exceed repack_cap_bytes (" + std::to_string(gpu_->col_cap_bytes) + ")";
             }
             return false;
         }
-        if (!stage_h2d(gpu_->d_col_buf, s.weight, n * 2, "conv.w")) return false;
+        if (!stage_h2d(gpu_->d_repack_buf, s.weight, n * 2, "conv.w")) return false;
         kernels::launch_repack_conv3d_weight_oikdhw_to_ok(
-            gpu_->d_col_buf, d.w_ok, s.out_channels, s.in_channels, s.k_t, s.k_h, s.k_w, stream);
+            gpu_->d_repack_buf, d.w_ok, s.out_channels, s.in_channels, s.k_t, s.k_h, s.k_w, stream);
         if (s.bias) {
             d.bias = alloc_bf16(s.out_channels);
             if (!d.bias) {
@@ -394,8 +424,9 @@ bool LatentUpscaler3D::upscale_gpu(
     prof.end(stream, prof.io_norm_ms);
     for (int32_t bi = 0; bi < batch; ++bi) {
         if (!run_conv3d_rows(gpu_->blas, d_h + static_cast<int64_t>(bi) * t * in_hw * cfg_.in_channels,
-                             gpu_->conv_in, gpu_->d_col_buf, gpu_->col_cap_bytes,
-                             d_x + static_cast<int64_t>(bi) * t * in_hw * C, t, in_h, in_w, 0, t * in_hw, stream, err, &prof)) {
+                             gpu_->conv_in,
+                             d_x + static_cast<int64_t>(bi) * t * in_hw * C, nullptr,
+                             t, in_h, in_w, 0, t, stream, err, &prof)) {
             prof.destroy();
             return false;
         }
@@ -426,30 +457,32 @@ bool LatentUpscaler3D::upscale_gpu(
                             gpu_->d_gn_mean + bi * rb.in_norm.num_groups, gpu_->d_gn_rstd + bi * rb.in_norm.num_groups,
                             nullptr, nullptr, gpu_->d_slab0, 1, ts, cur_h, cur_w, C, rb.in_norm.num_groups, stream);
                         prof.end(stream, prof.gn_silu_ms);
-                        if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab0, rb.in_conv, gpu_->d_col_buf, gpu_->col_cap_bytes,
-                                             d_h + (static_cast<int64_t>(bi) * t + s.t0) * hw * C, ts, cur_h, cur_w, toff * hw, tlen * hw, stream, err, &prof))
+                        if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab0, rb.in_conv,
+                                             d_h + (static_cast<int64_t>(bi) * t + s.t0) * hw * C, nullptr,
+                                             ts, cur_h, cur_w, toff, tlen, stream, err, &prof))
                             return false;
                     }
                 }
                 prof.begin(stream);
                 compute_clip_stats(d_h, rb.out_norm, gpu_->d_gn_sum, gpu_->d_gn_sq, gpu_->d_gn_mean, gpu_->d_gn_rstd, batch, t, cur_h, cur_w, stream);
+                kernels::launch_precompute_mod_gn_affine_bf16(
+                    rb.out_norm.weight, rb.out_norm.bias, mod_scale, mod_shift,
+                    gpu_->d_eff_gn_w, gpu_->d_eff_gn_b, C, stream);
                 prof.end(stream, prof.gn_stats_ms);
                 for (const auto& s : slabs_h1) {
                     const int32_t ts = s.b - s.a, toff = s.t0 - s.a, tlen = s.t1 - s.t0;
                     for (int32_t bi = 0; bi < batch; ++bi) {
                         prof.begin(stream);
                         kernels::launch_fused_group_norm_mod_silu_ndhwc(
-                            d_h + (static_cast<int64_t>(bi) * t + s.a) * hw * C, rb.out_norm.weight, rb.out_norm.bias,
+                            d_h + (static_cast<int64_t>(bi) * t + s.a) * hw * C, gpu_->d_eff_gn_w, gpu_->d_eff_gn_b,
                             gpu_->d_gn_mean + bi * rb.out_norm.num_groups, gpu_->d_gn_rstd + bi * rb.out_norm.num_groups,
-                            mod_scale, mod_shift, gpu_->d_slab0, 1, ts, cur_h, cur_w, C, rb.out_norm.num_groups, stream);
+                            nullptr, nullptr, gpu_->d_slab0, 1, ts, cur_h, cur_w, C, rb.out_norm.num_groups, stream);
                         prof.end(stream, prof.gn_silu_ms);
-                        if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab0, rb.out_conv, gpu_->d_col_buf, gpu_->col_cap_bytes,
-                                             gpu_->d_slab1, ts, cur_h, cur_w, toff * hw, tlen * hw, stream, err, &prof))
+                        __hip_bfloat16* x_t0 = d_x + (static_cast<int64_t>(bi) * t + s.t0) * hw * C;
+                        if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab0, rb.out_conv,
+                                             x_t0, x_t0,
+                                             ts, cur_h, cur_w, toff, tlen, stream, err, &prof))
                             return false;
-                        prof.begin(stream);
-                        kernels::launch_residual_add_slab_ndhwc(
-                            d_x + static_cast<int64_t>(bi) * t * hw * C, gpu_->d_slab1, s.t0, 0, tlen, t, tlen, cur_h, cur_w, C, stream);
-                        prof.end(stream, prof.res_add_ms);
                     }
                 }
             } else {
@@ -470,8 +503,9 @@ bool LatentUpscaler3D::upscale_gpu(
                         kernels::launch_temporal_dwconv_ndhwc(
                             gpu_->d_slab0, tc.dw_weight, tc.dw_bias, gpu_->d_slab1, 1, ts, toff, tlen, cur_h, cur_w, C, tc.dw_kt, stream);
                         prof.end(stream, prof.dwconv_ms);
-                        if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab1, tc.pw_conv, gpu_->d_col_buf, gpu_->col_cap_bytes,
-                                             d_h + (static_cast<int64_t>(bi) * t + s.t0) * hw * C, tlen, cur_h, cur_w, 0, tlen * hw, stream, err, &prof))
+                        if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab1, tc.pw_conv,
+                                             d_h + (static_cast<int64_t>(bi) * t + s.t0) * hw * C, nullptr,
+                                             tlen, cur_h, cur_w, 0, tlen, stream, err, &prof))
                             return false;
                     }
                 }
@@ -502,9 +536,9 @@ bool LatentUpscaler3D::upscale_gpu(
                 gpu_->d_gn_mean + bi * gpu_->norm_out.num_groups, gpu_->d_gn_rstd + bi * gpu_->norm_out.num_groups,
                 nullptr, nullptr, gpu_->d_slab0, 1, ts, out_h, out_w, C, gpu_->norm_out.num_groups, stream);
             prof.end(stream, prof.gn_silu_ms);
-            if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab0, gpu_->conv_out, gpu_->d_col_buf, gpu_->col_cap_bytes,
-                                 d_h + (static_cast<int64_t>(bi) * t + s.t0) * out_hw * cfg_.out_channels,
-                                 ts, out_h, out_w, toff * out_hw, tlen * out_hw, stream, err, &prof)) {
+            if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab0, gpu_->conv_out,
+                                 d_h + (static_cast<int64_t>(bi) * t + s.t0) * out_hw * cfg_.out_channels, nullptr,
+                                 ts, out_h, out_w, toff, tlen, stream, err, &prof)) {
                 prof.destroy();
                 return false;
             }
@@ -520,6 +554,18 @@ bool LatentUpscaler3D::upscale_gpu(
     }
     prof.destroy();
     return true;
+}
+
+bool LatentUpscaler3D::upscale_device_to_device(
+    const float* d_in_ncthw, float* d_out_ncthw,
+    int32_t batch, int32_t t, int32_t in_h, int32_t in_w, int32_t out_h, int32_t out_w,
+    hipStream_t stream, std::string* err)
+{
+    if (!d_in_ncthw || !d_out_ncthw) {
+        if (err) *err = "upscale_device_to_device requires non-null device pointers";
+        return false;
+    }
+    return upscale_gpu(d_in_ncthw, d_out_ncthw, batch, t, in_h, in_w, out_h, out_w, stream, err);
 }
 
 bool LatentUpscaler3D::upscale_host_to_host(

@@ -512,7 +512,8 @@ int main() {
                                        const r9700::QuantWeightView& wv,
                                        bool test_tiled_a,
                                        bool a_preswizzled,
-                                       int64_t out_row_stride_elems)
+                                       int64_t out_row_stride_elems,
+                                       bool interleaved_gate_up = false)
         {
             const int32_t F = wv.N / 2;
             const int64_t ldc = (out_row_stride_elems > 0) ? out_row_stride_elems : static_cast<int64_t>(F);
@@ -537,11 +538,13 @@ int main() {
             HIP_CHECK(hipMemset(d_mid, 0, static_cast<size_t>(M) * static_cast<size_t>(ldc) * sizeof(__hip_bfloat16)));
 
             // Reference 1: separate w_fc1 GEMM -> BF16 -> SwiGLU on host
-            r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_fc1, M, test_tiled_a, nullptr,
+            const r9700::QuantWeightView& ref_wv = interleaved_gate_up ? w_fc1.view_tiled_preswiz : wv;
+            r9700::kernels::launch_gemm_i8_bf16(d_a, ref_wv, d_as, d_fc1, M, test_tiled_a, nullptr,
                                                 nullptr, a_preswizzled, 0);
             // Target: fused paired Gate+Up GEMM + SwiGLU
             r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(
-                d_a, wv, d_as, d_mid, M, test_tiled_a, nullptr, a_preswizzled, out_row_stride_elems);
+                d_a, wv, d_as, d_mid, M, test_tiled_a, nullptr, a_preswizzled, out_row_stride_elems,
+                interleaved_gate_up);
             HIP_CHECK(hipDeviceSynchronize());
 
             std::vector<__hip_bfloat16> h_fc1(static_cast<size_t>(M) * wv.N);
@@ -626,6 +629,59 @@ int main() {
         const auto* as1024 = static_cast<const float*>(st_b0.at("norm1_mod_scale").host_ptr);
         check_paired_swiglu("paired_swiglu (M=1024,ld=14464)", aq1024, as1024, 1024,
                             w_fc1.view_tiled_preswiz, true, true, 14464);
+
+        // W0-A: 64-col interleaved [Gate_64, Up_64] PairedSwiGLU parity (direct repack + in-place toggle)
+        int8_t* d_fc1_ilv = nullptr;
+        float* d_fc1_scale_ilv = nullptr;
+        __hip_bfloat16* d_fc1_bias_ilv = nullptr;
+        const size_t fc1_tb = r9700::kernels::tiled_weight_i8_bytes(w_fc1.view_raw.N, w_fc1.view_raw.K);
+        const size_t fc1_sb = static_cast<size_t>(w_fc1.view_raw.N) * sizeof(float);
+        const size_t fc1_bb = static_cast<size_t>(w_fc1.view_raw.N) * sizeof(__hip_bfloat16);
+        HIP_CHECK(hipMalloc(&d_fc1_ilv, fc1_tb));
+        HIP_CHECK(hipMalloc(&d_fc1_scale_ilv, fc1_sb));
+        HIP_CHECK(hipMemcpy(d_fc1_scale_ilv, w_fc1.d_scale, fc1_sb, hipMemcpyDeviceToDevice));
+        if (w_fc1.d_bias) {
+            HIP_CHECK(hipMalloc(&d_fc1_bias_ilv, fc1_bb));
+            HIP_CHECK(hipMemcpy(d_fc1_bias_ilv, w_fc1.d_bias, fc1_bb, hipMemcpyDeviceToDevice));
+        }
+        HIP_CHECK(hipMemcpy(d_fc1_ilv, w_fc1.d_tiled_preswiz, fc1_tb, hipMemcpyDeviceToDevice));
+        r9700::kernels::launch_interleave_btiled_gate_up_64_inplace(
+            d_fc1_ilv, w_fc1.view_raw.N, w_fc1.view_raw.K, /*inverse=*/false, nullptr,
+            d_fc1_scale_ilv, d_fc1_bias_ilv);
+        HIP_CHECK(hipDeviceSynchronize());
+
+        // Verify direct repack matches zero-scratch in-place permutation bit-for-bit
+        int8_t* d_fc1_dir = nullptr;
+        HIP_CHECK(hipMalloc(&d_fc1_dir, fc1_tb));
+        r9700::kernels::launch_repack_weight_i8_paired_interleaved(
+            w_fc1.d_raw, d_fc1_dir, w_fc1.view_raw.N, w_fc1.view_raw.K, nullptr, true);
+        HIP_CHECK(hipDeviceSynchronize());
+        std::vector<int8_t> h_ilv_dir(fc1_tb), h_ilv_inp(fc1_tb);
+        HIP_CHECK(hipMemcpy(h_ilv_dir.data(), d_fc1_dir, fc1_tb, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(h_ilv_inp.data(), d_fc1_ilv, fc1_tb, hipMemcpyDeviceToHost));
+        if (std::memcmp(h_ilv_dir.data(), h_ilv_inp.data(), fc1_tb) != 0) {
+            std::fprintf(stderr, "[FAIL] in-place Gate/Up 64-col interleave mismatch vs direct repack!\n");
+            all_pass = false;
+        } else {
+            std::printf("[paired_swiglu_ilv in-place   ] bit-exact match vs direct repack (%.2f MiB)\n",
+                        static_cast<double>(fc1_tb) / (1024.0 * 1024.0));
+        }
+        HIP_CHECK(hipFree(d_fc1_dir));
+
+        r9700::QuantWeightView fc1_ilv_view = w_fc1.view_tiled_preswiz;
+        fc1_ilv_view.qdata = d_fc1_ilv;
+        fc1_ilv_view.scale = d_fc1_scale_ilv;
+        fc1_ilv_view.bias  = d_fc1_bias_ilv;
+        check_paired_swiglu("paired_swiglu_ilv (M=64)", aq64.data(), as64.data(), 64,
+                            fc1_ilv_view, true, true, 0, true);
+        check_paired_swiglu("paired_swiglu_ilv (fb M=4)", aq64.data(), as64.data(), 4,
+                            fc1_ilv_view, true, true, 14464, true);
+        check_paired_swiglu("paired_swiglu_ilv (M=1024)", aq1024, as1024, 1024,
+                            fc1_ilv_view, true, true, 14464, true);
+
+        HIP_CHECK(hipFree(d_fc1_ilv));
+        HIP_CHECK(hipFree(d_fc1_scale_ilv));
+        if (d_fc1_bias_ilv) HIP_CHECK(hipFree(d_fc1_bias_ilv));
     }
 
     // Benchmark adaln_proj GEMV (M=3)
@@ -683,11 +739,12 @@ int main() {
     // Benchmark 4 Large GEMMs at S=21504 (Workload A) and S=77824 (Workload B)
     auto bench_4_gemms = [&](const char* label, int32_t S_bench, double gate_ms) {
         const int32_t m_pad = r9700::kernels::tiled_a_padded_rows(S_bench);
+        constexpr int64_t kFc1PaddedStride = 28800;
         r9700::StaticArena arena;
         size_t need =
-            static_cast<size_t>(m_pad) * 14336 +                  // max A_i8 (K=14336)
-            static_cast<size_t>(S_bench) * sizeof(float) +        // a_scale
-            static_cast<size_t>(S_bench) * 28672 * 2 +            // max out_bf16 (N=28672)
+            static_cast<size_t>(m_pad) * 14336 +                        // max A_i8 (K=14336)
+            static_cast<size_t>(S_bench) * sizeof(float) +              // a_scale
+            static_cast<size_t>(S_bench) * kFc1PaddedStride * 2 +       // max out_bf16 (ldc=28800)
             16 * 1024 * 1024;
         if (!arena.init(need)) {
             std::fprintf(stderr, "[FAIL] StaticArena init failed for S=%d\n", S_bench);
@@ -695,7 +752,7 @@ int main() {
         }
         auto* d_a   = static_cast<int8_t*>(arena.alloc(static_cast<size_t>(m_pad) * 14336));
         auto* d_as  = static_cast<float*>(arena.alloc(static_cast<size_t>(S_bench) * sizeof(float)));
-        auto* d_out = static_cast<__hip_bfloat16*>(arena.alloc(static_cast<size_t>(S_bench) * 28672 * 2));
+        auto* d_out = static_cast<__hip_bfloat16*>(arena.alloc(static_cast<size_t>(S_bench) * kFc1PaddedStride * 2));
         HIP_CHECK(hipMemset(d_a, 1, static_cast<size_t>(m_pad) * 14336));
         HIP_CHECK(hipMemset(d_as, 0, static_cast<size_t>(S_bench) * sizeof(float)));
 
@@ -705,15 +762,17 @@ int main() {
         HIP_CHECK(hipEventCreate(&e0));
         HIP_CHECK(hipEventCreate(&e1));
 
-        auto bench_single = [&](const char* op_name, const r9700::QuantWeightView& wv, bool a_tiled) {
+        auto bench_single = [&](const char* op_name, const r9700::QuantWeightView& wv, bool a_tiled, int64_t ldc = 0) {
             for (int w = 0; w < 3; ++w) {
-                r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_out, S_bench, a_tiled, st);
+                r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_out, S_bench, a_tiled, st,
+                                                    nullptr, wv.weight_preswizzled, ldc);
             }
             HIP_CHECK(hipStreamSynchronize(st));
             std::vector<float> ts(11);
             for (int i = 0; i < 11; ++i) {
                 HIP_CHECK(hipEventRecord(e0, st));
-                r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_out, S_bench, a_tiled, st);
+                r9700::kernels::launch_gemm_i8_bf16(d_a, wv, d_as, d_out, S_bench, a_tiled, st,
+                                                    nullptr, wv.weight_preswizzled, ldc);
                 HIP_CHECK(hipEventRecord(e1, st));
                 HIP_CHECK(hipEventSynchronize(e1));
                 HIP_CHECK(hipEventElapsedTime(&ts[i], e0, e1));
@@ -721,24 +780,25 @@ int main() {
             std::sort(ts.begin(), ts.end());
             double med = ts[5];
             double tops = (2.0 * S_bench * wv.N * wv.K) / (med * 1e9);
-            std::printf("  [%-10s S=%d a_tiled=%d] [M=%d, N=%d, K=%d] Median=%.3f ms (%.1f TOPS)\n",
-                        op_name, S_bench, a_tiled ? 1 : 0, S_bench, wv.N, wv.K, med, tops);
+            std::printf("  [%-10s S=%d a_tiled=%d pw=%d ld=%lld] [M=%d, N=%d, K=%d] Median=%.3f ms (%.1f TOPS)\n",
+                        op_name, S_bench, a_tiled ? 1 : 0, wv.weight_preswizzled ? 1 : 0,
+                        static_cast<long long>(ldc), S_bench, wv.N, wv.K, med, tops);
             return med;
         };
 
-        std::printf("--- %s (S=%d) Individual GEMMs ---\n", label, S_bench);
-        bench_single("qkv_proj", w_qkv.view_tiled, true);
-        bench_single("out_proj", w_out.view_tiled, true);
-        bench_single("mlp.fc1",  w_fc1.view_tiled, true);
-        bench_single("mlp.fc2",  w_fc2.view_tiled, true);
+        std::printf("--- %s (S=%d) Individual GEMMs (preswiz + fc1 ldc=28800) ---\n", label, S_bench);
+        bench_single("qkv_proj", w_qkv.view_tiled_preswiz, true, 0);
+        bench_single("out_proj", w_out.view_tiled_preswiz, true, 0);
+        bench_single("mlp.fc1",  w_fc1.view_tiled_preswiz, true, kFc1PaddedStride);
+        bench_single("mlp.fc2",  w_fc2.view_tiled_preswiz, true, 0);
 
         // Full 4-GEMM HIP Graph replay (10+ hot iterations)
         r9700::GraphRunner gr;
         gr.begin_capture(st);
-        r9700::kernels::launch_gemm_i8_bf16(d_a, w_qkv.view_tiled, d_as, d_out, S_bench, true, st);
-        r9700::kernels::launch_gemm_i8_bf16(d_a, w_out.view_tiled, d_as, d_out, S_bench, true, st);
-        r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc1.view_tiled, d_as, d_out, S_bench, true, st);
-        r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc2.view_tiled, d_as, d_out, S_bench, true, st);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_qkv.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, 0);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_out.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, 0);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, kFc1PaddedStride);
+        r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc2.view_tiled_preswiz, d_as, d_out, S_bench, true, st, nullptr, true, 0);
         gr.end_capture_and_instantiate(st);
 
         for (int w = 0; w < 3; ++w) gr.launch(st);
@@ -778,10 +838,11 @@ int main() {
         const int32_t m_pad = r9700::kernels::tiled_a_padded_rows(S_bench);
         r9700::StaticArena arena;
         const size_t a_bytes = static_cast<size_t>(m_pad) * 14336;
+        constexpr int64_t kFc1PaddedStride = 28800;
         const size_t need =
             a_bytes +
             static_cast<size_t>(S_bench) * sizeof(float) +
-            static_cast<size_t>(S_bench) * 28672 * sizeof(__hip_bfloat16) +
+            static_cast<size_t>(S_bench) * kFc1PaddedStride * sizeof(__hip_bfloat16) +
             16 * 1024 * 1024;
         if (!arena.init(need)) {
             std::fprintf(stderr, "[FAIL] StaticArena init failed for high-entropy S=%d\n", S_bench);
@@ -789,7 +850,7 @@ int main() {
         }
         auto* d_a   = static_cast<int8_t*>(arena.alloc(a_bytes));
         auto* d_as  = static_cast<float*>(arena.alloc(static_cast<size_t>(S_bench) * sizeof(float)));
-        auto* d_out = static_cast<__hip_bfloat16*>(arena.alloc(static_cast<size_t>(S_bench) * 28672 * sizeof(__hip_bfloat16)));
+        auto* d_out = static_cast<__hip_bfloat16*>(arena.alloc(static_cast<size_t>(S_bench) * kFc1PaddedStride * sizeof(__hip_bfloat16)));
 
         hipStream_t st;
         HIP_CHECK(hipStreamCreate(&st));
@@ -831,11 +892,15 @@ int main() {
             r9700::kernels::launch_gemm_i8_bf16(d_a, w_out.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);
         });
         bench_op("mlp.fc1(pw)", w_fc1.view_tiled_preswiz.N, w_fc1.view_tiled_preswiz.K, [&](hipStream_t s) {
-            r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);
+            r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, kFc1PaddedStride);
         });
         bench_op("fc1+swiglu(pw)", w_fc1.view_tiled_preswiz.N, w_fc1.view_tiled_preswiz.K, [&](hipStream_t s) {
             r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(
-                d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, true, 14464);
+                d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, true, 14464, false);
+        });
+        bench_op("fc1+swiglu(ilv)", w_fc1.view_tiled_preswiz.N, w_fc1.view_tiled_preswiz.K, [&](hipStream_t s) {
+            r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(
+                d_a, w_fc1.view_tiled_preswiz, d_as, d_out, S_bench, true, s, true, 14464, true);
         });
         bench_op("mlp.fc2(pw)", w_fc2.view_tiled_preswiz.N, w_fc2.view_tiled_preswiz.K, [&](hipStream_t s) {
             r9700::kernels::launch_gemm_i8_bf16(d_a, w_fc2.view_tiled_preswiz, d_as, d_out, S_bench, true, s, nullptr, true, 0);

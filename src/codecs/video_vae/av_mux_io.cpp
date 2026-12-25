@@ -881,7 +881,6 @@ bool StreamingMp4Muxer::open(
         kFfmpegBin,
         "-y",
         "-loglevel", "error",
-        "-threads", "12",
         "-f", "rawvideo",
         "-pix_fmt", "rgb24",
         "-s", size_arg,
@@ -903,6 +902,7 @@ bool StreamingMp4Muxer::open(
         args.insert(args.end(), {"-map", "0:v:0"});
     }
     args.insert(args.end(), {
+        "-threads", "12",
         "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
         "-c:v", "libx264",
         "-preset", "medium",

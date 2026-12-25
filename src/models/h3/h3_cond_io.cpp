@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <sstream>
 #include <unordered_map>
 
 namespace r9700::models::h3 {
@@ -437,6 +439,667 @@ bool H3CondIO::save_latent_out(
         return false;
     }
     return writer.write_to_file(path, err);
+}
+
+namespace {
+
+std::string format_f32_exact(float v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(v));
+    return std::string(buf);
+}
+
+std::string format_f64_exact(double v) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.17g", v);
+    return std::string(buf);
+}
+
+bool parse_f64_str(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    char* endp = nullptr;
+    const double val = std::strtod(s.c_str(), &endp);
+    if (endp == s.c_str() || *endp != '\0' || !std::isfinite(val)) return false;
+    out = val;
+    return true;
+}
+
+bool parse_u64_str(const std::string& s, uint64_t& out) {
+    if (s.empty() || s[0] == '-') return false;
+    char* endp = nullptr;
+    const unsigned long long val = std::strtoull(s.c_str(), &endp, 10);
+    if (endp == s.c_str() || *endp != '\0') return false;
+    out = static_cast<uint64_t>(val);
+    return true;
+}
+
+template <size_t N>
+std::string format_shape_csv(const std::array<int64_t, N>& sh) {
+    std::ostringstream os;
+    for (size_t i = 0; i < N; ++i) {
+        if (i) os << ',';
+        os << sh[i];
+    }
+    return os.str();
+}
+
+template <size_t N>
+bool parse_shape_csv(const std::string& s, std::array<int64_t, N>& out) {
+    std::stringstream ss(s);
+    std::string tok;
+    size_t idx = 0;
+    while (std::getline(ss, tok, ',')) {
+        if (idx >= N) return false;
+        int64_t v = 0;
+        if (!parse_i64_str(tok, v)) return false;
+        out[idx++] = v;
+    }
+    return idx == N;
+}
+
+bool parse_twopass_meta_from_mmap(
+    const SafetensorsMmap& st,
+    H3TwoPassLatentMetadata& out_meta,
+    std::string* err) {
+    out_meta = H3TwoPassLatentMetadata{};
+    const auto& md = st.metadata();
+
+    auto get_str = [&](const std::string& k, std::string& dst) {
+        auto it = md.find(k);
+        if (it != md.end()) dst = it->second;
+    };
+    auto get_i32 = [&](const std::string& k, int32_t& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_i32_str(it->second, dst)) {
+            if (err) *err = "Invalid int32 metadata '" + k + "': " + it->second;
+            return false;
+        }
+        return true;
+    };
+    auto get_i64 = [&](const std::string& k, int64_t& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_i64_str(it->second, dst)) {
+            if (err) *err = "Invalid int64 metadata '" + k + "': " + it->second;
+            return false;
+        }
+        return true;
+    };
+    auto get_u64 = [&](const std::string& k, uint64_t& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_u64_str(it->second, dst)) {
+            if (err) *err = "Invalid uint64 metadata '" + k + "': " + it->second;
+            return false;
+        }
+        return true;
+    };
+    auto get_f32 = [&](const std::string& k, float& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_f32_str(it->second, dst)) {
+            if (err) *err = "Invalid float metadata '" + k + "': " + it->second;
+            return false;
+        }
+        return true;
+    };
+    auto get_bool = [&](const std::string& k, bool& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_bool_str(it->second, dst)) {
+            if (err) *err = "Invalid bool metadata '" + k + "': " + it->second;
+            return false;
+        }
+        return true;
+    };
+
+    auto fv_it = md.find("format_version");
+    if (fv_it == md.end() || fv_it->second != "h3_twopass_latent_v1") {
+        if (err) *err = "Unsupported or missing twopass latent bundle format_version";
+        return false;
+    }
+    out_meta.format_version = fv_it->second;
+    get_str("mode", out_meta.mode);
+    if (!get_i32("width", out_meta.width) ||
+        !get_i32("height", out_meta.height) ||
+        !get_i32("frames", out_meta.frames) ||
+        !get_i64("seed", out_meta.seed) ||
+        !get_i32("steps", out_meta.steps) ||
+        !get_i32("dense_steps", out_meta.dense_steps) ||
+        !get_f32("denoise", out_meta.denoise) ||
+        !get_f32("cfg", out_meta.cfg) ||
+        !get_f32("shift_v", out_meta.shift_v) ||
+        !get_f32("shift_a", out_meta.shift_a) ||
+        !get_f32("spark_topk", out_meta.spark_topk) ||
+        !get_bool("lock_audio", out_meta.lock_audio) ||
+        !get_i32("text_tokens", out_meta.text_tokens) ||
+        !get_i32("text_dim", out_meta.text_dim) ||
+        !get_i32("neg_text_tokens", out_meta.neg_text_tokens) ||
+        !get_i32("neg_text_dim", out_meta.neg_text_dim)) {
+        return false;
+    }
+    get_str("prompt", out_meta.prompt);
+    get_str("negative_prompt", out_meta.negative_prompt);
+    get_str("prompt_cache_key", out_meta.prompt_cache_key);
+    get_str("neg_prompt_cache_key", out_meta.neg_prompt_cache_key);
+    get_str("mm_canonical_tag_prefix", out_meta.mm_canonical_tag_prefix);
+
+    if (auto it = md.find("b1_video_shape"); it != md.end()) {
+        if (!parse_shape_csv(it->second, out_meta.b1_video_shape)) {
+            if (err) *err = "Invalid b1_video_shape metadata";
+            return false;
+        }
+    } else if (st.has("b1_video_latent")) {
+        const auto& e = st.at("b1_video_latent");
+        if (e.shape.size() == 5) {
+            for (size_t i = 0; i < 5; ++i) out_meta.b1_video_shape[i] = e.shape[i];
+        }
+    }
+    if (auto it = md.find("b1_audio_shape"); it != md.end()) {
+        if (!parse_shape_csv(it->second, out_meta.b1_audio_shape)) {
+            if (err) *err = "Invalid b1_audio_shape metadata";
+            return false;
+        }
+    } else if (st.has("b1_audio_latent")) {
+        const auto& e = st.at("b1_audio_latent");
+        if (e.shape.size() == 4) {
+            for (size_t i = 0; i < 4; ++i) out_meta.b1_audio_shape[i] = e.shape[i];
+        }
+    }
+
+    int32_t mm_v_count = 0, mm_a_count = 0, mm_o_count = 0;
+    if (!get_i32("mm_video_count", mm_v_count) ||
+        !get_i32("mm_audio_count", mm_a_count) ||
+        !get_i32("mm_ordered_count", mm_o_count) ||
+        mm_v_count < 0 || mm_a_count < 0 || mm_o_count < 0) {
+        if (err && err->empty()) *err = "Invalid mm_bundle count metadata";
+        return false;
+    }
+    out_meta.mm_video_metas.resize(static_cast<size_t>(mm_v_count));
+    for (int32_t i = 0; i < mm_v_count; ++i) {
+        auto& m = out_meta.mm_video_metas[static_cast<size_t>(i)];
+        const std::string p = "mm_v_" + std::to_string(i) + "_";
+        get_str(p + "key", m.key);
+        get_str(p + "prompt_tag", m.prompt_tag);
+        uint64_t off_u = 0, numel_u = 0;
+        if (!get_i32(p + "comfy_kind", m.comfy_kind) ||
+            !get_i32(p + "segment_kind", m.segment_kind) ||
+            !get_u64(p + "offset", off_u) ||
+            !get_u64(p + "numel", numel_u) ||
+            !get_i32(p + "token_len", m.token_len)) {
+            return false;
+        }
+        m.offset = static_cast<size_t>(off_u);
+        m.numel = static_cast<size_t>(numel_u);
+        auto sit = md.find(p + "shape");
+        if (sit == md.end() || !parse_shape_csv(sit->second, m.shape)) {
+            if (err) *err = "Invalid metadata " + p + "shape";
+            return false;
+        }
+    }
+    out_meta.mm_audio_metas.resize(static_cast<size_t>(mm_a_count));
+    for (int32_t i = 0; i < mm_a_count; ++i) {
+        auto& m = out_meta.mm_audio_metas[static_cast<size_t>(i)];
+        const std::string p = "mm_a_" + std::to_string(i) + "_";
+        get_str(p + "key", m.key);
+        get_str(p + "prompt_tag", m.prompt_tag);
+        uint64_t off_u = 0, numel_u = 0;
+        if (!get_i32(p + "comfy_kind", m.comfy_kind) ||
+            !get_i32(p + "segment_kind", m.segment_kind) ||
+            !get_u64(p + "offset", off_u) ||
+            !get_u64(p + "numel", numel_u) ||
+            !get_i32(p + "token_len", m.token_len)) {
+            return false;
+        }
+        m.offset = static_cast<size_t>(off_u);
+        m.numel = static_cast<size_t>(numel_u);
+        auto sit = md.find(p + "shape");
+        if (sit == md.end() || !parse_shape_csv(sit->second, m.shape)) {
+            if (err) *err = "Invalid metadata " + p + "shape";
+            return false;
+        }
+    }
+    out_meta.mm_ordered_items.resize(static_cast<size_t>(mm_o_count));
+    for (int32_t i = 0; i < mm_o_count; ++i) {
+        auto& o = out_meta.mm_ordered_items[static_cast<size_t>(i)];
+        const std::string p = "mm_o_" + std::to_string(i) + "_";
+        get_str(p + "tag", o.tag);
+        if (!get_i32(p + "comfy_kind", o.comfy_kind) ||
+            !get_i32(p + "segment_kind", o.segment_kind) ||
+            !get_i32(p + "cond_video_index", o.cond_video_index) ||
+            !get_i32(p + "cond_audio_index", o.cond_audio_index) ||
+            !get_i32(p + "token_len", o.token_len)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool H3CondIO::save_twopass_latent_bundle(
+    const std::string& path,
+    const H3TwoPassLatentBundle& bundle,
+    std::string* err) {
+    if (path.empty()) {
+        if (err) *err = "save_twopass_latent_bundle: empty path";
+        return false;
+    }
+    const auto& m = bundle.meta;
+    const size_t expected_v = shape_numel(std::vector<int64_t>(m.b1_video_shape.begin(), m.b1_video_shape.end()));
+    if (expected_v == 0 || bundle.b1_video_latent.size() != expected_v) {
+        if (err) *err = "save_twopass_latent_bundle: b1_video_latent size mismatch vs b1_video_shape";
+        return false;
+    }
+    const size_t expected_a = shape_numel(std::vector<int64_t>(m.b1_audio_shape.begin(), m.b1_audio_shape.end()));
+    if (expected_a > 0 && bundle.b1_audio_latent.size() != expected_a) {
+        if (err) *err = "save_twopass_latent_bundle: b1_audio_latent size mismatch vs b1_audio_shape";
+        return false;
+    }
+
+    SafetensorsWriter writer;
+    writer.add_metadata("format_version", "h3_twopass_latent_v1");
+    writer.add_metadata("mode", m.mode);
+    writer.add_metadata("width", std::to_string(m.width));
+    writer.add_metadata("height", std::to_string(m.height));
+    writer.add_metadata("frames", std::to_string(m.frames));
+    writer.add_metadata("seed", std::to_string(m.seed));
+    writer.add_metadata("steps", std::to_string(m.steps));
+    writer.add_metadata("dense_steps", std::to_string(m.dense_steps));
+    writer.add_metadata("denoise", format_f32_exact(m.denoise));
+    writer.add_metadata("cfg", format_f32_exact(m.cfg));
+    writer.add_metadata("shift_v", format_f32_exact(m.shift_v));
+    writer.add_metadata("shift_a", format_f32_exact(m.shift_a));
+    writer.add_metadata("spark_topk", format_f32_exact(m.spark_topk));
+    writer.add_metadata("lock_audio", m.lock_audio ? "1" : "0");
+    writer.add_metadata("prompt", m.prompt);
+    writer.add_metadata("negative_prompt", m.negative_prompt);
+    writer.add_metadata("prompt_cache_key", m.prompt_cache_key);
+    writer.add_metadata("neg_prompt_cache_key", m.neg_prompt_cache_key);
+    writer.add_metadata("text_tokens", std::to_string(m.text_tokens));
+    writer.add_metadata("text_dim", std::to_string(m.text_dim));
+    writer.add_metadata("neg_text_tokens", std::to_string(m.neg_text_tokens));
+    writer.add_metadata("neg_text_dim", std::to_string(m.neg_text_dim));
+    writer.add_metadata("b1_video_shape", format_shape_csv(m.b1_video_shape));
+    writer.add_metadata("b1_audio_shape", format_shape_csv(m.b1_audio_shape));
+    writer.add_metadata("mm_canonical_tag_prefix", m.mm_canonical_tag_prefix);
+
+    writer.add_metadata("mm_video_count", std::to_string(m.mm_video_metas.size()));
+    for (size_t i = 0; i < m.mm_video_metas.size(); ++i) {
+        const auto& vm = m.mm_video_metas[i];
+        const std::string p = "mm_v_" + std::to_string(i) + "_";
+        writer.add_metadata(p + "key", vm.key);
+        writer.add_metadata(p + "prompt_tag", vm.prompt_tag);
+        writer.add_metadata(p + "comfy_kind", std::to_string(vm.comfy_kind));
+        writer.add_metadata(p + "segment_kind", std::to_string(vm.segment_kind));
+        writer.add_metadata(p + "shape", format_shape_csv(vm.shape));
+        writer.add_metadata(p + "offset", std::to_string(vm.offset));
+        writer.add_metadata(p + "numel", std::to_string(vm.numel));
+        writer.add_metadata(p + "token_len", std::to_string(vm.token_len));
+    }
+    writer.add_metadata("mm_audio_count", std::to_string(m.mm_audio_metas.size()));
+    for (size_t i = 0; i < m.mm_audio_metas.size(); ++i) {
+        const auto& am = m.mm_audio_metas[i];
+        const std::string p = "mm_a_" + std::to_string(i) + "_";
+        writer.add_metadata(p + "key", am.key);
+        writer.add_metadata(p + "prompt_tag", am.prompt_tag);
+        writer.add_metadata(p + "comfy_kind", std::to_string(am.comfy_kind));
+        writer.add_metadata(p + "segment_kind", std::to_string(am.segment_kind));
+        writer.add_metadata(p + "shape", format_shape_csv(am.shape));
+        writer.add_metadata(p + "offset", std::to_string(am.offset));
+        writer.add_metadata(p + "numel", std::to_string(am.numel));
+        writer.add_metadata(p + "token_len", std::to_string(am.token_len));
+    }
+    writer.add_metadata("mm_ordered_count", std::to_string(m.mm_ordered_items.size()));
+    for (size_t i = 0; i < m.mm_ordered_items.size(); ++i) {
+        const auto& oi = m.mm_ordered_items[i];
+        const std::string p = "mm_o_" + std::to_string(i) + "_";
+        writer.add_metadata(p + "comfy_kind", std::to_string(oi.comfy_kind));
+        writer.add_metadata(p + "segment_kind", std::to_string(oi.segment_kind));
+        writer.add_metadata(p + "cond_video_index", std::to_string(oi.cond_video_index));
+        writer.add_metadata(p + "cond_audio_index", std::to_string(oi.cond_audio_index));
+        writer.add_metadata(p + "token_len", std::to_string(oi.token_len));
+        writer.add_metadata(p + "tag", oi.tag);
+    }
+
+    writer.add_metadata("locked_ref_audio_shape", format_shape_csv(bundle.locked_ref_audio_shape));
+    writer.add_metadata("video_guide_count", std::to_string(bundle.resolved_video_guides.size()));
+    for (size_t i = 0; i < bundle.resolved_video_guides.size(); ++i) {
+        const auto& g = bundle.resolved_video_guides[i];
+        const std::string p = "vg_" + std::to_string(i) + "_";
+        writer.add_metadata(p + "frame_idx", std::to_string(g.frame_idx));
+        writer.add_metadata(p + "num_frames", std::to_string(g.num_frames));
+        writer.add_metadata(p + "strength", format_f32_exact(g.strength));
+    }
+    writer.add_metadata("audio_guide_count", std::to_string(bundle.resolved_audio_guides.size()));
+    for (size_t i = 0; i < bundle.resolved_audio_guides.size(); ++i) {
+        const auto& g = bundle.resolved_audio_guides[i];
+        const std::string p = "ag_" + std::to_string(i) + "_";
+        writer.add_metadata(p + "start_frame", std::to_string(g.start_frame));
+        writer.add_metadata(p + "num_frames", std::to_string(g.num_frames));
+        writer.add_metadata(p + "strength", format_f32_exact(g.strength));
+    }
+    writer.add_metadata("keyframe_count", std::to_string(bundle.encoded_keyframes.size()));
+    for (size_t i = 0; i < bundle.encoded_keyframes.size(); ++i) {
+        const auto& kf = bundle.encoded_keyframes[i];
+        const std::string p = "kf_" + std::to_string(i) + "_";
+        writer.add_metadata(p + "raw_frame_idx", std::to_string(kf.raw_frame_idx));
+        writer.add_metadata(p + "resolved_frame_index", std::to_string(kf.resolved_frame_index));
+        writer.add_metadata(p + "timeline_offset_t", format_f64_exact(kf.timeline_offset_t));
+        writer.add_metadata(p + "crop_mode", std::to_string(static_cast<int32_t>(kf.crop_mode)));
+        writer.add_metadata(p + "has_video", kf.has_video ? "1" : "0");
+        writer.add_metadata(p + "guide_pixel_frames", std::to_string(kf.guide_pixel_frames));
+        writer.add_metadata(p + "video_latent_t", std::to_string(kf.video_latent_t));
+        writer.add_metadata(p + "video_latent_h", std::to_string(kf.video_latent_h));
+        writer.add_metadata(p + "video_latent_w", std::to_string(kf.video_latent_w));
+        writer.add_metadata(p + "has_audio", kf.has_audio ? "1" : "0");
+        writer.add_metadata(p + "max_audio_latent_t", std::to_string(kf.max_audio_latent_t));
+        writer.add_metadata(p + "cropped_audio_latent_t", std::to_string(kf.cropped_audio_latent_t));
+    }
+    writer.add_metadata("has_control_latent", bundle.has_control_latent ? "1" : "0");
+    if (bundle.has_control_latent) {
+        writer.add_metadata("control_latent_shape", format_shape_csv(bundle.control_latent_shape));
+    }
+
+    // Tensors
+    const std::vector<int64_t> bv_shape(m.b1_video_shape.begin(), m.b1_video_shape.end());
+    if (!writer.add_tensor("b1_video_latent", DType::F32, bv_shape, bundle.b1_video_latent.data(), false, err)) {
+        return false;
+    }
+    if (expected_a > 0) {
+        const std::vector<int64_t> ba_shape(m.b1_audio_shape.begin(), m.b1_audio_shape.end());
+        if (!writer.add_tensor("b1_audio_latent", DType::F32, ba_shape, bundle.b1_audio_latent.data(), false, err)) {
+            return false;
+        }
+    }
+    if (!bundle.text_embed.empty()) {
+        if (!writer.add_tensor("text_embed", DType::F32, {static_cast<int64_t>(bundle.text_embed.size())}, bundle.text_embed.data(), false, err)) return false;
+    }
+    if (!bundle.neg_text_embed.empty()) {
+        if (!writer.add_tensor("neg_text_embed", DType::F32, {static_cast<int64_t>(bundle.neg_text_embed.size())}, bundle.neg_text_embed.data(), false, err)) return false;
+    }
+    if (!bundle.text_embed_bf16.empty()) {
+        std::vector<int64_t> sh;
+        if (m.text_tokens > 0 && m.text_dim > 0 && static_cast<size_t>(m.text_tokens) * static_cast<size_t>(m.text_dim) == bundle.text_embed_bf16.size()) {
+            sh = {m.text_tokens, m.text_dim};
+        } else {
+            sh = {static_cast<int64_t>(bundle.text_embed_bf16.size())};
+        }
+        if (!writer.add_tensor("text_embed_bf16", DType::BF16, sh, bundle.text_embed_bf16.data(), false, err)) return false;
+    }
+    if (!bundle.text_token_tags.empty()) {
+        if (!writer.add_tensor("text_token_tags", DType::I32, {static_cast<int64_t>(bundle.text_token_tags.size())}, bundle.text_token_tags.data(), false, err)) return false;
+    }
+    if (!bundle.neg_text_embed_bf16.empty()) {
+        std::vector<int64_t> sh;
+        if (m.neg_text_tokens > 0 && m.neg_text_dim > 0 && static_cast<size_t>(m.neg_text_tokens) * static_cast<size_t>(m.neg_text_dim) == bundle.neg_text_embed_bf16.size()) {
+            sh = {m.neg_text_tokens, m.neg_text_dim};
+        } else {
+            sh = {static_cast<int64_t>(bundle.neg_text_embed_bf16.size())};
+        }
+        if (!writer.add_tensor("neg_text_embed_bf16", DType::BF16, sh, bundle.neg_text_embed_bf16.data(), false, err)) return false;
+    }
+    if (!bundle.neg_text_token_tags.empty()) {
+        if (!writer.add_tensor("neg_text_token_tags", DType::I32, {static_cast<int64_t>(bundle.neg_text_token_tags.size())}, bundle.neg_text_token_tags.data(), false, err)) return false;
+    }
+    if (!bundle.mm_cond_videos_flat.empty()) {
+        if (!writer.add_tensor("mm_cond_videos_flat", DType::F32, {static_cast<int64_t>(bundle.mm_cond_videos_flat.size())}, bundle.mm_cond_videos_flat.data(), false, err)) return false;
+    }
+    if (!bundle.mm_cond_audios_flat.empty()) {
+        if (!writer.add_tensor("mm_cond_audios_flat", DType::F32, {static_cast<int64_t>(bundle.mm_cond_audios_flat.size())}, bundle.mm_cond_audios_flat.data(), false, err)) return false;
+    }
+    if (!bundle.locked_ref_audio_latent.empty()) {
+        const std::vector<int64_t> lsh(bundle.locked_ref_audio_shape.begin(), bundle.locked_ref_audio_shape.end());
+        const size_t lnum = shape_numel(lsh);
+        const std::vector<int64_t> use_sh = (lnum == bundle.locked_ref_audio_latent.size())
+            ? lsh
+            : std::vector<int64_t>{static_cast<int64_t>(bundle.locked_ref_audio_latent.size())};
+        if (!writer.add_tensor("locked_ref_audio_latent", DType::F32, use_sh, bundle.locked_ref_audio_latent.data(), false, err)) return false;
+    }
+    for (size_t i = 0; i < bundle.resolved_video_guides.size(); ++i) {
+        const auto& g = bundle.resolved_video_guides[i];
+        if (!g.clean_latent.empty()) {
+            if (!writer.add_tensor("video_guide_" + std::to_string(i) + "_clean_latent", DType::F32,
+                                   {static_cast<int64_t>(g.clean_latent.size())}, g.clean_latent.data(), false, err)) return false;
+        }
+    }
+    for (size_t i = 0; i < bundle.resolved_audio_guides.size(); ++i) {
+        const auto& g = bundle.resolved_audio_guides[i];
+        if (!g.clean_latent.empty()) {
+            if (!writer.add_tensor("audio_guide_" + std::to_string(i) + "_clean_latent", DType::F32,
+                                   {static_cast<int64_t>(g.clean_latent.size())}, g.clean_latent.data(), false, err)) return false;
+        }
+    }
+    for (size_t i = 0; i < bundle.encoded_keyframes.size(); ++i) {
+        const auto& kf = bundle.encoded_keyframes[i];
+        if (!kf.video_latent.empty()) {
+            if (!writer.add_tensor("keyframe_" + std::to_string(i) + "_video_latent", DType::F32,
+                                   {static_cast<int64_t>(kf.video_latent.size())}, kf.video_latent.data(), false, err)) return false;
+        }
+        if (!kf.audio_latent.empty()) {
+            if (!writer.add_tensor("keyframe_" + std::to_string(i) + "_audio_latent", DType::F32,
+                                   {static_cast<int64_t>(kf.audio_latent.size())}, kf.audio_latent.data(), false, err)) return false;
+        }
+    }
+    if (bundle.has_control_latent && !bundle.control_latent.empty()) {
+        const std::vector<int64_t> csh(bundle.control_latent_shape.begin(), bundle.control_latent_shape.end());
+        const size_t cnum = shape_numel(csh);
+        const std::vector<int64_t> use_sh = (cnum == bundle.control_latent.size())
+            ? csh
+            : std::vector<int64_t>{static_cast<int64_t>(bundle.control_latent.size())};
+        if (!writer.add_tensor("control_latent", DType::F32, use_sh, bundle.control_latent.data(), false, err)) return false;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path dst(path);
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<unsigned long long>(std::hash<std::string>{}(path) ^ static_cast<size_t>(bundle.b1_video_latent.size())));
+    if (!writer.write_to_file(tmp_path, err)) {
+        std::filesystem::remove(tmp_path, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp_path, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        if (err) *err = "Failed to atomically rename latent bundle to " + path;
+        return false;
+    }
+    return true;
+}
+
+bool H3CondIO::probe_twopass_latent_bundle_meta(
+    const std::string& path,
+    H3TwoPassLatentMetadata& out_meta,
+    std::string* err) {
+    SafetensorsMmap st;
+    if (!st.open(path, err)) return false;
+    return parse_twopass_meta_from_mmap(st, out_meta, err);
+}
+
+bool H3CondIO::load_twopass_latent_bundle(
+    const std::string& path,
+    H3TwoPassLatentBundle& out_bundle,
+    std::string* err) {
+    out_bundle = H3TwoPassLatentBundle{};
+    SafetensorsMmap st;
+    if (!st.open(path, err)) return false;
+    if (!parse_twopass_meta_from_mmap(st, out_bundle.meta, err)) return false;
+
+    const auto& md = st.metadata();
+    auto copy_f32 = [&](const std::string& name, std::vector<float>& dst, bool required) -> bool {
+        if (!st.has(name)) {
+            if (required && err) *err = "Missing required F32 tensor '" + name + "'";
+            return !required;
+        }
+        const auto& e = st.at(name);
+        if (e.dtype != DType::F32) {
+            if (err) *err = "Tensor '" + name + "' must be F32";
+            return false;
+        }
+        const size_t n = shape_numel(e.shape);
+        if (n * sizeof(float) != e.nbytes()) {
+            if (err) *err = "Tensor '" + name + "' byte size mismatch";
+            return false;
+        }
+        dst.resize(n);
+        if (n > 0) std::memcpy(dst.data(), e.host_ptr, e.nbytes());
+        return true;
+    };
+    auto copy_bf16 = [&](const std::string& name, std::vector<uint16_t>& dst) -> bool {
+        if (!st.has(name)) return true;
+        const auto& e = st.at(name);
+        if (e.dtype != DType::BF16) {
+            if (err) *err = "Tensor '" + name + "' must be BF16";
+            return false;
+        }
+        const size_t n = shape_numel(e.shape);
+        if (n * sizeof(uint16_t) != e.nbytes()) {
+            if (err) *err = "Tensor '" + name + "' byte size mismatch";
+            return false;
+        }
+        dst.resize(n);
+        if (n > 0) std::memcpy(dst.data(), e.host_ptr, e.nbytes());
+        return true;
+    };
+    auto copy_i32 = [&](const std::string& name, std::vector<int32_t>& dst) -> bool {
+        if (!st.has(name)) return true;
+        const auto& e = st.at(name);
+        if (e.dtype != DType::I32) {
+            if (err) *err = "Tensor '" + name + "' must be I32";
+            return false;
+        }
+        const size_t n = shape_numel(e.shape);
+        if (n * sizeof(int32_t) != e.nbytes()) {
+            if (err) *err = "Tensor '" + name + "' byte size mismatch";
+            return false;
+        }
+        dst.resize(n);
+        if (n > 0) std::memcpy(dst.data(), e.host_ptr, e.nbytes());
+        return true;
+    };
+
+    if (!copy_f32("b1_video_latent", out_bundle.b1_video_latent, true)) return false;
+    if (!copy_f32("b1_audio_latent", out_bundle.b1_audio_latent, false)) return false;
+    if (!copy_f32("text_embed", out_bundle.text_embed, false)) return false;
+    if (!copy_f32("neg_text_embed", out_bundle.neg_text_embed, false)) return false;
+    if (!copy_bf16("text_embed_bf16", out_bundle.text_embed_bf16)) return false;
+    if (!copy_i32("text_token_tags", out_bundle.text_token_tags)) return false;
+    if (!copy_bf16("neg_text_embed_bf16", out_bundle.neg_text_embed_bf16)) return false;
+    if (!copy_i32("neg_text_token_tags", out_bundle.neg_text_token_tags)) return false;
+    if (!copy_f32("mm_cond_videos_flat", out_bundle.mm_cond_videos_flat, false)) return false;
+    if (!copy_f32("mm_cond_audios_flat", out_bundle.mm_cond_audios_flat, false)) return false;
+    if (!copy_f32("locked_ref_audio_latent", out_bundle.locked_ref_audio_latent, false)) return false;
+    if (auto it = md.find("locked_ref_audio_shape"); it != md.end()) {
+        if (!parse_shape_csv(it->second, out_bundle.locked_ref_audio_shape)) {
+            if (err) *err = "Invalid locked_ref_audio_shape metadata";
+            return false;
+        }
+    }
+
+    auto get_i32 = [&](const std::string& k, int32_t& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_i32_str(it->second, dst)) {
+            if (err) *err = "Invalid int32 metadata '" + k + "'";
+            return false;
+        }
+        return true;
+    };
+    auto get_f32 = [&](const std::string& k, float& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_f32_str(it->second, dst)) {
+            if (err) *err = "Invalid float metadata '" + k + "'";
+            return false;
+        }
+        return true;
+    };
+    auto get_f64 = [&](const std::string& k, double& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_f64_str(it->second, dst)) {
+            if (err) *err = "Invalid double metadata '" + k + "'";
+            return false;
+        }
+        return true;
+    };
+    auto get_bool = [&](const std::string& k, bool& dst) -> bool {
+        auto it = md.find(k);
+        if (it == md.end()) return true;
+        if (!parse_bool_str(it->second, dst)) {
+            if (err) *err = "Invalid bool metadata '" + k + "'";
+            return false;
+        }
+        return true;
+    };
+
+    int32_t vg_count = 0, ag_count = 0, kf_count = 0;
+    if (!get_i32("video_guide_count", vg_count) ||
+        !get_i32("audio_guide_count", ag_count) ||
+        !get_i32("keyframe_count", kf_count) ||
+        vg_count < 0 || ag_count < 0 || kf_count < 0) {
+        if (err && err->empty()) *err = "Invalid guide/keyframe count metadata";
+        return false;
+    }
+    out_bundle.resolved_video_guides.resize(static_cast<size_t>(vg_count));
+    for (int32_t i = 0; i < vg_count; ++i) {
+        auto& g = out_bundle.resolved_video_guides[static_cast<size_t>(i)];
+        const std::string p = "vg_" + std::to_string(i) + "_";
+        if (!get_i32(p + "frame_idx", g.frame_idx) ||
+            !get_i32(p + "num_frames", g.num_frames) ||
+            !get_f32(p + "strength", g.strength) ||
+            !copy_f32("video_guide_" + std::to_string(i) + "_clean_latent", g.clean_latent, false)) {
+            return false;
+        }
+    }
+    out_bundle.resolved_audio_guides.resize(static_cast<size_t>(ag_count));
+    for (int32_t i = 0; i < ag_count; ++i) {
+        auto& g = out_bundle.resolved_audio_guides[static_cast<size_t>(i)];
+        const std::string p = "ag_" + std::to_string(i) + "_";
+        if (!get_i32(p + "start_frame", g.start_frame) ||
+            !get_i32(p + "num_frames", g.num_frames) ||
+            !get_f32(p + "strength", g.strength) ||
+            !copy_f32("audio_guide_" + std::to_string(i) + "_clean_latent", g.clean_latent, false)) {
+            return false;
+        }
+    }
+    out_bundle.encoded_keyframes.resize(static_cast<size_t>(kf_count));
+    for (int32_t i = 0; i < kf_count; ++i) {
+        auto& kf = out_bundle.encoded_keyframes[static_cast<size_t>(i)];
+        const std::string p = "kf_" + std::to_string(i) + "_";
+        int32_t cm = 1;
+        if (!get_i32(p + "raw_frame_idx", kf.raw_frame_idx) ||
+            !get_i32(p + "resolved_frame_index", kf.resolved_frame_index) ||
+            !get_f64(p + "timeline_offset_t", kf.timeline_offset_t) ||
+            !get_i32(p + "crop_mode", cm) ||
+            !get_bool(p + "has_video", kf.has_video) ||
+            !get_i32(p + "guide_pixel_frames", kf.guide_pixel_frames) ||
+            !get_i32(p + "video_latent_t", kf.video_latent_t) ||
+            !get_i32(p + "video_latent_h", kf.video_latent_h) ||
+            !get_i32(p + "video_latent_w", kf.video_latent_w) ||
+            !get_bool(p + "has_audio", kf.has_audio) ||
+            !get_i32(p + "max_audio_latent_t", kf.max_audio_latent_t) ||
+            !get_i32(p + "cropped_audio_latent_t", kf.cropped_audio_latent_t) ||
+            !copy_f32("keyframe_" + std::to_string(i) + "_video_latent", kf.video_latent, false) ||
+            !copy_f32("keyframe_" + std::to_string(i) + "_audio_latent", kf.audio_latent, false)) {
+            return false;
+        }
+        kf.crop_mode = static_cast<uint8_t>(cm);
+    }
+    if (!get_bool("has_control_latent", out_bundle.has_control_latent)) return false;
+    if (out_bundle.has_control_latent) {
+        if (auto it = md.find("control_latent_shape"); it != md.end()) {
+            if (!parse_shape_csv(it->second, out_bundle.control_latent_shape)) {
+                if (err) *err = "Invalid control_latent_shape metadata";
+                return false;
+            }
+        }
+        if (!copy_f32("control_latent", out_bundle.control_latent, true)) return false;
+    }
+    return true;
 }
 
 } // namespace r9700::models::h3

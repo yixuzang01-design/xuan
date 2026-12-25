@@ -15,6 +15,63 @@ struct alignas(16) BF16x8 {
     __hip_bfloat16 v[8];
 };
 
+__device__ __forceinline__ void unpack_bf16x2_nolicm(
+    uint32_t packed, int32_t loop_dep, float& lo, float& hi)
+{
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    uint32_t lo_u, hi_u;
+    asm volatile(
+        "v_lshlrev_b32 %0, 16, %2\n\t"
+        "v_and_b32 %1, 0xffff0000, %2"
+        : "=&v"(lo_u), "=v"(hi_u)
+        : "v"(packed), "s"(loop_dep));
+    lo = __builtin_bit_cast(float, lo_u);
+    hi = __builtin_bit_cast(float, hi_u);
+#else
+    (void)loop_dep;
+    lo = __builtin_bit_cast(float, packed << 16);
+    hi = __builtin_bit_cast(float, packed & 0xFFFF0000u);
+#endif
+}
+
+__device__ __forceinline__ void apply_rmsnorm_mod_u4(
+    float (&reg)[8], float rstd, uint4 pw, uint4 psc, uint4 psh, int32_t loop_dep)
+{
+    const uint32_t pw_w[4]  = {pw.x, pw.y, pw.z, pw.w};
+    const uint32_t psc_w[4] = {psc.x, psc.y, psc.z, psc.w};
+    const uint32_t psh_w[4] = {psh.x, psh.y, psh.z, psh.w};
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        float nw0, nw1, sc0, sc1, sh0, sh1;
+        unpack_bf16x2_nolicm(pw_w[p], loop_dep, nw0, nw1);
+        float h0 = (reg[2 * p]     * rstd) * nw0;
+        float h1 = (reg[2 * p + 1] * rstd) * nw1;
+        unpack_bf16x2_nolicm(psc_w[p], loop_dep, sc0, sc1);
+        unpack_bf16x2_nolicm(psh_w[p], loop_dep, sh0, sh1);
+        h0 = fmaf(h0, 1.0f + sc0, sh0);
+        h1 = fmaf(h1, 1.0f + sc1, sh1);
+        asm volatile("" : "+v"(h0), "+v"(h1));
+        reg[2 * p]     = h0;
+        reg[2 * p + 1] = h1;
+    }
+}
+
+__device__ __forceinline__ void apply_rmsnorm_nomod_u4(
+    float (&reg)[8], float rstd, uint4 pw, int32_t loop_dep)
+{
+    const uint32_t pw_w[4] = {pw.x, pw.y, pw.z, pw.w};
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        float nw0, nw1;
+        unpack_bf16x2_nolicm(pw_w[p], loop_dep, nw0, nw1);
+        float h0 = (reg[2 * p]     * rstd) * nw0;
+        float h1 = (reg[2 * p + 1] * rstd) * nw1;
+        asm volatile("" : "+v"(h0), "+v"(h1));
+        reg[2 * p]     = h0;
+        reg[2 * p + 1] = h1;
+    }
+}
+
 struct alignas(8) I8x8 {
     int8_t v[8];
 };
@@ -53,16 +110,13 @@ __device__ __forceinline__ float lane_xor2(float v) {
     return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true));
 }
 __device__ __forceinline__ float lane_xor4(float v) {
-    uint32_t u = __builtin_bit_cast(uint32_t, v);
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(u, u, 0x32107654u, 0xba98fedcu, false, true));
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
 }
 __device__ __forceinline__ float lane_xor6(float v) {
-    uint32_t u = __builtin_bit_cast(uint32_t, v);
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(u, u, 0x10325476u, 0x98badcfeu, false, true));
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x166, 0xf, 0xf, true));
 }
 __device__ __forceinline__ float lane_xor8(float v) {
-    uint32_t u = __builtin_bit_cast(uint32_t, v);
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlane16(u, u, 0xfedcba98u, 0x76543210u, false, true));
+    return __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
 }
 __device__ __forceinline__ float lane_xor16(float v) {
     uint32_t u = __builtin_bit_cast(uint32_t, v);
@@ -317,6 +371,97 @@ void fused_convrot_quant_tiled_multirow_kernel(
     const int32_t logical_k8 = lane & 7;
     const int32_t lane_k_off = wave_id * 4 + (lane >> 3);
 
+    // Wave-uniform full-block classification to enable clean s_clause load bursts on hot paths.
+    const int32_t wave_col0  = wave_id * 256;
+    const int32_t lane_col0  = wave_col0 + lane * 8;
+    const bool wave_all_full = (wave_col0 + (MAX_ITERS - 1) * 2048 + 256 <= K);
+    const bool wave_m1_full  =
+        (MAX_ITERS >= 2) &&
+        !wave_all_full &&
+        (wave_col0 + (MAX_ITERS - 2) * 2048 + 256 <= K) &&
+        (wave_col0 + (MAX_ITERS - 1) * 2048 >= K);
+
+    // Hoist row-invariant norm_w (and for ROWS_PER_CTA==4, uniform-segment scale/shift)
+    // as packed BF16x8 (uint4) out of the r=0..ROWS_PER_CTA-1 loop; keeps 0 ULP bit-exactness
+    // with 0 VGPR spills across all MAX_ITERS instantiations.
+    constexpr bool kHoistMod = (MODE == 2) && (ROWS_PER_CTA == 4);
+    int32_t mod_rows[ROWS_PER_CTA];
+    bool hoist_mod = false;
+    uint4 pw_cache[(MODE == 2) ? MAX_ITERS : 1];
+    uint4 psc_cache[kHoistMod ? MAX_ITERS : 1];
+    uint4 psh_cache[kHoistMod ? MAX_ITERS : 1];
+    if constexpr (MODE == 2) {
+        bool uniform_mod = true;
+        #pragma unroll
+        for (int r = 0; r < ROWS_PER_CTA; ++r) {
+            const int32_t row = row_base + r;
+            mod_rows[r] = (row < S) ? find_segment_mod_row(segments_dev, n_segments, row + row_offset) : -1;
+            if (r > 0 && row < S && mod_rows[r] != mod_rows[0]) {
+                uniform_mod = false;
+            }
+        }
+        if constexpr (kHoistMod) {
+            hoist_mod = uniform_mod && (mod_rows[0] >= 0) && (scale_table != nullptr) && (shift_table != nullptr);
+        }
+        const int64_t hoist_mod_base = hoist_mod ? (static_cast<int64_t>(mod_rows[0]) * K) : 0;
+
+        if (wave_all_full) {
+            #pragma unroll
+            for (int it = 0; it < MAX_ITERS; ++it) {
+                pw_cache[it] = *reinterpret_cast<const uint4*>(norm_w + lane_col0 + it * 2048);
+            }
+            if constexpr (kHoistMod) {
+                if (hoist_mod) {
+                    const __hip_bfloat16* sc_base = scale_table + hoist_mod_base;
+                    const __hip_bfloat16* sh_base = shift_table + hoist_mod_base;
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS; ++it) {
+                        psc_cache[it] = *reinterpret_cast<const uint4*>(sc_base + lane_col0 + it * 2048);
+                    }
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS; ++it) {
+                        psh_cache[it] = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                    }
+                }
+            }
+        } else if (wave_m1_full) {
+            if constexpr (MAX_ITERS >= 2) {
+                #pragma unroll
+                for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                    pw_cache[it] = *reinterpret_cast<const uint4*>(norm_w + lane_col0 + it * 2048);
+                }
+                if constexpr (kHoistMod) {
+                    if (hoist_mod) {
+                        const __hip_bfloat16* sc_base = scale_table + hoist_mod_base;
+                        const __hip_bfloat16* sh_base = shift_table + hoist_mod_base;
+                        #pragma unroll
+                        for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                            psc_cache[it] = *reinterpret_cast<const uint4*>(sc_base + lane_col0 + it * 2048);
+                        }
+                        #pragma unroll
+                        for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                            psh_cache[it] = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                        }
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int it = 0; it < MAX_ITERS; ++it) {
+                const int32_t col = lane_col0 + it * 2048;
+                if (col < K) {
+                    pw_cache[it] = *reinterpret_cast<const uint4*>(norm_w + col);
+                    if constexpr (kHoistMod) {
+                        if (hoist_mod) {
+                            psc_cache[it] = *reinterpret_cast<const uint4*>(scale_table + hoist_mod_base + col);
+                            psh_cache[it] = *reinterpret_cast<const uint4*>(shift_table + hoist_mod_base + col);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #pragma nounroll
     for (int r = 0; r < ROWS_PER_CTA; ++r) {
         const int32_t row     = row_base + r;
@@ -327,7 +472,7 @@ void fused_convrot_quant_tiled_multirow_kernel(
         if (row >= S) {
             #pragma unroll
             for (int it = 0; it < kFirstChunk; ++it) {
-                const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
+                const int32_t col = lane_col0 + it * 2048;
                 if (col < K) {
                     const int32_t k_local = it * 32 + lane_k_off;
                     const int32_t r_phys  = r ^ (k_local & 1);
@@ -348,34 +493,41 @@ void fused_convrot_quant_tiled_multirow_kernel(
             continue;
         }
 
-        int32_t mod_row = -1;
-        if constexpr (MODE == 2) {
-            mod_row = find_segment_mod_row(segments_dev, n_segments, row + row_offset);
-        }
+        const int32_t mod_row = (MODE == 2) ? mod_rows[r] : -1;
 
         float regs[MAX_ITERS][8];
         float sum_sq = 0.0f;
 
-        #pragma unroll
-        for (int it = 0; it < MAX_ITERS; ++it) {
-            const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
-            if (col < K) {
-                if constexpr (MODE == 1) {
-                    const int64_t rb = static_cast<int64_t>(row) * in_stride;
-                    BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
-                    BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
+        const int64_t rb = static_cast<int64_t>(row) * in_stride;
+        if (wave_all_full) {
+            if constexpr (MODE == 1) {
+                BF16x8 pg[MAX_ITERS];
+                BF16x8 pu[MAX_ITERS];
+                #pragma unroll
+                for (int it = 0; it < MAX_ITERS; ++it) {
+                    pg[it] = *reinterpret_cast<const BF16x8*>(x + rb + lane_col0 + it * 2048);
+                    pu[it] = *reinterpret_cast<const BF16x8*>(x + rb + K + lane_col0 + it * 2048);
+                }
+                #pragma unroll
+                for (int it = 0; it < MAX_ITERS; ++it) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        float g = __bfloat162float(pg.v[i]);
-                        float u = __bfloat162float(pu.v[i]);
+                        float g = __bfloat162float(pg[it].v[i]);
+                        float u = __bfloat162float(pu[it].v[i]);
                         regs[it][i] = fast_silu_exact(g) * u;
                     }
-                } else {
-                    const int64_t off = static_cast<int64_t>(row) * in_stride + col;
-                    BF16x8 px = *reinterpret_cast<const BF16x8*>(x + off);
+                }
+            } else {
+                BF16x8 px[MAX_ITERS];
+                #pragma unroll
+                for (int it = 0; it < MAX_ITERS; ++it) {
+                    px[it] = *reinterpret_cast<const BF16x8*>(x + rb + lane_col0 + it * 2048);
+                }
+                #pragma unroll
+                for (int it = 0; it < MAX_ITERS; ++it) {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        float v = __bfloat162float(px.v[i]);
+                        float v = __bfloat162float(px[it].v[i]);
                         if constexpr (MODE == 0 && APPLY_SILU) {
                             v = fast_silu_exact(v);
                         } else if constexpr (MODE == 2) {
@@ -384,9 +536,80 @@ void fused_convrot_quant_tiled_multirow_kernel(
                         regs[it][i] = v;
                     }
                 }
-            } else {
+            }
+        } else if (wave_m1_full) {
+            if constexpr (MAX_ITERS >= 2) {
+                if constexpr (MODE == 1) {
+                    BF16x8 pg[MAX_ITERS - 1];
+                    BF16x8 pu[MAX_ITERS - 1];
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                        pg[it] = *reinterpret_cast<const BF16x8*>(x + rb + lane_col0 + it * 2048);
+                        pu[it] = *reinterpret_cast<const BF16x8*>(x + rb + K + lane_col0 + it * 2048);
+                    }
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float g = __bfloat162float(pg[it].v[i]);
+                            float u = __bfloat162float(pu[it].v[i]);
+                            regs[it][i] = fast_silu_exact(g) * u;
+                        }
+                    }
+                } else {
+                    BF16x8 px[MAX_ITERS - 1];
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                        px[it] = *reinterpret_cast<const BF16x8*>(x + rb + lane_col0 + it * 2048);
+                    }
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float v = __bfloat162float(px[it].v[i]);
+                            if constexpr (MODE == 0 && APPLY_SILU) {
+                                v = fast_silu_exact(v);
+                            } else if constexpr (MODE == 2) {
+                                sum_sq = fmaf(v, v, sum_sq);
+                            }
+                            regs[it][i] = v;
+                        }
+                    }
+                }
                 #pragma unroll
-                for (int i = 0; i < 8; ++i) regs[it][i] = 0.0f;
+                for (int i = 0; i < 8; ++i) regs[MAX_ITERS - 1][i] = 0.0f;
+            }
+        } else {
+            #pragma unroll
+            for (int it = 0; it < MAX_ITERS; ++it) {
+                const int32_t col = lane_col0 + it * 2048;
+                if (col < K) {
+                    if constexpr (MODE == 1) {
+                        BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
+                        BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float g = __bfloat162float(pg.v[i]);
+                            float u = __bfloat162float(pu.v[i]);
+                            regs[it][i] = fast_silu_exact(g) * u;
+                        }
+                    } else {
+                        BF16x8 px = *reinterpret_cast<const BF16x8*>(x + rb + col);
+                        #pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            float v = __bfloat162float(px.v[i]);
+                            if constexpr (MODE == 0 && APPLY_SILU) {
+                                v = fast_silu_exact(v);
+                            } else if constexpr (MODE == 2) {
+                                sum_sq = fmaf(v, v, sum_sq);
+                            }
+                            regs[it][i] = v;
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) regs[it][i] = 0.0f;
+                }
             }
         }
 
@@ -396,28 +619,75 @@ void fused_convrot_quant_tiled_multirow_kernel(
             const bool has_mod = (mod_row >= 0) && (scale_table != nullptr) && (shift_table != nullptr);
             const int64_t mod_base = has_mod ? (static_cast<int64_t>(mod_row) * K) : 0;
 
-            #pragma unroll
-            for (int it = 0; it < MAX_ITERS; ++it) {
-                const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
-                if (col < K) {
-                    const BF16x8 pw = *reinterpret_cast<const BF16x8*>(norm_w + col);
-                    if (has_mod) {
-                        BF16x8 psc = *reinterpret_cast<const BF16x8*>(scale_table + mod_base + col);
-                        BF16x8 psh = *reinterpret_cast<const BF16x8*>(shift_table + mod_base + col);
+            if constexpr (kHoistMod) {
+                if (hoist_mod) {
+                    if (wave_all_full) {
                         #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            float nw = __bfloat162float(pw.v[i]);
-                            float sc = __bfloat162float(psc.v[i]);
-                            float shv = __bfloat162float(psh.v[i]);
-                            float h = (regs[it][i] * rstd) * nw;
-                            regs[it][i] = fmaf(h, 1.0f + sc, shv);
+                        for (int it = 0; it < MAX_ITERS; ++it) {
+                            apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh_cache[it], r);
+                        }
+                    } else if (wave_m1_full) {
+                        if constexpr (MAX_ITERS >= 2) {
+                            #pragma unroll
+                            for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                                apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh_cache[it], r);
+                            }
                         }
                     } else {
                         #pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            float nw = __bfloat162float(pw.v[i]);
-                            regs[it][i] = (regs[it][i] * rstd) * nw;
+                        for (int it = 0; it < MAX_ITERS; ++it) {
+                            const int32_t col = lane_col0 + it * 2048;
+                            if (col < K) {
+                                apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh_cache[it], r);
+                            }
                         }
+                    }
+                } else if (has_mod) {
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS; ++it) {
+                        const int32_t col = lane_col0 + it * 2048;
+                        if (col < K) {
+                            const uint4 psc = *reinterpret_cast<const uint4*>(scale_table + mod_base + col);
+                            const uint4 psh = *reinterpret_cast<const uint4*>(shift_table + mod_base + col);
+                            apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc, psh, r);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS; ++it) {
+                        const int32_t col = lane_col0 + it * 2048;
+                        if (col < K) {
+                            apply_rmsnorm_nomod_u4(regs[it], rstd, pw_cache[it], r);
+                        }
+                    }
+                }
+            } else if (has_mod) {
+                if (wave_all_full) {
+                    const __hip_bfloat16* sc_base = scale_table + mod_base;
+                    const __hip_bfloat16* sh_base = shift_table + mod_base;
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS; ++it) {
+                        const uint4 psc = *reinterpret_cast<const uint4*>(sc_base + lane_col0 + it * 2048);
+                        const uint4 psh = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                        apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc, psh, r);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int it = 0; it < MAX_ITERS; ++it) {
+                        const int32_t col = lane_col0 + it * 2048;
+                        if (col < K) {
+                            const uint4 psc = *reinterpret_cast<const uint4*>(scale_table + mod_base + col);
+                            const uint4 psh = *reinterpret_cast<const uint4*>(shift_table + mod_base + col);
+                            apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc, psh, r);
+                        }
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int it = 0; it < MAX_ITERS; ++it) {
+                    const int32_t col = lane_col0 + it * 2048;
+                    if (col < K) {
+                        apply_rmsnorm_nomod_u4(regs[it], rstd, pw_cache[it], r);
                     }
                 }
             }
