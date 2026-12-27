@@ -236,11 +236,17 @@ struct SparkExecOpts {
     bool q_already_quantized  = false;   // true when R2-3 fused kernel already populated q_i8/q_scale
     bool kv_stats_ready       = false;   // true when R2-3 fused kernel already populated partial_ksum/vmax
     int32_t boundary_qb       = -1;      // optional query block straddling a modality boundary (forced exact)
+    int32_t dense_q_row_start = -1;      // inclusive Q row start forced full-dense via -1 sentinel (-1 = disabled)
+    int32_t dense_q_row_end   = -1;      // exclusive Q row end forced full-dense
+    void* kv_stats_aux_override = nullptr; // external [k_blk_mean, v_blk_sum] buffer outside kv_workspace
+    int32_t ho_head_batch     = 1;         // Wave 2-A Head-Outer Q/Spark batch heads (1..H; WMMA main stays H=1 L3-locked)
 };
 
 size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
 size_t attn_kv_workspace_bytes(int32_t S_kv, int32_t H, int32_t D, bool sparse);
+size_t attn_kv_stats_aux_bytes(int32_t S_kv, int32_t H, int32_t D);
 size_t attn_q_chunk_workspace_bytes(int32_t max_q_rows, int32_t S_kv, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
+size_t attn_q_chunk_ho_workspace_bytes(int32_t max_q_rows, int32_t S_kv, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
 
 // Computes full-KV attention for query rows [q_row_start, S); rows [0, q_row_start) in out_bf16 are preserved.
 void launch_attn_dense_wmma(
@@ -306,6 +312,102 @@ void launch_attn_spark_wmma_qchunk(
     const void* kv_workspace,
     void* q_workspace,
     __hip_bfloat16* out_chunk_bf16, // [S_q, H * D] contiguous
+    int32_t S_q, int32_t S_kv, int32_t H, int32_t D,
+    float scale, float topk_ratio,
+    int32_t sink_kv0, int32_t sink_kv1,
+    bool include_tail, int32_t qb_diag_offset,
+    hipStream_t stream,
+    const SparkExecOpts* exec_opts = nullptr);
+
+// --- 4b. Wave 2-A: Safe In-Place Compaction, Head-Major KV Staging/Quant & Head-Outer L3 Attention ---
+void launch_compact_d2d_b128_batch(
+    void* dst_base,
+    size_t dst_stride_bytes,
+    const void* src_base,
+    size_t src_stride_bytes,
+    size_t copy_bytes_per_head,
+    int32_t h_begin,
+    int32_t h_count,
+    hipStream_t stream);
+
+void launch_compact_d2d_5batch_forward(
+    void* dst_base,
+    size_t dst_stride_bytes,
+    const void* src_base,
+    size_t src_stride_bytes,
+    size_t copy_bytes_per_head,
+    int32_t H,
+    hipStream_t stream);
+
+void launch_k_rmsnorm_rope_to_hm_and_stats_chunk(
+    const __hip_bfloat16* k_row_bf16,
+    int64_t row_stride_elems,
+    const __hip_bfloat16* k_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    __hip_bfloat16* k_hm_bf16,
+    int32_t hm_head_stride_rows,
+    int32_t row_offset,
+    int32_t chunk_rows,
+    void* kv_workspace,
+    int32_t H, int32_t D, int32_t rot_dim,
+    float eps, int32_t stat_slot_base, int32_t stat_slots_per_chunk,
+    hipStream_t stream);
+
+void launch_v_to_hm_and_stats_chunk(
+    const __hip_bfloat16* v_row_bf16,
+    int64_t row_stride_elems,
+    __hip_bfloat16* v_hm_bf16,
+    int32_t hm_head_stride_rows,
+    int32_t row_offset,
+    int32_t chunk_rows,
+    void* kv_workspace,
+    int32_t H, int32_t D,
+    int32_t stat_slot_base, int32_t stat_slots_per_chunk,
+    hipStream_t stream);
+
+void launch_quant_k_hm_to_kv_ws(
+    const __hip_bfloat16* k_hm_bf16,
+    int32_t hm_head_stride_rows,
+    void* kv_workspace,
+    void* kv_stats_aux,
+    int32_t S_kv, int32_t H, int32_t D,
+    bool write_k_blk_mean,
+    hipStream_t stream);
+
+void launch_quant_v_hm_to_kv_ws(
+    const __hip_bfloat16* v_hm_bf16,
+    int32_t hm_head_stride_rows,
+    void* kv_workspace,
+    void* kv_stats_aux,
+    int32_t S_kv, int32_t H, int32_t D,
+    bool write_v_blk_sum,
+    hipStream_t stream);
+
+void launch_attn_dense_wmma_qchunk_head_outer(
+    const __hip_bfloat16* q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* q_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    int32_t rot_dim, float qk_norm_eps,
+    const void* kv_workspace,
+    void* ho_single_head_workspace,
+    __hip_bfloat16* out_chunk_bf16,
+    int32_t S_q, int32_t S_kv, int32_t H, int32_t D,
+    float scale, hipStream_t stream,
+    const SparkExecOpts* exec_opts = nullptr);
+
+void launch_attn_spark_wmma_qchunk_head_outer(
+    const __hip_bfloat16* q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* q_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    int32_t rot_dim, float qk_norm_eps,
+    const void* kv_workspace,
+    void* ho_single_head_workspace,
+    __hip_bfloat16* out_chunk_bf16,
     int32_t S_q, int32_t S_kv, int32_t H, int32_t D,
     float scale, float topk_ratio,
     int32_t sink_kv0, int32_t sink_kv1,

@@ -37,6 +37,10 @@ struct H3BlockWorkspace {
     bool    chunked_attn = false;
     bool    preserve_spark_mask = false;  // R2-6 keep spark_exact_idx/cnt live across MLP boundary
     bool    use_paired_swiglu = true;     // R1-3b/W0-A paired Gate+Up WMMA SwiGLU (default enabled)
+    bool    use_head_outer_1x = false;    // Wave 2-A: 1.00x Norm1 + 1.00x QKV + L3-locked Head-Outer Attn
+    int32_t ho_q_chunk_tokens = 0;        // Wave 2-A Q super-chunk rows (e.g. 2 balanced chunks for 243f/362f)
+    int32_t ho_kv_micro_chunk = 0;        // Wave 2-A micro-chunk rows for K/V GEMM output staging
+    int32_t ho_hm_stride_rows = 0;        // Wave 2-A head-major K/V staging head stride in rows (align64(max_s))
 
     int8_t*         t_q_i8         = nullptr; // [max_m, adaln_in_dim]
     float*          t_scale_f32    = nullptr; // [max_m]
@@ -67,6 +71,17 @@ struct H3BlockWorkspace {
     uint16_t*       chunked_spark_exact_idx  = nullptr; // [H, NQ_total, chunked_spark_stride] mask cache
     int32_t*        chunked_spark_exact_cnt  = nullptr; // [H, NQ_total] mask count cache
     int32_t         chunked_spark_stride     = 0;
+
+    // Wave 2-A 1.00x Norm1+QKV + Head-Outer L3-locked pointers (non-null only when use_head_outer_1x == true)
+    size_t          ho_slack_bytes           = 0;       // >= 2 * head_bytes_1b for 5-batch forward compaction
+    size_t          ho_slab0_bytes           = 0;
+    size_t          ho_slab1_bytes           = 0;
+    uint8_t*        ho_slab0_base            = nullptr;
+    uint8_t*        ho_slab1_base            = nullptr;
+    void*           ho_kv_stats_aux          = nullptr; // External [k_blk_mean, v_blk_sum] outside compaction region
+    void*           ho_q_workspace           = nullptr; // Single-head L3-locked Q + Spark routing workspace
+    int8_t*         ho_norm1_q_i8            = nullptr; // Cached [tiled_a_padded_rows(max_s), hidden] INT8 Norm1(x)
+    float*          ho_norm1_scale_f32       = nullptr; // Cached [max_s] FP32 Norm1(x) scales
 };
 
 // Pure compute BF16 6-way AdaLN split (replaces 6x hipMemcpy2DAsync to eliminate SDMA contention)
@@ -107,6 +122,7 @@ public:
 
     static int32_t resolve_mlp_chunk_tokens(int32_t max_s, int32_t mlp_chunk_tokens) noexcept;
     static int32_t resolve_attn_chunk_tokens(int32_t seq_len) noexcept;
+    static int32_t resolve_ho_q_chunk_tokens(int32_t seq_len) noexcept;
 
     static size_t workspace_bytes(
         const H3Config& cfg,
@@ -218,6 +234,9 @@ public:
     const QuantWeightView& out_weight() const { return out_w_; }
     const QuantWeightView& fc1_weight() const { return fc1_w_; }
     const QuantWeightView& fc2_weight() const { return fc2_w_; }
+    const __hip_bfloat16* q_norm_w() const noexcept { return q_norm_w_; }
+    const __hip_bfloat16* k_norm_w() const noexcept { return k_norm_w_; }
+    float qk_norm_weight_max_abs_prod() const noexcept { return qk_norm_max_abs_prod_; }
 
     void set_lora_bypass(
         const kernels::LoraBypassView& qkv,
@@ -337,11 +356,28 @@ private:
         int32_t spark_sink_kv1,
         const kernels::SparkExecOpts* spark_opts) const;
 
+    bool forward_body_chunked_head_outer(
+        __hip_bfloat16* x_inout_bf16,
+        const ModSegment* segments_dev,
+        int32_t n_segments,
+        const float* cos_f32,
+        const float* sin_f32,
+        int32_t S,
+        const H3BlockWorkspace& ws,
+        bool use_spark,
+        float spark_topk,
+        hipStream_t compute_stream,
+        int32_t q_row_start,
+        int32_t spark_sink_kv0,
+        int32_t spark_sink_kv1,
+        const kernels::SparkExecOpts* spark_opts) const;
+
     H3Config cfg_{};
     int layer_idx_ = 0;
     int32_t n_modalities_ = 3;
     bool use_paired_swiglu_ = true;
     bool fc1_interleaved_ = false;
+    float qk_norm_max_abs_prod_ = 0.0f;
 
     const __hip_bfloat16* norm1_w_  = nullptr;
     const __hip_bfloat16* norm2_w_  = nullptr;

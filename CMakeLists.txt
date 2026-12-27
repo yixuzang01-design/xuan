@@ -674,6 +674,29 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_controlnet_prep_cpu.cpp")
     target_link_libraries(test_h3_controlnet_prep_cpu PRIVATE r9700_tier1_parity)
 endif()
 
+# v0.4.1 Gate 2: Pure CPU 3D Cube Permutation, Sink Decoupling, ABM32 & 5-Batch Compaction Proof
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v041_cube_abm32_cpu.cpp")
+    r9700_add_hip_executable(test_v041_cube_abm32_cpu
+        src/models/h3/h3_modules.hip
+        tests/test_v041_cube_abm32_cpu.cpp
+    )
+    if(TARGET test_v041_cube_abm32_cpu)
+        target_link_libraries(test_v041_cube_abm32_cpu PRIVATE r9700_tier1_parity)
+    endif()
+endif()
+
+# v0.4.1 Gate 2: GPU Oracle (Wave 2-A Head-Outer/Compaction + Wave 3-A ABM32 + Wave 3-B Cube/Sentinel)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v041_wave2a_gpu.hip")
+    r9700_add_hip_executable(test_v041_wave2a_gpu
+        src/kernels/rmsnorm_rope.hip
+        src/kernels/attn_dense_wmma.hip
+        src/kernels/attn_spark_wmma.hip
+        src/models/h3/h3_modules.hip
+        src/models/h3/h3_sampler.cpp
+        tests/test_v041_wave2a_gpu.hip
+    )
+endif()
+
 # 5) Single-binary CLI & Single-Queue HTTP Server with full GPU + Tier-1 parity backend
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HIPBLASLT_LIB)
     set(R9700_FULL_PIPELINE_COMMON_SRCS

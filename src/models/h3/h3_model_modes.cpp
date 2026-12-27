@@ -17,6 +17,47 @@ size_t align256_modes(size_t x) {
     return (x + 255ull) & ~255ull;
 }
 
+void build_cube_perm_segments_modes(
+    const H3CondPackage& pkg,
+    const H3NonBlockDims& dims,
+    std::vector<H3CubePermSegment>& out_segs)
+{
+    out_segs.clear();
+    out_segs.reserve(pkg.segments.size());
+    const int32_t pt = std::max<int32_t>(1, dims.patch_t);
+    const int32_t ph = std::max<int32_t>(1, dims.patch_h);
+    const int32_t pw = std::max<int32_t>(1, dims.patch_w);
+    for (const auto& s : pkg.segments) {
+        H3CubePermSegment cs{};
+        cs.start = s.start;
+        cs.stop = s.stop;
+        const auto kind = static_cast<H3SegmentKind>(s.kind_code);
+        if (kind == H3SegmentKind::Video) {
+            const int32_t t = static_cast<int32_t>(pkg.video_shape[2]);
+            const int32_t h = static_cast<int32_t>(pkg.video_shape[3]);
+            const int32_t w = static_cast<int32_t>(pkg.video_shape[4]);
+            cs.t_tok = (t + pt - 1) / pt;
+            cs.h_tok = (h + ph - 1) / ph;
+            cs.w_tok = (w + pw - 1) / pw;
+            cs.is_visual = true;
+            cs.is_target_video = true;
+        } else if (kind == H3SegmentKind::CondVideo &&
+                   s.sub_index >= 0 &&
+                   static_cast<size_t>(s.sub_index) < pkg.cond_videos.size()) {
+            const auto& cv = pkg.cond_videos[static_cast<size_t>(s.sub_index)];
+            const int32_t t = static_cast<int32_t>(cv.shape[2]);
+            const int32_t h = static_cast<int32_t>(cv.shape[3]);
+            const int32_t w = static_cast<int32_t>(cv.shape[4]);
+            cs.t_tok = (t + pt - 1) / pt;
+            cs.h_tok = (h + ph - 1) / ph;
+            cs.w_tok = (w + pw - 1) / pw;
+            cs.is_visual = true;
+            cs.is_target_video = false;
+        }
+        out_segs.push_back(cs);
+    }
+}
+
 void fill_mod_segments_from_spans(
     const std::vector<H3SegmentDesc>& raw_segs,
     const int32_t* text_token_tags,
@@ -170,14 +211,31 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     }
 
     uncond_.static_end_row = 0;
+    uncond_.static_spans.clear();
+    uncond_.first_visual_seg_start = -1;
+    int32_t uncond_max_static_stop = 0;
+    for (const auto& s : uncond_pkg.segments) {
+        const auto kind = static_cast<H3SegmentKind>(s.kind_code);
+        if ((kind == H3SegmentKind::CondVideo || kind == H3SegmentKind::Video) && uncond_.first_visual_seg_start < 0) {
+            uncond_.first_visual_seg_start = s.start;
+        }
+        if (kind != H3SegmentKind::Audio && kind != H3SegmentKind::Video) {
+            if (!uncond_.static_spans.empty() && uncond_.static_spans.back().stop == s.start) {
+                uncond_.static_spans.back().stop = s.stop;
+            } else {
+                uncond_.static_spans.push_back(StaticRowSpan{s.start, s.stop});
+            }
+            uncond_max_static_stop = std::max(uncond_max_static_stop, s.stop);
+        }
+    }
     for (const auto& s : uncond_pkg.segments) {
         const auto kind = static_cast<H3SegmentKind>(s.kind_code);
         if (kind == H3SegmentKind::Audio || kind == H3SegmentKind::Video) break;
         uncond_.static_end_row = s.stop;
     }
     const int32_t uncond_h_static_rows = (opts_.lock_audio && uncond_.has_audio_seg)
-                                             ? std::max(uncond_.static_end_row, uncond_.audio_seg.stop)
-                                             : uncond_.static_end_row;
+                                             ? std::max(uncond_max_static_stop, uncond_.audio_seg.stop)
+                                             : uncond_max_static_stop;
 
     const int32_t shared_max_s = block_ws_.empty() ? 0 : block_ws_[0].max_s;
     uncond_.use_custom_bws = (uncond_.seq_len > shared_max_s);
@@ -188,6 +246,7 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
         2ull * align256_modes(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float)) +
         align256_modes(static_cast<size_t>(std::max<int32_t>(uncond_h_static_rows, 1)) * hidden * sizeof(__hip_bfloat16)) +
         align256_modes(n_mod_segs * sizeof(ModSegment)) +
+        (opts_.cube_sparse ? (2ull * align256_modes(static_cast<size_t>(uncond_.seq_len) * sizeof(int32_t))) : 0ull) +
         (4ull * 1024ull * 1024ull);
 
     if (uncond_.use_custom_bws) {
@@ -206,6 +265,10 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     uncond_.d_h_static = static_cast<__hip_bfloat16*>(
         uncond_.arena.alloc(static_cast<size_t>(std::max<int32_t>(uncond_h_static_rows, 1)) * hidden * sizeof(__hip_bfloat16), 256));
     uncond_.d_mod_segments = static_cast<ModSegment*>(uncond_.arena.alloc(n_mod_segs * sizeof(ModSegment), 256));
+    if (opts_.cube_sparse) {
+        uncond_.d_perm_idx = static_cast<int32_t*>(uncond_.arena.alloc(static_cast<size_t>(uncond_.seq_len) * sizeof(int32_t), 256));
+        uncond_.d_inv_perm_idx = static_cast<int32_t*>(uncond_.arena.alloc(static_cast<size_t>(uncond_.seq_len) * sizeof(int32_t), 256));
+    }
     if (uncond_.use_custom_bws) {
         uncond_.d_h_work = static_cast<__hip_bfloat16*>(
             uncond_.arena.alloc(static_cast<size_t>(uncond_.seq_len) * hidden * sizeof(__hip_bfloat16), 256));
@@ -219,7 +282,8 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     } else {
         uncond_.d_h_work = d_h_work_;
     }
-    if (!uncond_.d_cos || !uncond_.d_sin || !uncond_.d_h_static || !uncond_.d_mod_segments || !uncond_.d_h_work) {
+    if (!uncond_.d_cos || !uncond_.d_sin || !uncond_.d_h_static || !uncond_.d_mod_segments || !uncond_.d_h_work ||
+        (opts_.cube_sparse && (!uncond_.d_perm_idx || !uncond_.d_inv_perm_idx))) {
         release_uncond_branch();
         if (err) *err = "uncond_.arena OOM carving uncond session buffers";
         return false;
@@ -240,8 +304,18 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
         const int32_t tc = static_cast<int32_t>(cv.shape[2]);
         const int32_t hc = ((static_cast<int32_t>(cv.shape[3]) + dims.patch_h - 1) / dims.patch_h) * dims.patch_h;
         const int32_t wc = ((static_cast<int32_t>(cv.shape[4]) + dims.patch_w - 1) / dims.patch_w) * dims.patch_w;
-        u_max_vtok = std::max(u_max_vtok, (tc / dims.patch_t) * (hc / dims.patch_h) * (wc / dims.patch_w));
-        u_max_stage = std::max(u_max_stage, align256_modes(cv.numel * sizeof(float)));
+        const int32_t nt = (tc / dims.patch_t) * (hc / dims.patch_h) * (wc / dims.patch_w);
+        u_max_vtok = std::max(u_max_vtok, nt);
+        size_t cv_stage = align256_modes(cv.numel * sizeof(float));
+        if (opts_.cube_sparse) {
+            cv_stage += align256_modes(static_cast<size_t>(nt) * hidden * sizeof(__hip_bfloat16));
+        }
+        u_max_stage = std::max(u_max_stage, cv_stage);
+    }
+    if (opts_.cube_sparse) {
+        const size_t u_rope_stage = align256_modes(static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double)) +
+                                    2ull * align256_modes(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float));
+        u_max_stage = std::max(u_max_stage, u_rope_stage);
     }
     int32_t u_max_atok = 1;
     for (const auto& ca : uncond_pkg.cond_audios) {
@@ -271,14 +345,52 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     }
     const size_t tmp_mark = tmp_arena.mark();
 
+    // 0. Uncond-branch separate 4x4x4 cube permutation tables (independent seg_offset from Cond)
+    if (opts_.cube_sparse) {
+        std::vector<H3CubePermSegment> u_cube_segs;
+        build_cube_perm_segments_modes(uncond_pkg, dims, u_cube_segs);
+        std::vector<int32_t> h_u_perm;
+        std::vector<int32_t> h_u_inv_perm;
+        build_full_sequence_cube_permutation(uncond_.seq_len, u_cube_segs, h_u_perm, &h_u_inv_perm);
+        if (static_cast<int32_t>(h_u_perm.size()) != uncond_.seq_len ||
+            static_cast<int32_t>(h_u_inv_perm.size()) != uncond_.seq_len ||
+            !io_stage_.h2d(uncond_.d_perm_idx, h_u_perm.data(), static_cast<size_t>(uncond_.seq_len) * sizeof(int32_t), stream_) ||
+            !io_stage_.h2d(uncond_.d_inv_perm_idx, h_u_inv_perm.data(), static_cast<size_t>(uncond_.seq_len) * sizeof(int32_t), stream_)) {
+            release_uncond_branch();
+            if (err) *err = "Failed building/uploading Uncond-branch 4x4x4 cube permutation tables";
+            return false;
+        }
+    }
+
     // 1. Uncond RoPE
     {
         auto* d_pos = static_cast<double*>(tmp_arena.alloc(static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double), 256));
-        if (!d_pos || !io_stage_.h2d(d_pos, uncond_pkg.position_ids, static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double), stream_) ||
-            !non_block_.forward_rope_from_f64(d_pos, uncond_.seq_len, uncond_.d_cos, uncond_.d_sin, stream_) ||
-            hipStreamSynchronize(stream_) != hipSuccess) {
+        if (!d_pos || !io_stage_.h2d(d_pos, uncond_pkg.position_ids, static_cast<size_t>(uncond_.seq_len) * 3 * sizeof(double), stream_)) {
             release_uncond_branch();
-            if (err) *err = "Uncond RoPE computation failed";
+            if (err) *err = "Uncond RoPE H2D staging failed";
+            return false;
+        }
+        if (opts_.cube_sparse) {
+            auto* d_cos_lin = static_cast<float*>(tmp_arena.alloc(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float), 256));
+            auto* d_sin_lin = static_cast<float*>(tmp_arena.alloc(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float), 256));
+            if (!d_cos_lin || !d_sin_lin ||
+                !non_block_.forward_rope_from_f64(d_pos, uncond_.seq_len, d_cos_lin, d_sin_lin, stream_)) {
+                release_uncond_branch();
+                if (err) *err = "Uncond RoPE computation failed";
+                return false;
+            }
+            launch_permute_rows_f32(d_cos_lin, uncond_.d_cos, uncond_.d_perm_idx, uncond_.seq_len, uncond_.seq_len, half_rot, stream_);
+            launch_permute_rows_f32(d_sin_lin, uncond_.d_sin, uncond_.d_perm_idx, uncond_.seq_len, uncond_.seq_len, half_rot, stream_);
+        } else {
+            if (!non_block_.forward_rope_from_f64(d_pos, uncond_.seq_len, uncond_.d_cos, uncond_.d_sin, stream_)) {
+                release_uncond_branch();
+                if (err) *err = "Uncond RoPE computation failed";
+                return false;
+            }
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) {
+            release_uncond_branch();
+            if (err) *err = "Uncond RoPE hipStreamSynchronize failed";
             return false;
         }
     }
@@ -328,12 +440,35 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
                 aug_cv[i] = kAug * cv.data[i] + kNoiseScale * ndist(rng);
             }
             auto* d_cv = static_cast<float*>(tmp_arena.alloc(cv.numel * sizeof(float), 256));
-            if (!d_cv || !io_stage_.h2d(d_cv, aug_cv.data(), cv.numel * sizeof(float), stream_) ||
-                !non_block_.forward_video_patch_embed_fused_bf16(
-                    d_cv, static_cast<int32_t>(cv.shape[2]),
-                    static_cast<int32_t>(cv.shape[3]), static_cast<int32_t>(cv.shape[4]),
-                    dst_seg, stream_, err) ||
-                hipStreamSynchronize(stream_) != hipSuccess) {
+            const int32_t cv_seg_len = s.stop - s.start;
+            if (!d_cv || !io_stage_.h2d(d_cv, aug_cv.data(), cv.numel * sizeof(float), stream_)) {
+                release_uncond_branch();
+                return false;
+            }
+            if (opts_.cube_sparse && cv_seg_len >= 64) {
+                auto* d_cv_lin = static_cast<__hip_bfloat16*>(
+                    tmp_arena.alloc(static_cast<size_t>(cv_seg_len) * hidden * sizeof(__hip_bfloat16), 256));
+                if (!d_cv_lin ||
+                    !non_block_.forward_video_patch_embed_fused_bf16(
+                        d_cv, static_cast<int32_t>(cv.shape[2]),
+                        static_cast<int32_t>(cv.shape[3]), static_cast<int32_t>(cv.shape[4]),
+                        d_cv_lin, stream_, err)) {
+                    release_uncond_branch();
+                    return false;
+                }
+                launch_permute_tokens_bf16(
+                    d_cv_lin, dst_seg, uncond_.d_perm_idx + s.start, cv_seg_len, cv_seg_len,
+                    hidden, stream_, /*index_bias=*/s.start);
+            } else {
+                if (!non_block_.forward_video_patch_embed_fused_bf16(
+                        d_cv, static_cast<int32_t>(cv.shape[2]),
+                        static_cast<int32_t>(cv.shape[3]), static_cast<int32_t>(cv.shape[4]),
+                        dst_seg, stream_, err)) {
+                    release_uncond_branch();
+                    return false;
+                }
+            }
+            if (hipStreamSynchronize(stream_) != hipSuccess) {
                 release_uncond_branch();
                 return false;
             }
@@ -562,6 +697,11 @@ bool H3Model::sample_mode_runtime(
     const bool audio_preembedded = locked_audio_embedded_;
 
     // Compute exact device-resident sampling arena capacity (zero per-step H2D/D2H)
+    const bool use_abm32 = sample_cfg.use_abm32;
+    if (use_abm32 && (!sched.is_abm32 || sched.abm32_sched.steps.size() != sched.steps.size())) {
+        if (err) *err = "sample_mode_runtime: ABM32 schedule build/size mismatch";
+        return false;
+    }
     size_t sample_arena_cap = 0;
     const size_t vid_bytes = align256_modes(std::max<size_t>(video_numel_, 1) * sizeof(float));
     const size_t aud_bytes = align256_modes(std::max<size_t>(audio_numel_, 1) * sizeof(float));
@@ -569,6 +709,7 @@ bool H3Model::sample_mode_runtime(
     if (video_numel_ > 0) {
         sample_arena_cap += vid_bytes; // d_video_x
         if (cfg_active) sample_arena_cap += vid_bytes; // d_v_cond_video
+        if (use_abm32) sample_arena_cap += 2ull * vid_bytes; // d_video_v_hist1, d_video_v_hist2
         if (has_vid_reinject) {
             sample_arena_cap += 3ull * vid_bytes; // d_video_model_in, d_video_clean, d_video_noise
             sample_arena_cap += align256_modes(reinject_engine->video_temporal_mask().size() * sizeof(float));
@@ -577,6 +718,7 @@ bool H3Model::sample_mode_runtime(
     if (audio_numel_ > 0 && !audio_preembedded) {
         sample_arena_cap += aud_bytes; // d_audio_x
         if (cfg_active && !sample_cfg.lock_audio) sample_arena_cap += aud_bytes; // d_v_cond_audio
+        if (use_abm32 && !sample_cfg.lock_audio) sample_arena_cap += 2ull * aud_bytes; // d_audio_v_hist1, d_audio_v_hist2
         if (has_aud_reinject) {
             sample_arena_cap += 3ull * aud_bytes; // d_audio_model_in, d_audio_clean, d_audio_noise
             sample_arena_cap += align256_modes(reinject_engine->audio_temporal_mask().size() * sizeof(float));
@@ -592,6 +734,8 @@ bool H3Model::sample_mode_runtime(
 
     float* d_video_x = nullptr;
     float* d_v_cond_video = nullptr;
+    float* d_video_v_hist1 = nullptr;
+    float* d_video_v_hist2 = nullptr;
     float* d_video_model_in = nullptr;
     float* d_video_clean = nullptr;
     float* d_video_noise = nullptr;
@@ -600,9 +744,21 @@ bool H3Model::sample_mode_runtime(
     if (video_numel_ > 0) {
         d_video_x = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
         if (cfg_active) d_v_cond_video = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
-        if (!d_video_x || (cfg_active && !d_v_cond_video)) {
+        if (use_abm32) {
+            d_video_v_hist1 = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+            d_video_v_hist2 = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+        }
+        if (!d_video_x || (cfg_active && !d_v_cond_video) ||
+            (use_abm32 && (!d_video_v_hist1 || !d_video_v_hist2))) {
             if (err) *err = "sample_arena OOM carving video sampling buffers";
             return false;
+        }
+        if (use_abm32) {
+            if (hipMemsetAsync(d_video_v_hist1, 0, video_numel_ * sizeof(float), stream_) != hipSuccess ||
+                hipMemsetAsync(d_video_v_hist2, 0, video_numel_ * sizeof(float), stream_) != hipSuccess) {
+                if (err) *err = "hipMemsetAsync failed initializing video ABM32 history buffers";
+                return false;
+            }
         }
         if (has_vid_reinject) {
             if (reinject_engine->video_clean_canvas().size() != video_numel_) {
@@ -659,6 +815,8 @@ bool H3Model::sample_mode_runtime(
 
     float* d_audio_x = nullptr;
     float* d_v_cond_audio = nullptr;
+    float* d_audio_v_hist1 = nullptr;
+    float* d_audio_v_hist2 = nullptr;
     float* d_audio_model_in = nullptr;
     float* d_audio_clean = nullptr;
     float* d_audio_noise = nullptr;
@@ -669,9 +827,21 @@ bool H3Model::sample_mode_runtime(
         if (cfg_active && !sample_cfg.lock_audio) {
             d_v_cond_audio = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
         }
-        if (!d_audio_x || (cfg_active && !sample_cfg.lock_audio && !d_v_cond_audio)) {
+        if (use_abm32 && !sample_cfg.lock_audio) {
+            d_audio_v_hist1 = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+            d_audio_v_hist2 = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+        }
+        if (!d_audio_x || (cfg_active && !sample_cfg.lock_audio && !d_v_cond_audio) ||
+            (use_abm32 && !sample_cfg.lock_audio && (!d_audio_v_hist1 || !d_audio_v_hist2))) {
             if (err) *err = "sample_arena OOM carving audio sampling buffers";
             return false;
+        }
+        if (use_abm32 && !sample_cfg.lock_audio) {
+            if (hipMemsetAsync(d_audio_v_hist1, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess ||
+                hipMemsetAsync(d_audio_v_hist2, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess) {
+                if (err) *err = "hipMemsetAsync failed initializing audio ABM32 history buffers";
+                return false;
+            }
         }
         if (has_aud_reinject) {
             if (reinject_engine->audio_clean_canvas().size() != audio_numel_) {
@@ -817,27 +987,96 @@ bool H3Model::sample_mode_runtime(
             }
         }
 
-        if (video_numel_ > 0) {
-            launch_cfg_euler_step_f64acc(
-                d_video_x,
-                has_vid_reinject ? d_video_model_in : nullptr,
-                d_vc_v,
-                sp.need_uncond_pass ? d_video_out_ : nullptr,
-                video_numel_,
-                sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
-                sp.sigma_v, sp.sigma_v_next,
-                d_nan_flag_, stream_);
-        }
-        if (want_aud_vel) {
-            launch_cfg_euler_step_f64acc(
-                d_audio_x,
-                has_aud_reinject ? d_audio_model_in : nullptr,
-                d_vc_a,
-                sp.need_uncond_pass ? d_audio_out_ : nullptr,
-                audio_numel_,
-                sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
-                sp.sigma_a, sp.sigma_a_next,
-                d_nan_flag_, stream_);
+        if (use_abm32) {
+            const H3Abm32StepPlan& abm_sp = sched.abm32_sched.steps[static_cast<size_t>(sp.step)];
+            if (video_numel_ > 0) {
+                if (abm_sp.video.reset_history && sp.step > 0) {
+                    if (hipMemsetAsync(d_video_v_hist1, 0, video_numel_ * sizeof(float), stream_) != hipSuccess ||
+                        hipMemsetAsync(d_video_v_hist2, 0, video_numel_ * sizeof(float), stream_) != hipSuccess) {
+                        if (err) *err = "hipMemsetAsync failed resetting video ABM32 history at pinned knot";
+                        return false;
+                    }
+                }
+                const size_t v_inner_stride = has_vid_reinject
+                    ? (static_cast<size_t>(reinject_engine->video_height()) *
+                       static_cast<size_t>(reinject_engine->video_width()))
+                    : 0u;
+                const size_t v_mask_len = has_vid_reinject
+                    ? static_cast<size_t>(reinject_engine->video_frames())
+                    : 0u;
+                launch_cfg_abm32_pec_step_f64acc(
+                    d_video_x,
+                    has_vid_reinject ? d_video_model_in : nullptr,
+                    d_vc_v,
+                    sp.need_uncond_pass ? d_video_out_ : nullptr,
+                    d_video_v_hist1,
+                    d_video_v_hist2,
+                    video_numel_,
+                    sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                    static_cast<double>(abm_sp.video.c0),
+                    static_cast<double>(abm_sp.video.c1),
+                    static_cast<double>(abm_sp.video.c2),
+                    static_cast<double>(abm_sp.video.dt_euler),
+                    /*update_history=*/true,
+                    has_vid_reinject ? d_video_mask_t : nullptr,
+                    v_inner_stride,
+                    v_mask_len,
+                    d_nan_flag_, stream_);
+            }
+            if (want_aud_vel) {
+                if (abm_sp.audio.reset_history && sp.step > 0) {
+                    if (hipMemsetAsync(d_audio_v_hist1, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess ||
+                        hipMemsetAsync(d_audio_v_hist2, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess) {
+                        if (err) *err = "hipMemsetAsync failed resetting audio ABM32 history at pinned knot";
+                        return false;
+                    }
+                }
+                const size_t a_inner_stride = has_aud_reinject ? 1u : 0u;
+                const size_t a_mask_len = has_aud_reinject
+                    ? static_cast<size_t>(reinject_engine->audio_length())
+                    : 0u;
+                launch_cfg_abm32_pec_step_f64acc(
+                    d_audio_x,
+                    has_aud_reinject ? d_audio_model_in : nullptr,
+                    d_vc_a,
+                    sp.need_uncond_pass ? d_audio_out_ : nullptr,
+                    d_audio_v_hist1,
+                    d_audio_v_hist2,
+                    audio_numel_,
+                    sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                    static_cast<double>(abm_sp.audio.c0),
+                    static_cast<double>(abm_sp.audio.c1),
+                    static_cast<double>(abm_sp.audio.c2),
+                    static_cast<double>(abm_sp.audio.dt_euler),
+                    /*update_history=*/true,
+                    has_aud_reinject ? d_audio_mask_l : nullptr,
+                    a_inner_stride,
+                    a_mask_len,
+                    d_nan_flag_, stream_);
+            }
+        } else {
+            if (video_numel_ > 0) {
+                launch_cfg_euler_step_f64acc(
+                    d_video_x,
+                    has_vid_reinject ? d_video_model_in : nullptr,
+                    d_vc_v,
+                    sp.need_uncond_pass ? d_video_out_ : nullptr,
+                    video_numel_,
+                    sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                    sp.sigma_v, sp.sigma_v_next,
+                    d_nan_flag_, stream_);
+            }
+            if (want_aud_vel) {
+                launch_cfg_euler_step_f64acc(
+                    d_audio_x,
+                    has_aud_reinject ? d_audio_model_in : nullptr,
+                    d_vc_a,
+                    sp.need_uncond_pass ? d_audio_out_ : nullptr,
+                    audio_numel_,
+                    sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                    sp.sigma_a, sp.sigma_a_next,
+                    d_nan_flag_, stream_);
+            }
         }
 
         if (has_vid_reinject) {

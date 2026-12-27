@@ -1855,7 +1855,8 @@ void writeback_audio_post_step_f64acc_kernel(
 }
 
 // W4-MODULES: Dual-Clock b-Exact ABM32-PEC fused single-step kernel (FP64 accumulation).
-// Red-team guardrail: d_mask_t != nullptr && mask > 0.0f strictly forces 1st-order Euler.
+// Red-team guardrail #2: d_mask_t != nullptr && mask > 0.0f strictly forces 1st-order Euler
+// (c0 = dt_euler, c1 = 0, c2 = 0) with zero x_prev drift.
 __global__ __launch_bounds__(256)
 void cfg_abm32_pec_step_f64acc_kernel(
     float* __restrict__ d_x_inout,
@@ -1880,8 +1881,9 @@ void cfg_abm32_pec_step_f64acc_kernel(
     if (idx >= n) return;
 
     const float* x_src = d_x_model_in ? d_x_model_in : d_x_inout;
+    const float x_cur_f = x_src[idx];
     const float vc_f = d_v_cond[idx];
-    bool bad = (!isfinite(vc_f)) || (!isfinite(cfg_scale)) || (cfg_scale < 0.0f);
+    bool bad = (!isfinite(x_cur_f)) || (!isfinite(vc_f)) || (!isfinite(cfg_scale)) || (cfg_scale < 0.0f);
     float v0_f = vc_f;
     if (cfg_scale > 1.0f && d_v_uncond != nullptr) {
         const float vu_f = d_v_uncond[idx];
@@ -1892,8 +1894,10 @@ void cfg_abm32_pec_step_f64acc_kernel(
         bad = bad || !isfinite(v0_f);
     }
 
-    const float v1_f = d_v_hist1 ? d_v_hist1[idx] : 0.0f;
-    const float v2_f = d_v_hist2 ? d_v_hist2[idx] : 0.0f;
+    const bool need_v1 = (d_v_hist1 != nullptr) && ((c1 != 0.0) || (update_history && d_v_hist2 != nullptr));
+    const bool need_v2 = (d_v_hist2 != nullptr) && (c2 != 0.0);
+    const float v1_f = need_v1 ? d_v_hist1[idx] : 0.0f;
+    const float v2_f = need_v2 ? d_v_hist2[idx] : 0.0f;
 
     bool force_euler = false;
     if (d_mask_t != nullptr) {
@@ -1903,7 +1907,9 @@ void cfg_abm32_pec_step_f64acc_kernel(
                 ? (idx % mask_len)
                 : ((idx / mask_inner_stride) % mask_len);
         }
-        force_euler = (d_mask_t[m_idx] > 0.0f);
+        const float m_val = d_mask_t[m_idx];
+        bad = bad || !isfinite(m_val);
+        force_euler = (m_val > 0.0f);
     }
 
     double step_delta = 0.0;
@@ -1916,7 +1922,7 @@ void cfg_abm32_pec_step_f64acc_kernel(
         step_delta = (d0 + d1) + d2;
     }
 
-    const float out_f = static_cast<float>(static_cast<double>(x_src[idx]) + step_delta);
+    const float out_f = static_cast<float>(static_cast<double>(x_cur_f) + step_delta);
     bad = bad || !isfinite(out_f);
     d_x_inout[idx] = out_f;
 
@@ -1934,7 +1940,20 @@ void cfg_abm32_pec_step_f64acc_kernel(
     }
 }
 
-// W4-MODULES: 128-bit vectorized forward token permutation (with optional indirect linear ctrl residual).
+__device__ __forceinline__ uint32_t add_scaled_bf16x2_u32(uint32_t x_u32, uint32_t c_u32, float scale) {
+    const float x_lo = __builtin_bit_cast(float, (x_u32 & 0xFFFFu) << 16);
+    const float x_hi = __builtin_bit_cast(float, x_u32 & 0xFFFF0000u);
+    const float c_lo = __builtin_bit_cast(float, (c_u32 & 0xFFFFu) << 16);
+    const float c_hi = __builtin_bit_cast(float, c_u32 & 0xFFFF0000u);
+    const __hip_bfloat16 o_lo = __float2bfloat16(x_lo + scale * c_lo);
+    const __hip_bfloat16 o_hi = __float2bfloat16(x_hi + scale * c_hi);
+    uint16_t lo_u = 0, hi_u = 0;
+    __builtin_memcpy(&lo_u, &o_lo, sizeof(uint16_t));
+    __builtin_memcpy(&hi_u, &o_hi, sizeof(uint16_t));
+    return static_cast<uint32_t>(lo_u) | (static_cast<uint32_t>(hi_u) << 16);
+}
+
+// W4-MODULES: 128-bit vectorized forward/inverse token permutation (with optional indirect linear ctrl residual).
 template <bool InverseScatter>
 __global__ __launch_bounds__(256)
 void permute_tokens_bf16_kernel(
@@ -1946,12 +1965,13 @@ void permute_tokens_bf16_kernel(
     int32_t hidden,
     const __hip_bfloat16* __restrict__ d_ctrl_embed_linear_bf16,
     int32_t ctrl_tokens,
-    float ctrl_scale)
+    float ctrl_scale,
+    int32_t index_bias)
 {
     const int32_t p = static_cast<int32_t>(blockIdx.x);
     if (p >= num_tokens) return;
 
-    const int32_t lin = perm_idx[p];
+    const int32_t lin = perm_idx[p] - index_bias;
     if (lin < 0 || lin >= other_tokens) return;
 
     const int32_t src_tok = InverseScatter ? p : lin;
@@ -1984,13 +2004,10 @@ void permute_tokens_bf16_kernel(
                 const uint4 s_u = sv[v];
                 const uint4 c_u = cv[v];
                 uint4 o_u;
-                const __hip_bfloat16* sp = reinterpret_cast<const __hip_bfloat16*>(&s_u);
-                const __hip_bfloat16* cp = reinterpret_cast<const __hip_bfloat16*>(&c_u);
-                __hip_bfloat16* op = reinterpret_cast<__hip_bfloat16*>(&o_u);
-                #pragma unroll
-                for (int32_t j = 0; j < 8; ++j) {
-                    op[j] = __float2bfloat16(__bfloat162float(sp[j]) + ctrl_scale * __bfloat162float(cp[j]));
-                }
+                o_u.x = add_scaled_bf16x2_u32(s_u.x, c_u.x, ctrl_scale);
+                o_u.y = add_scaled_bf16x2_u32(s_u.y, c_u.y, ctrl_scale);
+                o_u.z = add_scaled_bf16x2_u32(s_u.z, c_u.z, ctrl_scale);
+                o_u.w = add_scaled_bf16x2_u32(s_u.w, c_u.w, ctrl_scale);
                 dv[v] = o_u;
             }
         }
@@ -2017,12 +2034,13 @@ void add_indexed_residual_bf16_kernel(
     int32_t num_tokens,
     int32_t ctrl_tokens,
     int32_t hidden,
-    float ctrl_scale)
+    float ctrl_scale,
+    int32_t index_bias)
 {
     const int32_t p = static_cast<int32_t>(blockIdx.x);
     if (p >= num_tokens) return;
 
-    const int32_t lin = perm_idx[p];
+    const int32_t lin = perm_idx[p] - index_bias;
     if (lin < 0 || lin >= ctrl_tokens) return;
 
     __hip_bfloat16* x_row = x_perm_bf16 + static_cast<int64_t>(p) * hidden;
@@ -2041,13 +2059,10 @@ void add_indexed_residual_bf16_kernel(
             const uint4 x_u = xv[v];
             const uint4 c_u = cv[v];
             uint4 o_u;
-            const __hip_bfloat16* xp = reinterpret_cast<const __hip_bfloat16*>(&x_u);
-            const __hip_bfloat16* cp = reinterpret_cast<const __hip_bfloat16*>(&c_u);
-            __hip_bfloat16* op = reinterpret_cast<__hip_bfloat16*>(&o_u);
-            #pragma unroll
-            for (int32_t j = 0; j < 8; ++j) {
-                op[j] = __float2bfloat16(__bfloat162float(xp[j]) + ctrl_scale * __bfloat162float(cp[j]));
-            }
+            o_u.x = add_scaled_bf16x2_u32(x_u.x, c_u.x, ctrl_scale);
+            o_u.y = add_scaled_bf16x2_u32(x_u.y, c_u.y, ctrl_scale);
+            o_u.z = add_scaled_bf16x2_u32(x_u.z, c_u.z, ctrl_scale);
+            o_u.w = add_scaled_bf16x2_u32(x_u.w, c_u.w, ctrl_scale);
             xv[v] = o_u;
         }
     } else {
@@ -2058,7 +2073,8 @@ void add_indexed_residual_bf16_kernel(
     }
 }
 
-// W4-MODULES: 128-bit vectorized forward row permutation for F32 buffers (e.g. RoPE cos/sin).
+// W4-MODULES: 128-bit vectorized forward row permutation for F32 buffers (e.g. RoPE cos/sin [S, 48]).
+// Uses 8 Wave32 waves per 256-thread block (1 wave per token) for high occupancy on small row_dim.
 __global__ __launch_bounds__(256)
 void permute_rows_f32_kernel(
     const float* __restrict__ in_linear_f32,
@@ -2066,17 +2082,20 @@ void permute_rows_f32_kernel(
     const int32_t* __restrict__ perm_idx,
     int32_t num_tokens,
     int32_t src_tokens,
-    int32_t row_dim)
+    int32_t row_dim,
+    int32_t index_bias)
 {
-    const int32_t p = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane = tid & 31;
+    const int32_t p = static_cast<int32_t>(blockIdx.x) * 8 + wave_id;
     if (p >= num_tokens) return;
 
-    const int32_t lin = perm_idx[p];
+    const int32_t lin = perm_idx[p] - index_bias;
     if (lin < 0 || lin >= src_tokens) return;
 
     const float* src_row = in_linear_f32 + static_cast<int64_t>(lin) * row_dim;
     float* dst_row = out_perm_f32 + static_cast<int64_t>(p) * row_dim;
-    const int32_t tid = static_cast<int32_t>(threadIdx.x);
 
     const bool vec_ok =
         ((row_dim & 3) == 0) &&
@@ -2086,11 +2105,92 @@ void permute_rows_f32_kernel(
         const int32_t n_vec = row_dim >> 2;
         const float4* sv = reinterpret_cast<const float4*>(src_row);
         float4* dv = reinterpret_cast<float4*>(dst_row);
+        for (int32_t v = lane; v < n_vec; v += 32) {
+            dv[v] = sv[v];
+        }
+    } else {
+        for (int32_t c = lane; c < row_dim; c += 32) {
+            dst_row[c] = src_row[c];
+        }
+    }
+}
+
+// W4-MODULES: 128-bit vectorized BF16 token-segment copy.
+__global__ __launch_bounds__(256)
+void copy_segment_bf16_kernel(
+    const __hip_bfloat16* __restrict__ src_bf16,
+    __hip_bfloat16* __restrict__ dst_bf16,
+    int32_t src_row_offset,
+    int32_t dst_row_offset,
+    int32_t num_rows,
+    int32_t hidden)
+{
+    const int32_t r = static_cast<int32_t>(blockIdx.x);
+    if (r >= num_rows) return;
+
+    const __hip_bfloat16* src_row = src_bf16 + static_cast<int64_t>(src_row_offset + r) * hidden;
+    __hip_bfloat16* dst_row = dst_bf16 + static_cast<int64_t>(dst_row_offset + r) * hidden;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    const bool vec_ok =
+        ((hidden & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_row) & 15u) == 0u);
+    if (vec_ok) {
+        const int32_t n_vec = hidden >> 3;
+        const uint4* sv = reinterpret_cast<const uint4*>(src_row);
+        uint4* dv = reinterpret_cast<uint4*>(dst_row);
         for (int32_t v = tid; v < n_vec; v += 256) {
             dv[v] = sv[v];
         }
     } else {
-        for (int32_t c = tid; c < row_dim; c += 256) {
+        for (int32_t c = tid; c < hidden; c += 256) {
+            dst_row[c] = src_row[c];
+        }
+    }
+}
+
+// W4-MODULES: Single-launch two-segment static BF16 restore for decoupled layout.
+__global__ __launch_bounds__(256)
+void restore_static_segments_bf16_kernel(
+    const __hip_bfloat16* __restrict__ src_static_bf16,
+    __hip_bfloat16* __restrict__ dst_work_bf16,
+    int32_t span1_rows,
+    int32_t span2_src_offset,
+    int32_t span2_dst_offset,
+    int32_t span2_rows,
+    int32_t hidden)
+{
+    const int32_t idx = static_cast<int32_t>(blockIdx.x);
+    int32_t src_r = 0;
+    int32_t dst_r = 0;
+    if (idx < span1_rows) {
+        src_r = idx;
+        dst_r = idx;
+    } else {
+        const int32_t j = idx - span1_rows;
+        if (j >= span2_rows) return;
+        src_r = span2_src_offset + j;
+        dst_r = span2_dst_offset + j;
+    }
+
+    const __hip_bfloat16* src_row = src_static_bf16 + static_cast<int64_t>(src_r) * hidden;
+    __hip_bfloat16* dst_row = dst_work_bf16 + static_cast<int64_t>(dst_r) * hidden;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    const bool vec_ok =
+        ((hidden & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(src_row) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(dst_row) & 15u) == 0u);
+    if (vec_ok) {
+        const int32_t n_vec = hidden >> 3;
+        const uint4* sv = reinterpret_cast<const uint4*>(src_row);
+        uint4* dv = reinterpret_cast<uint4*>(dst_row);
+        for (int32_t v = tid; v < n_vec; v += 256) {
+            dv[v] = sv[v];
+        }
+    } else {
+        for (int32_t c = tid; c < hidden; c += 256) {
             dst_row[c] = src_row[c];
         }
     }
@@ -2602,7 +2702,7 @@ void launch_cfg_abm32_pec_step_f64acc(
         d_mask_t, safe_stride, mask_len, d_nan_flag);
 }
 
-void build_cube4x4x4_perm_table_host(
+void build_phase_aligned_4x4x4_cube_permutation(
     int32_t t_tok,
     int32_t h_tok,
     int32_t w_tok,
@@ -2622,15 +2722,93 @@ void build_cube4x4x4_perm_table_host(
     const int32_t h_full = (h_tok / 4) * 4;
     const int32_t w_full = (w_tok / 4) * 4;
 
-    std::vector<int32_t> shell_tokens;
+    auto lin_idx = [&](int32_t t, int32_t h, int32_t w) -> int32_t {
+        return base_linear_index + (t * h_tok + h) * w_tok + w;
+    };
+
     const int32_t interior_total = t_full * h_full * w_full;
+    std::vector<int32_t> shell_tokens;
     shell_tokens.reserve(static_cast<size_t>(total - interior_total));
-    for (int32_t t = 0; t < t_tok; ++t) {
-        for (int32_t h = 0; h < h_tok; ++h) {
-            for (int32_t w = 0; w < w_tok; ++w) {
-                if (t >= t_full || h >= h_full || w >= w_full) {
-                    shell_tokens.push_back(base_linear_index + (t * h_tok + h) * w_tok + w);
+
+    auto emit_brick = [&](int32_t t0, int32_t t1, int32_t h0, int32_t h1, int32_t w0, int32_t w1) {
+        for (int32_t t = t0; t < t1; ++t) {
+            for (int32_t h = h0; h < h1; ++h) {
+                for (int32_t w = w0; w < w1; ++w) {
+                    shell_tokens.push_back(lin_idx(t, h, w));
                 }
+            }
+        }
+    };
+
+    // Partition boundary shell along the 3 orthogonal boundary faces/slabs into compact local
+    // bricks (never flattened into screen-spanning strips), with serpentine scan to preserve
+    // spatial locality across adjacent bricks:
+    //   Face 1 (W-slab): t in [0, t_full), h in [0, h_full), w in [w_full, w_tok)
+    //   Face 2 (H-slab): t in [0, t_full), h in [h_full, h_tok), w in [0, w_tok)
+    //   Face 3 (T-slab): t in [t_full, t_tok), h in [0, h_tok), w in [0, w_tok)
+    const int32_t rem_w = w_tok - w_full;
+    if (rem_w > 0 && t_full > 0 && h_full > 0) {
+        const int32_t bt = 4;
+        const int32_t bh = (rem_w == 1) ? 16 : ((rem_w == 2) ? 8 : 4);
+        const int32_t h_aligned = (h_full / bh) * bh;
+        int32_t band = 0;
+        for (int32_t ct = 0; ct < t_full; ct += bt, ++band) {
+            const int32_t n_hb = h_aligned / bh;
+            for (int32_t bi = 0; bi < n_hb; ++bi) {
+                const int32_t ch = ((band & 1) == 0 ? bi : (n_hb - 1 - bi)) * bh;
+                emit_brick(ct, ct + bt, ch, ch + bh, w_full, w_tok);
+            }
+        }
+        if (h_aligned < h_full) {
+            for (int32_t ct = 0; ct < t_full; ct += bt) {
+                emit_brick(ct, ct + bt, h_aligned, h_full, w_full, w_tok);
+            }
+        }
+    }
+
+    const int32_t rem_h = h_tok - h_full;
+    if (rem_h > 0 && t_full > 0) {
+        const int32_t bt = 4;
+        const int32_t bw = (rem_h == 1) ? 16 : ((rem_h == 2) ? 8 : 4);
+        const int32_t w_aligned = (w_tok / bw) * bw;
+        int32_t band = 0;
+        for (int32_t ct = 0; ct < t_full; ct += bt, ++band) {
+            const int32_t n_wb = w_aligned / bw;
+            for (int32_t bi = 0; bi < n_wb; ++bi) {
+                const int32_t cw = ((band & 1) == 0 ? bi : (n_wb - 1 - bi)) * bw;
+                emit_brick(ct, ct + bt, h_full, h_tok, cw, cw + bw);
+            }
+        }
+        if (w_aligned < w_tok) {
+            for (int32_t ct = 0; ct < t_full; ct += bt) {
+                emit_brick(ct, ct + bt, h_full, h_tok, w_aligned, w_tok);
+            }
+        }
+    }
+
+    const int32_t rem_t = t_tok - t_full;
+    if (rem_t > 0) {
+        const int32_t bh = (rem_t == 1) ? 8 : 4;
+        const int32_t bw = (rem_t == 3) ? 4 : 8;
+        const int32_t h_aligned = (h_tok / bh) * bh;
+        const int32_t w_aligned = (w_tok / bw) * bw;
+        int32_t band = 0;
+        for (int32_t ch = 0; ch < h_aligned; ch += bh, ++band) {
+            const int32_t n_wb = w_aligned / bw;
+            for (int32_t bi = 0; bi < n_wb; ++bi) {
+                const int32_t cw = ((band & 1) == 0 ? bi : (n_wb - 1 - bi)) * bw;
+                emit_brick(t_full, t_tok, ch, ch + bh, cw, cw + bw);
+            }
+        }
+        if (w_aligned < w_tok && h_aligned > 0) {
+            for (int32_t ch = 0; ch < h_aligned; ch += bh) {
+                emit_brick(t_full, t_tok, ch, ch + bh, w_aligned, w_tok);
+            }
+        }
+        if (h_aligned < h_tok) {
+            for (int32_t cw = 0; cw < w_tok; cw += bw) {
+                const int32_t cw_end = std::min(cw + bw, w_tok);
+                emit_brick(t_full, t_tok, h_aligned, h_tok, cw, cw_end);
             }
         }
     }
@@ -2643,8 +2821,7 @@ void build_cube4x4x4_perm_table_host(
                 for (int32_t dt = 0; dt < 4; ++dt) {
                     for (int32_t dh = 0; dh < 4; ++dh) {
                         for (int32_t dw = 0; dw < 4; ++dw) {
-                            const int32_t lin = ((ct + dt) * h_tok + (ch + dh)) * w_tok + (cw + dw);
-                            cube_tokens.push_back(base_linear_index + lin);
+                            cube_tokens.push_back(lin_idx(ct + dt, ch + dh, cw + dw));
                         }
                     }
                 }
@@ -2659,32 +2836,20 @@ void build_cube4x4x4_perm_table_host(
     const int32_t cube_n = static_cast<int32_t>(cube_tokens.size());
 
     if (shell_n >= phase) {
-        for (int32_t i = 0; i < phase; ++i) {
+        // Place the trailing `phase` shell tokens first so both the interior 4x4x4 cubes AND
+        // the leading 64-token local shell bricks align to 64-token Spark Attention boundaries.
+        const int32_t split = shell_n - phase;
+        for (int32_t i = split; i < shell_n; ++i) {
             out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
         }
         for (int32_t i = 0; i < cube_n; ++i) {
             out_perm_idx.push_back(cube_tokens[static_cast<size_t>(i)]);
         }
-        for (int32_t i = phase; i < shell_n; ++i) {
+        for (int32_t i = 0; i < split; ++i) {
             out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
-        }
-    } else if (cube_n >= 64) {
-        // Borrow (phase - shell_n) tokens from the last 4x4x4 cube to phase-align all preceding cubes.
-        const int32_t borrow = phase - shell_n;
-        const int32_t aligned_cube_n = cube_n - 64;
-        for (int32_t i = 0; i < shell_n; ++i) {
-            out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
-        }
-        for (int32_t i = 0; i < borrow; ++i) {
-            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(aligned_cube_n + i)]);
-        }
-        for (int32_t i = 0; i < aligned_cube_n; ++i) {
-            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(i)]);
-        }
-        for (int32_t i = borrow; i < 64; ++i) {
-            out_perm_idx.push_back(cube_tokens[static_cast<size_t>(aligned_cube_n + i)]);
         }
     } else {
+        // Keep every 4x4x4 interior cube intact and contiguous when shell_n < phase.
         for (int32_t i = 0; i < shell_n; ++i) {
             out_perm_idx.push_back(shell_tokens[static_cast<size_t>(i)]);
         }
@@ -2704,6 +2869,69 @@ void build_cube4x4x4_perm_table_host(
     }
 }
 
+void build_cube4x4x4_perm_table_host(
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t seg_offset,
+    int32_t base_linear_index,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx)
+{
+    build_phase_aligned_4x4x4_cube_permutation(
+        t_tok, h_tok, w_tok, seg_offset, base_linear_index, out_perm_idx, out_inv_perm_idx);
+}
+
+void build_full_sequence_cube_permutation(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx)
+{
+    out_perm_idx.clear();
+    if (out_inv_perm_idx) out_inv_perm_idx->clear();
+    if (seq_len <= 0) return;
+
+    out_perm_idx.resize(static_cast<size_t>(seq_len));
+    for (int32_t i = 0; i < seq_len; ++i) {
+        out_perm_idx[static_cast<size_t>(i)] = i;
+    }
+
+    std::vector<int32_t> seg_perm;
+    for (const auto& seg : segments) {
+        if (!seg.is_visual) continue;
+        if (seg.start < 0 || seg.stop <= seg.start || seg.stop > seq_len) continue;
+        const int32_t seg_len = seg.stop - seg.start;
+        if (seg.t_tok <= 0 || seg.h_tok <= 0 || seg.w_tok <= 0) continue;
+        if (static_cast<int64_t>(seg.t_tok) * seg.h_tok * seg.w_tok != seg_len) continue;
+        if (!seg.is_target_video && seg_len < 64) continue;
+
+        build_phase_aligned_4x4x4_cube_permutation(
+            seg.t_tok,
+            seg.h_tok,
+            seg.w_tok,
+            /*seg_offset=*/seg.start,
+            /*base_linear_index=*/seg.start,
+            seg_perm,
+            nullptr);
+        if (static_cast<int32_t>(seg_perm.size()) == seg_len) {
+            for (int32_t k = 0; k < seg_len; ++k) {
+                out_perm_idx[static_cast<size_t>(seg.start + k)] = seg_perm[static_cast<size_t>(k)];
+            }
+        }
+    }
+
+    if (out_inv_perm_idx) {
+        out_inv_perm_idx->assign(static_cast<size_t>(seq_len), -1);
+        for (int32_t p = 0; p < seq_len; ++p) {
+            const int32_t lin = out_perm_idx[static_cast<size_t>(p)];
+            if (lin >= 0 && lin < seq_len) {
+                (*out_inv_perm_idx)[static_cast<size_t>(lin)] = p;
+            }
+        }
+    }
+}
+
 void launch_permute_tokens_bf16(
     const __hip_bfloat16* in_linear_bf16,
     __hip_bfloat16* out_perm_bf16,
@@ -2714,13 +2942,14 @@ void launch_permute_tokens_bf16(
     const __hip_bfloat16* d_ctrl_embed_linear_bf16,
     int32_t ctrl_tokens,
     float ctrl_scale,
-    hipStream_t stream)
+    hipStream_t stream,
+    int32_t index_bias)
 {
     if (num_tokens <= 0 || src_tokens <= 0 || hidden <= 0) return;
     if (!in_linear_bf16 || !out_perm_bf16 || !perm_idx) return;
     permute_tokens_bf16_kernel<false><<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
         in_linear_bf16, out_perm_bf16, perm_idx, num_tokens, src_tokens, hidden,
-        d_ctrl_embed_linear_bf16, ctrl_tokens, ctrl_scale);
+        d_ctrl_embed_linear_bf16, ctrl_tokens, ctrl_scale, index_bias);
 }
 
 void launch_unpermute_tokens_bf16(
@@ -2733,13 +2962,32 @@ void launch_unpermute_tokens_bf16(
     const __hip_bfloat16* d_ctrl_embed_linear_bf16,
     int32_t ctrl_tokens,
     float ctrl_scale,
-    hipStream_t stream)
+    hipStream_t stream,
+    int32_t index_bias)
 {
     if (num_tokens <= 0 || dst_tokens <= 0 || hidden <= 0) return;
     if (!in_perm_bf16 || !out_linear_bf16 || !perm_idx) return;
     permute_tokens_bf16_kernel<true><<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
         in_perm_bf16, out_linear_bf16, perm_idx, num_tokens, dst_tokens, hidden,
-        d_ctrl_embed_linear_bf16, ctrl_tokens, ctrl_scale);
+        d_ctrl_embed_linear_bf16, ctrl_tokens, ctrl_scale, index_bias);
+}
+
+void launch_add_ctrl_embed_permuted_bf16(
+    __hip_bfloat16* x_perm_bf16,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t ctrl_tokens,
+    int32_t hidden,
+    float ctrl_scale,
+    hipStream_t stream,
+    int32_t index_bias)
+{
+    if (num_tokens <= 0 || ctrl_tokens <= 0 || hidden <= 0 || ctrl_scale == 0.0f) return;
+    if (!x_perm_bf16 || !d_ctrl_embed_linear_bf16 || !perm_idx) return;
+    add_indexed_residual_bf16_kernel<<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
+        x_perm_bf16, d_ctrl_embed_linear_bf16, perm_idx, num_tokens, ctrl_tokens, hidden,
+        ctrl_scale, index_bias);
 }
 
 void launch_add_indexed_residual_bf16(
@@ -2750,12 +2998,12 @@ void launch_add_indexed_residual_bf16(
     int32_t ctrl_tokens,
     int32_t hidden,
     float ctrl_scale,
-    hipStream_t stream)
+    hipStream_t stream,
+    int32_t index_bias)
 {
-    if (num_tokens <= 0 || ctrl_tokens <= 0 || hidden <= 0 || ctrl_scale == 0.0f) return;
-    if (!x_perm_bf16 || !d_ctrl_embed_linear_bf16 || !perm_idx) return;
-    add_indexed_residual_bf16_kernel<<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
-        x_perm_bf16, d_ctrl_embed_linear_bf16, perm_idx, num_tokens, ctrl_tokens, hidden, ctrl_scale);
+    launch_add_ctrl_embed_permuted_bf16(
+        x_perm_bf16, d_ctrl_embed_linear_bf16, perm_idx, num_tokens, ctrl_tokens, hidden,
+        ctrl_scale, stream, index_bias);
 }
 
 void launch_permute_rows_f32(
@@ -2765,12 +3013,48 @@ void launch_permute_rows_f32(
     int32_t num_tokens,
     int32_t src_tokens,
     int32_t row_dim,
-    hipStream_t stream)
+    hipStream_t stream,
+    int32_t index_bias)
 {
     if (num_tokens <= 0 || src_tokens <= 0 || row_dim <= 0) return;
     if (!in_linear_f32 || !out_perm_f32 || !perm_idx) return;
-    permute_rows_f32_kernel<<<static_cast<uint32_t>(num_tokens), 256, 0, stream>>>(
-        in_linear_f32, out_perm_f32, perm_idx, num_tokens, src_tokens, row_dim);
+    const uint32_t blocks = static_cast<uint32_t>((num_tokens + 7) / 8);
+    permute_rows_f32_kernel<<<blocks, 256, 0, stream>>>(
+        in_linear_f32, out_perm_f32, perm_idx, num_tokens, src_tokens, row_dim, index_bias);
+}
+
+void launch_copy_segment_bf16(
+    const __hip_bfloat16* src_bf16,
+    __hip_bfloat16* dst_bf16,
+    int32_t src_row_offset,
+    int32_t dst_row_offset,
+    int32_t num_rows,
+    int32_t hidden,
+    hipStream_t stream)
+{
+    if (num_rows <= 0 || hidden <= 0 || src_row_offset < 0 || dst_row_offset < 0) return;
+    if (!src_bf16 || !dst_bf16) return;
+    copy_segment_bf16_kernel<<<static_cast<uint32_t>(num_rows), 256, 0, stream>>>(
+        src_bf16, dst_bf16, src_row_offset, dst_row_offset, num_rows, hidden);
+}
+
+void launch_restore_static_segments_bf16(
+    const __hip_bfloat16* src_static_bf16,
+    __hip_bfloat16* dst_work_bf16,
+    int32_t span1_rows,
+    int32_t span2_src_offset,
+    int32_t span2_dst_offset,
+    int32_t span2_rows,
+    int32_t hidden,
+    hipStream_t stream)
+{
+    const int32_t s1 = std::max(0, span1_rows);
+    const int32_t s2 = std::max(0, span2_rows);
+    const int32_t total = s1 + s2;
+    if (total <= 0 || hidden <= 0 || !src_static_bf16 || !dst_work_bf16) return;
+    if (s2 > 0 && (span2_src_offset < 0 || span2_dst_offset < 0)) return;
+    restore_static_segments_bf16_kernel<<<static_cast<uint32_t>(total), 256, 0, stream>>>(
+        src_static_bf16, dst_work_bf16, s1, span2_src_offset, span2_dst_offset, s2, hidden);
 }
 
 } // namespace r9700::models::h3

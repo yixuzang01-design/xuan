@@ -110,6 +110,9 @@ void print_usage() {
               << "    [--lora path[:strength]] [--pass2-lora path[:strength]] [--cfg F] [--pass2-cfg F]\n"
               << "    [--seed N] [--steps N] [--dense-steps N] [--spark-topk F] [--reuse-kv 0|1 (experimental)]\n"
               << "    [--spark-topk-schedule SPEC] [--pass2-spark-topk-schedule SPEC] [--spark-layer-mask-reuse 1|2] (opt-in Track B; default off)\n"
+              << "    [--solver euler|abm32] [--abm32-gamma F] [--pass2-abm32-gamma F] (opt-in Wave 3-A; default euler)\n"
+              << "    [--cube-sparse | --no-cube-sparse] [--cube-keep F] [--sink-decouple | --no-sink-decouple]\n"
+              << "    [--outlier-protect | --no-outlier-protect] [--fast-master] (opt-in Wave 3; all default off)\n"
               << "    [--controlnet path] [--control-video mp4 | --control-image img] [--control-mode depth|canny|pose|tile|inpaint]\n"
               << "    [--control-strength F] [--control-start F] [--control-end F] [--control-inpaint-mask path] [--control-source-video mp4] [--pass2-controlnet 0|1]\n"
               << "    [--prompt-cache-dir dir] [--no-prompt-cache] [--keep-qwen-pagecache]\n"
@@ -405,6 +408,11 @@ std::string format_parity_plan_text(const FullModeExecutionPlan& plan, const Tie
        << " lossless_only=true int4_rejected=true\n"
        << "  steps=" << r.steps << " dense_steps=" << r.dense_steps << " cfg=" << r.cfg
        << " shift_v=" << r.shift_v << " shift_a=" << r.shift_a
+       << " solver=" << r.solver << " abm32_gamma=" << r.abm32_gamma
+       << " cube_sparse=" << (r.cube_sparse ? "true" : "false")
+       << " sink_decouple=" << (r.sink_decouple ? "true" : "false")
+       << " outlier_protect=" << (r.outlier_protect ? "true" : "false")
+       << " fast_master=" << (r.fast_master ? "true" : "false")
        << " video_vae_mode=" << r.video_vae_mode
        << " seed=" << r.seed << " loras=" << r.loras.size()
        << " keyframes=" << v.keyframes.size()

@@ -403,11 +403,49 @@ void launch_cfg_abm32_pec_step_f64acc(
     uint32_t* d_nan_flag,
     hipStream_t stream);
 
+// W4-MODULES: Segment descriptor for full-sequence 4x4x4 cube permutation (supports Text,
+// RefAudio, Audio, multiple RV2V multi-frame CondVideo segments, and target Video).
+// Non-visual segments set is_visual = false and remain at identity [start..stop).
+struct H3CubePermSegment {
+    int32_t start = 0;            // Inclusive token offset in packed sequence [0..seq_len)
+    int32_t stop = 0;             // Exclusive token offset in packed sequence (0..seq_len]
+    int32_t t_tok = 0;            // Patched temporal tokens (T / pt) for CondVideo / Video
+    int32_t h_tok = 0;            // Patched height tokens (H / ph) for CondVideo / Video
+    int32_t w_tok = 0;            // Patched width tokens (W / pw) for CondVideo / Video
+    bool is_visual = false;       // true for CondVideo and target Video; false for Text/RefAudio/Audio
+    bool is_target_video = false; // true for target Video segment
+};
+
 // W4-MODULES: Build phase-aligned 4x4x4 (=64) 3D spatiotemporal cube permutation table on host.
 // Produces an exact bijection perm_idx[0..T*H*W-1] (gather: perm_pos -> linear_pos) such that
 // interior 4x4x4 cubes align to 64-token Spark Attention block boundaries given seg_offset.
-// Boundary shell tokens fill the leading phase prefix (64 - seg_offset % 64) % 64 and trailing tail.
+// Boundary shells (T%4, H%4, W%4) are partitioned along the 3 orthogonal boundary slabs/faces
+// into compact local bricks (never flattened into screen-spanning strips) and fill the leading
+// phase prefix (64 - seg_offset % 64) % 64 and trailing tail.
 // Works for Cond/Uncond with independent seg_offset and RV2V multi-frame CondVideo segments.
+void build_phase_aligned_4x4x4_cube_permutation(
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t seg_offset,
+    int32_t base_linear_index,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr);
+
+// Convenience overload with base_linear_index = 0 (local [0..T*H*W-1] permutation).
+inline void build_phase_aligned_4x4x4_cube_permutation(
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t seg_offset,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr)
+{
+    build_phase_aligned_4x4x4_cube_permutation(
+        t_tok, h_tok, w_tok, seg_offset, /*base_linear_index=*/0, out_perm_idx, out_inv_perm_idx);
+}
+
+// Backwards-compatible alias for build_phase_aligned_4x4x4_cube_permutation.
 void build_cube4x4x4_perm_table_host(
     int32_t t_tok,
     int32_t h_tok,
@@ -417,10 +455,21 @@ void build_cube4x4x4_perm_table_host(
     std::vector<int32_t>& out_perm_idx,
     std::vector<int32_t>* out_inv_perm_idx = nullptr);
 
-// W4-MODULES: 128-bit vectorized forward token permutation (out_perm[p] = in_linear[perm_idx[p]]).
+// W4-MODULES: Build full-sequence permutation table over [0..seq_len-1].
+// Keeps non-visual segments (Text, RefAudio, Audio) at identity [start..stop), and applies
+// phase-aligned 4x4x4 cube permutation to every CondVideo (with T*H*W >= 64) and target Video
+// segment (supporting RV2V multi-frame CondVideo). Returns exact bijection out_perm_idx[S]
+// (gather: perm_pos -> linear_pos) and optional out_inv_perm_idx[S] (scatter: linear_pos -> perm_pos).
+void build_full_sequence_cube_permutation(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr);
+
+// W4-MODULES: 128-bit vectorized forward token permutation (out_perm[p] = in_linear[perm_idx[p] - index_bias]).
 // Out-of-place (in_linear_bf16 != out_perm_bf16). Supports optional indirect linear d_ctrl_embed
-// residual addition: if d_ctrl_embed_linear_bf16 != nullptr and src < ctrl_tokens, adds
-// ctrl_scale * d_ctrl_embed_linear_bf16[perm_idx[p]].
+// residual addition: if d_ctrl_embed_linear_bf16 != nullptr and lin < ctrl_tokens, adds
+// ctrl_scale * d_ctrl_embed_linear_bf16[lin]. Supports sub-range permutation (num_tokens <= src_tokens).
 void launch_permute_tokens_bf16(
     const __hip_bfloat16* in_linear_bf16,
     __hip_bfloat16* out_perm_bf16,
@@ -431,11 +480,28 @@ void launch_permute_tokens_bf16(
     const __hip_bfloat16* d_ctrl_embed_linear_bf16,
     int32_t ctrl_tokens,
     float ctrl_scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t index_bias = 0);
 
-// W4-MODULES: 128-bit vectorized inverse token permutation (out_linear[perm_idx[p]] = in_perm[p]).
+// 7-arg convenience overload (no fused ControlNet residual).
+inline void launch_permute_tokens_bf16(
+    const __hip_bfloat16* in_linear_bf16,
+    __hip_bfloat16* out_perm_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t src_tokens,
+    int32_t hidden,
+    hipStream_t stream,
+    int32_t index_bias = 0)
+{
+    launch_permute_tokens_bf16(
+        in_linear_bf16, out_perm_bf16, perm_idx, num_tokens, src_tokens, hidden,
+        nullptr, 0, 0.0f, stream, index_bias);
+}
+
+// W4-MODULES: 128-bit vectorized inverse token permutation (out_linear[perm_idx[p] - index_bias] = in_perm[p]).
 // Out-of-place (in_perm_bf16 != out_linear_bf16). Supports optional linear d_ctrl_embed
-// residual addition at dst = perm_idx[p].
+// residual addition at dst = perm_idx[p] - index_bias.
 void launch_unpermute_tokens_bf16(
     const __hip_bfloat16* in_perm_bf16,
     __hip_bfloat16* out_linear_bf16,
@@ -446,10 +512,40 @@ void launch_unpermute_tokens_bf16(
     const __hip_bfloat16* d_ctrl_embed_linear_bf16,
     int32_t ctrl_tokens,
     float ctrl_scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t index_bias = 0);
 
-// W4-MODULES: 128-bit vectorized in-place indirect linear residual addition on permuted tokens:
-// x_perm_bf16[p] += ctrl_scale * d_ctrl_embed_linear_bf16[perm_idx[p]] (skips if perm_idx[p] < 0 or >= ctrl_tokens).
+// 7-arg convenience overload (no fused ControlNet residual).
+inline void launch_unpermute_tokens_bf16(
+    const __hip_bfloat16* in_perm_bf16,
+    __hip_bfloat16* out_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t dst_tokens,
+    int32_t hidden,
+    hipStream_t stream,
+    int32_t index_bias = 0)
+{
+    launch_unpermute_tokens_bf16(
+        in_perm_bf16, out_linear_bf16, perm_idx, num_tokens, dst_tokens, hidden,
+        nullptr, 0, 0.0f, stream, index_bias);
+}
+
+// W4-MODULES: 128-bit vectorized in-place indirect linear ControlNet residual addition on permuted tokens:
+// x_perm_bf16[p] += ctrl_scale * d_ctrl_embed_linear_bf16[perm_idx[p] - index_bias]
+// (skips if lin < 0 or lin >= ctrl_tokens). Works with per-branch Cond/Uncond perm_idx.
+void launch_add_ctrl_embed_permuted_bf16(
+    __hip_bfloat16* x_perm_bf16,
+    const __hip_bfloat16* d_ctrl_embed_linear_bf16,
+    const int32_t* perm_idx,
+    int32_t num_tokens,
+    int32_t ctrl_tokens,
+    int32_t hidden,
+    float ctrl_scale,
+    hipStream_t stream,
+    int32_t index_bias = 0);
+
+// Backwards-compatible alias for launch_add_ctrl_embed_permuted_bf16.
 void launch_add_indexed_residual_bf16(
     __hip_bfloat16* x_perm_bf16,
     const __hip_bfloat16* d_ctrl_embed_linear_bf16,
@@ -458,10 +554,11 @@ void launch_add_indexed_residual_bf16(
     int32_t ctrl_tokens,
     int32_t hidden,
     float ctrl_scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t index_bias = 0);
 
-// W4-MODULES: 128-bit vectorized forward permutation for F32 per-token rows (e.g. RoPE cos/sin).
-// out_perm_f32[p, :] = in_linear_f32[perm_idx[p], :]. Out-of-place.
+// W4-MODULES: 128-bit vectorized forward permutation for F32 per-token rows (e.g. RoPE cos/sin [S, 48]).
+// out_perm_f32[p, :] = in_linear_f32[perm_idx[p] - index_bias, :]. Out-of-place.
 void launch_permute_rows_f32(
     const float* in_linear_f32,
     float* out_perm_f32,
@@ -469,6 +566,32 @@ void launch_permute_rows_f32(
     int32_t num_tokens,
     int32_t src_tokens,
     int32_t row_dim,
+    hipStream_t stream,
+    int32_t index_bias = 0);
+
+// W4-MODULES: 128-bit vectorized BF16 token-segment copy:
+// dst_bf16[(dst_row_offset + r) * hidden ..] = src_bf16[(src_row_offset + r) * hidden ..]
+void launch_copy_segment_bf16(
+    const __hip_bfloat16* src_bf16,
+    __hip_bfloat16* dst_bf16,
+    int32_t src_row_offset,
+    int32_t dst_row_offset,
+    int32_t num_rows,
+    int32_t hidden,
+    hipStream_t stream);
+
+// W4-MODULES: Single-launch two-segment static BF16 restore for decoupled
+// [Text | RefAudio | Audio | CondVideo | Video] layout:
+// Span 1: dst[0 .. span1_rows) = src[0 .. span1_rows)
+// Span 2: dst[span2_dst_offset .. span2_dst_offset + span2_rows) = src[span2_src_offset .. span2_src_offset + span2_rows)
+void launch_restore_static_segments_bf16(
+    const __hip_bfloat16* src_static_bf16,
+    __hip_bfloat16* dst_work_bf16,
+    int32_t span1_rows,
+    int32_t span2_src_offset,
+    int32_t span2_dst_offset,
+    int32_t span2_rows,
+    int32_t hidden,
     hipStream_t stream);
 
 class H3NonBlockModules {

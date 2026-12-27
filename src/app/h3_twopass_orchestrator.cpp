@@ -739,6 +739,14 @@ bool execute_parity_pipeline_plan(
                 val.sample_cfg.steps, val.sample_cfg.denoise, val.cfg_plan.cfg_scale,
                 val.sample_cfg.shift_v, val.sample_cfg.shift_a, val.sample_cfg.dense_steps,
                 val.sample_cfg.spark_topk, val.sample_cfg.lock_audio, val.sample_cfg.reuse_kv};
+            b1_sc.use_abm32 = (plan.request.solver == "abm32");
+            b1_sc.abm32_gamma = plan.request.abm32_gamma;
+            b1_sc.abm32_max_order = 3;
+            if (b1_sc.use_abm32 && val.controlnet_active &&
+                plan.request.control_strength > 0.0f &&
+                plan.request.control_end > 0.0f && plan.request.control_end < 1.0f) {
+                b1_sc.abm32_knot_pin_b.push_back(1.0f - plan.request.control_end);
+            }
             H3DualPassScheduleTable b1_tbl{};
             if (!H3DualPassScheduler::build_schedule(b1_sc, b1_tbl, err)) return false;
             DitPassInvokeContext b1_ctx{
@@ -803,6 +811,14 @@ bool execute_parity_pipeline_plan(
             b2_sc.dense_steps = tp.stage2_sample_cfg.dense_steps;
             b2_sc.spark_topk = tp.stage2_sample_cfg.spark_topk;
             b2_sc.reuse_kv = tp.stage2_sample_cfg.reuse_kv;
+            b2_sc.use_abm32 = (plan.request.solver == "abm32");
+            b2_sc.abm32_gamma = plan.request.pass2_abm32_gamma;
+            b2_sc.abm32_max_order = 3;
+            if (b2_sc.use_abm32 && val.controlnet_active && plan.request.pass2_controlnet &&
+                plan.request.control_strength > 0.0f &&
+                plan.request.control_end > 0.0f && plan.request.control_end < 1.0f) {
+                b2_sc.abm32_knot_pin_b.push_back(1.0f - plan.request.control_end);
+            }
             H3DualPassScheduleTable b2_tbl{};
             if (!H3DualPassScheduler::build_schedule(b2_sc, b2_tbl, err)) return false;
             KeyframeReinjectEngine reinject_b2;

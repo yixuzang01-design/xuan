@@ -38,6 +38,18 @@ struct H3LayoutConfig {
     double frame_rescale = 5.0 / 3.0;
     std::vector<int32_t> frame_per_token{1, 4, 4, 4, 4};
     int32_t audio_tracks_per_step = 2;
+    bool sink_decouple = false;
+};
+
+// Patched 3D spatiotemporal geometry for each CondVideo / Video segment in a packed sequence,
+// used by Wave 3-B phase-aligned 4x4x4 cube permutation (per-branch Cond/Uncond tables).
+struct H3CubeSegGeom {
+    int32_t start = 0;
+    int32_t stop = 0;
+    int32_t T = 0;
+    int32_t H = 0;
+    int32_t W = 0;
+    bool is_target_video = false;
 };
 
 struct H3PackedLayout {
@@ -82,6 +94,36 @@ bool build_h3_packed_layout(
     std::vector<double>& out_position_ids,
     std::vector<H3SegmentDesc>& out_segments,
     const H3LayoutConfig& cfg = {},
+    std::string* err = nullptr);
+
+// Extract patched (ceil(T/pt), ceil(H/ph), ceil(W/pw)) 3D geometry for every CondVideo and
+// Video segment in `segments`, in packed segment order.
+bool extract_h3_cube_seg_geoms(
+    std::span<const H3SegmentDesc> segments,
+    std::span<const H3CondVideoView> cond_videos,
+    const std::array<int64_t, 5>& video_shape,
+    std::vector<H3CubeSegGeom>& out_geoms,
+    int32_t patch_t = 1,
+    int32_t patch_h = 2,
+    int32_t patch_w = 2,
+    std::string* err = nullptr);
+
+bool extract_h3_cube_seg_geoms(
+    const H3CondPackage& pkg,
+    std::vector<H3CubeSegGeom>& out_geoms,
+    int32_t patch_t = 1,
+    int32_t patch_h = 2,
+    int32_t patch_w = 2,
+    std::string* err = nullptr);
+
+bool extract_h3_cube_seg_geoms(
+    std::span<const H3SegmentDesc> segments,
+    std::span<const std::array<int32_t, 3>> cond_video_shapes,
+    const std::array<int32_t, 3>& video_shape,
+    std::vector<H3CubeSegGeom>& out_geoms,
+    int32_t patch_t = 1,
+    int32_t patch_h = 2,
+    int32_t patch_w = 2,
     std::string* err = nullptr);
 
 // Validate @image_1..@image_N (and <Picture 1>..<Picture N>) tags against num_refs.

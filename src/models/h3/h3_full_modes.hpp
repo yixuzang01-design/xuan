@@ -34,6 +34,10 @@ inline constexpr int32_t H3_IMAGE_REF_SHORT_EDGE = 1024;
 inline constexpr int32_t H3_IMAGE_REF_VAE_MAX_SHORT_EDGE = 2048;
 inline constexpr double H3_FRAME_RESCALE = 5.0 / 3.0;
 
+// Wave 3-B Outlier Layer Protection policy defaults
+inline constexpr float kDefaultOutlierQkThreshold = 50.0f;
+inline constexpr float kDefaultOutlierB2Topk = 0.38f;
+
 enum class H3GenerationMode : int32_t {
     T2VA = 0,
     FL2VA = 1,
@@ -366,6 +370,7 @@ double compute_h3_ref_t_span(const H3ResolvedRefBlock& blk, const H3LayoutConfig
 struct H3MultimodalPackedLayout {
     H3PackedLayout packed;
     std::vector<H3ComfySegmentKind> comfy_segment_kinds;
+    std::vector<H3CubeSegGeom> cube_seg_geoms;
     std::vector<int32_t> img_pos;
     std::vector<uint8_t> img_update;   // 0 = cond / ref_img, 1 = target video
     std::vector<int32_t> audio_pos;
@@ -555,6 +560,15 @@ struct H3FullModeSpec {
     int32_t spark_layer_mask_reuse = 1;
     bool reuse_kv = false; // Experimental approximate KV reuse (off by default; forced false when cfg > 1.0f)
     bool lock_audio = false;
+
+    // Wave 3 opt-in acceleration (all default OFF -> 100% lossless v0.4.0 Euler + linear Spark)
+    std::string solver = "euler"; // "euler" or "abm32"
+    float abm32_gamma = 1.0f;
+    float pass2_abm32_gamma = 1.0f;
+    bool cube_sparse = false;
+    bool sink_decouple = false;
+    bool outlier_protect = false;
+    bool fast_master = false;
 
     std::vector<H3LoraSpec> loras;
 

@@ -194,9 +194,9 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--frames" || f == "--length") { r.frames_explicit = true; return parse_i32(v, r.frames); }
     if (f == "--seed") return parse_i64(v, r.seed);
     if (f == "--pass2-seed") return parse_i64(v, r.pass2_seed_override);
-    if (f == "--steps") return parse_i32(v, r.steps);
-    if (f == "--pass2-steps") return parse_i32(v, r.pass2_steps);
-    if (f == "--dense-steps") return parse_i32(v, r.dense_steps) && r.dense_steps >= 0;
+    if (f == "--steps") { r.steps_explicit = true; return parse_i32(v, r.steps); }
+    if (f == "--pass2-steps") { r.pass2_steps_explicit = true; return parse_i32(v, r.pass2_steps); }
+    if (f == "--dense-steps") { r.dense_steps_explicit = true; return parse_i32(v, r.dense_steps) && r.dense_steps >= 0; }
     if (f == "--pass2-dense-steps") return parse_i32(v, r.pass2_dense_steps) && r.pass2_dense_steps >= 0;
     if (f == "--text-len") return parse_i32(v, r.text_len);
     if (f == "--neg-text-len") return parse_i32(v, r.neg_text_len);
@@ -206,7 +206,7 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--pass2-cfg") return parse_f32(v, r.pass2_cfg);
     if (f == "--shift-v") return parse_f32(v, r.shift_v);
     if (f == "--shift-a") return parse_f32(v, r.shift_a);
-    if (f == "--spark-topk") return parse_f32(v, r.spark_topk);
+    if (f == "--spark-topk") { r.spark_topk_explicit = true; return parse_f32(v, r.spark_topk); }
     if (f == "--spark-topk-schedule") { r.spark_topk_schedule = trim_copy(v); return true; }
     if (f == "--pass2-spark-topk-schedule") { r.pass2_spark_topk_schedule = trim_copy(v); return true; }
     if (f == "--spark-layer-mask-reuse") {
@@ -216,6 +216,69 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
             return false;
         }
         r.spark_layer_mask_reuse = lv;
+        return true;
+    }
+    if (f == "--solver") {
+        std::string s = trim_copy(v);
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (s != "euler" && s != "abm32") {
+            set_err(err, "--solver must be euler or abm32");
+            return false;
+        }
+        r.solver = std::move(s);
+        r.solver_explicit = true;
+        return true;
+    }
+    if (f == "--abm32-gamma") {
+        float gv = 0.0f;
+        if (!parse_f32(v, gv) || gv <= 0.0f || gv > 10.0f) {
+            set_err(err, "--abm32-gamma must be in (0.0, 10.0]");
+            return false;
+        }
+        r.abm32_gamma = gv;
+        return true;
+    }
+    if (f == "--pass2-abm32-gamma") {
+        float gv = 0.0f;
+        if (!parse_f32(v, gv) || gv <= 0.0f || gv > 10.0f) {
+            set_err(err, "--pass2-abm32-gamma must be in (0.0, 10.0]");
+            return false;
+        }
+        r.pass2_abm32_gamma = gv;
+        r.pass2_abm32_gamma_explicit = true;
+        return true;
+    }
+    if (f == "--cube-sparse") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.cube_sparse = (v == "1" || v == "true");
+        r.cube_sparse_explicit = true;
+        return true;
+    }
+    if (f == "--cube-keep") {
+        float kv = 0.0f;
+        if (!parse_f32(v, kv) || kv <= 0.0f || kv > 1.0f) {
+            set_err(err, "--cube-keep must be in (0.0, 1.0]");
+            return false;
+        }
+        r.cube_keep = kv;
+        r.cube_keep_explicit = true;
+        return true;
+    }
+    if (f == "--sink-decouple") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.sink_decouple = (v == "1" || v == "true");
+        r.sink_decouple_explicit = true;
+        return true;
+    }
+    if (f == "--outlier-protect") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.outlier_protect = (v == "1" || v == "true");
+        r.outlier_protect_explicit = true;
+        return true;
+    }
+    if (f == "--fast-master") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.fast_master = (v == "1" || v == "true");
         return true;
     }
     if (f == "--controlnet") { r.controlnet_path = std::string(v); return true; }
@@ -347,6 +410,32 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     set_err(err, "unknown CLI option: " + std::string(f)); return false;
 }
 
+void resolve_wave3_defaults(ParityCliRequest& req) {
+    if (req.fast_master) {
+        if (!req.solver_explicit) req.solver = "abm32";
+        if (!req.pass2_abm32_gamma_explicit) req.pass2_abm32_gamma = 1.25f;
+        if (!req.cube_sparse_explicit) req.cube_sparse = true;
+        if (!req.sink_decouple_explicit) req.sink_decouple = true;
+        if (!req.outlier_protect_explicit) req.outlier_protect = true;
+        if (!req.dense_steps_explicit) req.dense_steps = 2;
+        if (!req.steps_explicit) req.steps = 14;
+        if (!req.pass2_steps_explicit) req.pass2_steps = 3;
+    }
+    if (req.cube_sparse) {
+        if (!req.outlier_protect_explicit) req.outlier_protect = true;
+        if (!req.spark_topk_explicit) {
+            if (req.cube_keep > 0.0f) {
+                req.spark_topk = req.cube_keep;
+            } else {
+                req.cube_keep = 0.11f;
+                req.spark_topk = 0.11f;
+            }
+        }
+    } else if (req.cube_keep_explicit && req.cube_keep > 0.0f && !req.spark_topk_explicit) {
+        req.spark_topk = req.cube_keep;
+    }
+}
+
 } // namespace
 
 bool is_strict_h3_video_frame_count(int32_t frames) noexcept { return frames >= 5 && ((frames - 5) % 17) == 0; }
@@ -427,6 +516,41 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             }
             continue;
         }
+        if (a == "--cube-sparse") {
+            req.cube_sparse = true;
+            req.cube_sparse_explicit = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.cube_sparse = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-cube-sparse") { req.cube_sparse = false; req.cube_sparse_explicit = true; continue; }
+        if (a == "--sink-decouple") {
+            req.sink_decouple = true;
+            req.sink_decouple_explicit = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.sink_decouple = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-sink-decouple") { req.sink_decouple = false; req.sink_decouple_explicit = true; continue; }
+        if (a == "--outlier-protect") {
+            req.outlier_protect = true;
+            req.outlier_protect_explicit = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.outlier_protect = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-outlier-protect") { req.outlier_protect = false; req.outlier_protect_explicit = true; continue; }
+        if (a == "--fast-master") {
+            req.fast_master = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.fast_master = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-fast-master") { req.fast_master = false; continue; }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -442,6 +566,7 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             return false;
         }
     }
+    resolve_wave3_defaults(req);
     out_req = std::move(req); return true;
 }
 
@@ -484,10 +609,12 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (v.k == JVal::Null) continue;
         if (k == "twopass" || k == "two_pass" || k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" ||
             k == "pass2_controlnet" || k == "no_prompt_cache" || k == "keep_qwen_pagecache" ||
+            k == "cube_sparse" || k == "sink_decouple" || k == "outlier_protect" || k == "fast_master" ||
             k == "plan_only" || k == "dry_run") {
             if (v.k != JVal::Bool) { set_err(err, k + " must be bool"); return false; }
             if (k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" ||
-                k == "pass2_controlnet" || k == "no_prompt_cache" || k == "keep_qwen_pagecache") {
+                k == "pass2_controlnet" || k == "no_prompt_cache" || k == "keep_qwen_pagecache" ||
+                k == "cube_sparse" || k == "sink_decouple" || k == "outlier_protect" || k == "fast_master") {
                 push_opt(to_flag(k), v.b ? "1" : "0");
             } else if (v.b) {
                 synth.push_back(k == "two_pass" ? "--two-pass" : to_flag(k));
@@ -537,6 +664,23 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
 
 bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExecutionPlan& out_plan, std::string* err) {
     ParityCliRequest req = in_req;
+    resolve_wave3_defaults(req);
+    if (req.solver != "euler" && req.solver != "abm32") {
+        set_err(err, "solver must be euler or abm32");
+        return false;
+    }
+    if (!std::isfinite(req.abm32_gamma) || req.abm32_gamma <= 0.0f || req.abm32_gamma > 10.0f) {
+        set_err(err, "abm32_gamma must be in (0.0, 10.0]");
+        return false;
+    }
+    if (!std::isfinite(req.pass2_abm32_gamma) || req.pass2_abm32_gamma <= 0.0f || req.pass2_abm32_gamma > 10.0f) {
+        set_err(err, "pass2_abm32_gamma must be in (0.0, 10.0]");
+        return false;
+    }
+    if (!std::isfinite(req.cube_keep) || req.cube_keep < 0.0f || req.cube_keep > 1.0f) {
+        set_err(err, "cube_keep must be in [0.0, 1.0]");
+        return false;
+    }
     const bool from_latent = !req.from_latent_path.empty();
     H3TwoPassLatentMetadata probed_lmeta{};
     bool has_probed_lmeta = false;
@@ -645,6 +789,18 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     sp.spark_topk_schedule = req.spark_topk_schedule;
     sp.spark_layer_mask_reuse = req.spark_layer_mask_reuse;
     sp.reuse_kv = req.reuse_kv; sp.lock_audio = req.lock_audio;
+    sp.solver = req.solver;
+    sp.abm32_gamma = req.abm32_gamma;
+    sp.pass2_abm32_gamma = req.pass2_abm32_gamma;
+    sp.cube_sparse = req.cube_sparse;
+    sp.sink_decouple = req.sink_decouple;
+    sp.outlier_protect = req.outlier_protect;
+    sp.fast_master = req.fast_master;
+    if (req.sink_decouple) {
+        H3LayoutConfig lcfg = sp.layout_cfg.value_or(H3LayoutConfig{});
+        lcfg.sink_decouple = true;
+        sp.layout_cfg = std::move(lcfg);
+    }
     sp.loras = (!req.twopass && req.loras.empty()) ? req.pass2_loras : req.loras;
     sp.dit_model_path = req.dit_model_path; sp.qwen_model_path = req.qwen_model_path;
     sp.video_vae_path = req.video_vae_path; sp.audio_vae_path = req.audio_vae_path; sp.image_vae_path = req.image_vae_path;
@@ -755,6 +911,15 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
        << ",\"denoise\":" << v.sample_cfg.denoise << ",\"cfg\":" << v.cfg_plan.cfg_scale << ",\"cfg_branches\":" << v.cfg_plan.num_branches
        << ",\"lock_audio\":" << (v.sample_cfg.lock_audio ? "true" : "false") << ",\"twopass\":" << (plan.is_twopass ? "true" : "false")
        << ",\"video_vae_mode\":\"" << json_esc(r.video_vae_mode) << "\""
+       << ",\"solver\":\"" << json_esc(r.solver) << "\""
+       << ",\"abm32_gamma\":" << r.abm32_gamma
+       << ",\"pass2_abm32_gamma\":" << r.pass2_abm32_gamma
+       << ",\"spark_topk\":" << v.sample_cfg.spark_topk
+       << ",\"cube_sparse\":" << (r.cube_sparse ? "true" : "false")
+       << ",\"cube_keep\":" << r.cube_keep
+       << ",\"sink_decouple\":" << (r.sink_decouple ? "true" : "false")
+       << ",\"outlier_protect\":" << (r.outlier_protect ? "true" : "false")
+       << ",\"fast_master\":" << (r.fast_master ? "true" : "false")
        << ",\"loras_count\":" << v.loras.size() << ",\"keyframes_count\":" << v.keyframes.size()
        << ",\"refs_count\":" << v.ref_blocks.size() << ",\"out_path\":\"" << json_esc(r.out_path) << "\"";
     if (!r.save_latent_path.empty()) {

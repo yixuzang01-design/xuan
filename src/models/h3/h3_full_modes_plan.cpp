@@ -101,6 +101,7 @@ void append_vseg(H3MultimodalPackedLayout& out, H3ComfySegmentKind ck, int32_t s
     }
     out.comfy_segment_kinds.push_back(ck);
     out.packed.segments.push_back({s0, out.packed.seq_len, static_cast<int32_t>(to_engine_segment_kind(ck)), sub});
+    out.cube_seg_geoms.push_back(H3CubeSegGeom{s0, out.packed.seq_len, vt, hp / p, wp / p, ck == H3ComfySegmentKind::Video});
 }
 
 void append_aseg(H3MultimodalPackedLayout& out, H3ComfySegmentKind ck, int32_t sub, int32_t at, double bt, uint8_t upd, double wl, double wh, const H3LayoutConfig& cfg) {
@@ -397,32 +398,84 @@ bool build_h3_multimodal_packed_layout(int32_t tl, std::span<const H3ResolvedKey
     auto wa = make_axis(wp, p, std::sqrt(1.0 * hp * wp), cfg.coord_scale);
     double wl = wa.front(), wh = wa.back(), cur = tl;
     int32_t cv = 0, ca = 0;
-    for (const auto& r : refs) {
-        if (r.kind == H3RefBlockKind::Image) {
-            if (r.latent_t > 0) append_vseg(out, H3ComfySegmentKind::RefImg, cv++, r.latent_t, r.latent_h, r.latent_w, cur, 0, cfg);
-        } else if (r.kind == H3RefBlockKind::Audio) {
-            if (r.ref_audio_t > 0) append_aseg(out, H3ComfySegmentKind::RefAudio, ca++, r.ref_audio_t, cur, 0, wl, wh, cfg);
-        } else {
-            double rwl = wl, rwh = wh;
-            if (r.latent_h > 0 && r.latent_w > 0) {
-                int32_t rhp = pad_mult(r.latent_h, p), rwp = pad_mult(r.latent_w, p);
-                auto rwa = make_axis(rwp, p, std::sqrt(1.0 * rhp * rwp), cfg.coord_scale);
-                rwl = rwa.front();
-                rwh = rwa.back();
+    if (!cfg.sink_decouple) {
+        // Default ComfyUI segment order: [Text | RefImg/RefAudio/VideoAudio... | Cond/CondAudio... | Audio | Video]
+        for (const auto& r : refs) {
+            if (r.kind == H3RefBlockKind::Image) {
+                if (r.latent_t > 0) append_vseg(out, H3ComfySegmentKind::RefImg, cv++, r.latent_t, r.latent_h, r.latent_w, cur, 0, cfg);
+            } else if (r.kind == H3RefBlockKind::Audio) {
+                if (r.ref_audio_t > 0) append_aseg(out, H3ComfySegmentKind::RefAudio, ca++, r.ref_audio_t, cur, 0, wl, wh, cfg);
+            } else {
+                double rwl = wl, rwh = wh;
+                if (r.latent_h > 0 && r.latent_w > 0) {
+                    int32_t rhp = pad_mult(r.latent_h, p), rwp = pad_mult(r.latent_w, p);
+                    auto rwa = make_axis(rwp, p, std::sqrt(1.0 * rhp * rwp), cfg.coord_scale);
+                    rwl = rwa.front();
+                    rwh = rwa.back();
+                }
+                if (r.ref_audio_t > 0) append_aseg(out, H3ComfySegmentKind::RefAudio, ca++, r.ref_audio_t, cur, 0, rwl, rwh, cfg);
+                if (r.latent_t > 0) append_vseg(out, H3ComfySegmentKind::RefImg, cv++, r.latent_t, r.latent_h, r.latent_w, cur, 0, cfg);
             }
-            if (r.ref_audio_t > 0) append_aseg(out, H3ComfySegmentKind::RefAudio, ca++, r.ref_audio_t, cur, 0, rwl, rwh, cfg);
-            if (r.latent_t > 0) append_vseg(out, H3ComfySegmentKind::RefImg, cv++, r.latent_t, r.latent_h, r.latent_w, cur, 0, cfg);
+            cur += compute_h3_ref_t_span(r, cfg);
         }
-        cur += compute_h3_ref_t_span(r, cfg);
+        out.target_origin_t = cur;
+        for (const auto& kf : kfs) {
+            double kt = cur + kf.timeline_offset_t;
+            if (kf.has_video && kf.video_latent_t > 0) append_vseg(out, H3ComfySegmentKind::Cond, cv++, kf.video_latent_t, kf.video_latent_h, kf.video_latent_w, kt, 0, cfg);
+            if (kf.has_audio && kf.cropped_audio_latent_t > 0) append_aseg(out, H3ComfySegmentKind::CondAudio, ca++, kf.cropped_audio_latent_t, kt, 0, wl, wh, cfg);
+        }
+        if (at > 0) append_aseg(out, H3ComfySegmentKind::Audio, 0, at, cur, 1, wl, wh, cfg);
+        append_vseg(out, H3ComfySegmentKind::Video, 0, vs[0], vs[1], vs[2], cur, 1, cfg);
+    } else {
+        // Decoupled order: [Text | RefAudio (RefAudio+CondAudio) | Audio | CondVideo (RefImg+Cond) | Video]
+        // Compute exact cursors, w-bounds, and sub_index in canonical ComfyUI order so every token's
+        // RoPE (t, h, w), sub_index, and update mask are 100% mathematically identical.
+        struct PendingVSeg {
+            H3ComfySegmentKind ck;
+            int32_t sub;
+            int32_t vt, vh, vw;
+            double bt;
+            uint8_t upd;
+        };
+        struct PendingASeg {
+            H3ComfySegmentKind ck;
+            int32_t sub;
+            int32_t at;
+            double bt;
+            uint8_t upd;
+            double wl, wh;
+        };
+        std::vector<PendingASeg> pending_ref_audio;
+        std::vector<PendingVSeg> pending_cond_video;
+        for (const auto& r : refs) {
+            if (r.kind == H3RefBlockKind::Image) {
+                if (r.latent_t > 0) pending_cond_video.push_back({H3ComfySegmentKind::RefImg, cv++, r.latent_t, r.latent_h, r.latent_w, cur, 0});
+            } else if (r.kind == H3RefBlockKind::Audio) {
+                if (r.ref_audio_t > 0) pending_ref_audio.push_back({H3ComfySegmentKind::RefAudio, ca++, r.ref_audio_t, cur, 0, wl, wh});
+            } else {
+                double rwl = wl, rwh = wh;
+                if (r.latent_h > 0 && r.latent_w > 0) {
+                    int32_t rhp = pad_mult(r.latent_h, p), rwp = pad_mult(r.latent_w, p);
+                    auto rwa = make_axis(rwp, p, std::sqrt(1.0 * rhp * rwp), cfg.coord_scale);
+                    rwl = rwa.front();
+                    rwh = rwa.back();
+                }
+                if (r.ref_audio_t > 0) pending_ref_audio.push_back({H3ComfySegmentKind::RefAudio, ca++, r.ref_audio_t, cur, 0, rwl, rwh});
+                if (r.latent_t > 0) pending_cond_video.push_back({H3ComfySegmentKind::RefImg, cv++, r.latent_t, r.latent_h, r.latent_w, cur, 0});
+            }
+            cur += compute_h3_ref_t_span(r, cfg);
+        }
+        out.target_origin_t = cur;
+        for (const auto& kf : kfs) {
+            double kt = cur + kf.timeline_offset_t;
+            if (kf.has_video && kf.video_latent_t > 0) pending_cond_video.push_back({H3ComfySegmentKind::Cond, cv++, kf.video_latent_t, kf.video_latent_h, kf.video_latent_w, kt, 0});
+            if (kf.has_audio && kf.cropped_audio_latent_t > 0) pending_ref_audio.push_back({H3ComfySegmentKind::CondAudio, ca++, kf.cropped_audio_latent_t, kt, 0, wl, wh});
+        }
+        for (const auto& a : pending_ref_audio) append_aseg(out, a.ck, a.sub, a.at, a.bt, a.upd, a.wl, a.wh, cfg);
+        if (at > 0) append_aseg(out, H3ComfySegmentKind::Audio, 0, at, cur, 1, wl, wh, cfg);
+        for (const auto& v : pending_cond_video) append_vseg(out, v.ck, v.sub, v.vt, v.vh, v.vw, v.bt, v.upd, cfg);
+        append_vseg(out, H3ComfySegmentKind::Video, 0, vs[0], vs[1], vs[2], cur, 1, cfg);
     }
-    out.target_origin_t = cur;
-    for (const auto& kf : kfs) {
-        double kt = cur + kf.timeline_offset_t;
-        if (kf.has_video && kf.video_latent_t > 0) append_vseg(out, H3ComfySegmentKind::Cond, cv++, kf.video_latent_t, kf.video_latent_h, kf.video_latent_w, kt, 0, cfg);
-        if (kf.has_audio && kf.cropped_audio_latent_t > 0) append_aseg(out, H3ComfySegmentKind::CondAudio, ca++, kf.cropped_audio_latent_t, kt, 0, wl, wh, cfg);
-    }
-    if (at > 0) append_aseg(out, H3ComfySegmentKind::Audio, 0, at, cur, 1, wl, wh, cfg);
-    append_vseg(out, H3ComfySegmentKind::Video, 0, vs[0], vs[1], vs[2], cur, 1, cfg);
     out.signature = {tl, vs[0], hp, wp, at}; return true;
 }
 
@@ -568,7 +621,24 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
     out.stage1_cfg_plan = s1.cfg_plan; out.stage1_loras = s1.loras; out.stage2_loras = tp.stage2_loras;
     out.requires_lora_refold_before_b2 = (out.stage1_loras != out.stage2_loras);
     out.stage1_sigmas_v = s1.sigmas_v; out.stage1_sigmas_a = s1.sigmas_a; out.stage1_schedule = s1.schedule;
-    out.stage2_sigmas_v = plan_sigmas(tp.stage2_steps, tp.stage2_denoise, tp.stage2_shift_v);
+    if (lower_trim(bs.solver) == "abm32") {
+        H3Abm32ScheduleConfig acfg{};
+        acfg.steps = tp.stage2_steps;
+        acfg.denoise = tp.stage2_denoise;
+        acfg.shift_v = tp.stage2_shift_v;
+        acfg.shift_a = tp.stage2_shift_a;
+        acfg.gamma = bs.pass2_abm32_gamma;
+        acfg.lock_audio = tp.stage2_lock_audio;
+        if (bs.controlnet.enabled && bs.controlnet.pass2_enabled && bs.controlnet.strength > 0.0f &&
+            bs.controlnet.end_percent > 0.0f && bs.controlnet.end_percent < 1.0f) {
+            acfg.knot_pin_b_values.push_back(1.0f - bs.controlnet.end_percent);
+        }
+        H3Abm32Schedule abm_sched{};
+        if (!build_abm32_schedule(acfg, abm_sched, err)) return false;
+        out.stage2_sigmas_v = std::move(abm_sched.sigmas_v);
+    } else {
+        out.stage2_sigmas_v = plan_sigmas(tp.stage2_steps, tp.stage2_denoise, tp.stage2_shift_v);
+    }
     out.stage2_schedule = calc_sched(out.stage2_sigmas_v, tp.stage2_shift_v, tp.stage2_shift_a, tp.stage2_lock_audio, !s1.keyframes.empty() || !s1.ref_blocks.empty(), true);
     out.stage2_sigmas_a = out.stage2_schedule.sigmas_a;
     out.handoff_cfg = {tp.stage2_seed_override, tp.stage2_seed_offset, tp.stage2_steps, tp.stage2_denoise, tp.stage2_shift_v, tp.stage2_shift_a, tp.stage2_dense_steps, tp.stage2_spark_topk, tp.stage2_lock_audio, std::to_string(std::min(w2, h2)) + "p", true, bs.layout_cfg};
@@ -629,7 +699,19 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
     if (sp.auto_align_canvas) { w = align_h3_canvas_dim(w); h = align_h3_canvas_dim(h); }
     else if (w % H3_CANVAS_MULTIPLE != 0 || h % H3_CANVAS_MULTIPLE != 0) { set_err(err, "canvas not 32-aligned"); return false; }
     out.aligned_width = w; out.aligned_height = h;
-    H3TemporalConfig tc = sp.temporal_cfg.value_or(H3TemporalConfig{}); H3LayoutConfig lc = sp.layout_cfg.value_or(H3LayoutConfig{});
+    H3TemporalConfig tc = sp.temporal_cfg.value_or(H3TemporalConfig{});
+    H3LayoutConfig lc = sp.layout_cfg.value_or(H3LayoutConfig{});
+    if (sp.sink_decouple) lc.sink_decouple = true;
+    const std::string solver_low = lower_trim(sp.solver);
+    if (solver_low != "euler" && solver_low != "abm32") {
+        set_err(err, "invalid solver '" + sp.solver + "' (expected euler|abm32)");
+        return false;
+    }
+    if (!std::isfinite(sp.abm32_gamma) || sp.abm32_gamma <= 0.0f ||
+        !std::isfinite(sp.pass2_abm32_gamma) || sp.pass2_abm32_gamma <= 0.0f) {
+        set_err(err, "abm32_gamma and pass2_abm32_gamma must be finite and > 0");
+        return false;
+    }
     out.temporal = sp.mode == H3GenerationMode::H3Image ? H3TemporalShape{1, 1, 0} : calc_temporal(sp.length, tc);
     out.video_latent_shape = {1, 24, out.temporal.video_latent_t, h / 16, w / 16}; out.audio_latent_shape = {1, 32, 2, out.temporal.audio_latent_t};
     if (sp.steps <= 0 || sp.denoise <= 0.0f || sp.denoise > 1.0f || !build_h3_cfg_plan(sp.cfg, sp.negative_prompt, out.cfg_plan, err)) {
@@ -653,7 +735,24 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
         if (!build_h3_multimodal_packed_layout(sp.neg_text_len, out.keyframes, out.ref_blocks, out.temporal.audio_latent_t, vsh, nl, lc, err)) return false;
         out.neg_layout = std::move(nl);
     }
-    out.sigmas_v = plan_sigmas(sp.steps, sp.denoise, sp.shift_v);
+    if (solver_low == "abm32") {
+        H3Abm32ScheduleConfig acfg{};
+        acfg.steps = sp.steps;
+        acfg.denoise = sp.denoise;
+        acfg.shift_v = sp.shift_v;
+        acfg.shift_a = sp.shift_a;
+        acfg.gamma = sp.abm32_gamma;
+        acfg.lock_audio = lock_a;
+        if (sp.controlnet.enabled && sp.controlnet.strength > 0.0f &&
+            sp.controlnet.end_percent > 0.0f && sp.controlnet.end_percent < 1.0f) {
+            acfg.knot_pin_b_values.push_back(1.0f - sp.controlnet.end_percent);
+        }
+        H3Abm32Schedule abm_sched{};
+        if (!build_abm32_schedule(acfg, abm_sched, err)) return false;
+        out.sigmas_v = std::move(abm_sched.sigmas_v);
+    } else {
+        out.sigmas_v = plan_sigmas(sp.steps, sp.denoise, sp.shift_v);
+    }
     out.schedule = calc_sched(out.sigmas_v, sp.shift_v, sp.shift_a, lock_a, !out.keyframes.empty() || !out.ref_blocks.empty(), out.temporal.audio_latent_t > 0);
     out.sigmas_a = out.schedule.sigmas_a;
     if (sp.spark_layer_mask_reuse != 1 && sp.spark_layer_mask_reuse != 2) {

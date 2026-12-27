@@ -209,7 +209,21 @@ struct AttnWorkspacePtrs {
     size_t    total_bytes;
 };
 
-inline AttnWorkspacePtrs bind_attn_kv_workspace(void* base, int32_t S_kv, int32_t H, int32_t D, bool sparse) {
+inline void bind_attn_kv_stats_aux(
+    void* kv_stats_aux, int32_t S_kv, int32_t H, int32_t D,
+    float*& out_k_blk_mean, float*& out_v_blk_sum, size_t* out_bytes = nullptr) {
+    const size_t nk = static_cast<size_t>((S_kv + kAttnBc - 1) / kAttnBc);
+    const size_t blk_bytes = align256(
+        static_cast<size_t>(H) * nk * static_cast<size_t>(D) * sizeof(float));
+    uint8_t* ptr = static_cast<uint8_t*>(kv_stats_aux);
+    out_k_blk_mean = ptr ? reinterpret_cast<float*>(ptr) : nullptr;
+    out_v_blk_sum  = ptr ? reinterpret_cast<float*>(ptr + blk_bytes) : nullptr;
+    if (out_bytes) *out_bytes = blk_bytes * 2ULL;
+}
+
+inline AttnWorkspacePtrs bind_attn_kv_workspace(
+    void* base, int32_t S_kv, int32_t H, int32_t D, bool sparse,
+    void* kv_stats_aux_override = nullptr) {
     const size_t nk = static_cast<size_t>((S_kv + kAttnBc - 1) / kAttnBc);
     const size_t k_s_pad = nk * kAttnBc;
     const size_t h = static_cast<size_t>(H);
@@ -231,12 +245,52 @@ inline AttnWorkspacePtrs bind_attn_kv_workspace(void* base, int32_t S_kv, int32_
     ws.k_i8         = static_cast<int8_t*>(alloc(h * k_s_pad * d * sizeof(int8_t)));
     ws.k_scale      = static_cast<float*>(alloc(h * nk * sizeof(float)));
     ws.v_t_fp8      = static_cast<uint8_t*>(alloc(h * nk * d * kAttnBc * sizeof(uint8_t)));
-    if (sparse) {
+    if (kv_stats_aux_override != nullptr) {
+        bind_attn_kv_stats_aux(kv_stats_aux_override, S_kv, H, D, ws.k_blk_mean, ws.v_blk_sum);
+    } else if (sparse) {
         ws.k_blk_mean = static_cast<float*>(alloc(h * nk * d * sizeof(float)));
         ws.v_blk_sum  = static_cast<float*>(alloc(h * nk * d * sizeof(float)));
     }
     ws.total_bytes = off;
     return ws;
+}
+
+inline AttnWorkspacePtrs slice_kv_workspace_head(
+    const AttnWorkspacePtrs& kv_ws, int32_t S_kv, int32_t D, int32_t h) {
+    const size_t nk = static_cast<size_t>((S_kv + kAttnBc - 1) / kAttnBc);
+    const size_t k_s_pad = nk * kAttnBc;
+    const size_t hh = static_cast<size_t>(h);
+    const size_t d  = static_cast<size_t>(D);
+    AttnWorkspacePtrs out = kv_ws;
+    out.k_mean     = kv_ws.k_mean     ? (kv_ws.k_mean     + hh * d)                  : nullptr;
+    out.v_scale    = kv_ws.v_scale    ? (kv_ws.v_scale    + hh * d)                  : nullptr;
+    out.k_i8       = kv_ws.k_i8       ? (kv_ws.k_i8       + hh * k_s_pad * d)        : nullptr;
+    out.k_scale    = kv_ws.k_scale    ? (kv_ws.k_scale    + hh * nk)                 : nullptr;
+    out.v_t_fp8    = kv_ws.v_t_fp8    ? (kv_ws.v_t_fp8    + hh * nk * d * kAttnBc)   : nullptr;
+    out.k_blk_mean = kv_ws.k_blk_mean ? (kv_ws.k_blk_mean + hh * nk * d)             : nullptr;
+    out.v_blk_sum  = kv_ws.v_blk_sum  ? (kv_ws.v_blk_sum  + hh * nk * d)             : nullptr;
+    return out;
+}
+
+inline AttnWorkspacePtrs slice_q_chunk_workspace_head(
+    const AttnWorkspacePtrs& ws, int32_t S_q, int32_t S_kv, int32_t D, int32_t dh) {
+    const size_t nq = static_cast<size_t>((S_q + kAttnBr - 1) / kAttnBr);
+    const size_t nk = static_cast<size_t>((S_kv + kAttnBc - 1) / kAttnBc);
+    const size_t q_s_pad = nq * kAttnBr;
+    const size_t hh = static_cast<size_t>(dh);
+    const size_t d  = static_cast<size_t>(D);
+    const size_t sc_stride = static_cast<size_t>(ws.spark_scores_stride > 0 ? ws.spark_scores_stride : static_cast<int32_t>(nk));
+    const size_t ex_stride = static_cast<size_t>(ws.exact_idx_stride > 0 ? ws.exact_idx_stride : static_cast<int32_t>(nk));
+    AttnWorkspacePtrs out = slice_kv_workspace_head(ws, S_kv, D, dh);
+    out.q_i8            = ws.q_i8            ? (ws.q_i8            + hh * q_s_pad * d)         : nullptr;
+    out.q_scale         = ws.q_scale         ? (ws.q_scale         + hh * q_s_pad)             : nullptr;
+    out.q_blk_mean      = ws.q_blk_mean      ? (ws.q_blk_mean      + hh * nq * d)              : nullptr;
+    out.spark_scores    = ws.spark_scores    ? (ws.spark_scores    + hh * nq * sc_stride)      : nullptr;
+    out.spark_exact_idx = ws.spark_exact_idx ? (ws.spark_exact_idx + hh * nq * ex_stride)      : nullptr;
+    out.spark_exact_cnt = ws.spark_exact_cnt ? (ws.spark_exact_cnt + hh * nq)                  : nullptr;
+    out.spark_tail_ml   = ws.spark_tail_ml   ? (ws.spark_tail_ml   + hh * nq * 2)              : nullptr;
+    out.spark_tail_o    = ws.spark_tail_o    ? (ws.spark_tail_o    + hh * nq * d)              : nullptr;
+    return out;
 }
 
 inline AttnWorkspacePtrs bind_attn_q_chunk_workspace(
@@ -374,7 +428,9 @@ void launch_attn_spark_select(
     int32_t q_row_start = 0,
     int32_t qb_diag_offset = 0,
     const float* d_topk_ratio = nullptr,
-    int32_t boundary_qb = -1);
+    int32_t boundary_qb = -1,
+    int32_t dense_qb_start = -1,
+    int32_t dense_qb_end = -1);
 
 void launch_attn_spark_tail_from_mask(
     const AttnWorkspacePtrs& ws,
@@ -387,6 +443,17 @@ void launch_attn_spark_wmma_main(
     __hip_bfloat16* out_bf16,
     int32_t S_q, int32_t S_kv, int32_t H, float scale,
     bool include_tail, hipStream_t stream,
-    int32_t q_row_start = 0);
+    int32_t q_row_start = 0,
+    int32_t out_head_offset = 0,
+    int32_t out_total_heads = 0);
+
+void launch_attn_spark_wmma_main_dense(
+    const AttnWorkspacePtrs& ws,
+    __hip_bfloat16* out_bf16,
+    int32_t S_q, int32_t S_kv, int32_t H, float scale,
+    hipStream_t stream,
+    int32_t q_row_start = 0,
+    int32_t out_head_offset = 0,
+    int32_t out_total_heads = 0);
 
 } // namespace r9700::kernels::attn_detail

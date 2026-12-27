@@ -229,7 +229,9 @@ void spark_select_and_tail_kernel(
     bool include_tail,
     int32_t qb_start,
     int32_t qb_diag_offset,
-    int32_t boundary_qb) {
+    int32_t boundary_qb,
+    int32_t dense_qb_start,
+    int32_t dense_qb_end) {
     // Exact 32 KiB union LDS -> 2 CTAs / CU (8 waves / SIMD32) + tiled Phase-2 supporting NK <= 65535
     union alignas(16) SharedSelect32K {
         struct {
@@ -281,7 +283,8 @@ void spark_select_and_tail_kernel(
     if (w_grp < q_cnt) {
         const int32_t qb         = qb_base + w_grp;
         const int32_t qb_diag    = qb + qb_diag_offset;
-        const bool    is_bndry_q = (boundary_qb >= 0 && qb_diag == boundary_qb);
+        const bool    is_dense_q = (dense_qb_start >= 0 && qb >= dense_qb_start && qb < dense_qb_end);
+        const bool    is_bndry_q = (boundary_qb >= 0 && qb_diag == boundary_qb) || is_dense_q;
         const size_t  hq_idx     = static_cast<size_t>(h) * NQ + qb;
 
         if (is_bndry_q) {
@@ -1097,7 +1100,7 @@ void spark_tail_from_mask_kernel(
 // - Tail-peeled <false> hot loop: exact_list is ascending, so only exact_list[n_exact-1] can equal full_nk
 // - 2-step exact_list[ei+2] lookahead eliminates s_wait_loadcnt stall before pf_k
 // - LDS-coalesced BF16x8 epilogue (0 B extra LDS, 0 v_mov_b16_e32, cooperative tail_o/v_scale load)
-template <bool Aligned64>
+template <bool Aligned64, bool ForceDense = false>
 __global__
 __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 8)))
 void attn_spark_wmma_kernel(
@@ -1112,11 +1115,12 @@ void attn_spark_wmma_kernel(
     const float*    __restrict__ spark_tail_ml,
     const float*    __restrict__ spark_tail_o,
     __hip_bfloat16* __restrict__ out_bf16,
-    int32_t S_q, int32_t S_kv, int32_t H, int32_t NQ, int32_t NK,
+    int32_t S_q, int32_t S_kv, int32_t out_total_heads, int32_t NQ, int32_t NK,
     int32_t exact_idx_stride,
     float attn_scale,
     bool include_tail,
-    int32_t q_row_start) {
+    int32_t q_row_start,
+    int32_t out_head_offset) {
     union alignas(16) SharedSpark16K {
         struct {
             uint4 smem_k[64][8];   // 8,192 B
@@ -1168,9 +1172,9 @@ void attn_spark_wmma_kernel(
     const float*   ks_head_base = k_scale + static_cast<size_t>(h) * NK;
     const uint8_t* vt_head_base = v_t_fp8 + static_cast<size_t>(h) * NK * (kAttnD * kAttnBc);
 
-    const uint16_t* exact_list = spark_exact_idx + hq_idx * exact_idx_stride;
-    const int32_t   raw_exact  = __builtin_amdgcn_readfirstlane(spark_exact_cnt[hq_idx]);
-    const bool      is_dense   = (raw_exact < 0);
+    const uint16_t* exact_list = ForceDense ? nullptr : (spark_exact_idx + hq_idx * exact_idx_stride);
+    const int32_t   raw_exact  = ForceDense ? -1 : __builtin_amdgcn_readfirstlane(spark_exact_cnt[hq_idx]);
+    const bool      is_dense   = ForceDense || (raw_exact < 0);
     const int32_t   n_exact    = is_dense ? NK : raw_exact;
     const int32_t   full_nk    = S_kv >> 6;
     const int32_t   n_full     = (!Aligned64 && n_exact > 0 &&
@@ -1487,7 +1491,7 @@ void attn_spark_wmma_kernel(
         sm.epi.v_scale4[tid] = reinterpret_cast<const float4*>(
             v_scale + static_cast<size_t>(h) * kAttnD)[tid];
     }
-    if (include_tail && tid >= 32 && tid < 64) {
+    if (!ForceDense && include_tail && tid >= 32 && tid < 64) {
         const int32_t d4 = tid - 32;
         sm.epi.tail_o4[d4] = reinterpret_cast<const float4*>(
             spark_tail_o + hq_idx * kAttnD)[d4];
@@ -1497,7 +1501,7 @@ void attn_spark_wmma_kernel(
     // Step 2: Merge pooled tail (m_tail, l_tail, o_tail) and pack 8 x uint4 (BF16x8) in registers
     float m_tail = -1e30f;
     float l_tail = 0.0f;
-    if (include_tail) {
+    if (!ForceDense && include_tail) {
         m_tail = spark_tail_ml[hq_idx * 2 + 0];
         l_tail = spark_tail_ml[hq_idx * 2 + 1];
     }
@@ -1568,7 +1572,7 @@ void attn_spark_wmma_kernel(
             if (q_out >= q_row_start && q_out < S_q) {
                 const uint4 v = sm.epi.buf[slot][r][st_col8 ^ (r & 7)];
                 *reinterpret_cast<uint4*>(
-                    out_bf16 + (static_cast<size_t>(q_out) * H + h) * kAttnD + st_col8 * 8) = v;
+                    out_bf16 + (static_cast<size_t>(q_out) * out_total_heads + (out_head_offset + h)) * kAttnD + st_col8 * 8) = v;
             }
         }
     };
@@ -1620,7 +1624,9 @@ void launch_attn_spark_select(
     int32_t q_row_start,
     int32_t qb_diag_offset,
     const float* d_topk_ratio,
-    int32_t boundary_qb) {
+    int32_t boundary_qb,
+    int32_t dense_qb_start,
+    int32_t dense_qb_end) {
     if (S_q <= 0 || S_kv <= 0 || H <= 0) return;
     const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
     const int32_t nk = (S_kv + kAttnBc - 1) / kAttnBc;
@@ -1641,28 +1647,32 @@ void launch_attn_spark_select(
             ws.spark_exact_idx, ws.spark_exact_cnt,
             ws.spark_tail_ml, ws.spark_tail_o,
             S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb);
+            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+            dense_qb_start, dense_qb_end);
     } else if (nk <= 1024) {
         spark_select_and_tail_kernel<16><<<sel_grid, 256, 0, stream>>>(
             ws.spark_scores, ws.v_blk_sum,
             ws.spark_exact_idx, ws.spark_exact_cnt,
             ws.spark_tail_ml, ws.spark_tail_o,
             S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb);
+            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+            dense_qb_start, dense_qb_end);
     } else if (nk <= 2048) {
         spark_select_and_tail_kernel<32><<<sel_grid, 256, 0, stream>>>(
             ws.spark_scores, ws.v_blk_sum,
             ws.spark_exact_idx, ws.spark_exact_cnt,
             ws.spark_tail_ml, ws.spark_tail_o,
             S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb);
+            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+            dense_qb_start, dense_qb_end);
     } else {
         spark_select_and_tail_kernel<0><<<sel_grid, 256, 0, stream>>>(
             ws.spark_scores, ws.v_blk_sum,
             ws.spark_exact_idx, ws.spark_exact_cnt,
             ws.spark_tail_ml, ws.spark_tail_o,
             S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb);
+            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+            dense_qb_start, dense_qb_end);
     }
 }
 
@@ -1695,7 +1705,9 @@ void launch_attn_spark_wmma_main(
     __hip_bfloat16* out_bf16,
     int32_t S_q, int32_t S_kv, int32_t H, float scale,
     bool include_tail, hipStream_t stream,
-    int32_t q_row_start) {
+    int32_t q_row_start,
+    int32_t out_head_offset,
+    int32_t out_total_heads) {
     const int32_t q_start = (q_row_start > 0) ? q_row_start : 0;
     if (q_start >= S_q || S_kv <= 0 || H <= 0) return;
     const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
@@ -1704,21 +1716,531 @@ void launch_attn_spark_wmma_main(
     const int32_t nq_act = nq - qb_start;
     if (nq_act <= 0 || nk <= 0) return;
     const int32_t idx_stride = (ws.exact_idx_stride > 0 && ws.exact_idx_stride < nk) ? ws.exact_idx_stride : nk;
+    const int32_t out_h_tot  = (out_total_heads > 0) ? out_total_heads : H;
     dim3 sel_grid(static_cast<uint32_t>(nq_act), static_cast<uint32_t>(H), 1);
     if ((S_kv & 63) == 0) {
-        attn_spark_wmma_kernel<true><<<sel_grid, 128, 0, stream>>>(
+        attn_spark_wmma_kernel<true, false><<<sel_grid, 128, 0, stream>>>(
             ws.q_i8, ws.q_scale, ws.k_i8, ws.k_scale, ws.v_t_fp8, ws.v_scale,
             ws.spark_exact_idx, ws.spark_exact_cnt, ws.spark_tail_ml, ws.spark_tail_o,
-            out_bf16, S_q, S_kv, H, nq, nk, idx_stride, scale, include_tail, q_start);
+            out_bf16, S_q, S_kv, out_h_tot, nq, nk, idx_stride, scale, include_tail, q_start, out_head_offset);
     } else {
-        attn_spark_wmma_kernel<false><<<sel_grid, 128, 0, stream>>>(
+        attn_spark_wmma_kernel<false, false><<<sel_grid, 128, 0, stream>>>(
             ws.q_i8, ws.q_scale, ws.k_i8, ws.k_scale, ws.v_t_fp8, ws.v_scale,
             ws.spark_exact_idx, ws.spark_exact_cnt, ws.spark_tail_ml, ws.spark_tail_o,
-            out_bf16, S_q, S_kv, H, nq, nk, idx_stride, scale, include_tail, q_start);
+            out_bf16, S_q, S_kv, out_h_tot, nq, nk, idx_stride, scale, include_tail, q_start, out_head_offset);
+    }
+}
+
+void launch_attn_spark_wmma_main_dense(
+    const AttnWorkspacePtrs& ws,
+    __hip_bfloat16* out_bf16,
+    int32_t S_q, int32_t S_kv, int32_t H, float scale,
+    hipStream_t stream,
+    int32_t q_row_start,
+    int32_t out_head_offset,
+    int32_t out_total_heads) {
+    const int32_t q_start = (q_row_start > 0) ? q_row_start : 0;
+    if (q_start >= S_q || S_kv <= 0 || H <= 0) return;
+    const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
+    const int32_t nk = (S_kv + kAttnBc - 1) / kAttnBc;
+    const int32_t qb_start = q_start / kAttnBr;
+    const int32_t nq_act = nq - qb_start;
+    if (nq_act <= 0 || nk <= 0) return;
+    const int32_t out_h_tot = (out_total_heads > 0) ? out_total_heads : H;
+    dim3 sel_grid(static_cast<uint32_t>(nq_act), static_cast<uint32_t>(H), 1);
+    if ((S_kv & 63) == 0) {
+        attn_spark_wmma_kernel<true, true><<<sel_grid, 128, 0, stream>>>(
+            ws.q_i8, ws.q_scale, ws.k_i8, ws.k_scale, ws.v_t_fp8, ws.v_scale,
+            nullptr, nullptr, nullptr, nullptr,
+            out_bf16, S_q, S_kv, out_h_tot, nq, nk, nk, scale, false, q_start, out_head_offset);
+    } else {
+        attn_spark_wmma_kernel<false, true><<<sel_grid, 128, 0, stream>>>(
+            ws.q_i8, ws.q_scale, ws.k_i8, ws.k_scale, ws.v_t_fp8, ws.v_scale,
+            nullptr, nullptr, nullptr, nullptr,
+            out_bf16, S_q, S_kv, out_h_tot, nq, nk, nk, scale, false, q_start, out_head_offset);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 0 (Wave 2-A Head-Outer): Self-Contained Single-Head Q Preprocess Kernels
+//   Supports both quant-only (q_norm_w == nullptr) and fused Q-RMSNorm+RoPE+quant
+//   with zero link dependency on rmsnorm_rope.hip, 0 spills, 0 ds_bpermute, 0 global_inv.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float ho_fast_rcp_f32(float x) {
+    float inv = __builtin_amdgcn_rcpf(x);
+    inv = inv * fmaf(-x, inv, 2.0f);
+    inv = inv * fmaf(-x, inv, 2.0f);
+    return inv;
+}
+
+__device__ __forceinline__ float ho_bf16_round_f32(float x) {
+    uint32_t u = __float_as_uint(x);
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    return __uint_as_float(u);
+}
+
+__device__ __forceinline__ void ho_unpack_u4_bf16x8(uint4 raw, float (&v)[8]) {
+    v[0] = __uint_as_float(raw.x << 16);
+    v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+    v[2] = __uint_as_float(raw.y << 16);
+    v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+    v[4] = __uint_as_float(raw.z << 16);
+    v[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+    v[6] = __uint_as_float(raw.w << 16);
+    v[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ uint2 ho_pack_8xf32_to_i8_u2(const float (&v)[8], float inv_qs) {
+    uint32_t lo =
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[0] * inv_qs)))      ) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[1] * inv_qs))) <<  8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[2] * inv_qs))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[3] * inv_qs))) << 24);
+    uint32_t hi =
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[4] * inv_qs)))      ) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[5] * inv_qs))) <<  8) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[6] * inv_qs))) << 16) |
+        (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(v[7] * inv_qs))) << 24);
+    return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ float ho_row16_sum(float v) {
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true));
+    return v;
+}
+
+__device__ __forceinline__ float ho_row16_max(float v) {
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x164, 0xf, 0xf, true)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x168, 0xf, 0xf, true)));
+    return v;
+}
+
+__device__ __forceinline__ float ho_perm_rope_partner(float val) {
+    uint32_t u = __builtin_bit_cast(uint32_t, val);
+    uint32_t r = __builtin_amdgcn_permlane16(u, u, 0x10ba9876u, 0xfedc5432u, false, true);
+    return __builtin_bit_cast(float, r);
+}
+
+template <bool WriteQBlkMean, bool AlignedVec>
+__global__
+__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)))
+void ho_q_quant_single_head_d128_kernel(
+    const __hip_bfloat16* __restrict__ q_bf16,
+    int64_t q_row_stride_elems,
+    int8_t* __restrict__ out_q_i8,
+    float* __restrict__ out_q_scale,
+    float* __restrict__ out_q_blk_mean,
+    int32_t S_q,
+    int32_t h_src)
+{
+    constexpr int32_t D = kAttnD;
+    constexpr float kInv127 = 1.0f / 127.0f;
+    __shared__ float s_red[WriteQBlkMean ? 16 : 1][D];
+
+    const int32_t qb    = static_cast<int32_t>(blockIdx.x);
+    const int32_t dh    = static_cast<int32_t>(blockIdx.y);
+    const int32_t nq    = static_cast<int32_t>(gridDim.x);
+    const size_t  q_sp  = static_cast<size_t>(nq) * 64u;
+    const int32_t tid   = static_cast<int32_t>(threadIdx.x);
+    const int32_t sub_r = tid >> 4;
+    const int32_t sub   = tid & 15;
+    const int32_t col8  = sub * 8;
+    const int32_t t0    = qb * 64;
+    const int64_t hd_off = static_cast<int64_t>(h_src + dh) * D + col8;
+    int8_t* __restrict__ q_i8_h       = out_q_i8 + static_cast<size_t>(dh) * q_sp * D;
+    float*  __restrict__ q_scale_h    = out_q_scale + static_cast<size_t>(dh) * q_sp;
+    float*  __restrict__ q_blk_mean_h = out_q_blk_mean ? (out_q_blk_mean + static_cast<size_t>(dh) * static_cast<size_t>(nq) * D) : nullptr;
+
+    float q_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma nounroll
+    for (int32_t pass = 0; pass < 4; ++pass) {
+        const int32_t t = t0 + pass * 16 + sub_r;
+        if (t < S_q) {
+            const __hip_bfloat16* qp = q_bf16 + static_cast<int64_t>(t) * q_row_stride_elems + hd_off;
+            float qv[8];
+            if constexpr (AlignedVec) {
+                ho_unpack_u4_bf16x8(*reinterpret_cast<const uint4*>(qp), qv);
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) qv[i] = __bfloat162float(qp[i]);
+            }
+            float lmax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                if constexpr (WriteQBlkMean) q_acc[i] += qv[i];
+                lmax = fmaxf(lmax, fabsf(qv[i]));
+            }
+            const float rmax   = ho_row16_max(lmax);
+            const float qs     = fmaxf(rmax * kInv127, 1e-12f);
+            const float inv_qs = ho_fast_rcp_f32(qs);
+            if (sub == 0) q_scale_h[t] = qs;
+            reinterpret_cast<uint2*>(q_i8_h + static_cast<size_t>(t) * D)[sub] = ho_pack_8xf32_to_i8_u2(qv, inv_qs);
+        } else {
+            if (sub == 0) q_scale_h[t] = 1e-12f;
+            reinterpret_cast<uint2*>(q_i8_h + static_cast<size_t>(t) * D)[sub] = make_uint2(0u, 0u);
+        }
+    }
+
+    if constexpr (WriteQBlkMean) {
+        *reinterpret_cast<float4*>(&s_red[sub_r][col8])     = make_float4(q_acc[0], q_acc[1], q_acc[2], q_acc[3]);
+        *reinterpret_cast<float4*>(&s_red[sub_r][col8 + 4]) = make_float4(q_acc[4], q_acc[5], q_acc[6], q_acc[7]);
+        lds_barrier_gfx12();
+        if (tid < D) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int32_t r = 0; r < 16; ++r) total += s_red[r][tid];
+            const int32_t valid_len = max(0, min(64, S_q - t0));
+            const float inv_len = (valid_len > 0) ? ho_fast_rcp_f32(static_cast<float>(valid_len)) : 0.0f;
+            q_blk_mean_h[static_cast<size_t>(qb) * D + tid] = total * inv_len;
+        }
+    }
+}
+
+template <bool WriteQBlkMean, bool Aligned16>
+__global__
+__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)))
+void ho_q_rmsnorm_rope_quant_single_head_d128_r96_kernel(
+    const __hip_bfloat16* __restrict__ q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* __restrict__ q_norm_w,
+    const float* __restrict__ cos_f32,
+    const float* __restrict__ sin_f32,
+    int8_t* __restrict__ out_q_i8,
+    float* __restrict__ out_q_scale,
+    float* __restrict__ out_q_blk_mean,
+    int32_t S_q,
+    int32_t h_src,
+    float eps)
+{
+    constexpr int32_t D = kAttnD;
+    constexpr int32_t HALF_ROT = 48;
+    constexpr float kInv127 = 1.0f / 127.0f;
+    __shared__ float s_red[WriteQBlkMean ? 16 : 1][D];
+
+    const int32_t qb    = static_cast<int32_t>(blockIdx.x);
+    const int32_t dh    = static_cast<int32_t>(blockIdx.y);
+    const int32_t nq    = static_cast<int32_t>(gridDim.x);
+    const size_t  q_sp  = static_cast<size_t>(nq) * 64u;
+    const int32_t tid   = static_cast<int32_t>(threadIdx.x);
+    const int32_t sub_r = tid >> 4;
+    const int32_t sub   = tid & 15;
+    const int32_t col8  = sub * 8;
+    const int32_t t0    = qb * 64;
+    const int64_t hd_off = static_cast<int64_t>(h_src + dh) * D + col8;
+    int8_t* __restrict__ q_i8_h       = out_q_i8 + static_cast<size_t>(dh) * q_sp * D;
+    float*  __restrict__ q_scale_h    = out_q_scale + static_cast<size_t>(dh) * q_sp;
+    float*  __restrict__ q_blk_mean_h = out_q_blk_mean ? (out_q_blk_mean + static_cast<size_t>(dh) * static_cast<size_t>(nq) * D) : nullptr;
+
+    const uint4 qw_pk = *reinterpret_cast<const uint4*>(q_norm_w + col8);
+    float q_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma nounroll
+    for (int32_t pass = 0; pass < 4; ++pass) {
+        const int32_t t = t0 + pass * 16 + sub_r;
+        if (t < S_q) {
+            const uint4 q_raw = *reinterpret_cast<const uint4*>(
+                q_bf16 + static_cast<int64_t>(t) * q_row_stride_elems + hd_off);
+            float qv[8];
+            ho_unpack_u4_bf16x8(q_raw, qv);
+
+            float lsq = qv[0]*qv[0] + qv[1]*qv[1] + qv[2]*qv[2] + qv[3]*qv[3] +
+                        qv[4]*qv[4] + qv[5]*qv[5] + qv[6]*qv[6] + qv[7]*qv[7];
+            const float inv_rms = rsqrtf(ho_row16_sum(lsq) * (1.0f / 128.0f) + eps);
+            qv[0] *= inv_rms * __uint_as_float(qw_pk.x << 16);
+            qv[1] *= inv_rms * __uint_as_float(qw_pk.x & 0xFFFF0000u);
+            qv[2] *= inv_rms * __uint_as_float(qw_pk.y << 16);
+            qv[3] *= inv_rms * __uint_as_float(qw_pk.y & 0xFFFF0000u);
+            qv[4] *= inv_rms * __uint_as_float(qw_pk.z << 16);
+            qv[5] *= inv_rms * __uint_as_float(qw_pk.z & 0xFFFF0000u);
+            qv[6] *= inv_rms * __uint_as_float(qw_pk.w << 16);
+            qv[7] *= inv_rms * __uint_as_float(qw_pk.w & 0xFFFF0000u);
+
+            if (sub < 12) {
+                const float sign = (sub < 6) ? -1.0f : 1.0f;
+                const int32_t rbase = ((sub < 6) ? sub : (sub - 6)) * 8;
+                const float* cos_row = cos_f32 + static_cast<int64_t>(t) * HALF_ROT;
+                const float* sin_row = sin_f32 + static_cast<int64_t>(t) * HALF_ROT;
+                if constexpr (Aligned16) {
+                    const float4 c0 = *reinterpret_cast<const float4*>(cos_row + rbase);
+                    const float4 c1 = *reinterpret_cast<const float4*>(cos_row + rbase + 4);
+                    const float4 s0 = *reinterpret_cast<const float4*>(sin_row + rbase);
+                    const float4 s1 = *reinterpret_cast<const float4*>(sin_row + rbase + 4);
+                    const float p0 = ho_perm_rope_partner(qv[0]);
+                    qv[0] = qv[0] * c0.x + sign * p0 * s0.x;
+                    const float p1 = ho_perm_rope_partner(qv[1]);
+                    qv[1] = qv[1] * c0.y + sign * p1 * s0.y;
+                    const float p2 = ho_perm_rope_partner(qv[2]);
+                    qv[2] = qv[2] * c0.z + sign * p2 * s0.z;
+                    const float p3 = ho_perm_rope_partner(qv[3]);
+                    qv[3] = qv[3] * c0.w + sign * p3 * s0.w;
+                    const float p4 = ho_perm_rope_partner(qv[4]);
+                    qv[4] = qv[4] * c1.x + sign * p4 * s1.x;
+                    const float p5 = ho_perm_rope_partner(qv[5]);
+                    qv[5] = qv[5] * c1.y + sign * p5 * s1.y;
+                    const float p6 = ho_perm_rope_partner(qv[6]);
+                    qv[6] = qv[6] * c1.z + sign * p6 * s1.z;
+                    const float p7 = ho_perm_rope_partner(qv[7]);
+                    qv[7] = qv[7] * c1.w + sign * p7 * s1.w;
+                } else {
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const float2 cv = *reinterpret_cast<const float2*>(cos_row + rbase + g * 2);
+                        const float2 sv = *reinterpret_cast<const float2*>(sin_row + rbase + g * 2);
+                        const float p0 = ho_perm_rope_partner(qv[g * 2 + 0]);
+                        qv[g * 2 + 0] = qv[g * 2 + 0] * cv.x + sign * p0 * sv.x;
+                        const float p1 = ho_perm_rope_partner(qv[g * 2 + 1]);
+                        qv[g * 2 + 1] = qv[g * 2 + 1] * cv.y + sign * p1 * sv.y;
+                    }
+                }
+            }
+
+            float lmax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qv[i] = ho_bf16_round_f32(qv[i]);
+                if constexpr (WriteQBlkMean) q_acc[i] += qv[i];
+                lmax = fmaxf(lmax, fabsf(qv[i]));
+            }
+            const float rmax   = ho_row16_max(lmax);
+            const float qs     = fmaxf(rmax * kInv127, 1e-12f);
+            const float inv_qs = ho_fast_rcp_f32(qs);
+            if (sub == 0) q_scale_h[t] = qs;
+            reinterpret_cast<uint2*>(q_i8_h + static_cast<size_t>(t) * D)[sub] = ho_pack_8xf32_to_i8_u2(qv, inv_qs);
+        } else {
+            if (sub == 0) q_scale_h[t] = 1e-12f;
+            reinterpret_cast<uint2*>(q_i8_h + static_cast<size_t>(t) * D)[sub] = make_uint2(0u, 0u);
+        }
+    }
+
+    if constexpr (WriteQBlkMean) {
+        *reinterpret_cast<float4*>(&s_red[sub_r][col8])     = make_float4(q_acc[0], q_acc[1], q_acc[2], q_acc[3]);
+        *reinterpret_cast<float4*>(&s_red[sub_r][col8 + 4]) = make_float4(q_acc[4], q_acc[5], q_acc[6], q_acc[7]);
+        lds_barrier_gfx12();
+        if (tid < D) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int32_t r = 0; r < 16; ++r) total += s_red[r][tid];
+            const int32_t valid_len = max(0, min(64, S_q - t0));
+            const float inv_len = (valid_len > 0) ? ho_fast_rcp_f32(static_cast<float>(valid_len)) : 0.0f;
+            q_blk_mean_h[static_cast<size_t>(qb) * D + tid] = total * inv_len;
+        }
+    }
+}
+
+template <bool WriteQBlkMean>
+__global__ __launch_bounds__(256)
+void ho_q_rmsnorm_rope_quant_fallback_d128_kernel(
+    const __hip_bfloat16* __restrict__ q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* __restrict__ q_norm_w,
+    const float* __restrict__ cos_f32,
+    const float* __restrict__ sin_f32,
+    int8_t* __restrict__ out_q_i8,
+    float* __restrict__ out_q_scale,
+    float* __restrict__ out_q_blk_mean,
+    int32_t S_q,
+    int32_t h_src,
+    int32_t rot_dim,
+    float eps)
+{
+    constexpr int32_t D = kAttnD;
+    constexpr float kInv127 = 1.0f / 127.0f;
+    __shared__ float s_qw[D];
+    __shared__ float s_buf[8][D];
+    __shared__ float s_sum[WriteQBlkMean ? 8 : 1][D];
+
+    const int32_t qb       = static_cast<int32_t>(blockIdx.x);
+    const int32_t dh       = static_cast<int32_t>(blockIdx.y);
+    const int32_t nq       = static_cast<int32_t>(gridDim.x);
+    const size_t  q_sp     = static_cast<size_t>(nq) * 64u;
+    const int32_t tid      = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id  = tid >> 5;
+    const int32_t lane     = tid & 31;
+    const int32_t d4       = lane * 4;
+    const int32_t t0       = qb * 64;
+    const int32_t half_rot = rot_dim >> 1;
+    int8_t* __restrict__ q_i8_h       = out_q_i8 + static_cast<size_t>(dh) * q_sp * D;
+    float*  __restrict__ q_scale_h    = out_q_scale + static_cast<size_t>(dh) * q_sp;
+    float*  __restrict__ q_blk_mean_h = out_q_blk_mean ? (out_q_blk_mean + static_cast<size_t>(dh) * static_cast<size_t>(nq) * D) : nullptr;
+
+    if (tid < D) s_qw[tid] = __bfloat162float(q_norm_w[tid]);
+    lds_barrier_gfx12();
+
+    float csum0 = 0.0f, csum1 = 0.0f, csum2 = 0.0f, csum3 = 0.0f;
+    for (int32_t r = wave_id; r < 64; r += 8) {
+        const int32_t t = t0 + r;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+        if (t < S_q) {
+            const __hip_bfloat16* rp = q_bf16 + static_cast<int64_t>(t) * q_row_stride_elems + static_cast<int64_t>(h_src + dh) * D;
+            float sq = 0.0f;
+            #pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                const int32_t d = lane + j * 32;
+                float x = __bfloat162float(rp[d]);
+                s_buf[wave_id][d] = x;
+                sq += x * x;
+            }
+            const float inv_rms = rsqrtf(wave32_sum_f32_local(sq) * (1.0f / static_cast<float>(D)) + eps);
+            #pragma unroll
+            for (int32_t j = 0; j < 4; ++j) {
+                const int32_t d = lane + j * 32;
+                s_buf[wave_id][d] *= inv_rms * s_qw[d];
+            }
+            wave_lds_fence_gfx12();
+            const float* c_row = (half_rot > 0 && cos_f32) ? (cos_f32 + static_cast<int64_t>(t) * half_rot) : nullptr;
+            const float* s_row = (half_rot > 0 && sin_f32) ? (sin_f32 + static_cast<int64_t>(t) * half_rot) : nullptr;
+            auto eval_d = [&](int32_t d) -> float {
+                float v = s_buf[wave_id][d];
+                if (c_row && s_row && d < rot_dim) {
+                    if (d < half_rot) {
+                        v = v * c_row[d] - s_buf[wave_id][d + half_rot] * s_row[d];
+                    } else {
+                        const int32_t p = d - half_rot;
+                        v = v * c_row[p] + s_buf[wave_id][p] * s_row[p];
+                    }
+                }
+                return ho_bf16_round_f32(v);
+            };
+            q0 = eval_d(d4 + 0);
+            q1 = eval_d(d4 + 1);
+            q2 = eval_d(d4 + 2);
+            q3 = eval_d(d4 + 3);
+            if constexpr (WriteQBlkMean) {
+                csum0 += q0; csum1 += q1; csum2 += q2; csum3 += q3;
+            }
+        }
+        const float lmax = fmaxf(fmaxf(fabsf(q0), fabsf(q1)), fmaxf(fabsf(q2), fabsf(q3)));
+        const float rmax = wave32_max_f32(lmax);
+        const float qs   = fmaxf(rmax * kInv127, 1e-12f);
+        const float inv_qs = ho_fast_rcp_f32(qs);
+        if (lane == 0) q_scale_h[t] = qs;
+        const uint32_t packed =
+            (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(q0 * inv_qs)))      ) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(q1 * inv_qs))) <<  8) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(q2 * inv_qs))) << 16) |
+            (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(q3 * inv_qs))) << 24);
+        reinterpret_cast<uint32_t*>(q_i8_h + static_cast<size_t>(t) * D)[lane] = packed;
+    }
+
+    if constexpr (WriteQBlkMean) {
+        s_sum[wave_id][d4 + 0] = csum0;
+        s_sum[wave_id][d4 + 1] = csum1;
+        s_sum[wave_id][d4 + 2] = csum2;
+        s_sum[wave_id][d4 + 3] = csum3;
+        lds_barrier_gfx12();
+        if (tid < D) {
+            float total = 0.0f;
+            #pragma unroll
+            for (int32_t w = 0; w < 8; ++w) total += s_sum[w][tid];
+            const int32_t valid_len = max(0, min(64, S_q - t0));
+            const float inv_len = (valid_len > 0) ? ho_fast_rcp_f32(static_cast<float>(valid_len)) : 0.0f;
+            q_blk_mean_h[static_cast<size_t>(qb) * D + tid] = total * inv_len;
+        }
+    }
+}
+
+void launch_ho_preprocess_q_head_batch(
+    const __hip_bfloat16* q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* q_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    int32_t rot_dim, float qk_norm_eps,
+    const AttnWorkspacePtrs& ws_h,
+    int32_t S_q, int32_t h_src, int32_t h_count,
+    bool write_q_blk_mean,
+    hipStream_t stream) {
+    const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
+    if (nq <= 0 || h_count <= 0) return;
+    dim3 grid(static_cast<uint32_t>(nq), static_cast<uint32_t>(h_count), 1);
+    const bool aligned_q = ((reinterpret_cast<uintptr_t>(q_bf16) & 15ULL) == 0ULL) && ((q_row_stride_elems & 7) == 0);
+
+    if (q_norm_w == nullptr) {
+        if (aligned_q) {
+            if (write_q_blk_mean) {
+                ho_q_quant_single_head_d128_kernel<true, true><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, ws_h.q_i8, ws_h.q_scale, ws_h.q_blk_mean, S_q, h_src);
+            } else {
+                ho_q_quant_single_head_d128_kernel<false, true><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, ws_h.q_i8, ws_h.q_scale, nullptr, S_q, h_src);
+            }
+        } else {
+            if (write_q_blk_mean) {
+                ho_q_quant_single_head_d128_kernel<true, false><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, ws_h.q_i8, ws_h.q_scale, ws_h.q_blk_mean, S_q, h_src);
+            } else {
+                ho_q_quant_single_head_d128_kernel<false, false><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, ws_h.q_i8, ws_h.q_scale, nullptr, S_q, h_src);
+            }
+        }
+        return;
+    }
+
+    const bool fast_r96 = (rot_dim == 96) && aligned_q && cos_f32 && sin_f32 &&
+                          ((reinterpret_cast<uintptr_t>(q_norm_w) & 15ULL) == 0ULL) &&
+                          (((reinterpret_cast<uintptr_t>(cos_f32) | reinterpret_cast<uintptr_t>(sin_f32)) & 7ULL) == 0ULL);
+    if (fast_r96) {
+        const bool cs_aligned16 =
+            (((reinterpret_cast<uintptr_t>(cos_f32) | reinterpret_cast<uintptr_t>(sin_f32)) & 15ULL) == 0ULL);
+        if (write_q_blk_mean) {
+            if (cs_aligned16) {
+                ho_q_rmsnorm_rope_quant_single_head_d128_r96_kernel<true, true><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32,
+                    ws_h.q_i8, ws_h.q_scale, ws_h.q_blk_mean, S_q, h_src, qk_norm_eps);
+            } else {
+                ho_q_rmsnorm_rope_quant_single_head_d128_r96_kernel<true, false><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32,
+                    ws_h.q_i8, ws_h.q_scale, ws_h.q_blk_mean, S_q, h_src, qk_norm_eps);
+            }
+        } else {
+            if (cs_aligned16) {
+                ho_q_rmsnorm_rope_quant_single_head_d128_r96_kernel<false, true><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32,
+                    ws_h.q_i8, ws_h.q_scale, nullptr, S_q, h_src, qk_norm_eps);
+            } else {
+                ho_q_rmsnorm_rope_quant_single_head_d128_r96_kernel<false, false><<<grid, 256, 0, stream>>>(
+                    q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32,
+                    ws_h.q_i8, ws_h.q_scale, nullptr, S_q, h_src, qk_norm_eps);
+            }
+        }
+        return;
+    }
+
+    if (write_q_blk_mean) {
+        ho_q_rmsnorm_rope_quant_fallback_d128_kernel<true><<<grid, 256, 0, stream>>>(
+            q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32,
+            ws_h.q_i8, ws_h.q_scale, ws_h.q_blk_mean, S_q, h_src, rot_dim, qk_norm_eps);
+    } else {
+        ho_q_rmsnorm_rope_quant_fallback_d128_kernel<false><<<grid, 256, 0, stream>>>(
+            q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32,
+            ws_h.q_i8, ws_h.q_scale, nullptr, S_q, h_src, rot_dim, qk_norm_eps);
     }
 }
 
 } // namespace attn_detail
+
+size_t attn_kv_stats_aux_bytes(int32_t S_kv, int32_t H, int32_t D) {
+    if (S_kv <= 0 || H <= 0 || D <= 0) return 0;
+    float* km = nullptr;
+    float* vs = nullptr;
+    size_t bytes = 0;
+    attn_detail::bind_attn_kv_stats_aux(nullptr, S_kv, H, D, km, vs, &bytes);
+    return bytes;
+}
+
+size_t attn_q_chunk_ho_workspace_bytes(
+    int32_t max_q_rows, int32_t S_kv, int32_t D, bool sparse, int32_t exact_stride_cap) {
+    if (max_q_rows <= 0 || S_kv <= 0 || D <= 0) return 0;
+    attn_detail::AttnWorkspacePtrs dummy_kv{};
+    return attn_detail::bind_attn_q_chunk_workspace(
+        nullptr, dummy_kv, max_q_rows, S_kv, /*H=*/1, D, sparse, exact_stride_cap).total_bytes;
+}
 
 void launch_attn_spark_wmma(
     const AttnQKVDesc& qkv,
@@ -1737,6 +2259,16 @@ void launch_attn_spark_wmma(
     const bool    skip_q        = (exec_opts != nullptr) && exec_opts->q_already_quantized;
     const bool    skip_kv_stats = (exec_opts != nullptr) && exec_opts->kv_stats_ready;
     const int32_t boundary_qb   = (exec_opts != nullptr) ? exec_opts->boundary_qb : -1;
+    const int32_t dense_q_start = (exec_opts != nullptr) ? exec_opts->dense_q_row_start : -1;
+    const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
+    void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
+
+    int32_t dense_qb_start = -1;
+    int32_t dense_qb_end   = -1;
+    if (dense_q_start >= 0 && dense_q_end > dense_q_start) {
+        dense_qb_start = dense_q_start / attn_detail::kAttnBr;
+        dense_qb_end   = (dense_q_end + attn_detail::kAttnBr - 1) / attn_detail::kAttnBr;
+    }
 
     if (!workspace || !out_bf16 || !qkv.k || !qkv.v || (!skip_q && !qkv.q)) return;
     if (qkv.row_stride_elems < static_cast<int64_t>(H) * D || (qkv.row_stride_elems & 7) != 0) return;
@@ -1756,6 +2288,9 @@ void launch_attn_spark_wmma(
     if (q_start >= S) return;
     const int32_t q_prep_start = (q_start / attn_detail::kAttnBr) * attn_detail::kAttnBr;
     auto ws = attn_detail::bind_attn_workspace(workspace, S, H, D, true, stride_cap);
+    if (kv_stats_aux != nullptr) {
+        attn_detail::bind_attn_kv_stats_aux(kv_stats_aux, S, H, D, ws.k_blk_mean, ws.v_blk_sum);
+    }
 
     const bool need_blk_stats = (!reuse_mask) || include_tail;
     attn_detail::launch_attn_preprocess(
@@ -1763,7 +2298,8 @@ void launch_attn_spark_wmma(
     if (!reuse_mask) {
         attn_detail::launch_attn_spark_proxy(ws, S, S, H, scale, stream, q_prep_start);
         attn_detail::launch_attn_spark_select(
-            ws, S, S, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, q_prep_start, 0, d_topk_ratio, boundary_qb);
+            ws, S, S, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, q_prep_start, 0,
+            d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end);
     } else if (include_tail) {
         attn_detail::launch_attn_spark_tail_from_mask(ws, S, S, H, scale, include_tail, stream, q_prep_start);
     }
@@ -1783,11 +2319,21 @@ void launch_attn_spark_wmma_qchunk(
     hipStream_t stream,
     const SparkExecOpts* exec_opts) {
     if (S_q <= 0 || S_kv <= 0 || H <= 0 || D != attn_detail::kAttnD) return;
-    const float*  d_topk_ratio = (exec_opts != nullptr) ? exec_opts->d_topk_ratio : nullptr;
-    const int32_t stride_cap   = (exec_opts != nullptr) ? exec_opts->exact_stride_cap : 0;
-    const bool    reuse_mask   = (exec_opts != nullptr) && exec_opts->reuse_exact_mask;
-    const bool    skip_q       = (exec_opts != nullptr) && exec_opts->q_already_quantized;
-    const int32_t boundary_qb  = (exec_opts != nullptr) ? exec_opts->boundary_qb : -1;
+    const float*  d_topk_ratio  = (exec_opts != nullptr) ? exec_opts->d_topk_ratio : nullptr;
+    const int32_t stride_cap    = (exec_opts != nullptr) ? exec_opts->exact_stride_cap : 0;
+    const bool    reuse_mask    = (exec_opts != nullptr) && exec_opts->reuse_exact_mask;
+    const bool    skip_q        = (exec_opts != nullptr) && exec_opts->q_already_quantized;
+    const int32_t boundary_qb   = (exec_opts != nullptr) ? exec_opts->boundary_qb : -1;
+    const int32_t dense_q_start = (exec_opts != nullptr) ? exec_opts->dense_q_row_start : -1;
+    const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
+    void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
+
+    int32_t dense_qb_start = -1;
+    int32_t dense_qb_end   = -1;
+    if (dense_q_start >= 0 && dense_q_end > dense_q_start) {
+        dense_qb_start = dense_q_start / attn_detail::kAttnBr;
+        dense_qb_end   = (dense_q_end + attn_detail::kAttnBr - 1) / attn_detail::kAttnBr;
+    }
 
     if (!kv_workspace || !q_workspace || !out_chunk_bf16 || (!skip_q && !q_bf16)) return;
     if (!skip_q && (q_row_stride_elems < static_cast<int64_t>(H) * D || (q_row_stride_elems & 3) != 0)) return;
@@ -1805,7 +2351,8 @@ void launch_attn_spark_wmma_qchunk(
         return;
     }
     auto kv_ws = attn_detail::bind_attn_kv_workspace(
-        const_cast<void*>(kv_workspace), S_kv, H, D, true);
+        const_cast<void*>(kv_workspace), S_kv, H, D,
+        /*sparse=*/(kv_stats_aux == nullptr), kv_stats_aux);
     auto ws = attn_detail::bind_attn_q_chunk_workspace(
         q_workspace, kv_ws, S_q, S_kv, H, D, true, stride_cap);
 
@@ -1817,12 +2364,145 @@ void launch_attn_spark_wmma_qchunk(
     if (!reuse_mask) {
         attn_detail::launch_attn_spark_proxy(ws, S_q, S_kv, H, scale, stream, 0);
         attn_detail::launch_attn_spark_select(
-            ws, S_q, S_kv, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset, d_topk_ratio, boundary_qb);
+            ws, S_q, S_kv, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset,
+            d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end);
     } else if (include_tail) {
         attn_detail::launch_attn_spark_tail_from_mask(ws, S_q, S_kv, H, scale, include_tail, stream, 0);
     }
     attn_detail::launch_attn_spark_wmma_main(
         ws, out_chunk_bf16, S_q, S_kv, H, scale, include_tail, stream, 0);
+}
+
+void launch_attn_dense_wmma_qchunk_head_outer(
+    const __hip_bfloat16* q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* q_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    int32_t rot_dim, float qk_norm_eps,
+    const void* kv_workspace,
+    void* ho_single_head_workspace,
+    __hip_bfloat16* out_chunk_bf16,
+    int32_t S_q, int32_t S_kv, int32_t H, int32_t D,
+    float scale, hipStream_t stream,
+    const SparkExecOpts* exec_opts) {
+    if (S_q <= 0 || S_kv <= 0 || H <= 0 || D != attn_detail::kAttnD) return;
+    const bool skip_q = (exec_opts != nullptr) && exec_opts->q_already_quantized && (H == 1);
+    if (!kv_workspace || !ho_single_head_workspace || !out_chunk_bf16 || (!skip_q && !q_bf16)) return;
+    if (!skip_q && q_row_stride_elems < static_cast<int64_t>(H) * D) return;
+    if (((reinterpret_cast<uintptr_t>(kv_workspace) |
+          reinterpret_cast<uintptr_t>(ho_single_head_workspace) |
+          reinterpret_cast<uintptr_t>(out_chunk_bf16)) & 15ULL) != 0ULL) {
+        return;
+    }
+
+    auto kv_ws = attn_detail::bind_attn_kv_workspace(
+        const_cast<void*>(kv_workspace), S_kv, H, D, /*sparse=*/false, nullptr);
+
+    const int32_t h_batch = (exec_opts != nullptr && exec_opts->ho_head_batch > 1)
+                                ? std::min<int32_t>(exec_opts->ho_head_batch, H)
+                                : 1;
+    for (int32_t hb = 0; hb < H; hb += h_batch) {
+        const int32_t hc = std::min<int32_t>(h_batch, H - hb);
+        auto kv_hb = attn_detail::slice_kv_workspace_head(kv_ws, S_kv, D, hb);
+        auto ws_hb = attn_detail::bind_attn_q_chunk_workspace(
+            ho_single_head_workspace, kv_hb, S_q, S_kv, hc, D, /*sparse=*/false, 0);
+        if (!skip_q) {
+            attn_detail::launch_ho_preprocess_q_head_batch(
+                q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32, rot_dim, qk_norm_eps,
+                ws_hb, S_q, hb, hc, /*write_q_blk_mean=*/false, stream);
+        }
+        for (int32_t dh = 0; dh < hc; ++dh) {
+            auto ws_1 = attn_detail::slice_q_chunk_workspace_head(ws_hb, S_q, S_kv, D, dh);
+            attn_detail::launch_attn_spark_wmma_main_dense(
+                ws_1, out_chunk_bf16, S_q, S_kv, /*H=*/1, scale, stream, 0, hb + dh, H);
+        }
+    }
+}
+
+void launch_attn_spark_wmma_qchunk_head_outer(
+    const __hip_bfloat16* q_bf16,
+    int64_t q_row_stride_elems,
+    const __hip_bfloat16* q_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    int32_t rot_dim, float qk_norm_eps,
+    const void* kv_workspace,
+    void* ho_single_head_workspace,
+    __hip_bfloat16* out_chunk_bf16,
+    int32_t S_q, int32_t S_kv, int32_t H, int32_t D,
+    float scale, float topk_ratio,
+    int32_t sink_kv0, int32_t sink_kv1,
+    bool include_tail, int32_t qb_diag_offset,
+    hipStream_t stream,
+    const SparkExecOpts* exec_opts) {
+    if (S_q <= 0 || S_kv <= 0 || H <= 0 || D != attn_detail::kAttnD) return;
+    const float*  d_topk_ratio  = (exec_opts != nullptr) ? exec_opts->d_topk_ratio : nullptr;
+    const int32_t stride_cap    = (exec_opts != nullptr) ? exec_opts->exact_stride_cap : 0;
+    const bool    reuse_mask    = (exec_opts != nullptr) && exec_opts->reuse_exact_mask && (H == 1);
+    const bool    skip_q        = (exec_opts != nullptr) && exec_opts->q_already_quantized && (H == 1);
+    const int32_t boundary_qb   = (exec_opts != nullptr) ? exec_opts->boundary_qb : -1;
+    const int32_t dense_q_start = (exec_opts != nullptr) ? exec_opts->dense_q_row_start : -1;
+    const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
+    void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
+
+    int32_t dense_qb_start = -1;
+    int32_t dense_qb_end   = -1;
+    if (dense_q_start >= 0 && dense_q_end > dense_q_start) {
+        dense_qb_start = dense_q_start / attn_detail::kAttnBr;
+        dense_qb_end   = (dense_q_end + attn_detail::kAttnBr - 1) / attn_detail::kAttnBr;
+    }
+
+    if (!kv_workspace || !ho_single_head_workspace || !out_chunk_bf16 || (!skip_q && !q_bf16)) return;
+    if (!skip_q && q_row_stride_elems < static_cast<int64_t>(H) * D) return;
+    if (((reinterpret_cast<uintptr_t>(kv_workspace) |
+          reinterpret_cast<uintptr_t>(ho_single_head_workspace) |
+          reinterpret_cast<uintptr_t>(out_chunk_bf16)) & 15ULL) != 0ULL) {
+        return;
+    }
+
+    const int32_t nk = (S_kv + attn_detail::kAttnBc - 1) / attn_detail::kAttnBc;
+    if (nk > attn_detail::kMaxSparkBlocks) {
+        launch_attn_dense_wmma_qchunk_head_outer(
+            q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32, rot_dim, qk_norm_eps,
+            kv_workspace, ho_single_head_workspace, out_chunk_bf16,
+            S_q, S_kv, H, D, scale, stream, exec_opts);
+        return;
+    }
+
+    auto kv_ws = attn_detail::bind_attn_kv_workspace(
+        const_cast<void*>(kv_workspace), S_kv, H, D,
+        /*sparse=*/(kv_stats_aux == nullptr), kv_stats_aux);
+    const bool need_blk_stats = (!reuse_mask) || include_tail;
+
+    const int32_t h_batch = (exec_opts != nullptr && exec_opts->ho_head_batch > 1)
+                                ? std::min<int32_t>(exec_opts->ho_head_batch, H)
+                                : 1;
+    for (int32_t hb = 0; hb < H; hb += h_batch) {
+        const int32_t hc = std::min<int32_t>(h_batch, H - hb);
+        auto kv_hb = attn_detail::slice_kv_workspace_head(kv_ws, S_kv, D, hb);
+        auto ws_hb = attn_detail::bind_attn_q_chunk_workspace(
+            ho_single_head_workspace, kv_hb, S_q, S_kv, hc, D, /*sparse=*/true, stride_cap);
+        if (!skip_q) {
+            attn_detail::launch_ho_preprocess_q_head_batch(
+                q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32, rot_dim, qk_norm_eps,
+                ws_hb, S_q, hb, hc, need_blk_stats, stream);
+        }
+        if (!reuse_mask) {
+            attn_detail::launch_attn_spark_proxy(ws_hb, S_q, S_kv, hc, scale, stream, 0);
+            attn_detail::launch_attn_spark_select(
+                ws_hb, S_q, S_kv, hc, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset,
+                d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end);
+        } else if (include_tail) {
+            attn_detail::launch_attn_spark_tail_from_mask(ws_hb, S_q, S_kv, hc, scale, include_tail, stream, 0);
+        }
+        // Keep WMMA main strictly H=1 (single-head L3-locked): only head (hb+dh) KV stays in 64 MiB L3.
+        for (int32_t dh = 0; dh < hc; ++dh) {
+            auto ws_1 = attn_detail::slice_q_chunk_workspace_head(ws_hb, S_q, S_kv, D, dh);
+            attn_detail::launch_attn_spark_wmma_main(
+                ws_1, out_chunk_bf16, S_q, S_kv, /*H=*/1, scale, include_tail, stream, 0, hb + dh, H);
+        }
+    }
 }
 
 } // namespace r9700::kernels

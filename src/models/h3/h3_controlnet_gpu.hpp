@@ -157,7 +157,8 @@ void launch_ctrl_scatter_init_stream_bf16(
     int32_t hidden,
     int32_t row_offset,
     int32_t video_start,
-    hipStream_t stream);
+    hipStream_t stream,
+    const int32_t* d_perm_idx = nullptr);
 
 // Segmented RMSNorm + AdaLN modulation: out[r] = rmsnorm(x[r], norm_w, eps) * (1 + scale[m]) + shift[m].
 void launch_ctrl_rmsnorm_mod_bf16(
@@ -298,7 +299,8 @@ public:
         const H3BlockWorkspace& shared_block_ws,
         const kernels::BlasLtContext& blas,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        const int32_t* d_perm_idx_opt = nullptr);
 
     bool before_block0(
         bool is_uncond,
@@ -306,7 +308,8 @@ public:
         const H3BlockWorkspace& shared_block_ws,
         const kernels::BlasLtContext& blas,
         hipStream_t compute_stream,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        const int32_t* d_perm_idx_opt = nullptr);
 
     // Stage 3c: Run ControlDiTBlock(ctrl_idx), prefetch (ctrl_idx + 1) % num_blocks into slot ^ 1 (streaming mode),
     // compute skip = after_proj(d_ctrl_stream) on active non-audio spans only, and inject d_h_work += strength * skip.

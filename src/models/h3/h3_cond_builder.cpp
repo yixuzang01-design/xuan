@@ -193,31 +193,30 @@ bool build_h3_packed_layout(
     off += text_len;
 
     double cursor = static_cast<double>(text_len);
-    for (size_t idx = 0; idx < cond_video_shapes.size(); ++idx) {
+    auto append_cond_video_at = [&](size_t idx, double seg_cursor, std::vector<double>& dst_pos, int32_t& out_tokens) {
         const int32_t tc = cond_video_shapes[idx][0];
         const FrameGrid2D r_frame = make_frame_grid(
             pad_to_multiple(cond_video_shapes[idx][1], cfg.spatial_patch),
             pad_to_multiple(cond_video_shapes[idx][2], cfg.spatial_patch),
             cfg.spatial_patch,
             cfg.coord_scale);
-        const int32_t n = tc * r_frame.num_tokens;
+        out_tokens = tc * r_frame.num_tokens;
         if (tc == 1) {
             for (int32_t s = 0; s < r_frame.num_tokens; ++s) {
-                out_layout.position_ids.push_back(cursor);
-                out_layout.position_ids.push_back(r_frame.hw_pairs[static_cast<size_t>(s) * 2U]);
-                out_layout.position_ids.push_back(r_frame.hw_pairs[static_cast<size_t>(s) * 2U + 1U]);
+                dst_pos.push_back(seg_cursor);
+                dst_pos.push_back(r_frame.hw_pairs[static_cast<size_t>(s) * 2U]);
+                dst_pos.push_back(r_frame.hw_pairs[static_cast<size_t>(s) * 2U + 1U]);
             }
-            cursor += 1.0;
-        } else {
-            append_video_grid(out_layout.position_ids, tc, r_frame, cursor, cfg);
-            for (double sp : video_t_spans(tc, cfg)) cursor += sp;
+            return seg_cursor + 1.0;
         }
-        out_layout.segments.push_back(
-            {off, off + n, static_cast<int32_t>(H3SegmentKind::CondVideo), static_cast<int32_t>(idx)});
-        off += n;
-    }
+        append_video_grid(dst_pos, tc, r_frame, seg_cursor, cfg);
+        double next_cursor = seg_cursor;
+        for (double sp : video_t_spans(tc, cfg)) next_cursor += sp;
+        return next_cursor;
+    };
 
-    if (audio_t > 0) {
+    auto emit_audio = [&](double aud_cursor) {
+        if (audio_t <= 0) return;
         const int32_t n_aud = audio_t * cfg.audio_tracks_per_step;
         const double w_low = target_frame.w_axis.front();
         const double w_high = target_frame.w_axis.back();
@@ -231,11 +230,44 @@ bool build_h3_packed_layout(
             }
             for (int32_t t = 0; t < audio_t; ++t) {
                 out_layout.position_ids.insert(
-                    out_layout.position_ids.end(), {cursor + static_cast<double>(t), 0.0, w_val});
+                    out_layout.position_ids.end(), {aud_cursor + static_cast<double>(t), 0.0, w_val});
             }
         }
         out_layout.segments.push_back({off, off + n_aud, static_cast<int32_t>(H3SegmentKind::Audio), 0});
         off += n_aud;
+    };
+
+    if (!cfg.sink_decouple) {
+        // Default ComfyUI segment order: [Text | CondVideo... | Audio | Video]
+        for (size_t idx = 0; idx < cond_video_shapes.size(); ++idx) {
+            int32_t n = 0;
+            cursor = append_cond_video_at(idx, cursor, out_layout.position_ids, n);
+            out_layout.segments.push_back(
+                {off, off + n, static_cast<int32_t>(H3SegmentKind::CondVideo), static_cast<int32_t>(idx)});
+            off += n;
+        }
+        emit_audio(cursor);
+    } else {
+        // Decoupled order: [Text | Audio | CondVideo... | Video]
+        // Compute CondVideo RoPE cursors first so every token's (t, h, w) is bit-identical.
+        std::vector<double> cond_cursors(cond_video_shapes.size(), 0.0);
+        for (size_t idx = 0; idx < cond_video_shapes.size(); ++idx) {
+            cond_cursors[idx] = cursor;
+            const int32_t tc = cond_video_shapes[idx][0];
+            if (tc == 1) {
+                cursor += 1.0;
+            } else {
+                for (double sp : video_t_spans(tc, cfg)) cursor += sp;
+            }
+        }
+        emit_audio(cursor);
+        for (size_t idx = 0; idx < cond_video_shapes.size(); ++idx) {
+            int32_t n = 0;
+            (void)append_cond_video_at(idx, cond_cursors[idx], out_layout.position_ids, n);
+            out_layout.segments.push_back(
+                {off, off + n, static_cast<int32_t>(H3SegmentKind::CondVideo), static_cast<int32_t>(idx)});
+            off += n;
+        }
     }
 
     const int32_t n_vid = video_shape[0] * target_frame.num_tokens;
@@ -258,6 +290,100 @@ bool build_h3_packed_layout(
     out_position_ids = std::move(layout.position_ids);
     out_segments = std::move(layout.segments);
     return true;
+}
+
+bool extract_h3_cube_seg_geoms(
+    std::span<const H3SegmentDesc> segments,
+    std::span<const std::array<int32_t, 3>> cond_video_shapes,
+    const std::array<int32_t, 3>& video_shape,
+    std::vector<H3CubeSegGeom>& out_geoms,
+    int32_t patch_t,
+    int32_t patch_h,
+    int32_t patch_w,
+    std::string* err) {
+    out_geoms.clear();
+    if (patch_t <= 0 || patch_h <= 0 || patch_w <= 0) {
+        set_err(err, "extract_h3_cube_seg_geoms: patch dimensions must be > 0");
+        return false;
+    }
+    for (const auto& seg : segments) {
+        const auto kind = static_cast<H3SegmentKind>(seg.kind_code);
+        if (kind != H3SegmentKind::CondVideo && kind != H3SegmentKind::Video) continue;
+        if (seg.stop < seg.start) {
+            set_err(err, "extract_h3_cube_seg_geoms: invalid segment bounds");
+            return false;
+        }
+        std::array<int32_t, 3> shape{0, 0, 0};
+        if (kind == H3SegmentKind::CondVideo) {
+            if (seg.sub_index < 0 || static_cast<size_t>(seg.sub_index) >= cond_video_shapes.size()) {
+                set_err(err, "extract_h3_cube_seg_geoms: CondVideo sub_index out of range");
+                return false;
+            }
+            shape = cond_video_shapes[static_cast<size_t>(seg.sub_index)];
+        } else {
+            shape = video_shape;
+        }
+        if (shape[0] <= 0 || shape[1] <= 0 || shape[2] <= 0) {
+            set_err(err, "extract_h3_cube_seg_geoms: visual latent dimensions must be > 0");
+            return false;
+        }
+        const int32_t t_tok = pad_to_multiple(shape[0], patch_t) / patch_t;
+        const int32_t h_tok = pad_to_multiple(shape[1], patch_h) / patch_h;
+        const int32_t w_tok = pad_to_multiple(shape[2], patch_w) / patch_w;
+        const int64_t expected_tokens = static_cast<int64_t>(t_tok) * h_tok * w_tok;
+        const int64_t seg_tokens = static_cast<int64_t>(seg.stop - seg.start);
+        if (expected_tokens != seg_tokens) {
+            set_err(err, "extract_h3_cube_seg_geoms: patched T*H*W does not match segment token count");
+            return false;
+        }
+        out_geoms.push_back(H3CubeSegGeom{
+            seg.start,
+            seg.stop,
+            t_tok,
+            h_tok,
+            w_tok,
+            kind == H3SegmentKind::Video,
+        });
+    }
+    return true;
+}
+
+bool extract_h3_cube_seg_geoms(
+    std::span<const H3SegmentDesc> segments,
+    std::span<const H3CondVideoView> cond_videos,
+    const std::array<int64_t, 5>& video_shape,
+    std::vector<H3CubeSegGeom>& out_geoms,
+    int32_t patch_t,
+    int32_t patch_h,
+    int32_t patch_w,
+    std::string* err) {
+    std::vector<std::array<int32_t, 3>> cv_shapes;
+    cv_shapes.reserve(cond_videos.size());
+    for (const auto& cv : cond_videos) {
+        cv_shapes.push_back({
+            static_cast<int32_t>(cv.shape[2]),
+            static_cast<int32_t>(cv.shape[3]),
+            static_cast<int32_t>(cv.shape[4]),
+        });
+    }
+    const std::array<int32_t, 3> vs{
+        static_cast<int32_t>(video_shape[2]),
+        static_cast<int32_t>(video_shape[3]),
+        static_cast<int32_t>(video_shape[4]),
+    };
+    return extract_h3_cube_seg_geoms(
+        segments, cv_shapes, vs, out_geoms, patch_t, patch_h, patch_w, err);
+}
+
+bool extract_h3_cube_seg_geoms(
+    const H3CondPackage& pkg,
+    std::vector<H3CubeSegGeom>& out_geoms,
+    int32_t patch_t,
+    int32_t patch_h,
+    int32_t patch_w,
+    std::string* err) {
+    return extract_h3_cube_seg_geoms(
+        pkg.segments, pkg.cond_videos, pkg.video_shape, out_geoms, patch_t, patch_h, patch_w, err);
 }
 
 bool parse_h3_prompt_refs(

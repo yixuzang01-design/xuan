@@ -559,12 +559,20 @@ def shift_sigma(sigma: float, from_shift: float, to_shift: float) -> float:
     return (to_shift * sigma) / (from_shift + (to_shift - from_shift) * sigma)
 
 def build_sigmas(steps: int, denoise: float, shift_v: float):
-    table = [shift_sigma((i + 1) / 1000.0, 1.0, shift_v) for i in range(1000)]
-    expanded = steps if denoise >= 0.9999 else max(steps, int(steps / np.float32(denoise)))
-    step_factor = 1000.0 / float(expanded)
-    full = [np.float32(table[max(0, min(999, 999 - int(s * step_factor)))]) for s in range(expanded)]
-    full.append(np.float32(0.0))
-    return full[-(steps + 1):]
+    if denoise >= 0.9999:
+        table = [shift_sigma((i + 1) / 1000.0, 1.0, shift_v) for i in range(1000)]
+        step_factor = 1000.0 / float(steps)
+        full = [np.float32(table[max(0, min(999, 999 - int(s * step_factor)))]) for s in range(steps)]
+        full.append(np.float32(0.0))
+        return full
+    # Track A analytic starting base clock b_0 = denoise (eliminates int(steps / denoise) bias)
+    b0 = float(np.float32(denoise))
+    sigs = []
+    for k in range(steps):
+        bk = np.float32(b0 * (1.0 - float(k) / float(steps)))
+        sigs.append(np.float32((np.float32(shift_v) * bk) / (np.float32(1.0) + (np.float32(shift_v) - np.float32(1.0)) * bk)))
+    sigs.append(np.float32(0.0))
+    return sigs
 
 # 1) FL2VA Reinjection Oracle
 C_v, T, H, W = 24, 9, 4, 4

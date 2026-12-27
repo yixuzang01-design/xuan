@@ -728,7 +728,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         g.frame_idx, std::max<int32_t>(1, g.pixel_frames), 0, gv.clean_latent.data(), gv.clean_latent.size()));
                 }
             }
-            const H3LayoutConfig lcfg = plan.full_spec.layout_cfg.value_or(H3LayoutConfig{});
+            H3LayoutConfig lcfg = plan.full_spec.layout_cfg.value_or(H3LayoutConfig{});
+            lcfg.sink_decouple = plan.request.sink_decouple;
             if (!resolve_h3_keyframes_and_guides(
                     val.temporal.video_latent_t, static_cast<int32_t>(val.video_latent_shape[3]),
                     static_cast<int32_t>(val.video_latent_shape[4]), val.temporal.audio_latent_t,
@@ -883,7 +884,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             active_kfs = ctx.cond->encoded_keyframes;
         }
 
-        const H3LayoutConfig lcfg = plan.full_spec.layout_cfg.value_or(H3LayoutConfig{});
+        H3LayoutConfig lcfg = plan.full_spec.layout_cfg.value_or(H3LayoutConfig{});
+        lcfg.sink_decouple = plan.request.sink_decouple;
         H3MultimodalPackedLayout cond_layout{}, uncond_layout{};
         if (!build_h3_multimodal_packed_layout(
                 ctx.cond->text_tokens, active_kfs, refs, at, {vt, lh, lw}, cond_layout, lcfg, err)) {
@@ -918,12 +920,44 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (!def_turbo.empty()) loras.push_back({def_turbo, 1.0f, true});
         }
 
-        const auto t_sched = collect_unique_timesteps(
-            ctx.schedule_table.sigmas_v, ctx.schedule_cfg.shift_v, ctx.schedule_cfg.shift_a,
-            ctx.schedule_cfg.lock_audio, cond_pkg.has_visual_cond(), cond_pkg.has_audio_cond());
-
         H3DualPassScheduleConfig run_cfg = ctx.schedule_cfg;
         if (use_cfg) run_cfg.reuse_kv = false;
+        if (plan.request.solver == "abm32" && !run_cfg.use_abm32) {
+            run_cfg.use_abm32 = true;
+            run_cfg.abm32_gamma = (ctx.pass_index == 2)
+                ? plan.request.pass2_abm32_gamma
+                : plan.request.abm32_gamma;
+            run_cfg.abm32_max_order = 3;
+            const bool cn_pin_active =
+                plan.validated.controlnet_active &&
+                (ctx.pass_index == 1 || (ctx.pass_index == 2 && plan.request.pass2_controlnet)) &&
+                plan.request.control_strength > 0.0f &&
+                plan.request.control_end > 0.0f && plan.request.control_end < 1.0f;
+            if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
+                run_cfg.abm32_knot_pin_b.push_back(1.0f - plan.request.control_end);
+            }
+        }
+        std::vector<float> effective_sigmas_v = ctx.schedule_table.sigmas_v;
+        if (run_cfg.use_abm32 && !ctx.schedule_table.is_abm32) {
+            H3Abm32ScheduleConfig abm_cfg{};
+            abm_cfg.steps = run_cfg.steps;
+            abm_cfg.denoise = run_cfg.denoise;
+            abm_cfg.shift_v = run_cfg.shift_v;
+            abm_cfg.shift_a = run_cfg.shift_a;
+            abm_cfg.gamma = run_cfg.abm32_gamma;
+            abm_cfg.lock_audio = run_cfg.lock_audio;
+            abm_cfg.knot_pin_b_values = run_cfg.abm32_knot_pin_b;
+            abm_cfg.max_order = run_cfg.abm32_max_order;
+            abm_cfg.final_kp = 2;
+            H3Abm32Schedule abm_sched{};
+            if (!build_abm32_schedule(abm_cfg, abm_sched, err)) {
+                return false;
+            }
+            effective_sigmas_v = std::move(abm_sched.sigmas_v);
+        }
+        const auto t_sched = collect_unique_timesteps(
+            effective_sigmas_v, run_cfg.shift_v, run_cfg.shift_a,
+            run_cfg.lock_audio, cond_pkg.has_visual_cond(), cond_pkg.has_audio_cond());
         if (ctx.pass_index == 1) {
             run_cfg.spark_topk_schedule = plan.request.spark_topk_schedule;
             run_cfg.spark_topk_per_step = plan.validated.spark_topk_per_step;
@@ -941,6 +975,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         for (float tk : run_cfg.spark_topk_per_step) {
             max_topk_hint = std::max(max_topk_hint, tk);
         }
+        if (plan.request.outlier_protect) {
+            max_topk_hint = std::max(max_topk_hint, kDefaultOutlierB2Topk);
+        }
 
         H3ModelLoadOptions lo{};
         lo.model_path = paths.dit_path;
@@ -952,14 +989,22 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.max_text_len_hint = use_cfg ? std::max(cond_pkg.text_len, uncond_pkg.text_len) : cond_pkg.text_len;
         lo.spark_layer_mask_reuse = run_cfg.spark_layer_mask_reuse;
         lo.spark_topk_max_hint = max_topk_hint;
+        lo.cube_sparse = plan.request.cube_sparse;
+        lo.sink_decouple = plan.request.sink_decouple;
+        lo.outlier_layer_protect = plan.request.outlier_protect;
+        lo.outlier_qk_threshold = kDefaultOutlierQkThreshold;
+        lo.outlier_b2_topk = kDefaultOutlierB2Topk;
 
         const int32_t eff_dense = std::clamp(run_cfg.dense_steps, 0, run_cfg.steps);
         std::fprintf(stderr,
-                     "[STAGE-%s-DiT] %dx%d frames=%d S=%d steps=%d (%dD+%dS) spark_topk=%.2f mask_reuse=%d cfg=%.2f reuse_kv=%d lock_audio=%d\n",
+                     "[STAGE-%s-DiT] %dx%d frames=%d S=%d steps=%d (%dD+%dS) spark_topk=%.2f mask_reuse=%d cfg=%.2f reuse_kv=%d lock_audio=%d solver=%s cube=%d sink_decouple=%d outlier_protect=%d\n",
                      ctx.stage_code.c_str(), ctx.width, ctx.height, ctx.frame_count, cond_pkg.seq_len,
                      run_cfg.steps, eff_dense, run_cfg.steps - eff_dense, run_cfg.spark_topk,
                      run_cfg.spark_layer_mask_reuse, run_cfg.cfg_scale,
-                     run_cfg.reuse_kv ? 1 : 0, run_cfg.lock_audio ? 1 : 0);
+                     run_cfg.reuse_kv ? 1 : 0, run_cfg.lock_audio ? 1 : 0,
+                     run_cfg.use_abm32 ? "abm32" : "euler",
+                     lo.cube_sparse ? 1 : 0, lo.sink_decouple ? 1 : 0,
+                     lo.outlier_layer_protect ? 1 : 0);
 
         H3Model* model_ptr = &dit_residency->ensure_model();
         if (model_ptr->weights_loaded() && model_ptr->loaded_model_path() != paths.dit_path) {

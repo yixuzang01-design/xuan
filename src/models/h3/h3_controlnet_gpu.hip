@@ -237,7 +237,8 @@ void ctrl_scatter_init_stream_vec8_kernel(
     int32_t c_len,
     int32_t hidden,
     int32_t row_offset,
-    int32_t video_start)
+    int32_t video_start,
+    const int32_t* __restrict__ d_perm_idx)
 {
     const int32_t vcol = static_cast<int32_t>(blockIdx.x) * THREADS + static_cast<int32_t>(threadIdx.x);
     const int32_t hidden_vec8 = hidden >> 3;
@@ -258,7 +259,8 @@ void ctrl_scatter_init_stream_vec8_kernel(
 
         uint4 val;
         if (kind == 2u) {
-            const int32_t vid_row = global_row - video_start;
+            const int32_t lin_row = d_perm_idx ? d_perm_idx[global_row] : global_row;
+            const int32_t vid_row = lin_row - video_start;
             val = embed_v4[static_cast<int64_t>(vid_row) * hidden_vec8 + vcol];
         } else if (kind == 1u) {
             val = zbias_v4[vcol];
@@ -279,7 +281,8 @@ void ctrl_scatter_init_stream_scalar_kernel(
     int32_t c_len,
     int32_t hidden,
     int32_t row_offset,
-    int32_t video_start)
+    int32_t video_start,
+    const int32_t* __restrict__ d_perm_idx)
 {
     const int32_t col = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
     if (col >= hidden) return;
@@ -292,7 +295,8 @@ void ctrl_scatter_init_stream_scalar_kernel(
         const uint8_t kind = d_row_kind[global_row];
         __hip_bfloat16 val;
         if (kind == 2u) {
-            val = d_ctrl_embed[static_cast<int64_t>(global_row - video_start) * hidden + col];
+            const int32_t lin_row = d_perm_idx ? d_perm_idx[global_row] : global_row;
+            val = d_ctrl_embed[static_cast<int64_t>(lin_row - video_start) * hidden + col];
         } else if (kind == 1u) {
             val = d_ctrl_zero_bias[col];
         } else {
@@ -566,7 +570,8 @@ void launch_ctrl_scatter_init_stream_bf16(
     int32_t hidden,
     int32_t row_offset,
     int32_t video_start,
-    hipStream_t stream)
+    hipStream_t stream,
+    const int32_t* d_perm_idx)
 {
     if (c_len <= 0 || hidden <= 0) return;
     const uintptr_t align_mask =
@@ -582,20 +587,20 @@ void launch_ctrl_scatter_init_stream_bf16(
                 (ctrl_scatter_init_stream_vec8_kernel<224, 4>),
                 dim3(static_cast<uint32_t>(vec_cols / 224), blocks_y, 1u), dim3(224u), 0, stream,
                 d_h_work, d_ctrl_embed, d_ctrl_zero_bias, d_row_kind, out_c_init,
-                c_len, hidden, row_offset, video_start);
+                c_len, hidden, row_offset, video_start, d_perm_idx);
         } else {
             hipLaunchKernelGGL(
                 (ctrl_scatter_init_stream_vec8_kernel<256, 4>),
                 dim3(static_cast<uint32_t>((vec_cols + 255) / 256), blocks_y, 1u), dim3(256u), 0, stream,
                 d_h_work, d_ctrl_embed, d_ctrl_zero_bias, d_row_kind, out_c_init,
-                c_len, hidden, row_offset, video_start);
+                c_len, hidden, row_offset, video_start, d_perm_idx);
         }
     } else {
         hipLaunchKernelGGL(
             ctrl_scatter_init_stream_scalar_kernel,
             dim3(static_cast<uint32_t>((hidden + 255) / 256), blocks_y, 1u), dim3(256u), 0, stream,
             d_h_work, d_ctrl_embed, d_ctrl_zero_bias, d_row_kind, out_c_init,
-            c_len, hidden, row_offset, video_start);
+            c_len, hidden, row_offset, video_start, d_perm_idx);
     }
 }
 

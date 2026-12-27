@@ -37,6 +37,12 @@ struct H3ModelLoadOptions {
     // Track B opt-in Spark acceleration (default OFF -> 100% lossless Track A)
     int32_t spark_layer_mask_reuse = 1; // 1 = OFF; >= 2 = adjacent-layer exact-mask reuse
     float spark_topk_max_hint = 0.0f;   // Optional max Spark Top-K ratio for compact exact_stride_cap (0 = auto)
+    // Wave 3-B opt-in 3D Cube Permutation / Sink Decoupling / Outlier Protection (all default OFF)
+    bool cube_sparse = false;
+    bool sink_decouple = false;
+    bool outlier_layer_protect = false;
+    float outlier_qk_threshold = 50.0f;
+    float outlier_b2_topk = 0.38f;
 };
 
 struct H3OracleStepInputs {
@@ -231,8 +237,19 @@ public:
     int32_t uncond_seq_len() const noexcept { return uncond_.seq_len; }
     int32_t cond_mod_segment_count() const noexcept { return static_cast<int32_t>(expanded_spans_.size()); }
     int32_t uncond_mod_segment_count() const noexcept { return static_cast<int32_t>(uncond_.expanded_spans.size()); }
+    bool cube_sparse_enabled() const noexcept { return opts_.cube_sparse; }
+    bool sink_decouple_enabled() const noexcept { return opts_.sink_decouple; }
+    bool outlier_layer_protect_enabled() const noexcept { return opts_.outlier_layer_protect; }
+    const int32_t* cond_cube_perm_idx_dev() const noexcept { return d_perm_idx_; }
+    const int32_t* uncond_cube_perm_idx_dev() const noexcept { return uncond_.d_perm_idx; }
+    const std::vector<bool>& layer_is_outlier() const noexcept { return layer_is_outlier_; }
 
 private:
+    struct StaticRowSpan {
+        int32_t start = 0;
+        int32_t stop = 0;
+    };
+
     struct ExpandedModSpan {
         int32_t start = 0;
         int32_t stop = 0;
@@ -266,6 +283,29 @@ private:
         int32_t idx_vcond,
         int32_t idx_acond,
         ModSegment* dst_segments) const;
+
+    int32_t compute_spark_sink_kv1(
+        bool has_vid,
+        const H3SegmentDesc& vid_seg,
+        int32_t first_visual_seg_start) const noexcept;
+
+    int32_t compute_spark_boundary_qb(
+        bool has_vid,
+        const H3SegmentDesc& vid_seg,
+        int32_t first_visual_seg_start) const noexcept;
+
+    void configure_layer_spark(
+        int layer_idx,
+        int32_t seq_len,
+        bool step_use_spark,
+        float step_topk,
+        bool has_aud,
+        const H3SegmentDesc& aud_seg,
+        int32_t spark_boundary_qb,
+        bool ctrl_active,
+        bool& out_layer_use_spark,
+        float& out_layer_topk,
+        kernels::SparkExecOpts& out_sopts) const noexcept;
 
     bool capture_backbone_graph(
         GraphRunner& runner,
@@ -303,6 +343,8 @@ private:
         int32_t seq_len = 0;
         int32_t text_len = 0;
         int32_t static_end_row = 0;
+        std::vector<StaticRowSpan> static_spans;
+        int32_t first_visual_seg_start = -1;
         H3SegmentDesc audio_seg{};
         bool has_audio_seg = false;
         H3SegmentDesc video_seg{};
@@ -315,6 +357,8 @@ private:
         __hip_bfloat16* d_h_static = nullptr;
         __hip_bfloat16* d_h_work = nullptr;
         ModSegment* d_mod_segments = nullptr;
+        int32_t* d_perm_idx = nullptr;
+        int32_t* d_inv_perm_idx = nullptr;
         H3BlockWorkspace custom_bws{};
         bool use_custom_bws = false;
         bool locked_audio_embedded = false;
@@ -373,6 +417,8 @@ private:
     H3SegmentDesc video_seg_desc_{};
     bool has_video_seg_ = false;
     int32_t static_end_row_ = 0;
+    std::vector<StaticRowSpan> static_spans_;
+    int32_t first_visual_seg_start_ = -1;
     bool locked_audio_embedded_ = false;
 
     static constexpr size_t kStepCtrlRingSlots = 64;
@@ -380,6 +426,7 @@ private:
     std::vector<ExpandedModSpan> expanded_spans_;
     ModSegment* h_mod_segments_pinned_ = nullptr;
     float* h_spark_topk_ratio_pinned_ = nullptr;
+    float* h_outlier_spark_topk_ratio_pinned_ = nullptr;
     int32_t* h_final_mod_rows_pinned_ = nullptr;
     hipEvent_t ctrl_ring_events_[kStepCtrlRingSlots]{};
     bool ctrl_ring_in_flight_[kStepCtrlRingSlots]{};
@@ -392,12 +439,17 @@ private:
     __hip_bfloat16* d_final_adaln_table_ = nullptr; // [M_all * final_modalities, 2 * hidden]
     float* d_cos_ = nullptr;                        // [S, rot_dim / 2]
     float* d_sin_ = nullptr;                        // [S, rot_dim / 2]
-    __hip_bfloat16* d_h_static_ = nullptr;          // [static_end_row (or +audio), hidden_size]
+    __hip_bfloat16* d_h_static_ = nullptr;          // [max_static_stop (or +audio), hidden_size]
     __hip_bfloat16* d_h_work_ = nullptr;            // [S, hidden_size] in-place 50-block buffer
     ModSegment* d_mod_segments_ = nullptr;          // [num_mod_segments]
     float* d_spark_topk_ratio_ = nullptr;           // [1] 256B-aligned dynamic Spark Top-K scalar
+    float* d_outlier_spark_topk_ratio_ = nullptr;   // [1] 256B-aligned elevated Spark Top-K for B2 outlier layers
+    int32_t* d_perm_idx_ = nullptr;                 // [S] Wave 3-B 4x4x4 cube gather permutation (null when cube_sparse=false)
+    int32_t* d_inv_perm_idx_ = nullptr;             // [S] Wave 3-B 4x4x4 cube scatter inverse permutation
     int32_t* d_final_mod_rows_ = nullptr;           // [2] {vid_mod_row, aud_mod_row}
     uint32_t* d_nan_flag_ = nullptr;                // [1] atomic non-finite sentinel
+
+    std::vector<bool> layer_is_outlier_;
 
     float* d_video_in_ = nullptr;             // [1, 24, T, H, W]
     float* d_audio_in_ = nullptr;             // [1, 32, 2, Ta]

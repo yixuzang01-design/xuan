@@ -121,6 +121,28 @@ struct ParityCliRequest {
     std::string save_latent_path;
     std::string from_latent_path;
 
+    // v0.4.1 Wave 3 opt-in acceleration options (ALL default OFF -> 100% lossless Euler + linear Spark)
+    std::string solver = "euler"; // "euler" or "abm32"
+    float abm32_gamma = 1.0f;
+    float pass2_abm32_gamma = 1.0f;
+    bool cube_sparse = false;
+    float cube_keep = 0.0f;       // Optional keep ratio in (0, 1]; 0.0 = use spark_topk (0.11 when --cube-sparse without explicit --spark-topk)
+    bool sink_decouple = false;
+    bool outlier_protect = false;
+    bool fast_master = false;
+
+    // Explicit flag tracking so user-supplied flags always override --fast-master / --cube-sparse defaults
+    bool steps_explicit = false;
+    bool pass2_steps_explicit = false;
+    bool dense_steps_explicit = false;
+    bool spark_topk_explicit = false;
+    bool outlier_protect_explicit = false;
+    bool solver_explicit = false;
+    bool pass2_abm32_gamma_explicit = false;
+    bool cube_sparse_explicit = false;
+    bool cube_keep_explicit = false;
+    bool sink_decouple_explicit = false;
+
     bool plan_only = false;
     bool dry_run = false;
     bool json_output = false;

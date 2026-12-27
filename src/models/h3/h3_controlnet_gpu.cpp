@@ -1500,7 +1500,8 @@ bool H3ControlNetGpu::before_block0(
     const H3BlockWorkspace& shared_block_ws,
     const kernels::BlasLtContext& blas,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    const int32_t* d_perm_idx_opt)
 {
     if (!enabled_) return true;
     if (!branch.ready || !embed_ready_ || !d_h_work || !blas.valid()) {
@@ -1525,7 +1526,7 @@ bool H3ControlNetGpu::before_block0(
         __hip_bfloat16* d_c_init = shared_block_ws.attn_out_bf16;
         launch_ctrl_scatter_init_stream_bf16(
             d_h_work, d_ctrl_embed_, d_ctrl_zero_bias_, branch.d_row_kind,
-            d_c_init, S, hidden_, /*row_offset=*/0, branch.video_start, compute_stream);
+            d_c_init, S, hidden_, /*row_offset=*/0, branch.video_start, compute_stream, d_perm_idx_opt);
         kernels::launch_convrot_quant_i8(
             d_c_init, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
             S, hidden_, before_proj_w_.convrot_group,
@@ -1544,7 +1545,7 @@ bool H3ControlNetGpu::before_block0(
             const int32_t c_len = std::min(chunk, S - r0);
             launch_ctrl_scatter_init_stream_bf16(
                 d_h_work, d_ctrl_embed_, d_ctrl_zero_bias_, branch.d_row_kind,
-                d_c_init, c_len, hidden_, r0, branch.video_start, compute_stream);
+                d_c_init, c_len, hidden_, r0, branch.video_start, compute_stream, d_perm_idx_opt);
             kernels::launch_convrot_quant_i8(
                 d_c_init, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
                 c_len, hidden_, before_proj_w_.convrot_group,
@@ -1568,9 +1569,10 @@ bool H3ControlNetGpu::before_block0(
     const H3BlockWorkspace& shared_block_ws,
     const kernels::BlasLtContext& blas,
     hipStream_t compute_stream,
-    std::string* err)
+    std::string* err,
+    const int32_t* d_perm_idx_opt)
 {
-    return before_block0(branch(is_uncond), d_h_work, shared_block_ws, blas, compute_stream, err);
+    return before_block0(branch(is_uncond), d_h_work, shared_block_ws, blas, compute_stream, err, d_perm_idx_opt);
 }
 
 bool H3ControlNetGpu::forward_block_body_standard(

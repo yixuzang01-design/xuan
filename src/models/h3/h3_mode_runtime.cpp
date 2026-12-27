@@ -1580,17 +1580,45 @@ bool H3DualPassScheduler::build_schedule(
         }
     }
 
-    out_table.sigmas_v = build_simple_sigmas(cfg.steps, cfg.denoise, cfg.shift_v, 1.0f);
+    if (cfg.use_abm32) {
+        if (!std::isfinite(cfg.abm32_gamma) || cfg.abm32_gamma <= 0.0f) {
+            set_err(err, "H3DualPassScheduleConfig.abm32_gamma must be finite and > 0");
+            return false;
+        }
+        if (cfg.abm32_max_order < 1 || cfg.abm32_max_order > 3) {
+            set_err(err, "H3DualPassScheduleConfig.abm32_max_order must be in [1, 3]");
+            return false;
+        }
+        H3Abm32ScheduleConfig abm_cfg{};
+        abm_cfg.steps = cfg.steps;
+        abm_cfg.denoise = cfg.denoise;
+        abm_cfg.shift_v = cfg.shift_v;
+        abm_cfg.shift_a = cfg.shift_a;
+        abm_cfg.gamma = cfg.abm32_gamma;
+        abm_cfg.lock_audio = cfg.lock_audio;
+        abm_cfg.knot_pin_b_values = cfg.abm32_knot_pin_b;
+        abm_cfg.max_order = cfg.abm32_max_order;
+        abm_cfg.final_kp = 2; // Red-team Guardrail #1: final step sigma_N=0 never falls back to k_p=1 Euler
+        if (!build_abm32_schedule(abm_cfg, out_table.abm32_sched, err)) {
+            return false;
+        }
+        out_table.is_abm32 = true;
+        out_table.sigmas_v = out_table.abm32_sched.sigmas_v;
+        out_table.sigmas_a = out_table.abm32_sched.sigmas_a;
+    } else {
+        out_table.is_abm32 = false;
+        out_table.sigmas_v = build_simple_sigmas(cfg.steps, cfg.denoise, cfg.shift_v, 1.0f);
 
-    out_table.sigmas_a.resize(out_table.sigmas_v.size(), 0.0f);
-    for (size_t i = 0; i < out_table.sigmas_v.size(); ++i) {
-        if (cfg.lock_audio) {
-            out_table.sigmas_a[i] = 0.0f;
-        } else {
-            out_table.sigmas_a[i] = static_cast<float>(
-                shift_sigma(static_cast<double>(out_table.sigmas_v[i]),
-                            static_cast<double>(cfg.shift_v),
-                            static_cast<double>(cfg.shift_a)));
+        out_table.sigmas_a.resize(out_table.sigmas_v.size(), 0.0f);
+        for (size_t i = 0; i < out_table.sigmas_v.size(); ++i) {
+            if (cfg.lock_audio) {
+                out_table.sigmas_a[i] = 0.0f;
+            } else {
+                out_table.sigmas_a[i] = static_cast<float>(
+                    shift_sigma(static_cast<double>(out_table.sigmas_v[i]),
+                                static_cast<double>(cfg.shift_v),
+                                static_cast<double>(cfg.shift_a)));
+            }
         }
     }
 
