@@ -361,6 +361,9 @@ void pack_twopass_latent_bundle(
     out_bundle.has_control_latent = cond.has_control_latent;
     out_bundle.control_latent_shape = cond.control_latent_shape;
     out_bundle.control_latent = cond.control_latent;
+    out_bundle.has_stage2_control_latent = cond.has_stage2_control_latent;
+    out_bundle.stage2_control_latent_shape = cond.stage2_control_latent_shape;
+    out_bundle.stage2_control_latent = cond.stage2_control_latent;
 }
 
 void unpack_twopass_latent_bundle(
@@ -466,6 +469,9 @@ void unpack_twopass_latent_bundle(
     out_cond.has_control_latent = bundle.has_control_latent;
     out_cond.control_latent_shape = bundle.control_latent_shape;
     out_cond.control_latent = bundle.control_latent;
+    out_cond.has_stage2_control_latent = bundle.has_stage2_control_latent;
+    out_cond.stage2_control_latent_shape = bundle.stage2_control_latent_shape;
+    out_cond.stage2_control_latent = bundle.stage2_control_latent;
 
     out_b1_video = bundle.b1_video_latent;
     out_b1_audio = bundle.b1_audio_latent;
@@ -699,6 +705,17 @@ bool execute_parity_pipeline_plan(
         }
         unpack_twopass_latent_bundle(bundle, out_result.stage_a, out_result.b1_video_latent, out_result.b1_audio_latent);
         out_result.loaded_from_latent = true;
+        if (val.controlnet_active && plan.request.pass2_controlnet &&
+            !out_result.stage_a.has_stage2_control_latent && val.twopass_plan.has_value()) {
+            const auto& s2_steps = val.twopass_plan->stage2_controlnet_active_steps;
+            const bool s2_has_active = std::any_of(
+                s2_steps.begin(), s2_steps.end(), [](uint8_t x) { return x != 0u; });
+            if (s2_has_active && hooks.prepare_stage2_control_latent) {
+                if (!hooks.prepare_stage2_control_latent(plan, out_result.stage_a, err)) {
+                    return false;
+                }
+            }
+        }
     } else {
         // Stage A: Condition & Reference Encoding
         {
@@ -814,10 +831,12 @@ bool execute_parity_pipeline_plan(
             b2_sc.use_abm32 = (plan.request.solver == "abm32");
             b2_sc.abm32_gamma = plan.request.pass2_abm32_gamma;
             b2_sc.abm32_max_order = 3;
+            const float eff_p2_cn_strength = plan.request.effective_pass2_control_strength();
+            const float eff_p2_cn_end = plan.request.effective_pass2_control_end();
             if (b2_sc.use_abm32 && val.controlnet_active && plan.request.pass2_controlnet &&
-                plan.request.control_strength > 0.0f &&
-                plan.request.control_end > 0.0f && plan.request.control_end < 1.0f) {
-                b2_sc.abm32_knot_pin_b.push_back(1.0f - plan.request.control_end);
+                eff_p2_cn_strength > 0.0f &&
+                eff_p2_cn_end > 0.0f && eff_p2_cn_end < 1.0f) {
+                b2_sc.abm32_knot_pin_b.push_back(1.0f - eff_p2_cn_end);
             }
             H3DualPassScheduleTable b2_tbl{};
             if (!H3DualPassScheduler::build_schedule(b2_sc, b2_tbl, err)) return false;
