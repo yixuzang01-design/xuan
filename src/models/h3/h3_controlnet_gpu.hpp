@@ -75,10 +75,6 @@ struct H3ControlNetBranchState {
     // Explicit pre-Stage-B2 VRAM teardown aliases (guarantees post-free VRAM <= 32 MiB).
     void release_weights() noexcept { release(); }
     void release_gpu() noexcept { release(); }
-    // Release any process-level pinned INT8 ControlNet cache (ensures Swap == 0 B after B2).
-    static void release_shared_pinned_cache() noexcept;
-    void set_keep_pinned_cache_for_b2(bool enable) noexcept { keep_pinned_cache_for_b2_ = enable; }
-    bool keep_pinned_cache_for_b2() const noexcept { return keep_pinned_cache_for_b2_; }
 
     bool ready = false;
     int32_t seq_len = 0;
