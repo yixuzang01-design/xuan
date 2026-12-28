@@ -117,7 +117,8 @@ void launch_gemm_i8_bf16(
     int32_t M, bool a_tiled, hipStream_t stream,
     const GemmFusedGatedResidualDesc* fused_res = nullptr,
     bool a_preswizzled = false,
-    int64_t out_row_stride_elems = 0);
+    int64_t out_row_stride_elems = 0,
+    const int32_t* d_runtime_m = nullptr);
 
 // R1-3b / W0-A: Paired Gate+Up INT8 WMMA 128x64x64 GEMM + fused SwiGLU -> BF16 [M, F]
 // Requires w_gate_up.N == 2 * F, F % 128 == 0, w_gate_up.K % 64 == 0.
@@ -131,7 +132,9 @@ void launch_gemm_i8_paired_swiglu_bf16(
     int32_t M, bool a_tiled, hipStream_t stream,
     bool a_preswizzled = false,
     int64_t out_row_stride_elems = 0,
-    bool interleaved_gate_up = false);
+    bool interleaved_gate_up = false,
+    const int32_t* d_runtime_m = nullptr,
+    bool nt_store_out = false);
 
 // W0-A: Repack row-major [2*F, K] INT8 [Gate_F, Up_F] directly into 64-row interleaved [Gate_64, Up_64] B-tiled layout.
 void launch_repack_weight_i8_paired_interleaved(
@@ -240,6 +243,7 @@ struct SparkExecOpts {
     int32_t dense_q_row_end   = -1;      // exclusive Q row end forced full-dense
     void* kv_stats_aux_override = nullptr; // external [k_blk_mean, v_blk_sum] buffer outside kv_workspace
     int32_t ho_head_batch     = 1;         // Wave 2-A Head-Outer Q/Spark batch heads (1..H; WMMA main stays H=1 L3-locked)
+    bool smooth_v             = true;      // Track A Smooth-V channel demeaning + exact row-sum compensation
 };
 
 size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
@@ -285,7 +289,8 @@ void launch_attn_kv_reduce_stats(
     void* kv_workspace,
     int32_t S_kv, int32_t H, int32_t D,
     int32_t total_stat_slots,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool smooth_v = true);
 
 void launch_attn_preprocess_kv_chunk(
     const __hip_bfloat16* k_bf16,
@@ -382,6 +387,86 @@ void launch_quant_v_hm_to_kv_ws(
     void* kv_stats_aux,
     int32_t S_kv, int32_t H, int32_t D,
     bool write_v_blk_sum,
+    hipStream_t stream);
+
+// Shared pure-C++ byte-offset layout for Attn KV workspace (sparse=false base).
+// Guaranteed identical across attn_common.hpp, h3_block.cpp, and h3_controlnet_gpu.cpp.
+struct AttnKvWsOffsets {
+    size_t partial_ksum_off = 0;
+    size_t partial_vsum_off = 0;
+    size_t partial_vmax_off = 0;
+    size_t partial_vmin_off = 0;
+    size_t k_mean_off       = 0;
+    size_t v_mean_off       = 0;
+    size_t v_scale_off      = 0;
+    size_t k_i8_off         = 0;
+    size_t k_scale_off      = 0;
+    size_t v_t_fp8_off      = 0;
+    size_t kv_ws_false_end  = 0;
+    int32_t nk              = 0;
+    int32_t s_pad           = 0;
+};
+
+inline AttnKvWsOffsets compute_attn_kv_ws_offsets(int32_t S_kv, int32_t H, int32_t D) noexcept {
+    constexpr int32_t kBc = 64;
+    constexpr int32_t kStatChunks = 128;
+    auto align256_u = [](size_t x) noexcept -> size_t { return (x + 255ull) & ~255ull; };
+    AttnKvWsOffsets o{};
+    o.nk = (S_kv + kBc - 1) / kBc;
+    o.s_pad = o.nk * kBc;
+    const size_t h  = static_cast<size_t>(H);
+    const size_t d  = static_cast<size_t>(D);
+    const size_t nk = static_cast<size_t>(o.nk);
+    const size_t sp = static_cast<size_t>(o.s_pad);
+    size_t off = 0;
+    o.partial_ksum_off = off; off += align256_u(static_cast<size_t>(kStatChunks) * h * d * sizeof(float));
+    o.partial_vsum_off = off; off += align256_u(static_cast<size_t>(kStatChunks) * h * d * sizeof(float));
+    o.partial_vmax_off = off; off += align256_u(static_cast<size_t>(kStatChunks) * h * d * sizeof(float));
+    o.partial_vmin_off = off; off += align256_u(static_cast<size_t>(kStatChunks) * h * d * sizeof(float));
+    o.k_mean_off       = off; off += align256_u(h * d * sizeof(float));
+    o.v_mean_off       = off; off += align256_u(h * d * sizeof(float));
+    o.v_scale_off      = off; off += align256_u(h * d * sizeof(float));
+    o.k_i8_off         = off; off += align256_u(h * sp * d * sizeof(int8_t));
+    o.k_scale_off      = off; off += align256_u(h * nk * sizeof(float));
+    o.v_t_fp8_off      = off; off += align256_u(h * nk * d * static_cast<size_t>(kBc) * sizeof(uint8_t));
+    o.kv_ws_false_end  = off;
+    return o;
+}
+
+// v0.5.0 K3: Zero-HM-staging Head-Outer direct micro-chunk KV quantization.
+// Eliminates k_hm_bf16 & v_hm_bf16 (6.81 GiB/layer DRAM) by directly quantizing
+// row-major micro-chunk [chunk_rows, H*D] into preswizzled ws.k_i8 / ws.v_t_fp8.
+// On is_first_chunk==true: performs 2-pass micro-chunk stats (k_mean / v_mean+v_scale)
+// then direct quant; on is_first_chunk==false: 1-pass fused norm+rope/demean -> direct quant.
+void launch_k_rmsnorm_rope_direct_quant_chunk(
+    __hip_bfloat16* k_row_bf16,
+    int64_t row_stride_elems,
+    const __hip_bfloat16* k_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    int32_t row_offset,
+    int32_t chunk_rows,
+    int32_t S_kv,
+    void* kv_workspace,
+    void* kv_stats_aux,
+    int32_t H, int32_t D, int32_t rot_dim,
+    float eps,
+    bool write_k_blk_mean,
+    bool is_first_chunk,
+    hipStream_t stream);
+
+void launch_v_direct_quant_chunk(
+    const __hip_bfloat16* v_row_bf16,
+    int64_t row_stride_elems,
+    int32_t row_offset,
+    int32_t chunk_rows,
+    int32_t S_kv,
+    void* kv_workspace,
+    void* kv_stats_aux,
+    int32_t H, int32_t D,
+    bool write_v_blk_sum,
+    bool is_first_chunk,
+    bool smooth_v,
     hipStream_t stream);
 
 void launch_attn_dense_wmma_qchunk_head_outer(

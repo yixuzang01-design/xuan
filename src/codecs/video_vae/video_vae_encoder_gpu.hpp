@@ -257,6 +257,46 @@ void launch_video_enc_check_isfinite_f32(
     uint32_t* nonfinite_flag,
     hipStream_t stream);
 
+// v0.5.0 Wave 0: GPU uint8 [src_t, src_h, src_w, 3] center-crop + FP64-coord align_corners=False
+// bilinear resize + optional ImageNet norm directly into batched tile NDHWC [B_tile, t_len, tile_h, tile_w, c_pad].
+// When tile_y0_list == nullptr, processes a single tile (B_tile=1) at (tile_y0, tile_x0).
+void launch_video_enc_u8_bilinear_crop_to_ndhwc(
+    const uint8_t* src_thwc_u8,
+    void* out_ndhwc,
+    DType out_dtype,
+    int32_t src_t, int32_t src_h, int32_t src_w,
+    int32_t crop_x0, int32_t crop_y0, int32_t crop_w, int32_t crop_h,
+    int32_t target_frames, int32_t dst_h, int32_t dst_w,
+    int32_t t_start, int32_t t_len,
+    int32_t tile_y0, int32_t tile_x0,
+    const int32_t* d_tile_y0_list,
+    const int32_t* d_tile_x0_list,
+    int32_t batch_tiles,
+    int32_t tile_h, int32_t tile_w,
+    int32_t out_channels_pad,
+    bool apply_imagenet_norm,
+    hipStream_t stream);
+
+// v0.5.0 Wave 0: 2-Pass fused Temporal GroupNorm + SiLU over batched NDHWC [B_tile, T, H, W, C].
+void launch_video_enc_temporal_groupnorm_silu_2pass_ndhwc(
+    const void* x_ndhwc,
+    DType x_dtype,
+    const float* gamma_f32,
+    const float* beta_f32,
+    float* partial_scratch,
+    float* mean_tg,
+    float* rstd_tg,
+    void* y_ndhwc,
+    DType y_dtype,
+    int32_t batch_tiles,
+    int32_t t,
+    int32_t h,
+    int32_t w,
+    int32_t channels,
+    int32_t num_groups,
+    float eps,
+    hipStream_t stream);
+
 } // namespace gpu_enc_kernels
 
 class VideoVaeEncoderGpu {
@@ -302,12 +342,34 @@ public:
     bool is_staged() const noexcept;
 
     // Full MiniMaxH3VideoVAE.encode() causal 3D forward on GPU using caller's VmmPool.
+    // Reuses already-staged encoder weights when is_staged() == true.
     bool encode_video_f32_vmm(
         VmmPool& pool,
         const float* rgb_ncthw_neg1_1,
         int32_t num_frames,
         int32_t height,
         int32_t width,
+        std::vector<float>& out_latent_ncthw,
+        int32_t& out_c,
+        int32_t& out_t,
+        int32_t& out_h,
+        int32_t& out_w,
+        hipStream_t stream = nullptr,
+        std::string* err = nullptr);
+
+    // v0.5.0 Wave 0: Direct uint8 [src_t, src_h, src_w, 3] GPU center-crop (by crop_ref AR)
+    // + FP64-coord bilinear resize + batched spatial-row tiled causal 3D encode.
+    bool encode_control_video_u8_vmm(
+        VmmPool& pool,
+        const uint8_t* src_thwc_u8,
+        int32_t src_t,
+        int32_t src_h,
+        int32_t src_w,
+        int32_t target_frames,
+        int32_t dst_h,
+        int32_t dst_w,
+        int32_t crop_ref_w,
+        int32_t crop_ref_h,
         std::vector<float>& out_latent_ncthw,
         int32_t& out_c,
         int32_t& out_t,

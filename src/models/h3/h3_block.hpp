@@ -114,7 +114,7 @@ void launch_unpack_kv_prefix_bf16(
 
 class H3DiTBlock {
 public:
-    static constexpr int32_t kLongSeqAttnThreshold = 96000;
+    static constexpr int32_t kLongSeqAttnThreshold = 48000;
     static constexpr int32_t kLongSeqAttnChunkRows = 16384;    // Legacy/ControlNet ABI floor
     static constexpr int32_t kLongSeqBalancedChunkMax = 32768; // R2-1 balanced chunk ceiling
 
@@ -122,7 +122,7 @@ public:
 
     static int32_t resolve_mlp_chunk_tokens(int32_t max_s, int32_t mlp_chunk_tokens) noexcept;
     static int32_t resolve_attn_chunk_tokens(int32_t seq_len) noexcept;
-    static int32_t resolve_ho_q_chunk_tokens(int32_t seq_len) noexcept;
+    static int32_t resolve_ho_q_chunk_tokens(int32_t seq_len, bool ctrl_active = false) noexcept;
 
     static size_t workspace_bytes(
         const H3Config& cfg,
@@ -132,7 +132,8 @@ public:
         bool alloc_adaln_ws = true,
         int32_t n_modalities = 3,
         int32_t exact_stride_cap = 0,
-        bool preserve_spark_mask = false);
+        bool preserve_spark_mask = false,
+        bool ctrl_active = false);
 
     size_t workspace_bytes(
         int32_t max_s,
@@ -140,7 +141,8 @@ public:
         int32_t mlp_chunk_tokens = 0,
         bool alloc_adaln_ws = true,
         int32_t exact_stride_cap = 0,
-        bool preserve_spark_mask = false) const;
+        bool preserve_spark_mask = false,
+        bool ctrl_active = false) const;
 
     static H3AdaLNPacketLayout compute_adaln_packet_layout(const H3Config& cfg);
 
@@ -200,7 +202,8 @@ public:
         int32_t mlp_chunk_tokens,
         bool alloc_adaln_ws,
         int32_t exact_stride_cap = 0,
-        bool preserve_spark_mask = false) const;
+        bool preserve_spark_mask = false,
+        bool ctrl_active = false) const;
 
     bool init_workspace(
         StaticArena& act_arena,
@@ -211,10 +214,11 @@ public:
         int32_t mlp_chunk_tokens = 0,
         bool alloc_adaln_ws = true,
         int32_t exact_stride_cap = 0,
-        bool preserve_spark_mask = false) const {
+        bool preserve_spark_mask = false,
+        bool ctrl_active = false) const {
         return allocate_workspace(
             act_arena, max_s, max_m, out_ws, err, mlp_chunk_tokens,
-            alloc_adaln_ws, exact_stride_cap, preserve_spark_mask);
+            alloc_adaln_ws, exact_stride_cap, preserve_spark_mask, ctrl_active);
     }
 
     // Async H2D prefetch of a packed pinned AdaLN host buffer into device slot (0 or 1).

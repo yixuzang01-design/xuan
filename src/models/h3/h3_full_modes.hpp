@@ -486,6 +486,8 @@ struct H3TwoPassSpec {
     float stage2_spark_topk = 0.20f;
     bool stage2_reuse_kv = false; // Experimental approximate KV reuse (off by default; forced false when stage2_cfg > 1.0f)
     bool stage2_lock_audio = true;
+    bool allow_aspect_stretch = false;
+    float max_aspect_ratio_drift = 0.02f; // Red-team Veto #8: reject |AR2/AR1 - 1| > 2% by default
     int64_t stage2_seed_override = -1;
     int64_t stage2_seed_offset = 0;
     std::vector<H3LoraSpec> stage2_loras; // e.g. 4-step Turbo LoRA + style LoRA
@@ -519,6 +521,9 @@ struct H3TwoPassPlan {
     int32_t stage1_height = 0;
     int32_t stage2_width = 0;
     int32_t stage2_height = 0;
+    double scale_w = 2.0;
+    double scale_h = 2.0;
+    double aspect_ratio_drift = 0.0;
 
     std::array<int64_t, 5> stage1_video_latent_shape{1, 24, 0, 0, 0};
     std::array<int64_t, 5> stage2_video_latent_shape{1, 24, 0, 0, 0};
@@ -649,6 +654,18 @@ struct H3ValidatedModePlan {
 
     std::optional<H3TwoPassPlan> twopass_plan = std::nullopt;
 };
+
+bool validate_twopass_aspect_and_scale(
+    int32_t w1,
+    int32_t h1,
+    int32_t w2,
+    int32_t h2,
+    bool allow_aspect_stretch,
+    double max_ar_drift,
+    double* out_scale_w = nullptr,
+    double* out_scale_h = nullptr,
+    double* out_ar_drift = nullptr,
+    std::string* err = nullptr);
 
 bool build_h3_twopass_plan(
     const H3FullModeSpec& base_spec,

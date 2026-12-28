@@ -12,6 +12,31 @@ inline constexpr float H3_CONTROLNET_IMAGENET_MEAN[3] = {0.485f, 0.456f, 0.406f}
 // max((T_lat - 2) // 5, 0) * 17 + 5  (e.g., T_lat=37 -> 124, T_lat=2 -> 5).
 int32_t compute_controlnet_frame_count(int32_t video_latent_t) noexcept;
 
+// Canonical center-crop box aligned to a reference aspect ratio (e.g. Pass-2 target AR).
+struct ControlCropBox {
+    int32_t x0 = 0;
+    int32_t y0 = 0;
+    int32_t w  = 0;
+    int32_t h  = 0;
+};
+
+ControlCropBox compute_center_crop_box(
+    int32_t src_w,
+    int32_t src_h,
+    int32_t target_w,
+    int32_t target_h) noexcept;
+
+// Load single image or video file into compact RGB uint8 [T, H, W, 3] (194 MB vs 3.1 GB f32)
+// via pipe2 + fork + execv on ffprobe/ffmpeg (ZERO popen/system, ZERO GPU calls).
+bool load_control_media_frames_rgb_u8(
+    const std::string& path,
+    int32_t max_frames_needed,
+    std::vector<uint8_t>& out_frames_thwc_u8,
+    int32_t& out_t,
+    int32_t& out_h,
+    int32_t& out_w,
+    std::string* err = nullptr);
+
 // Load single image or video file into RGB float32 [T, H, W, 3] normalized to [0.0, 1.0]
 // via pipe2 + fork + execv on ffprobe/ffmpeg (ZERO popen/system, ZERO GPU calls).
 bool load_control_media_frames_rgb_f32(
@@ -35,7 +60,9 @@ bool fit_and_upscale_control_frames(
     int32_t dst_w,
     int32_t dst_h,
     std::vector<float>& out_thwc,
-    std::string* err = nullptr);
+    std::string* err = nullptr,
+    int32_t crop_ref_w = 0,
+    int32_t crop_ref_h = 0);
 
 // Pack [T, H, W, 3] in [0, 1] -> [1, 3, T, H, W] in [-1, 1] via v * 2.0f - 1.0f.
 void pack_control_thwc01_to_vae_ncthw_neg1_1(

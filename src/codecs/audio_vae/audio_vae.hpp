@@ -120,6 +120,18 @@ void launch_downsample1d_kaiser_f32(const float* x, const float* filter, float* 
                                     int32_t ratio, int32_t kernel_size,
                                     hipStream_t stream);
 
+// v0.5.0 Stage D: Single-kernel fused FP32 act1d (up2x_kaiser + SnakeBeta + down2x_kaiser),
+// eliminating 402 micro-kernels and ~26 GB DRAM round-trips (PSNR > 125 dB).
+void launch_act1d_fused_f32(const float* x,
+                            const float* up_filter,
+                            const float* exp_alpha,
+                            const float* inv_exp_beta,
+                            const float* down_filter,
+                            float* y,
+                            int32_t B, int32_t C, int32_t L_in,
+                            int32_t ratio, int32_t kernel_size,
+                            hipStream_t stream);
+
 void launch_add_inplace_f32(float* dst, const float* src, int64_t n, hipStream_t stream);
 void launch_scale_inplace_f32(float* dst, float scale, int64_t n, hipStream_t stream);
 void launch_clamp_f32(float* dst, float lo, float hi, int64_t n, hipStream_t stream);

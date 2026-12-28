@@ -32,6 +32,23 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 #endif
 }
 
+// RDNA4 (gfx1201) Split-Barrier helpers (signal immediately after Pair 1 ds_load, wait after Softmax+PV)
+__device__ __forceinline__ void lds_barrier_signal_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+__device__ __forceinline__ void lds_barrier_wait_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_barrier_wait -1" ::: "memory");
+#else
+    // already synchronized in lds_barrier_signal_gfx12 fallback
+#endif
+}
+
 // Wave-local LDS fence (zero CTA barrier; guarantees DS ops issued by this Wave32 have completed)
 __device__ __forceinline__ void wave_lds_fence_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -156,11 +173,24 @@ __device__ __forceinline__ i32x2 lds_load_b64_off(const uint8_t* lds_base, uint3
     return *reinterpret_cast<const i32x2*>(lds_base + byte_off);
 }
 
-// Bank-conflict-free 8 KiB XOR-swizzled LDS helpers for K [64, 128] and V_T [128, 64]
-__device__ __forceinline__ void store_k_lds(uint4 (&smem_k)[64][8], int32_t row, int32_t c16, uint4 v) {
-    const int32_t pc = c16 ^ (row & 7);
-    const uint4 sv = ((row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
-    smem_k[row][pc] = sv;
+// v0.5.0 Wave 1: KV block-level XOR + (row&8)/(d_row&8) 64-bit half-swap sunk into O(N_kv) preprocess.
+// Global k_i8 [H, NK*64, 128] and v_t_fp8 [H, NK, 128, 64] are stored ALREADY preswizzled so
+// Dense & Spark main loops perform pure linear uint4 -> LDS writes with zero XOR/swap overhead.
+static constexpr bool kAttnKvPreswizzled = true;
+
+__device__ __forceinline__ uint4 preswizzle_k_u4(int32_t row, int32_t c16, uint4 v, int32_t& out_pc) {
+    out_pc = c16 ^ (row & 7);
+    return ((row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
+}
+
+__device__ __forceinline__ uint4 preswizzle_vt_u4(int32_t d_row, int32_t c16, uint4 v, int32_t& out_pc) {
+    out_pc = c16 ^ ((d_row >> 1) & 3);
+    return ((d_row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
+}
+
+// Pure linear LDS stores (inputs already preswizzled in global k_i8 / v_t_fp8)
+__device__ __forceinline__ void store_k_lds(uint4 (&smem_k)[64][8], int32_t row, int32_t pc, uint4 v) {
+    smem_k[row][pc] = v;
 }
 
 __device__ __forceinline__ i32x2 load_k_lds(
@@ -171,10 +201,8 @@ __device__ __forceinline__ i32x2 load_k_lds(
     return reinterpret_cast<const i32x2*>(&smem_k[row][pc])[ph];
 }
 
-__device__ __forceinline__ void store_vt_lds(uint4 (&smem_vt)[128][4], int32_t d_row, int32_t c16, uint4 v) {
-    const int32_t pc = c16 ^ ((d_row >> 1) & 3);
-    const uint4 sv = ((d_row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
-    smem_vt[d_row][pc] = sv;
+__device__ __forceinline__ void store_vt_lds(uint4 (&smem_vt)[128][4], int32_t d_row, int32_t pc, uint4 v) {
+    smem_vt[d_row][pc] = v;
 }
 
 __device__ __forceinline__ i32x2 load_vt_lds(
@@ -187,8 +215,11 @@ __device__ __forceinline__ i32x2 load_vt_lds(
 
 struct AttnWorkspacePtrs {
     float*    partial_ksum;    // [kStatChunks, H, 128]
-    float*    partial_vmax;    // [kStatChunks, H, 128]
+    float*    partial_vsum;    // [kStatChunks, H, 128] (Smooth-V)
+    float*    partial_vmax;    // [kStatChunks, H, 128] (signed max of V or absmax when !smooth_v)
+    float*    partial_vmin;    // [kStatChunks, H, 128] (signed min of V for Smooth-V)
     float*    k_mean;          // [H, 128]
+    float*    v_mean;          // [H, 128] (Smooth-V channel mean; 0 when disabled)
     float*    v_scale;         // [H, 128]
     int8_t*   q_i8;            // [H, NQ*64, 128]
     float*    q_scale;         // [H, NQ*64]
@@ -239,8 +270,11 @@ inline AttnWorkspacePtrs bind_attn_kv_workspace(
 
     AttnWorkspacePtrs ws{};
     ws.partial_ksum = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
+    ws.partial_vsum = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
     ws.partial_vmax = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
+    ws.partial_vmin = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
     ws.k_mean       = static_cast<float*>(alloc(h * d * sizeof(float)));
+    ws.v_mean       = static_cast<float*>(alloc(h * d * sizeof(float)));
     ws.v_scale      = static_cast<float*>(alloc(h * d * sizeof(float)));
     ws.k_i8         = static_cast<int8_t*>(alloc(h * k_s_pad * d * sizeof(int8_t)));
     ws.k_scale      = static_cast<float*>(alloc(h * nk * sizeof(float)));
@@ -263,6 +297,7 @@ inline AttnWorkspacePtrs slice_kv_workspace_head(
     const size_t d  = static_cast<size_t>(D);
     AttnWorkspacePtrs out = kv_ws;
     out.k_mean     = kv_ws.k_mean     ? (kv_ws.k_mean     + hh * d)                  : nullptr;
+    out.v_mean     = kv_ws.v_mean     ? (kv_ws.v_mean     + hh * d)                  : nullptr;
     out.v_scale    = kv_ws.v_scale    ? (kv_ws.v_scale    + hh * d)                  : nullptr;
     out.k_i8       = kv_ws.k_i8       ? (kv_ws.k_i8       + hh * k_s_pad * d)        : nullptr;
     out.k_scale    = kv_ws.k_scale    ? (kv_ws.k_scale    + hh * nk)                 : nullptr;
@@ -355,8 +390,11 @@ inline AttnWorkspacePtrs bind_attn_workspace(
 
     AttnWorkspacePtrs ws{};
     ws.partial_ksum = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
+    ws.partial_vsum = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
     ws.partial_vmax = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
+    ws.partial_vmin = static_cast<float*>(alloc(kStatChunks * h * d * sizeof(float)));
     ws.k_mean       = static_cast<float*>(alloc(h * d * sizeof(float)));
+    ws.v_mean       = static_cast<float*>(alloc(h * d * sizeof(float)));
     ws.v_scale      = static_cast<float*>(alloc(h * d * sizeof(float)));
     ws.q_i8         = static_cast<int8_t*>(alloc(h * s_pad * d * sizeof(int8_t)));
     ws.q_scale      = static_cast<float*>(alloc(h * s_pad * sizeof(float)));
@@ -396,7 +434,8 @@ void launch_attn_preprocess(
     hipStream_t stream,
     int32_t q_row_start = 0,
     bool skip_kv_stats = false,
-    bool skip_q = false);
+    bool skip_q = false,
+    bool smooth_v = true);
 
 void launch_attn_preprocess_q_only(
     const __hip_bfloat16* q_bf16,
@@ -445,7 +484,10 @@ void launch_attn_spark_wmma_main(
     bool include_tail, hipStream_t stream,
     int32_t q_row_start = 0,
     int32_t out_head_offset = 0,
-    int32_t out_total_heads = 0);
+    int32_t out_total_heads = 0,
+    int32_t boundary_qb = -1,
+    int32_t dense_qb_start = -1,
+    int32_t dense_qb_end = -1);
 
 void launch_attn_spark_wmma_main_dense(
     const AttnWorkspacePtrs& ws,

@@ -520,6 +520,33 @@ if(TARGET test_gpu_encoders_gpu AND R9700_HIPBLASLT_LIB)
     target_link_libraries(test_gpu_encoders_gpu PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_encoders_offline.cpp")
+    r9700_add_hip_executable(test_gpu_encoders_offline
+        src/kernels/bf16_gemm.hip
+        src/kernels/conv3d_wmma.hip
+        src/codecs/audio_vae/audio_vae_encoder_gpu.hip
+        src/codecs/audio_vae/audio_vae_encoder_gpu.cpp
+        src/codecs/video_vae/video_vae_encoder_gpu.hip
+        src/codecs/video_vae/video_vae_encoder_gpu.cpp
+        tests/test_gpu_encoders_offline.cpp
+    )
+    if(TARGET test_gpu_encoders_offline AND R9700_HIPBLASLT_LIB)
+        target_compile_definitions(test_gpu_encoders_offline PRIVATE R9700_HAS_HIPBLASLT=1)
+        target_link_libraries(test_gpu_encoders_offline PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_image_vae_offline.cpp")
+    r9700_add_hip_executable(test_h3_image_vae_offline
+        src/codecs/image_vae/h3_image_vae_probe.cpp
+        src/codecs/image_vae/h3_image_vae_cpu.cpp
+        tests/test_h3_image_vae_offline.cpp
+    )
+    if(TARGET test_h3_image_vae_offline)
+        target_link_libraries(test_h3_image_vae_offline PRIVATE r9700_runtime)
+    endif()
+endif()
+
 # ---------------- Wave 3 CPU pre-build merge & E2E app targets ----------------
 function(r9700_add_cpu_exe TARGET_NAME)
     add_executable(${TARGET_NAME} ${ARGN})

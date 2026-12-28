@@ -380,6 +380,19 @@ void launch_unpatchify_finalize_rgb_thwc(
     bool finalize_imagenet_rgb,
     hipStream_t stream);
 
+// v0.5.0 Stage D: vectorized uint4 unpatchify into FP16 (NEVER BF16!), skipping discarded edge frames.
+void launch_unpatchify_finalize_rgb_thwc_f16(
+    const __hip_bfloat16* proj_tokens,
+    __half* out_rgb_bthwc_f16,
+    int32_t batch,
+    int32_t seq_stride,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    int32_t out_channels, int32_t patch_size_t, int32_t patch_size,
+    bool finalize_imagenet_rgb,
+    int32_t frame_start,
+    int32_t frame_count,
+    hipStream_t stream);
+
 void launch_patchify_rgb_thwc_to_bf16(
     const float* in_rgb_bthwc,         // [B, T*pt, H*p, W*p, C]
     __hip_bfloat16* out_patch_tokens,  // [B, T*H*W, C * pt * p * p]
@@ -462,6 +475,14 @@ void launch_vit3d_convrot_quant_d2048_i8(
     int32_t M, int32_t D, int32_t group_size,
     bool tiled_a, hipStream_t stream);
 
+// v0.5.0 Stage D: Register-resident K=8192 ConvRot+INT8 quant with native non-temporal store.
+void launch_vit3d_convrot_quant_f8192_i8(
+    const __hip_bfloat16* x,
+    int8_t* out_q_i8,
+    float* out_scale_f32,
+    int32_t M, int32_t D, int32_t group_size,
+    bool tiled_a, hipStream_t stream);
+
 void launch_scaled_residual_vec8_bf16(
     __hip_bfloat16* residual_inout,
     const __hip_bfloat16* delta,
@@ -496,6 +517,39 @@ void launch_finalize_chunk_rgb_u8(
     const float* chunk_acc,
     const float* prev_tail,
     uint8_t* dst_rgb_u8,
+    int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames,
+    hipStream_t stream);
+
+// v0.5.0 Stage D: FP16 spatial feathering buffer (>62 dB U8 PSNR, saves ~750 MiB VRAM)
+// + GPU native BT.709 TV-range left-chroma yuv420p direct output.
+void launch_blend_spatial_tiles_rgb_f16(
+    const __half* tile_rgb_f16,
+    const SpatialTileGpuDesc* descs,
+    const float* tile_weights,
+    const float* inv_wsum,
+    __half* chunk_acc_f16,
+    int32_t b_cur, int32_t tile_frames, int32_t py_len, int32_t px_len,
+    int32_t out_h, int32_t out_w, bool first_batch, bool last_batch, hipStream_t stream,
+    int32_t src_frame_offset = 0, int32_t dst_frame_start = 0, int32_t frame_count = -1);
+
+void launch_finalize_chunk_rgb_f16_to_f32(
+    const __half* chunk_acc_f16,
+    const __half* prev_tail_f16,
+    float* dst_rgb,
+    int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames,
+    hipStream_t stream);
+
+void launch_finalize_chunk_rgb_f16_to_u8(
+    const __half* chunk_acc_f16,
+    const __half* prev_tail_f16,
+    uint8_t* dst_rgb_u8,
+    int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames,
+    hipStream_t stream);
+
+void launch_finalize_chunk_rgb_f16_to_yuv420p_bt709(
+    const __half* chunk_acc_f16,
+    const __half* prev_tail_f16,
+    uint8_t* dst_yuv420p_u8,
     int32_t out_h, int32_t out_w, int32_t emit_frames, int32_t frame_pre_pad, int32_t prev_tail_frames,
     hipStream_t stream);
 
@@ -708,8 +762,13 @@ public:
                 kernels::launch_vit3d_ff1_swiglu_bf16(
                     act_q_i8_scratch, bind.ff_w1_i8, act_scale_scratch, mid_dst, M_total, true, stream);
                 auto p5i = sync_now();
-                r9700::kernels::launch_convrot_quant_i8(
-                    mid_dst, act_q_i8_scratch, act_scale_scratch, M_total, F, cfg_.convrot_groupsize, false, true, stream);
+                if (F == 8192 && cfg_.convrot_groupsize == 256) {
+                    kernels::launch_vit3d_convrot_quant_f8192_i8(
+                        mid_dst, act_q_i8_scratch, act_scale_scratch, M_total, F, cfg_.convrot_groupsize, true, stream);
+                } else {
+                    r9700::kernels::launch_convrot_quant_i8(
+                        mid_dst, act_q_i8_scratch, act_scale_scratch, M_total, F, cfg_.convrot_groupsize, false, true, stream);
+                }
                 r9700::kernels::launch_gemm_i8_bf16(
                     act_q_i8_scratch, bind.ff_w2_i8, act_scale_scratch, proj_out_buf, M_total, true, stream);
                 if (prof) s_t_ff1 += std::chrono::duration<double>(p5i - p4).count();

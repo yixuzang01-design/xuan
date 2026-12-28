@@ -25,6 +25,9 @@ public:
     bool open(const std::string& path, std::string* err = nullptr);
     void close();
     void advise(int posix_advice) const noexcept;
+    // Explicitly evict OS page cache via posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED)
+    // (glibc posix_madvise(POSIX_MADV_DONTNEED) is a no-op on Linux).
+    void advise_file_dontneed() const noexcept;
 
     bool has(const std::string& key) const;
     const SafetensorEntry& at(const std::string& key) const;
