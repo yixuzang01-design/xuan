@@ -288,6 +288,9 @@ struct H3TwoPassLatentBundle {
     bool has_control_latent = false;
     std::array<int64_t, 5> control_latent_shape{1, 0, 0, 0, 0};
     std::vector<float> control_latent;
+    bool has_stage2_control_latent = false;
+    std::array<int64_t, 5> stage2_control_latent_shape{1, 0, 0, 0, 0};
+    std::vector<float> stage2_control_latent;
 };
 
 class H3CondIO {

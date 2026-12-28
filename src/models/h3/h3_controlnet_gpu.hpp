@@ -235,7 +235,9 @@ public:
         std::string* err = nullptr,
         int32_t rot_dim = 96,
         float norm_eps = 1e-6f,
-        float qk_norm_eps = 1e-6f);
+        float qk_norm_eps = 1e-6f,
+        bool force_streaming_slots = false,
+        size_t expected_branch_vram_bytes = 0);
 
     // Stage 2a: Precompute shared step-invariant d_ctrl_embed_ [N_vid, hidden] BF16 +
     // d_ctrl_zero_bias_ [hidden] BF16 ONCE per pass from control_latent [1, C_ctrl, T, H, W] F32 (C_ctrl in {24, 49}).

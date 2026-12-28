@@ -111,6 +111,23 @@ struct ParityCliRequest {
     std::string control_inpaint_mask_path;
     std::string control_source_video_path;
     bool pass2_controlnet = false;
+    std::string pass2_control_video_path; // Optional; empty inherits control_video_path
+    float pass2_control_strength = -1.0f; // < 0 inherits control_strength
+    float pass2_control_start = -1.0f;    // < 0 inherits control_start
+    float pass2_control_end = -1.0f;      // < 0 inherits control_end
+
+    float effective_pass2_control_strength() const noexcept {
+        return pass2_control_strength >= 0.0f ? pass2_control_strength : control_strength;
+    }
+    float effective_pass2_control_start() const noexcept {
+        return pass2_control_start >= 0.0f ? pass2_control_start : control_start;
+    }
+    float effective_pass2_control_end() const noexcept {
+        return pass2_control_end >= 0.0f ? pass2_control_end : control_end;
+    }
+    const std::string& effective_pass2_control_video_path() const noexcept {
+        return !pass2_control_video_path.empty() ? pass2_control_video_path : control_video_path;
+    }
 
     // R3 Prompt Cache & pagecache residency options
     std::string prompt_cache_dir;
@@ -126,7 +143,7 @@ struct ParityCliRequest {
     float abm32_gamma = 1.0f;
     float pass2_abm32_gamma = 1.0f;
     bool cube_sparse = false;
-    float cube_keep = 0.0f;       // Optional keep ratio in (0, 1]; 0.0 = use spark_topk (0.11 when --cube-sparse without explicit --spark-topk)
+    float cube_keep = 0.0f;       // Optional keep ratio in (0, 1]; 0.0 = use spark_topk (0.15 when --cube-sparse without explicit --spark-topk)
     bool sink_decouple = false;
     bool outlier_protect = false;
     bool fast_master = false;
