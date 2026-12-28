@@ -579,6 +579,114 @@ void build_in_memory_cond_package(
     pkg.segments = layout.packed.segments;
 }
 
+bool encode_controlnet_latent_for_canvas(
+    const ParityCliRequest& req,
+    const std::string& video_vae_enc_path,
+    int32_t dst_w,
+    int32_t dst_h,
+    int32_t t_lat,
+    const std::string& ctrl_media,
+    bool is_inpaint,
+    const VideoEncodeFn& video_encode_fn,
+    std::array<int64_t, 5>& out_shape,
+    std::vector<float>& out_latent,
+    std::string* err) {
+    if (ctrl_media.empty() || !fs::exists(ctrl_media)) {
+        if (err) {
+            *err = "ControlNet Stage-A prep requires existing control media: " + ctrl_media;
+        }
+        return false;
+    }
+    const int32_t target_frames = compute_controlnet_frame_count(std::max<int32_t>(1, t_lat));
+    std::vector<float> hint_lat;
+    int32_t oc = 0, ot = 0, oh = 0, ow = 0;
+    LatentMediaCache ctrl_cache({}, r9700::kDefaultCacheMaxBytes, !req.no_prompt_cache);
+    LatentMediaCacheKeyInput ckin{};
+    ckin.media_kind = "control_video";
+    ckin.media_path = ctrl_media;
+    ckin.vae_path = video_vae_enc_path;
+    ckin.target_width = dst_w;
+    ckin.target_height = dst_h;
+    ckin.target_frames = target_frames;
+    ckin.extra_tag = is_inpaint ? "inpaint_hint" : "hint_24ch";
+    std::string ctrl_key;
+    EncodedRefVideoPayload cached_hint{};
+    const bool ctrl_hit = ctrl_cache.enabled() &&
+                          LatentMediaCache::compute_key(ckin, ctrl_key, nullptr) &&
+                          ctrl_cache.get_video(ctrl_key, cached_hint, nullptr);
+    if (ctrl_hit) {
+        oc = static_cast<int32_t>(cached_hint.video_shape[1]);
+        ot = static_cast<int32_t>(cached_hint.video_shape[2]);
+        oh = static_cast<int32_t>(cached_hint.video_shape[3]);
+        ow = static_cast<int32_t>(cached_hint.video_shape[4]);
+        hint_lat = std::move(cached_hint.video_latent);
+        std::fprintf(stderr, "[STAGE-A-CACHE] LatentMediaCache HIT control_video [1,%d,%d,%d,%d]\n", oc, ot, oh, ow);
+    } else {
+        if (!video_encode_fn) {
+            if (err) {
+                *err = "ControlNet Stage-A prep requires VideoVAE encoder for control media: " + ctrl_media;
+            }
+            return false;
+        }
+        std::vector<float> raw_thwc, fitted_thwc, vae_in;
+        int32_t ft = 0, fh = 0, fw = 0;
+        if (!load_control_media_frames_rgb_f32(ctrl_media, target_frames, raw_thwc, ft, fh, fw, err) ||
+            !fit_and_upscale_control_frames(
+                raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err)) {
+            return false;
+        }
+        pack_control_thwc01_to_vae_ncthw_neg1_1(fitted_thwc.data(), target_frames, dst_h, dst_w, vae_in);
+        if (!video_encode_fn(vae_in.data(), target_frames, dst_h, dst_w, hint_lat, oc, ot, oh, ow, err)) {
+            return false;
+        }
+        if (ctrl_cache.enabled() && !ctrl_key.empty()) {
+            EncodedRefVideoPayload to_put{};
+            to_put.video_shape = {1, oc, ot, oh, ow};
+            to_put.video_latent = hint_lat;
+            (void)ctrl_cache.put_video(ctrl_key, to_put, nullptr);
+        }
+    }
+    if (!is_inpaint) {
+        out_shape = {1, oc, ot, oh, ow};
+        out_latent = std::move(hint_lat);
+    } else {
+        if (!video_encode_fn) {
+            if (err) {
+                *err = "ControlNet inpaint Stage-A prep requires VideoVAE encoder";
+            }
+            return false;
+        }
+        std::vector<float> mask_thwc, src_thwc, masked_vae_in, vis_1thw, masked_lat, vis_lat;
+        int32_t mt = 0, mh = 0, mw = 0, st = 0, sh = 0, sw = 0;
+        if (!load_control_media_frames_rgb_f32(
+                req.control_inpaint_mask_path, target_frames, mask_thwc, mt, mh, mw, err)) {
+            return false;
+        }
+        const float* src_ptr = nullptr;
+        if (!req.control_source_video_path.empty()) {
+            if (!load_control_media_frames_rgb_f32(
+                    req.control_source_video_path, target_frames, src_thwc, st, sh, sw, err)) {
+                return false;
+            }
+            src_ptr = src_thwc.data();
+        }
+        int32_t mc = 0, mot = 0, moh = 0, mow = 0;
+        if (!prepare_inpaint_masked_rgb_and_visibility(
+                src_ptr, mask_thwc.data(), st, sh, sw, mt, mh, mw, 3,
+                target_frames, dst_w, dst_h, masked_vae_in, vis_1thw, err) ||
+            !video_encode_fn(
+                masked_vae_in.data(), target_frames, dst_h, dst_w, masked_lat, mc, mot, moh, mow, err) ||
+            !interpolate_visibility_trilinear_f32(
+                vis_1thw.data(), target_frames, dst_h, dst_w, ot, oh, ow, vis_lat, err) ||
+            !concat_inpaint_control_latent_49ch(
+                hint_lat.data(), vis_lat.data(), masked_lat.data(), ot, oh, ow, out_latent, err)) {
+            return false;
+        }
+        out_shape = {1, 49, ot, oh, ow};
+    }
+    return true;
+}
+
 TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
     Tier1BridgeResult* trace_sink,
     std::shared_ptr<LiveParityTelemetry> telem,
@@ -736,107 +844,206 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                     gspecs, io_cond.encoded_keyframes, lcfg, err)) return false;
         }
 
+        const bool cn_is_inpaint = (req.control_mode == H3ControlNetMode::Inpaint) ||
+                                   !req.control_inpaint_mask_path.empty();
+        const std::string pass1_ctrl_media = !req.control_video_path.empty()
+            ? req.control_video_path
+            : req.control_image_path;
         if (val.controlnet_active && !io_cond.has_control_latent) {
-            const int32_t t_lat = std::max<int32_t>(1, static_cast<int32_t>(val.video_latent_shape[2]));
-            const int32_t target_frames = compute_controlnet_frame_count(t_lat);
-            const int32_t dst_w = val.aligned_width;
-            const int32_t dst_h = val.aligned_height;
-            const bool is_inpaint = (req.control_mode == H3ControlNetMode::Inpaint) ||
-                                    !req.control_inpaint_mask_path.empty();
-            const std::string ctrl_media = !req.control_video_path.empty()
-                ? req.control_video_path
-                : req.control_image_path;
-
-            if (!control_video_encode_fn || ctrl_media.empty() || !fs::exists(ctrl_media)) {
-                if (err) {
-                    *err = "ControlNet Stage-A prep requires VideoVAE encoder and existing control media: " + ctrl_media;
+            const bool pass1_has_active_step = std::any_of(
+                val.controlnet_active_steps.begin(),
+                val.controlnet_active_steps.end(),
+                [](uint8_t x) { return x != 0u; });
+            const bool only_pass2_media =
+                pass1_ctrl_media.empty() && !pass1_has_active_step &&
+                req.pass2_controlnet && !req.pass2_control_video_path.empty();
+            if (!only_pass2_media) {
+                const int32_t t_lat = std::max<int32_t>(1, static_cast<int32_t>(val.video_latent_shape[2]));
+                if (!encode_controlnet_latent_for_canvas(
+                        req, paths.video_vae_enc_path, val.aligned_width, val.aligned_height, t_lat,
+                        pass1_ctrl_media, cn_is_inpaint, control_video_encode_fn,
+                        io_cond.control_latent_shape, io_cond.control_latent, err)) {
+                    return false;
                 }
-                return false;
+                io_cond.has_control_latent = true;
+                if (trace_sink) trace_sink->controlnet_prepared = true;
+                std::fprintf(stderr, "[STAGE-A-CTRL] Prepared ControlNet latent [1,%lld,%lld,%lld,%lld] (%s)\n",
+                             static_cast<long long>(io_cond.control_latent_shape[1]),
+                             static_cast<long long>(io_cond.control_latent_shape[2]),
+                             static_cast<long long>(io_cond.control_latent_shape[3]),
+                             static_cast<long long>(io_cond.control_latent_shape[4]),
+                             cn_is_inpaint ? "inpaint_49ch" : "hint_24ch");
             }
-            std::vector<float> hint_lat;
-            int32_t oc = 0, ot = 0, oh = 0, ow = 0;
-            LatentMediaCache ctrl_cache({}, r9700::kDefaultCacheMaxBytes, !req.no_prompt_cache);
-            LatentMediaCacheKeyInput ckin{};
-            ckin.media_kind = "control_video";
-            ckin.media_path = ctrl_media;
-            ckin.vae_path = paths.video_vae_enc_path;
-            ckin.target_width = dst_w;
-            ckin.target_height = dst_h;
-            ckin.target_frames = target_frames;
-            ckin.extra_tag = is_inpaint ? "inpaint_hint" : "hint_24ch";
-            std::string ctrl_key;
-            EncodedRefVideoPayload cached_hint{};
-            const bool ctrl_hit = ctrl_cache.enabled() &&
-                                  LatentMediaCache::compute_key(ckin, ctrl_key, nullptr) &&
-                                  ctrl_cache.get_video(ctrl_key, cached_hint, nullptr);
-            if (ctrl_hit) {
-                oc = static_cast<int32_t>(cached_hint.video_shape[1]);
-                ot = static_cast<int32_t>(cached_hint.video_shape[2]);
-                oh = static_cast<int32_t>(cached_hint.video_shape[3]);
-                ow = static_cast<int32_t>(cached_hint.video_shape[4]);
-                hint_lat = std::move(cached_hint.video_latent);
-                std::fprintf(stderr, "[STAGE-A-CACHE] LatentMediaCache HIT control_video [1,%d,%d,%d,%d]\n", oc, ot, oh, ow);
-            } else {
-                std::vector<float> raw_thwc, fitted_thwc, vae_in;
-                int32_t ft = 0, fh = 0, fw = 0;
-                if (!load_control_media_frames_rgb_f32(ctrl_media, target_frames, raw_thwc, ft, fh, fw, err) ||
-                    !fit_and_upscale_control_frames(
-                        raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err)) {
-                    return false;
-                }
-                pack_control_thwc01_to_vae_ncthw_neg1_1(fitted_thwc.data(), target_frames, dst_h, dst_w, vae_in);
-                if (!control_video_encode_fn(vae_in.data(), target_frames, dst_h, dst_w, hint_lat, oc, ot, oh, ow, err)) {
-                    return false;
-                }
-                if (ctrl_cache.enabled() && !ctrl_key.empty()) {
-                    EncodedRefVideoPayload to_put{};
-                    to_put.video_shape = {1, oc, ot, oh, ow};
-                    to_put.video_latent = hint_lat;
-                    (void)ctrl_cache.put_video(ctrl_key, to_put, nullptr);
-                }
-            }
-            if (!is_inpaint) {
-                io_cond.control_latent_shape = {1, oc, ot, oh, ow};
-                io_cond.control_latent = std::move(hint_lat);
-            } else {
-                std::vector<float> mask_thwc, src_thwc, masked_vae_in, vis_1thw, masked_lat, vis_lat;
-                int32_t mt = 0, mh = 0, mw = 0, st = 0, sh = 0, sw = 0;
-                if (!load_control_media_frames_rgb_f32(
-                        req.control_inpaint_mask_path, target_frames, mask_thwc, mt, mh, mw, err)) {
-                    return false;
-                }
-                const float* src_ptr = nullptr;
-                if (!req.control_source_video_path.empty()) {
-                    if (!load_control_media_frames_rgb_f32(
-                            req.control_source_video_path, target_frames, src_thwc, st, sh, sw, err)) {
+        }
+        if (val.controlnet_active && req.pass2_controlnet && plan.is_twopass &&
+            val.twopass_plan.has_value() && !io_cond.has_stage2_control_latent) {
+            const auto& tp = *val.twopass_plan;
+            const bool s2_has_active_step = std::any_of(
+                tp.stage2_controlnet_active_steps.begin(),
+                tp.stage2_controlnet_active_steps.end(),
+                [](uint8_t x) { return x != 0u; });
+            const float eff_p2_strength = req.effective_pass2_control_strength();
+            if (s2_has_active_step || eff_p2_strength > 0.0f) {
+                const int32_t t_lat_s2 = std::max<int32_t>(1, static_cast<int32_t>(tp.stage2_video_latent_shape[2]));
+                const int32_t dst_w_s2 = tp.stage2_width;
+                const int32_t dst_h_s2 = tp.stage2_height;
+                const std::string eff_media = !req.pass2_control_video_path.empty()
+                    ? req.pass2_control_video_path
+                    : pass1_ctrl_media;
+                if (dst_w_s2 == val.aligned_width && dst_h_s2 == val.aligned_height &&
+                    eff_media == pass1_ctrl_media && io_cond.has_control_latent &&
+                    io_cond.control_latent_shape[2] == t_lat_s2) {
+                    io_cond.stage2_control_latent_shape = io_cond.control_latent_shape;
+                    io_cond.stage2_control_latent = io_cond.control_latent;
+                } else {
+                    if (!encode_controlnet_latent_for_canvas(
+                            req, paths.video_vae_enc_path, dst_w_s2, dst_h_s2, t_lat_s2,
+                            eff_media, cn_is_inpaint, control_video_encode_fn,
+                            io_cond.stage2_control_latent_shape, io_cond.stage2_control_latent, err)) {
                         return false;
                     }
-                    src_ptr = src_thwc.data();
                 }
-                int32_t mc = 0, mot = 0, moh = 0, mow = 0;
-                if (!prepare_inpaint_masked_rgb_and_visibility(
-                        src_ptr, mask_thwc.data(), st, sh, sw, mt, mh, mw, 3,
-                        target_frames, dst_w, dst_h, masked_vae_in, vis_1thw, err) ||
-                    !control_video_encode_fn(
-                        masked_vae_in.data(), target_frames, dst_h, dst_w, masked_lat, mc, mot, moh, mow, err) ||
-                    !interpolate_visibility_trilinear_f32(
-                        vis_1thw.data(), target_frames, dst_h, dst_w, ot, oh, ow, vis_lat, err) ||
-                    !concat_inpaint_control_latent_49ch(
-                        hint_lat.data(), vis_lat.data(), masked_lat.data(), ot, oh, ow, io_cond.control_latent, err)) {
-                    return false;
-                }
-                io_cond.control_latent_shape = {1, 49, ot, oh, ow};
+                io_cond.has_stage2_control_latent = true;
+                if (trace_sink) trace_sink->controlnet_prepared = true;
+                std::fprintf(stderr, "[STAGE-A-CTRL2] Prepared Stage-2 ControlNet latent [1,%lld,%lld,%lld,%lld] (%s)\n",
+                             static_cast<long long>(io_cond.stage2_control_latent_shape[1]),
+                             static_cast<long long>(io_cond.stage2_control_latent_shape[2]),
+                             static_cast<long long>(io_cond.stage2_control_latent_shape[3]),
+                             static_cast<long long>(io_cond.stage2_control_latent_shape[4]),
+                             cn_is_inpaint ? "inpaint_49ch" : "hint_24ch");
             }
-            io_cond.has_control_latent = true;
-            if (trace_sink) trace_sink->controlnet_prepared = true;
-            std::fprintf(stderr, "[STAGE-A-CTRL] Prepared ControlNet latent [1,%lld,%lld,%lld,%lld] (%s)\n",
-                         static_cast<long long>(io_cond.control_latent_shape[1]),
-                         static_cast<long long>(io_cond.control_latent_shape[2]),
-                         static_cast<long long>(io_cond.control_latent_shape[3]),
-                         static_cast<long long>(io_cond.control_latent_shape[4]),
-                         is_inpaint ? "inpaint_49ch" : "hint_24ch");
         }
         if (telem) telem->add_pf_delta(0, pf0, gpu_backend_read_pf_count());
+        return true;
+    };
+
+    hooks.prepare_stage2_control_latent = [trace_sink, telem, warm_ctx](
+        const FullModeExecutionPlan& plan, StageACondArtifacts& io_cond, std::string* err) -> bool {
+        if (io_cond.has_stage2_control_latent && !io_cond.stage2_control_latent.empty()) {
+            return true;
+        }
+        const auto& req = plan.request;
+        const auto& val = plan.validated;
+        if (!val.twopass_plan.has_value()) {
+            if (err) *err = "prepare_stage2_control_latent requires a validated two-pass plan";
+            return false;
+        }
+        const auto& tp = *val.twopass_plan;
+        const auto paths = resolve_live_paths(req);
+        const int32_t t_lat = std::max<int32_t>(1, static_cast<int32_t>(tp.stage2_video_latent_shape[2]));
+        const int32_t dst_w = tp.stage2_width;
+        const int32_t dst_h = tp.stage2_height;
+        const bool is_inpaint = (req.control_mode == H3ControlNetMode::Inpaint) ||
+                                !req.control_inpaint_mask_path.empty();
+        const std::string pass1_media = !req.control_video_path.empty()
+            ? req.control_video_path
+            : req.control_image_path;
+        const std::string eff_media = !req.pass2_control_video_path.empty()
+            ? req.pass2_control_video_path
+            : pass1_media;
+        if (dst_w == val.aligned_width && dst_h == val.aligned_height &&
+            req.pass2_control_video_path.empty() && io_cond.has_control_latent && !io_cond.control_latent.empty() &&
+            io_cond.control_latent_shape[2] == tp.stage2_video_latent_shape[2] &&
+            io_cond.control_latent_shape[3] == tp.stage2_video_latent_shape[3] &&
+            io_cond.control_latent_shape[4] == tp.stage2_video_latent_shape[4]) {
+            io_cond.stage2_control_latent_shape = io_cond.control_latent_shape;
+            io_cond.stage2_control_latent = io_cond.control_latent;
+            io_cond.has_stage2_control_latent = true;
+            if (trace_sink) trace_sink->controlnet_prepared = true;
+            std::fprintf(stderr, "[STAGE-A-CTRL2] Prepared Stage-2 ControlNet latent [1,%lld,%lld,%lld,%lld] (%s, reused_p1)\n",
+                         static_cast<long long>(io_cond.stage2_control_latent_shape[1]),
+                         static_cast<long long>(io_cond.stage2_control_latent_shape[2]),
+                         static_cast<long long>(io_cond.stage2_control_latent_shape[3]),
+                         static_cast<long long>(io_cond.stage2_control_latent_shape[4]),
+                         is_inpaint ? "inpaint_49ch" : "hint_24ch");
+            return true;
+        }
+
+        if (!gpu_backend_ensure_baseline(err)) return false;
+        const int64_t pf0 = gpu_backend_read_pf_count();
+
+        const char* force_cpu_env = std::getenv("H3_FORCE_CPU_ENCODERS");
+        const bool force_cpu_enc = (force_cpu_env != nullptr && std::strcmp(force_cpu_env, "1") == 0);
+        int hip_dev_count = 0;
+        const bool use_gpu_enc = !force_cpu_enc && (hipGetDeviceCount(&hip_dev_count) == hipSuccess && hip_dev_count > 0);
+
+        bool enc_ok = false;
+        bool used_gpu_enc = false;
+        {
+            video_vae::VideoVaeEncoderGpu local_v_enc_gpu;
+            video_vae::VideoVaeMultiFrameEncoderCpu local_v_enc_cpu;
+            VideoEncodeFn lazy_encode = [&](const float* ncthw, int32_t nf, int32_t h, int32_t w,
+                                            std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
+                                            std::string* e) -> bool {
+                const auto t_enc0 = std::chrono::steady_clock::now();
+                if (use_gpu_enc) {
+                    if (!local_v_enc_gpu.is_loaded() && !local_v_enc_gpu.load(paths.video_vae_enc_path, e)) {
+                        return false;
+                    }
+                    if (warm_ctx && warm_ctx->dit_currently_resident()) {
+                        size_t free_b = 0, total_b = 0;
+                        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (6ULL << 30)) {
+                            warm_ctx->release_gpu_residency();
+                        }
+                    }
+                    hipStream_t s = gpu_backend_compute_stream();
+                    if (s == nullptr) {
+                        if (e) *e = "Persistent compute stream is null in VideoVaeEncoderGpu (A_ctrl2)";
+                        return false;
+                    }
+                    used_gpu_enc = true;
+                    VmmPool& pool = gpu_backend_vmm_pool();
+                    bool ok = local_v_enc_gpu.encode_video_f32_vmm(pool, ncthw, nf, h, w, out_lat, oc, ot, oh, ow, s, e);
+                    ok = ok && sync_persistent_streams();
+                    if (telem) telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
+                    local_v_enc_gpu.release_gpu();
+                    pool.release_stage();
+                    if (ok) {
+                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+                        std::fprintf(stderr, "[STAGE-A-CTRL2-ENC] VideoVaeEncoderGpu T=%d %dx%d -> [1,%d,%d,%d,%d] in %.2f ms\n",
+                                     nf, w, h, oc, ot, oh, ow, ms);
+                    }
+                    return ok;
+                }
+                if (!local_v_enc_cpu.is_loaded() && !local_v_enc_cpu.load(paths.video_vae_enc_path, e)) {
+                    return false;
+                }
+                const bool ok = local_v_enc_cpu.encode_video_f32(ncthw, nf, h, w, out_lat, oc, ot, oh, ow, 8, e);
+                if (ok) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+                    std::fprintf(stderr, "[STAGE-A-CTRL2-ENC] VideoVaeMultiFrameEncoderCpu T=%d %dx%d -> [1,%d,%d,%d,%d] in %.2f ms\n",
+                                 nf, w, h, oc, ot, oh, ow, ms);
+                }
+                return ok;
+            };
+            enc_ok = encode_controlnet_latent_for_canvas(
+                req, paths.video_vae_enc_path, dst_w, dst_h, t_lat,
+                eff_media, is_inpaint, lazy_encode,
+                io_cond.stage2_control_latent_shape, io_cond.stage2_control_latent, err);
+            local_v_enc_gpu.release_gpu();
+        }
+        (void)sync_persistent_streams();
+        const uint64_t delta_mib = gpu_backend_release_and_measure_delta_mib("A_ctrl2");
+        if (telem) telem->add_pf_delta(0, pf0, gpu_backend_read_pf_count());
+        if (!enc_ok) return false;
+        if (delta_mib > kParityVmmPostFreeGateMiB) {
+            if (err) {
+                *err = "VMM post-free residual gate exceeded after stage A_ctrl2: delta=" +
+                       std::to_string(delta_mib) + " MiB > " +
+                       std::to_string(kParityVmmPostFreeGateMiB) + " MiB";
+            }
+            return false;
+        }
+        io_cond.has_stage2_control_latent = true;
+        if (trace_sink) trace_sink->controlnet_prepared = true;
+        std::fprintf(stderr, "[STAGE-A-CTRL2] Prepared Stage-2 ControlNet latent [1,%lld,%lld,%lld,%lld] (%s, vmm_delta=%llu MiB%s)\n",
+                     static_cast<long long>(io_cond.stage2_control_latent_shape[1]),
+                     static_cast<long long>(io_cond.stage2_control_latent_shape[2]),
+                     static_cast<long long>(io_cond.stage2_control_latent_shape[3]),
+                     static_cast<long long>(io_cond.stage2_control_latent_shape[4]),
+                     is_inpaint ? "inpaint_49ch" : "hint_24ch",
+                     static_cast<unsigned long long>(delta_mib),
+                     used_gpu_enc ? ", gpu_enc" : ", cache_or_cpu");
         return true;
     };
 
@@ -928,13 +1135,19 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 ? plan.request.pass2_abm32_gamma
                 : plan.request.abm32_gamma;
             run_cfg.abm32_max_order = 3;
+            const float eff_pin_strength = (ctx.pass_index == 2)
+                ? plan.request.effective_pass2_control_strength()
+                : plan.request.control_strength;
+            const float eff_pin_end = (ctx.pass_index == 2)
+                ? plan.request.effective_pass2_control_end()
+                : plan.request.control_end;
             const bool cn_pin_active =
                 plan.validated.controlnet_active &&
                 (ctx.pass_index == 1 || (ctx.pass_index == 2 && plan.request.pass2_controlnet)) &&
-                plan.request.control_strength > 0.0f &&
-                plan.request.control_end > 0.0f && plan.request.control_end < 1.0f;
+                eff_pin_strength > 0.0f &&
+                eff_pin_end > 0.0f && eff_pin_end < 1.0f;
             if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
-                run_cfg.abm32_knot_pin_b.push_back(1.0f - plan.request.control_end);
+                run_cfg.abm32_knot_pin_b.push_back(1.0f - eff_pin_end);
             }
         }
         std::vector<float> effective_sigmas_v = ctx.schedule_table.sigmas_v;
@@ -1032,23 +1245,68 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             return false;
         }
 
-        const bool cn_enabled_this_pass =
-            plan.validated.controlnet_active &&
-            ((ctx.pass_index == 1 && !plan.validated.controlnet_active_steps.empty()) ||
-             (ctx.pass_index == 2 && plan.request.pass2_controlnet &&
-              plan.validated.twopass_plan.has_value() &&
-              !plan.validated.twopass_plan->stage2_controlnet_active_steps.empty()));
+        const std::vector<uint8_t>* pass_cn_active_steps = nullptr;
+        if (plan.validated.controlnet_active) {
+            if (ctx.pass_index == 1) {
+                pass_cn_active_steps = &plan.validated.controlnet_active_steps;
+            } else if (ctx.pass_index == 2 && plan.request.pass2_controlnet &&
+                       plan.validated.twopass_plan.has_value()) {
+                pass_cn_active_steps = &plan.validated.twopass_plan->stage2_controlnet_active_steps;
+            }
+        }
+        const float eff_cn_strength = (ctx.pass_index == 1)
+            ? plan.request.control_strength
+            : plan.request.effective_pass2_control_strength();
+        const bool cn_has_active_step =
+            (pass_cn_active_steps != nullptr) &&
+            std::any_of(pass_cn_active_steps->begin(), pass_cn_active_steps->end(),
+                        [](uint8_t x) { return x != 0u; });
+        const bool cn_enabled_this_pass = cn_has_active_step && (eff_cn_strength > 0.0f);
         H3ControlNetGpu ctrl;
+        struct ControlNetDetachGuard {
+            H3Model* model = nullptr;
+            H3ControlNetGpu* ctrl = nullptr;
+            bool active = false;
+            ~ControlNetDetachGuard() {
+                if (active) {
+                    if (model) model->detach_controlnet();
+                    if (ctrl) ctrl->release();
+                }
+            }
+        } cn_guard{&model, &ctrl, false};
         if (cn_enabled_this_pass) {
-            if (!ctx.cond->has_control_latent || ctx.cond->control_latent.empty()) {
+            const std::vector<float>* cn_latent_vec = nullptr;
+            std::array<int64_t, 5> cn_latent_shape{1, 0, 0, 0, 0};
+            if (ctx.pass_index == 2) {
+                if (ctx.cond->has_stage2_control_latent && !ctx.cond->stage2_control_latent.empty()) {
+                    cn_latent_vec = &ctx.cond->stage2_control_latent;
+                    cn_latent_shape = ctx.cond->stage2_control_latent_shape;
+                } else if (ctx.cond->has_control_latent && !ctx.cond->control_latent.empty() &&
+                           static_cast<int32_t>(ctx.cond->control_latent_shape[2]) == vt &&
+                           static_cast<int32_t>(ctx.cond->control_latent_shape[3]) == lh &&
+                           static_cast<int32_t>(ctx.cond->control_latent_shape[4]) == lw) {
+                    cn_latent_vec = &ctx.cond->control_latent;
+                    cn_latent_shape = ctx.cond->control_latent_shape;
+                }
+            } else if (ctx.cond->has_control_latent && !ctx.cond->control_latent.empty()) {
+                cn_latent_vec = &ctx.cond->control_latent;
+                cn_latent_shape = ctx.cond->control_latent_shape;
+            }
+            if (cn_latent_vec == nullptr || cn_latent_vec->empty()) {
                 dit_residency->release_all();
-                if (err) *err = "ControlNet active in Stage " + ctx.stage_code + " but Stage-A control_latent is empty";
+                if (err) {
+                    *err = (ctx.pass_index == 2)
+                        ? ("ControlNet active in Stage " + ctx.stage_code +
+                           " but Stage-2 control_latent is empty (and Pass-1 control_latent does not match [" +
+                           std::to_string(vt) + "x" + std::to_string(lh) + "x" + std::to_string(lw) + "])")
+                        : ("ControlNet active in Stage " + ctx.stage_code + " but Stage-A control_latent is empty");
+                }
                 return false;
             }
-            const int32_t c_ctrl = static_cast<int32_t>(ctx.cond->control_latent_shape[1]);
-            const int32_t ct = static_cast<int32_t>(ctx.cond->control_latent_shape[2]);
-            const int32_t ch = static_cast<int32_t>(ctx.cond->control_latent_shape[3]);
-            const int32_t cw = static_cast<int32_t>(ctx.cond->control_latent_shape[4]);
+            const int32_t c_ctrl = static_cast<int32_t>(cn_latent_shape[1]);
+            const int32_t ct = static_cast<int32_t>(cn_latent_shape[2]);
+            const int32_t ch = static_cast<int32_t>(cn_latent_shape[3]);
+            const int32_t cw = static_cast<int32_t>(cn_latent_shape[4]);
             if (ct != vt || ch != lh || cw != lw) {
                 dit_residency->release_all();
                 if (err) {
@@ -1060,37 +1318,55 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 return false;
             }
             const std::string cn_path = resolve_controlnet_file(paths.models_dir, plan.request.controlnet_path);
-            const auto& active_steps = (ctx.pass_index == 1)
-                ? plan.validated.controlnet_active_steps
-                : plan.validated.twopass_plan->stage2_controlnet_active_steps;
+            const size_t hidden_sz = static_cast<size_t>(
+                model.config().hidden_size > 0 ? model.config().hidden_size : 5376);
+            const size_t n_vid_tokens =
+                static_cast<size_t>(vt) *
+                static_cast<size_t>((lh + 1) / 2) *
+                static_cast<size_t>((lw + 1) / 2);
+            const size_t embed_est_bytes = n_vid_tokens * hidden_sz * sizeof(__hip_bfloat16);
+            const size_t max_branch_seq = static_cast<size_t>(std::max<int32_t>(
+                0, use_cfg ? std::max(model.seq_len(), model.uncond_seq_len()) : model.seq_len()));
+            const size_t stream_est_bytes =
+                max_branch_seq * hidden_sz * sizeof(__hip_bfloat16) * (use_cfg ? 2ULL : 1ULL);
+            const size_t expected_branch_vram_bytes =
+                embed_est_bytes + stream_est_bytes + (256ULL << 20);
+            const bool force_streaming_slots =
+                (ctx.pass_index == 2) || (static_cast<int64_t>(lh) * static_cast<int64_t>(lw) >= 64LL * 96LL);
+            cn_guard.active = true;
             if (!ctrl.load_and_precompute_adaln(
-                    cn_path, plan.request.control_strength, t_sched, active_steps,
+                    cn_path, eff_cn_strength, t_sched, *pass_cn_active_steps,
                     model.t_emb_all_dev(), model.unique_t_count(),
-                    model.blas_context(), model.compute_stream(), err) ||
+                    model.blas_context(), model.compute_stream(), err,
+                    /*rot_dim=*/96, /*norm_eps=*/1e-6f, /*qk_norm_eps=*/1e-6f,
+                    force_streaming_slots, expected_branch_vram_bytes) ||
                 !ctrl.init_branch(
                     false, model.seq_len(), cond_pkg.segments, model.cond_mod_segment_count(),
-                    &model.blas_context(), ctx.cond->control_latent.data(),
+                    &model.blas_context(), cn_latent_vec->data(),
                     c_ctrl, vt, lh, lw, model.compute_stream(), err) ||
                 (use_cfg && !ctrl.init_branch(
                     true, model.uncond_seq_len(), uncond_pkg.segments, model.uncond_mod_segment_count(),
                     nullptr, nullptr, 0, 0, 0, 0, model.compute_stream(), err))) {
+                model.detach_controlnet();
                 ctrl.release();
+                cn_guard.active = false;
                 dit_residency->release_all();
                 return false;
             }
             model.attach_controlnet(&ctrl);
-            std::fprintf(stderr, "[STAGE-%s-CTRL] Attached H3ControlNetGpu (C=%d, strength=%.2f, active_steps=%d/%d, i8=%d, resident=%d, slot_mib=%.1f, pinned_mib=%.1f)\n",
-                         ctx.stage_code.c_str(), c_ctrl, plan.request.control_strength,
+            std::fprintf(stderr, "[STAGE-%s-CTRL] Attached H3ControlNetGpu (C=%d, strength=%.2f, active_steps=%d/%d, i8=%d, resident=%d, force_stream=%d, slot_mib=%.1f, pinned_mib=%.1f)\n",
+                         ctx.stage_code.c_str(), c_ctrl, eff_cn_strength,
                          ctrl.stats().active_step_count, run_cfg.steps,
                          ctrl.stats().convrot_i8_mode ? 1 : 0,
                          ctrl.stats().resident_blocks_mode ? 1 : 0,
+                         force_streaming_slots ? 1 : 0,
                          static_cast<double>(ctrl.stats().slot_vram_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(ctrl.stats().pinned_host_bytes) / (1024.0 * 1024.0));
         }
 
         std::vector<float> v_noise, a_noise;
         if (!prepare_av_noise_f32(ctx.seed, ctx.video_numel, ctx.audio_numel, run_cfg.lock_audio, v_noise, a_noise, err)) {
-            if (cn_enabled_this_pass) { model.detach_controlnet(); ctrl.release(); }
+            if (cn_guard.active) { model.detach_controlnet(); ctrl.release(); cn_guard.active = false; }
             dit_residency->release_all();
             return false;
         }
@@ -1101,9 +1377,10 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             a_noise.data(), ctx.audio_init, out_res.audio_latent.data(),
             ctx.reinject_engine, &out_res.model_evals, &out_res.cond_evals, &out_res.uncond_evals, err);
         if (telem) telem->record_peak(1, false);
-        if (cn_enabled_this_pass) {
+        if (cn_guard.active) {
             model.detach_controlnet();
             ctrl.release();
+            cn_guard.active = false;
         }
         const bool keep_dit_weights =
             ok && ((ctx.pass_index == 1 && plan.is_twopass) || dit_residency->persist_across_jobs());
@@ -1382,6 +1659,8 @@ int execute_full_h3_parity_render(
 
     // Stage A reference encoders: prefer R9700 GPU encoders (VmmPool-staged, released before Stage A exit)
     // with explicit CPU encoder fallback when H3_FORCE_CPU_ENCODERS=1 or no HIP device is visible.
+    // In --from-latent mode, VideoVAE is NOT eagerly loaded here; hooks.prepare_stage2_control_latent
+    // lazily loads a local encoder only on LatentMediaCache miss when pass2_controlnet is active.
     const bool from_latent = !plan.request.from_latent_path.empty();
     const bool extract_rv_audio = should_extract_ref_video_audio(plan.request);
     const bool need_venc = !from_latent && (

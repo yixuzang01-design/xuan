@@ -451,9 +451,26 @@ struct H3ControlNetRequestSpec {
     float start_percent = 0.0f;
     float end_percent = 1.0f;
     bool pass2_enabled = false;
+    std::string pass2_control_video_path; // Optional; empty inherits control_video_path
+    float pass2_strength = -1.0f;         // < 0 inherits strength
+    float pass2_start_percent = -1.0f;    // < 0 inherits start_percent
+    float pass2_end_percent = -1.0f;      // < 0 inherits end_percent
     bool has_control_video = false;
     bool has_mask = false;
     bool has_source_video = false;
+
+    float effective_pass2_strength() const noexcept {
+        return pass2_strength >= 0.0f ? pass2_strength : strength;
+    }
+    float effective_pass2_start_percent() const noexcept {
+        return pass2_start_percent >= 0.0f ? pass2_start_percent : start_percent;
+    }
+    float effective_pass2_end_percent() const noexcept {
+        return pass2_end_percent >= 0.0f ? pass2_end_percent : end_percent;
+    }
+    const std::string& effective_pass2_control_video_path() const noexcept {
+        return !pass2_control_video_path.empty() ? pass2_control_video_path : control_video_path;
+    }
 };
 
 struct H3TwoPassSpec {
@@ -528,6 +545,9 @@ struct H3TwoPassPlan {
     r9700::app::Stage2HandoffConfig handoff_cfg{};
     std::vector<H3VramStagePlan> vram_stages;
     double max_peak_vram_mib = 0.0;
+    float stage2_controlnet_strength = 0.0f;
+    float stage2_controlnet_start_percent = 0.0f;
+    float stage2_controlnet_end_percent = 0.0f;
     std::vector<uint8_t> stage2_controlnet_active_steps;
     std::vector<float> stage2_spark_topk_per_step;
     int32_t stage2_spark_layer_mask_reuse = 1;

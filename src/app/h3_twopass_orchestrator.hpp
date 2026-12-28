@@ -49,6 +49,9 @@ struct StageACondArtifacts {
     bool has_control_latent = false;
     std::array<int64_t, 5> control_latent_shape{1, 0, 0, 0, 0};
     std::vector<float> control_latent;
+    bool has_stage2_control_latent = false;
+    std::array<int64_t, 5> stage2_control_latent_shape{1, 0, 0, 0, 0};
+    std::vector<float> stage2_control_latent;
     std::string prompt_cache_key;
     std::string neg_prompt_cache_key;
 };
@@ -142,6 +145,13 @@ struct TwoPassBackendHooks {
         const FullModeExecutionPlan& plan,
         StageACondArtifacts& io_cond,
         std::string* err)> run_stage_a;
+
+    // Optional hook invoked in --from-latent mode when pass2_controlnet is active
+    // and the loaded bundle lacks stage2_control_latent.
+    std::function<bool(
+        const FullModeExecutionPlan& plan,
+        StageACondArtifacts& io_cond,
+        std::string* err)> prepare_stage2_control_latent;
 
     std::function<bool(
         const FullModeExecutionPlan& plan,

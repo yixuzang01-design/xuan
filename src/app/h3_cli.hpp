@@ -9,7 +9,7 @@
 
 namespace r9700::app {
 
-inline constexpr const char* kH3CliVersion = "0.4.1-rocm10";
+inline constexpr const char* kH3CliVersion = "0.4.2-rocm10";
 inline std::string default_models_dir() { return r9700::default_models_dir(); }
 
 inline constexpr uint64_t kVmmStageGranularityBytes = 2ULL * 1024ULL * 1024ULL;

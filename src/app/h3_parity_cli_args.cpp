@@ -315,6 +315,34 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--control-inpaint-mask") { r.control_inpaint_mask_path = std::string(v); return true; }
     if (f == "--control-source-video") { r.control_source_video_path = std::string(v); return true; }
     if (f == "--pass2-controlnet") { r.pass2_controlnet = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
+    if (f == "--pass2-control-video") { r.pass2_control_video_path = std::string(v); return true; }
+    if (f == "--pass2-control-strength") {
+        float sv = 0.0f;
+        if (!parse_f32(v, sv) || sv < 0.0f || sv > 2.0f) {
+            set_err(err, "--pass2-control-strength must be in [0.0, 2.0]");
+            return false;
+        }
+        r.pass2_control_strength = sv;
+        return true;
+    }
+    if (f == "--pass2-control-start") {
+        float sv = 0.0f;
+        if (!parse_f32(v, sv) || sv < 0.0f || sv > 1.0f) {
+            set_err(err, "--pass2-control-start must be in [0.0, 1.0]");
+            return false;
+        }
+        r.pass2_control_start = sv;
+        return true;
+    }
+    if (f == "--pass2-control-end") {
+        float sv = 0.0f;
+        if (!parse_f32(v, sv) || sv < 0.0f || sv > 1.0f) {
+            set_err(err, "--pass2-control-end must be in [0.0, 1.0]");
+            return false;
+        }
+        r.pass2_control_end = sv;
+        return true;
+    }
     if (f == "--prompt-cache-dir") { r.prompt_cache_dir = std::string(v); return true; }
     if (f == "--no-prompt-cache") { r.no_prompt_cache = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
     if (f == "--keep-qwen-pagecache") { r.keep_qwen_pagecache = (v == "1" || v == "true"); return v == "0" || v == "1" || v == "false" || v == "true"; }
@@ -427,8 +455,8 @@ void resolve_wave3_defaults(ParityCliRequest& req) {
             if (req.cube_keep > 0.0f) {
                 req.spark_topk = req.cube_keep;
             } else {
-                req.cube_keep = 0.11f;
-                req.spark_topk = 0.11f;
+                req.cube_keep = 0.15f;
+                req.spark_topk = 0.15f;
             }
         }
     } else if (req.cube_keep_explicit && req.cube_keep > 0.0f && !req.spark_topk_explicit) {
@@ -599,6 +627,7 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (k == "control_image_path") return std::string("--control-image");
         if (k == "control_inpaint_mask_path") return std::string("--control-inpaint-mask");
         if (k == "control_source_video_path") return std::string("--control-source-video");
+        if (k == "pass2_control_video_path") return std::string("--pass2-control-video");
         if (k == "save_latent_path" || k == "save_latent") return std::string("--save-latent");
         if (k == "from_latent_path" || k == "from_latent") return std::string("--from-latent");
         for (char& ch : k) if (ch == '_') ch = '-';
@@ -749,6 +778,7 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         !clean_p(req.control_video_path, "control-video") || !clean_p(req.control_image_path, "control-image") ||
         !clean_p(req.control_inpaint_mask_path, "control-inpaint-mask") ||
         !clean_p(req.control_source_video_path, "control-source-video") ||
+        !clean_p(req.pass2_control_video_path, "pass2-control-video") ||
         !clean_p(req.prompt_cache_dir, "prompt-cache-dir") ||
         !clean_p(req.save_latent_path, "save-latent") ||
         !clean_p(req.from_latent_path, "from-latent")) {
@@ -767,13 +797,21 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
                 : std::filesystem::path(req.models_dir);
             req.controlnet_path = (base / "model_patches" / req.controlnet_path).string();
         }
-        if (req.control_strength > 0.0f) {
-            if (req.control_video_path.empty() && req.control_image_path.empty()) {
-                set_err(err, "--controlnet requires --control-video or --control-image when control_strength > 0");
-                return false;
+        const bool has_any_control_media =
+            !req.control_video_path.empty() || !req.control_image_path.empty() || !req.pass2_control_video_path.empty();
+        if (!from_latent) {
+            if (req.control_strength > 0.0f) {
+                if (req.control_video_path.empty() && req.control_image_path.empty()) {
+                    set_err(err, "--controlnet requires --control-video or --control-image when control_strength > 0");
+                    return false;
+                }
+                if (req.control_mode == H3ControlNetMode::Inpaint && req.control_inpaint_mask_path.empty()) {
+                    set_err(err, "--control-mode inpaint requires --control-inpaint-mask");
+                    return false;
+                }
             }
-            if (req.control_mode == H3ControlNetMode::Inpaint && req.control_inpaint_mask_path.empty()) {
-                set_err(err, "--control-mode inpaint requires --control-inpaint-mask");
+            if (req.pass2_controlnet && req.effective_pass2_control_strength() > 0.0f && !has_any_control_media) {
+                set_err(err, "--pass2-controlnet requires --pass2-control-video, --control-video, or --control-image when pass2 control strength > 0");
                 return false;
             }
         }
@@ -853,7 +891,11 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         sp.controlnet.start_percent = req.control_start;
         sp.controlnet.end_percent = req.control_end;
         sp.controlnet.pass2_enabled = req.pass2_controlnet;
-        sp.controlnet.has_control_video = !req.control_video_path.empty() || !req.control_image_path.empty();
+        sp.controlnet.pass2_control_video_path = req.pass2_control_video_path;
+        sp.controlnet.pass2_strength = req.pass2_control_strength;
+        sp.controlnet.pass2_start_percent = req.pass2_control_start;
+        sp.controlnet.pass2_end_percent = req.pass2_control_end;
+        sp.controlnet.has_control_video = !req.control_video_path.empty() || !req.control_image_path.empty() || !req.pass2_control_video_path.empty();
         sp.controlnet.has_mask = !req.control_inpaint_mask_path.empty();
         sp.controlnet.has_source_video = !req.control_source_video_path.empty();
     }
@@ -883,11 +925,14 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     H3ValidatedModePlan val{};
     if (!validate_h3_full_mode_spec(sp, val, err)) return false;
     bool is_tp = val.twopass_plan.has_value();
+    const double b2_est_mib = (is_tp && val.twopass_plan->vram_stages.size() > 3)
+        ? val.twopass_plan->vram_stages[3].estimated_peak_mib
+        : 24500.0;
     out_plan = {std::move(req), std::move(sp), std::move(val), {
         {H3PipelineStageId::StageA_EncodeCond, "A", "StageA_EncodeCond", !from_latent, 11400.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageB1_Pass1DiT, "B1", "StageB1_Pass1DiT", !from_latent, 22900.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageC_LatentUpscale3D, "C", "StageC_LatentUpscale3D", is_tp, 23900.0, kParityVmmPostFreeGateMiB},
-        {H3PipelineStageId::StageB2_Pass2DiT, "B2", "StageB2_Pass2DiT", is_tp, 24500.0, kParityVmmPostFreeGateMiB},
+        {H3PipelineStageId::StageB2_Pass2DiT, "B2", "StageB2_Pass2DiT", is_tp, b2_est_mib, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageD_DecodeMux, "D", "StageD_DecodeMux", true, 7400.0, kParityVmmPostFreeGateMiB},
     }, is_tp};
     return true;
@@ -930,10 +975,25 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
     }
     if (v.twopass_plan.has_value()) {
         const auto& tp = *v.twopass_plan;
+        const bool p2_cn_en = plan.full_spec.controlnet.enabled && plan.full_spec.controlnet.pass2_enabled;
         os << ",\"pass2\":{\"width\":" << tp.stage2_width << ",\"height\":" << tp.stage2_height << ",\"steps\":" << tp.stage2_sample_cfg.steps
            << ",\"dense_steps\":" << tp.stage2_sample_cfg.dense_steps
            << ",\"denoise\":" << tp.stage2_sample_cfg.denoise << ",\"lock_audio\":" << (tp.stage2_sample_cfg.lock_audio ? "true" : "false")
-           << ",\"loras_count\":" << tp.stage2_loras.size() << "}";
+           << ",\"loras_count\":" << tp.stage2_loras.size()
+           << ",\"controlnet_enabled\":" << (p2_cn_en ? "true" : "false")
+           << ",\"controlnet_strength\":" << tp.stage2_controlnet_strength
+           << ",\"controlnet_start\":" << tp.stage2_controlnet_start_percent
+           << ",\"controlnet_end\":" << tp.stage2_controlnet_end_percent;
+        const std::string& p2_ctrl_vid = plan.full_spec.controlnet.effective_pass2_control_video_path();
+        if (p2_cn_en && !p2_ctrl_vid.empty()) {
+            os << ",\"control_video\":\"" << json_esc(p2_ctrl_vid) << "\"";
+        }
+        os << ",\"controlnet_active_steps\":[";
+        for (size_t i = 0; i < tp.stage2_controlnet_active_steps.size(); ++i) {
+            if (i > 0) os << ",";
+            os << static_cast<int>(tp.stage2_controlnet_active_steps[i]);
+        }
+        os << "]}";
     }
     os << "}"; return os.str();
 }

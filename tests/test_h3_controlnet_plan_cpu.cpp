@@ -388,6 +388,196 @@ bool test_http_confinement(const fs::path& scratch) {
     return true;
 }
 
+bool test_pass2_controlnet_cli_json_and_gating() {
+    std::string err;
+
+    // 1. Pass-2 ControlNet enabled WITHOUT --pass2-control-* -> <0 inheritance from Pass-1
+    {
+        std::vector<std::string> args = {
+            "--mode", "t2va", "--twopass",
+            "--width", "960", "--height", "544", "--frames", "22",
+            "--steps", "20", "--dense-steps", "4",
+            "--pass2-steps", "4", "--pass2-denoise", "0.65", "--pass2-dense-steps", "1",
+            "--controlnet", "synth://union20.safetensors",
+            "--control-video", "synth://depth_544p.mp4",
+            "--control-mode", "depth",
+            "--control-strength", "0.70",
+            "--control-start", "0.0", "--control-end", "0.40",
+            "--pass2-controlnet", "1"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "inherited pass2-controlnet CLI failed: " + err);
+        CHECK(plan.request.pass2_controlnet, "pass2_controlnet must be true");
+        CHECK(plan.request.pass2_control_video_path.empty(), "pass2_control_video_path empty when omitted");
+        CHECK(plan.request.pass2_control_strength < 0.0f, "pass2_control_strength defaults <0");
+        CHECK(plan.request.pass2_control_start < 0.0f, "pass2_control_start defaults <0");
+        CHECK(plan.request.pass2_control_end < 0.0f, "pass2_control_end defaults <0");
+        CHECK(plan.request.effective_pass2_control_video_path() == "synth://depth_544p.mp4",
+              "effective_pass2_control_video_path inherits Pass-1");
+        CHECK(std::fabs(plan.request.effective_pass2_control_strength() - 0.70f) < 1e-6f,
+              "effective_pass2_control_strength inherits Pass-1");
+        CHECK(std::fabs(plan.request.effective_pass2_control_start() - 0.0f) < 1e-6f,
+              "effective_pass2_control_start inherits Pass-1");
+        CHECK(std::fabs(plan.request.effective_pass2_control_end() - 0.40f) < 1e-6f,
+              "effective_pass2_control_end inherits Pass-1");
+
+        CHECK(plan.validated.twopass_plan.has_value(), "expected twopass_plan");
+        const auto& tp = *plan.validated.twopass_plan;
+        CHECK(std::fabs(tp.stage2_controlnet_strength - 0.70f) < 1e-6f, "stage2_controlnet_strength inherited");
+        CHECK(std::fabs(tp.stage2_controlnet_start_percent - 0.0f) < 1e-6f, "stage2_controlnet_start inherited");
+        CHECK(std::fabs(tp.stage2_controlnet_end_percent - 0.40f) < 1e-6f, "stage2_controlnet_end inherited");
+        // pass2_denoise=0.65, 4 steps -> pct = {0.35, 0.5125, 0.675, 0.8375}. Inherited [0.0, 0.40] => {1,0,0,0}.
+        CHECK(tp.stage2_controlnet_active_steps == std::vector<uint8_t>({1, 0, 0, 0}),
+              "pass2_denoise=0.65 with inherited [0.0, 0.40] must activate only step 0");
+    }
+
+    // 2. Independent Pass-2 ControlNet CLI overrides with pass2_denoise=0.65 (starts at pct=0.35)
+    {
+        std::vector<std::string> args = {
+            "--mode", "t2va", "--twopass",
+            "--width", "960", "--height", "544", "--frames", "124",
+            "--steps", "20", "--dense-steps", "4",
+            "--pass2-steps", "4", "--pass2-denoise", "0.65", "--pass2-dense-steps", "1",
+            "--controlnet", "synth://union20.safetensors",
+            "--control-video", "synth://depth_544p.mp4",
+            "--control-strength", "0.70", "--control-start", "0.0", "--control-end", "0.40",
+            "--pass2-controlnet", "1",
+            "--pass2-control-video", "synth://depth_1088p.mp4",
+            "--pass2-control-strength", "0.55",
+            "--pass2-control-start", "0.35",
+            "--pass2-control-end", "0.70"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "custom pass2-controlnet CLI failed: " + err);
+        CHECK(plan.request.pass2_control_video_path == "synth://depth_1088p.mp4", "pass2_control_video parsed");
+        CHECK(plan.request.effective_pass2_control_video_path() == "synth://depth_1088p.mp4", "effective pass2 video");
+        CHECK(std::fabs(plan.request.effective_pass2_control_strength() - 0.55f) < 1e-6f, "pass2 strength");
+        CHECK(std::fabs(plan.request.effective_pass2_control_start() - 0.35f) < 1e-6f, "pass2 start");
+        CHECK(std::fabs(plan.request.effective_pass2_control_end() - 0.70f) < 1e-6f, "pass2 end");
+        const auto& tp = *plan.validated.twopass_plan;
+        CHECK(std::fabs(tp.stage2_controlnet_strength - 0.55f) < 1e-6f, "tp.stage2_controlnet_strength == 0.55");
+        CHECK(std::fabs(tp.stage2_controlnet_start_percent - 0.35f) < 1e-6f, "tp.stage2_controlnet_start == 0.35");
+        CHECK(std::fabs(tp.stage2_controlnet_end_percent - 0.70f) < 1e-6f, "tp.stage2_controlnet_end == 0.70");
+        // pct = {0.35, 0.5125, 0.675, 0.8375} against [0.35, 0.70] => {1, 1, 1, 0}
+        CHECK(tp.stage2_controlnet_active_steps == std::vector<uint8_t>({1, 1, 1, 0}),
+              "pass2_denoise=0.65 with custom [0.35, 0.70] must activate steps 0,1,2");
+        CHECK(tp.max_peak_vram_mib <= 32768.0, "1088p pass2-controlnet VRAM estimate must stay <= 32768 MiB");
+    }
+
+    // 3. Delayed Pass-2 window [0.50, 0.85] skips step 0 (pct=0.35) and activates steps 1,2,3
+    {
+        std::vector<std::string> args = {
+            "--mode", "t2va", "--twopass",
+            "--width", "960", "--height", "544", "--frames", "22",
+            "--pass2-steps", "4", "--pass2-denoise", "0.65",
+            "--controlnet", "synth://union20.safetensors",
+            "--control-video", "synth://depth_544p.mp4",
+            "--control-strength", "0.70", "--control-start", "0.0", "--control-end", "0.40",
+            "--pass2-controlnet", "1",
+            "--pass2-control-start", "0.50", "--pass2-control-end", "0.85"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "delayed pass2 window CLI failed: " + err);
+        const auto& tp = *plan.validated.twopass_plan;
+        CHECK(tp.stage2_controlnet_active_steps == std::vector<uint8_t>({0, 1, 1, 1}),
+              "pass2_denoise=0.65 with [0.50, 0.85] must activate steps 1,2,3");
+    }
+
+    // 4. Pass-2 strength=0.0 disables Pass-2 ControlNet while keeping Pass-1 active
+    {
+        std::vector<std::string> args = {
+            "--mode", "t2va", "--twopass",
+            "--width", "960", "--height", "544", "--frames", "22",
+            "--steps", "20", "--pass2-steps", "4", "--pass2-denoise", "0.65",
+            "--controlnet", "synth://union20.safetensors",
+            "--control-video", "synth://depth_544p.mp4",
+            "--control-strength", "0.70", "--control-start", "0.0", "--control-end", "0.40",
+            "--pass2-controlnet", "1", "--pass2-control-strength", "0.0"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "pass2 strength=0 CLI failed: " + err);
+        CHECK(plan.validated.controlnet_active, "Pass-1 ControlNet remains active");
+        const auto& tp = *plan.validated.twopass_plan;
+        CHECK(tp.stage2_controlnet_active_steps == std::vector<uint8_t>({0, 0, 0, 0}),
+              "pass2 strength=0 must produce all-zero stage2_controlnet_active_steps");
+    }
+
+    // 5. Server JSON parsing for Pass-2 ControlNet fields
+    {
+        const std::string json_body =
+            "{\"mode\":\"t2va\",\"twopass\":true,\"width\":960,\"height\":544,\"frames\":22,"
+            "\"steps\":20,\"pass2_steps\":4,\"pass2_denoise\":0.65,"
+            "\"controlnet_path\":\"synth://union20.safetensors\","
+            "\"control_video\":\"synth://depth_544p.mp4\","
+            "\"control_strength\":0.7,\"control_start\":0.0,\"control_end\":0.4,"
+            "\"pass2_controlnet\":true,"
+            "\"pass2_control_video\":\"synth://depth_1088p.mp4\","
+            "\"pass2_control_strength\":0.6,"
+            "\"pass2_control_start\":0.35,"
+            "\"pass2_control_end\":0.7}";
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_server_parity_json(json_body, plan, &err, false),
+              "JSON pass2-controlnet parse failed: " + err);
+        CHECK(plan.request.pass2_controlnet, "JSON pass2_controlnet");
+        CHECK(plan.request.pass2_control_video_path == "synth://depth_1088p.mp4", "JSON pass2_control_video");
+        CHECK(std::fabs(plan.request.pass2_control_strength - 0.6f) < 1e-6f, "JSON pass2_control_strength");
+        CHECK(std::fabs(plan.request.pass2_control_start - 0.35f) < 1e-6f, "JSON pass2_control_start");
+        CHECK(std::fabs(plan.request.pass2_control_end - 0.70f) < 1e-6f, "JSON pass2_control_end");
+        const auto& tp = *plan.validated.twopass_plan;
+        CHECK(tp.stage2_controlnet_active_steps == std::vector<uint8_t>({1, 1, 1, 0}),
+              "JSON pass2-controlnet active steps mismatch");
+    }
+
+    // 6. Invalid Pass-2 ControlNet range & value rejections
+    {
+        const std::vector<std::string> base = {
+            "--mode", "t2va", "--twopass",
+            "--width", "960", "--height", "544", "--frames", "22",
+            "--pass2-steps", "4", "--pass2-denoise", "0.65",
+            "--controlnet", "synth://union20.safetensors",
+            "--control-video", "synth://depth_544p.mp4",
+            "--control-strength", "0.70", "--control-start", "0.0", "--control-end", "0.40",
+            "--pass2-controlnet", "1"
+        };
+        auto expect_reject = [&](const std::string& label, const std::vector<std::string>& extra) -> bool {
+            std::vector<std::string> args = base;
+            args.insert(args.end(), extra.begin(), extra.end());
+            FullModeExecutionPlan bad_plan{};
+            std::string bad_err;
+            CHECK(!parse_and_plan_parity_cli(args, bad_plan, &bad_err),
+                  "must reject invalid pass2 controlnet case: " + label);
+            return true;
+        };
+        if (!expect_reject("negative strength", {"--pass2-control-strength", "-0.1"})) return false;
+        if (!expect_reject("excessive strength", {"--pass2-control-strength", "12.0"})) return false;
+        if (!expect_reject("start < 0", {"--pass2-control-start", "-0.05"})) return false;
+        if (!expect_reject("start > 1", {"--pass2-control-start", "1.05"})) return false;
+        if (!expect_reject("end < 0", {"--pass2-control-end", "-0.05"})) return false;
+        if (!expect_reject("end > 1", {"--pass2-control-end", "1.05"})) return false;
+        if (!expect_reject("explicit start > end", {"--pass2-control-start", "0.75", "--pass2-control-end", "0.45"})) return false;
+        if (!expect_reject("explicit start > inherited end", {"--pass2-control-start", "0.55"})) return false;
+
+        // Direct H3FullModeSpec rejection via validate_h3_full_mode_spec
+        H3FullModeSpec sp{};
+        sp.mode = H3GenerationMode::T2VA;
+        sp.width = 960; sp.height = 544; sp.length = 22; sp.steps = 20;
+        sp.twopass.enabled = true; sp.twopass.stage2_steps = 4; sp.twopass.stage2_denoise = 0.65f;
+        sp.controlnet.enabled = true;
+        sp.controlnet.has_control_video = true;
+        sp.controlnet.strength = 0.70f;
+        sp.controlnet.start_percent = 0.0f;
+        sp.controlnet.end_percent = 0.40f;
+        sp.controlnet.pass2_enabled = true;
+        sp.controlnet.pass2_start_percent = 0.80f;
+        sp.controlnet.pass2_end_percent = 0.50f;
+        H3ValidatedModePlan vp{};
+        CHECK(!validate_h3_full_mode_spec(sp, vp, &err), "validate_h3_full_mode_spec must reject pass2 start > end");
+    }
+
+    std::cout << "[PASS] Pass-2 ControlNet CLI/JSON parsing, inheritance, denoise=0.65 gating & invalid rejections verified\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -403,6 +593,7 @@ int main() {
     if (!test_ieee754_sigma_step_gating()) return 1;
     if (!test_pass2_lora_non_inheritance_and_stage_c_residency()) return 1;
     if (!test_http_confinement(scratch)) return 1;
+    if (!test_pass2_controlnet_cli_json_and_gating()) return 1;
     std::cout << "ALL CONTROLNET PLAN CPU TESTS PASSED!\n";
     return 0;
 }
