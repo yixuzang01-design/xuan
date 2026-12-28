@@ -137,8 +137,8 @@ bool stage_video_vae_decoder_gpu(
         align256(s_pad * P_out * 2ULL) +
         align256(s_pad * std::max(D, F)) + align256(s_pad * 4ULL) +
         2ULL * align256(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL) +
-        align256(b_tiles * tile_rgb_elems * 4ULL);
-    const size_t blend_arena_cap = 1536ULL << 20; // 1.5 GiB for GPU spatial blend + temporal finalize up to 1088p
+        align256(b_tiles * tile_rgb_elems * 2ULL);
+    const size_t blend_arena_cap = 1088ULL << 20; // FP16 spatial blend + temporal finalize up to 1088p (saves ~750 MiB VRAM)
     const size_t kGran = 2ULL << 20;
     const size_t min_stage_bytes = ((budget.decoder_weights_bytes + act_needed + blend_arena_cap + budget.blas_workspace_bytes + scratch_cap + (64ULL << 20) + kGran - 1ULL) / kGran) * kGran;
     if (!pool.allocate_stage(std::max(budget.vmm_aligned_bytes + blend_arena_cap, min_stage_bytes), err)) return false;
@@ -161,12 +161,13 @@ bool stage_video_vae_decoder_gpu(
     }
     sess.d_rope_cos = static_cast<float*>(pool.sub_alloc(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL, 256));
     sess.d_rope_sin = static_cast<float*>(pool.sub_alloc(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL, 256));
-    sess.d_tile_rgb = static_cast<float*>(pool.sub_alloc(b_tiles * tile_rgb_elems * 4ULL, 256));
+    sess.d_tile_rgb = nullptr;
+    sess.d_tile_rgb_f16 = static_cast<__half*>(pool.sub_alloc(b_tiles * tile_rgb_elems * 2ULL, 256));
     sess.blend_arena_bytes = blend_arena_cap;
     sess.d_blend_arena = static_cast<uint8_t*>(pool.sub_alloc(blend_arena_cap, 256));
 
     void* blas_ws = pool.sub_alloc(budget.blas_workspace_bytes, 256);
-    if (!sess.d_tile_rgb || !sess.d_blend_arena || !blas_ws || !sess.blas.init(budget.blas_workspace_bytes, blas_ws, err)) return false;
+    if (!sess.d_tile_rgb_f16 || !sess.d_blend_arena || !blas_ws || !sess.blas.init(budget.blas_workspace_bytes, blas_ws, err)) return false;
 
     auto pq_w = vae.host_post_quant_weight_f32();
     auto pq_b = vae.host_post_quant_bias_f32();
@@ -261,6 +262,7 @@ void release_video_vae_decoder_gpu(VideoVaeGpuSession& sess) {
     sess.d_rope_cos = nullptr;
     sess.d_rope_sin = nullptr;
     sess.d_tile_rgb = nullptr;
+    sess.d_tile_rgb_f16 = nullptr;
     sess.d_blend_arena = nullptr;
     sess.blend_arena_bytes = 0;
 }
@@ -404,18 +406,22 @@ bool decode_video_vae_latents_core(
     auto* d_cursor = static_cast<VaeChunkBatchCursor*>(ba_alloc(sizeof(VaeChunkBatchCursor)));
     auto* d_tile_w = static_cast<float*>(ba_alloc(h_all_tile_w.size() * 4ULL));
     auto* d_inv_wsum = static_cast<float*>(ba_alloc(inv_wsum.size() * 4ULL));
-    auto* d_chunk_acc = static_cast<float*>(ba_alloc(static_cast<size_t>(max_clip_frames) * frame_elems * 4ULL));
-    auto* d_prev_tail = static_cast<float*>(ba_alloc(static_cast<size_t>(max_tail_frames) * frame_elems * 4ULL));
+    auto* d_chunk_acc_f16 = static_cast<__half*>(ba_alloc(static_cast<size_t>(max_clip_frames) * frame_elems * sizeof(__half)));
+    auto* d_prev_tail_f16 = static_cast<__half*>(ba_alloc(static_cast<size_t>(max_tail_frames) * frame_elems * sizeof(__half)));
+    const bool yuv_stream_mode = u8_stream_mode && (stream_muxer->pixel_format() == MuxPixelFormat::Yuv420pBt709);
+    const size_t u8_frame_bytes = yuv_stream_mode
+        ? ((static_cast<size_t>(out_height) * static_cast<size_t>(out_width) * 3ULL) / 2ULL)
+        : frame_elems;
     float* d_out_chunk_f32 = nullptr;
     uint8_t* d_out_chunk_u8[2] = {nullptr, nullptr};
     if (u8_stream_mode) {
-        const size_t u8_chunk_bytes = static_cast<size_t>(chunk_dec) * frame_elems;
+        const size_t u8_chunk_bytes = static_cast<size_t>(std::max(chunk_dec, max_tail_frames)) * u8_frame_bytes;
         d_out_chunk_u8[0] = static_cast<uint8_t*>(ba_alloc(u8_chunk_bytes));
         d_out_chunk_u8[1] = static_cast<uint8_t*>(ba_alloc(u8_chunk_bytes));
     } else {
-        d_out_chunk_f32 = static_cast<float*>(ba_alloc(static_cast<size_t>(chunk_dec) * frame_elems * 4ULL));
+        d_out_chunk_f32 = static_cast<float*>(ba_alloc(static_cast<size_t>(std::max(chunk_dec, max_tail_frames)) * frame_elems * 4ULL));
     }
-    if (!d_descs || !d_gather_descs || !d_cursor || !d_tile_w || !d_inv_wsum || !d_chunk_acc || !d_prev_tail ||
+    if (!d_descs || !d_gather_descs || !d_cursor || !d_tile_w || !d_inv_wsum || !d_chunk_acc_f16 || !d_prev_tail_f16 ||
         (u8_stream_mode ? (!d_out_chunk_u8[0] || !d_out_chunk_u8[1]) : !d_out_chunk_f32)) {
         if (err) *err = "blend_arena sub_alloc overflow";
         return false;
@@ -491,6 +497,19 @@ bool decode_video_vae_latents_core(
         const int32_t clip_frames = clip_t * pt;
         const TemporalChunkFramePlan fplan = plan_temporal_chunk_frames(
             clip_frames, chunk_dec, frame_pre_pad, out_num_frames, write_cursor, single_frame);
+        int32_t active_start = 0;
+        int32_t active_frames = 0;
+        if (fplan.emit_len > 0 && fplan.needed_tail_frames > 0) {
+            active_start = std::min(fplan.emit_start, fplan.tail_start);
+            const int32_t active_end = std::max(fplan.emit_start + fplan.emit_len, fplan.tail_start + fplan.needed_tail_frames);
+            active_frames = active_end - active_start;
+        } else if (fplan.emit_len > 0) {
+            active_start = fplan.emit_start;
+            active_frames = fplan.emit_len;
+        } else if (fplan.needed_tail_frames > 0) {
+            active_start = fplan.tail_start;
+            active_frames = fplan.needed_tail_frames;
+        }
 
         size_t t_cursor = 0;
         while (t_cursor < tile_jobs.size()) {
@@ -583,7 +602,6 @@ bool decode_video_vae_latents_core(
                     kernels::launch_rmsnorm_bf16(sess.d_x_seq, sess.d_norm_out_w, sess.d_norm_buf, b_seq, D, cfg.norm_eps, stream);
                 }
                 if (!sess.blas.linear_bf16(sess.d_norm_buf, sess.d_proj_out_w, sess.d_proj_out_b, sess.d_rgb_tokens, b_seq, P_out, D, stream, err)) return false;
-                kernels::launch_unpatchify_finalize_rgb_thwc(sess.d_rgb_tokens, sess.d_tile_rgb, b_cur, seq_len, clip_t, ly_len, lx_len, cfg.out_channels, pt, p, false, stream);
                 return true;
             };
 
@@ -622,6 +640,12 @@ bool decode_video_vae_latents_core(
                 gslot.warmed = true;
             }
 
+            if (active_frames > 0) {
+                kernels::launch_unpatchify_finalize_rgb_thwc_f16(
+                    sess.d_rgb_tokens, sess.d_tile_rgb_f16, b_cur, seq_len, clip_t, ly_len, lx_len,
+                    cfg.out_channels, pt, p, false, active_start, active_frames, stream);
+            }
+
             if (prof && !check_hip(hipStreamSynchronize(stream), "sync_vit", err)) return false;
             auto ts2 = std::chrono::steady_clock::now();
             t_vit += std::chrono::duration<double>(ts2 - ts1).count();
@@ -631,22 +655,22 @@ bool decode_video_vae_latents_core(
             // Skip always-discarded temporal edge frames (e.g. [0,3) and [20,23), 6/28 frames per chunk).
             if (fplan.emit_len > 0 && fplan.needed_tail_frames > 0 &&
                 fplan.tail_start == fplan.emit_start + fplan.emit_len) {
-                kernels::launch_blend_spatial_tiles_rgb_f32(
-                    sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
-                    b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
-                    fplan.emit_start, fplan.emit_len + fplan.needed_tail_frames);
+                kernels::launch_blend_spatial_tiles_rgb_f16(
+                    sess.d_tile_rgb_f16, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc_f16,
+                    b_cur, active_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
+                    fplan.emit_start - active_start, fplan.emit_start, fplan.emit_len + fplan.needed_tail_frames);
             } else {
                 if (fplan.emit_len > 0) {
-                    kernels::launch_blend_spatial_tiles_rgb_f32(
-                        sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
-                        b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
-                        fplan.emit_start, fplan.emit_len);
+                    kernels::launch_blend_spatial_tiles_rgb_f16(
+                        sess.d_tile_rgb_f16, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc_f16,
+                        b_cur, active_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
+                        fplan.emit_start - active_start, fplan.emit_start, fplan.emit_len);
                 }
                 if (fplan.needed_tail_frames > 0) {
-                    kernels::launch_blend_spatial_tiles_rgb_f32(
-                        sess.d_tile_rgb, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc,
-                        b_cur, clip_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
-                        fplan.tail_start, fplan.needed_tail_frames);
+                    kernels::launch_blend_spatial_tiles_rgb_f16(
+                        sess.d_tile_rgb_f16, d_descs + t_cursor, d_tile_w, d_inv_wsum, d_chunk_acc_f16,
+                        b_cur, active_frames, py_len, px_len, out_height, out_width, first_batch, last_batch, stream,
+                        fplan.tail_start - active_start, fplan.tail_start, fplan.needed_tail_frames);
                 }
             }
             if (prof && !check_hip(hipStreamSynchronize(stream), "sync_blend", err)) return false;
@@ -657,16 +681,21 @@ bool decode_video_vae_latents_core(
 
         auto tf0 = std::chrono::steady_clock::now();
         int32_t emit_len = 0;
-        auto finalize_and_emit = [&](const float* src_acc, const float* src_tail, int32_t len, int32_t pre_pad, int32_t tail_cnt) -> bool {
+        auto finalize_and_emit = [&](const __half* src_acc, const __half* src_tail, int32_t len, int32_t pre_pad, int32_t tail_cnt) -> bool {
             if (len <= 0) return true;
             if (u8_stream_mode) {
                 const int slot = stream_muxer->current_slot();
                 if (!stream_muxer->wait_slot_d2h_on_stream(stream, err)) return false;
-                kernels::launch_finalize_chunk_rgb_u8(
-                    src_acc, src_tail, d_out_chunk_u8[slot], out_height, out_width, len, pre_pad, tail_cnt, stream);
+                if (yuv_stream_mode) {
+                    kernels::launch_finalize_chunk_rgb_f16_to_yuv420p_bt709(
+                        src_acc, src_tail, d_out_chunk_u8[slot], out_height, out_width, len, pre_pad, tail_cnt, stream);
+                } else {
+                    kernels::launch_finalize_chunk_rgb_f16_to_u8(
+                        src_acc, src_tail, d_out_chunk_u8[slot], out_height, out_width, len, pre_pad, tail_cnt, stream);
+                }
                 if (!stream_muxer->submit_gpu_chunk_u8(d_out_chunk_u8[slot], len, stream, err)) return false;
             } else {
-                kernels::launch_finalize_chunk_rgb_f32(
+                kernels::launch_finalize_chunk_rgb_f16_to_f32(
                     src_acc, src_tail, d_out_chunk_f32, out_height, out_width, len, pre_pad, tail_cnt, stream);
             }
             return true;
@@ -674,16 +703,16 @@ bool decode_video_vae_latents_core(
 
         if (single_frame) {
             emit_len = fplan.emit_len;
-            if (!finalize_and_emit(d_chunk_acc, nullptr, emit_len, fplan.emit_start, 0)) return false;
+            if (!finalize_and_emit(d_chunk_acc_f16, nullptr, emit_len, fplan.emit_start, 0)) return false;
             prev_tail_frames = 0;
         } else {
             emit_len = fplan.emit_len;
-            if (!finalize_and_emit(d_chunk_acc, d_prev_tail, emit_len, fplan.emit_start, prev_tail_frames)) return false;
+            if (!finalize_and_emit(d_chunk_acc_f16, d_prev_tail_f16, emit_len, fplan.emit_start, prev_tail_frames)) return false;
             prev_tail_frames = fplan.prev_tail_frames;
             if (fplan.needed_tail_frames > 0) {
                 if (!check_hip(hipMemcpyAsync(
-                        d_prev_tail, d_chunk_acc + static_cast<size_t>(fplan.tail_start) * frame_elems,
-                        static_cast<size_t>(fplan.needed_tail_frames) * frame_elems * 4ULL,
+                        d_prev_tail_f16, d_chunk_acc_f16 + static_cast<size_t>(fplan.tail_start) * frame_elems,
+                        static_cast<size_t>(fplan.needed_tail_frames) * frame_elems * sizeof(__half),
                         hipMemcpyDeviceToDevice, stream), "d2d_tail", err)) return false;
             }
         }
@@ -711,12 +740,17 @@ bool decode_video_vae_latents_core(
         if (u8_stream_mode) {
             const int slot = stream_muxer->current_slot();
             if (!stream_muxer->wait_slot_d2h_on_stream(stream, err)) return false;
-            kernels::launch_finalize_chunk_rgb_u8(
-                d_prev_tail, nullptr, d_out_chunk_u8[slot], out_height, out_width, rem_tail, 0, 0, stream);
+            if (yuv_stream_mode) {
+                kernels::launch_finalize_chunk_rgb_f16_to_yuv420p_bt709(
+                    d_prev_tail_f16, nullptr, d_out_chunk_u8[slot], out_height, out_width, rem_tail, 0, 0, stream);
+            } else {
+                kernels::launch_finalize_chunk_rgb_f16_to_u8(
+                    d_prev_tail_f16, nullptr, d_out_chunk_u8[slot], out_height, out_width, rem_tail, 0, 0, stream);
+            }
             if (!stream_muxer->submit_gpu_chunk_u8(d_out_chunk_u8[slot], rem_tail, stream, err)) return false;
         } else {
-            kernels::launch_finalize_chunk_rgb_f32(
-                d_prev_tail, nullptr, d_out_chunk_f32, out_height, out_width, rem_tail, 0, 0, stream);
+            kernels::launch_finalize_chunk_rgb_f16_to_f32(
+                d_prev_tail_f16, nullptr, d_out_chunk_f32, out_height, out_width, rem_tail, 0, 0, stream);
             float* dst_f = out_frames_thwc_f32->data() + static_cast<size_t>(write_cursor) * frame_elems;
             if (!io_stage.d2h(dst_f, d_out_chunk_f32, static_cast<size_t>(rem_tail) * frame_elems * 4ULL, stream)) {
                 if (err) *err = "d2h_tail: pinned D2H failed";

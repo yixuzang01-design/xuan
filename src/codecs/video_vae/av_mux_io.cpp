@@ -487,11 +487,162 @@ bool mux_rgb24_and_planar_f32_audio_mp4(
     return mux_ok;
 }
 
+namespace {
+
+// Exact BT.709 TV-range yuv420p (chroma_sample_location=left) -> RGB24 inverse for host QA callbacks.
+void convert_yuv420p_bt709_chunk_to_rgb24(
+    const uint8_t* yuv_chunk,
+    int32_t num_frames,
+    int32_t height,
+    int32_t width,
+    std::vector<uint8_t>& out_rgb24)
+{
+    const size_t y_bytes = static_cast<size_t>(height) * static_cast<size_t>(width);
+    const int32_t cw = width >> 1;
+    const int32_t ch = height >> 1;
+    const size_t c_bytes = static_cast<size_t>(ch) * static_cast<size_t>(cw);
+    const size_t yuv_frame_bytes = y_bytes + 2ULL * c_bytes;
+    const size_t rgb_frame_bytes = y_bytes * 3ULL;
+    out_rgb24.resize(static_cast<size_t>(num_frames) * rgb_frame_bytes);
+
+    constexpr float kInv219 = 1.0f / 219.0f;
+    constexpr float kInv224 = 1.0f / 224.0f;
+    constexpr float kCrToR  = 1.5748f;
+    constexpr float kCbToG  = 0.1873242729f;
+    constexpr float kCrToG  = 0.4681242729f;
+    constexpr float kCbToB  = 1.8556f;
+
+    for (int32_t f = 0; f < num_frames; ++f) {
+        const uint8_t* y_plane = yuv_chunk + static_cast<size_t>(f) * yuv_frame_bytes;
+        const uint8_t* u_plane = y_plane + y_bytes;
+        const uint8_t* v_plane = u_plane + c_bytes;
+        uint8_t* rgb_frame = out_rgb24.data() + static_cast<size_t>(f) * rgb_frame_bytes;
+        for (int32_t y = 0; y < height; ++y) {
+            const int32_t cy = std::min(y >> 1, ch - 1);
+            const uint8_t* y_row = y_plane + static_cast<size_t>(y) * width;
+            const uint8_t* u_row = u_plane + static_cast<size_t>(cy) * cw;
+            const uint8_t* v_row = v_plane + static_cast<size_t>(cy) * cw;
+            uint8_t* dst = rgb_frame + static_cast<size_t>(y) * width * 3ULL;
+            for (int32_t x = 0; x < width; ++x) {
+                const int32_t cx = x >> 1;
+                float u_val, v_val;
+                if ((x & 1) == 0 || cx + 1 >= cw) {
+                    const int32_t cx_c = std::min(cx, cw - 1);
+                    u_val = static_cast<float>(u_row[cx_c]);
+                    v_val = static_cast<float>(v_row[cx_c]);
+                } else {
+                    u_val = 0.5f * (static_cast<float>(u_row[cx]) + static_cast<float>(u_row[cx + 1]));
+                    v_val = 0.5f * (static_cast<float>(v_row[cx]) + static_cast<float>(v_row[cx + 1]));
+                }
+                const float yp = (static_cast<float>(y_row[x]) - 16.0f) * kInv219;
+                const float pb = (u_val - 128.0f) * kInv224;
+                const float pr = (v_val - 128.0f) * kInv224;
+                const float r = yp + kCrToR * pr;
+                const float g = yp - kCbToG * pb - kCrToG * pr;
+                const float b = yp + kCbToB * pb;
+                dst[static_cast<size_t>(x) * 3ULL + 0ULL] = f32_unit_to_u8(r);
+                dst[static_cast<size_t>(x) * 3ULL + 1ULL] = f32_unit_to_u8(g);
+                dst[static_cast<size_t>(x) * 3ULL + 2ULL] = f32_unit_to_u8(b);
+            }
+        }
+    }
+}
+
+// Reusable 2-slot pinned host buffer pool (capped <= 256 MiB total, freed cleanly via atexit).
+struct PinnedMuxSlotPool {
+    static constexpr size_t kMaxSlotBytes = 128ULL << 20; // 2 * 128 MiB = 256 MiB cap
+    std::mutex mu;
+    uint8_t* ptr[2] = {nullptr, nullptr};
+    size_t cap[2] = {0, 0};
+    bool in_use = false;
+    bool atexit_registered = false;
+
+    static PinnedMuxSlotPool& instance() {
+        static PinnedMuxSlotPool pool;
+        return pool;
+    }
+
+    static void cleanup_at_exit() {
+        auto& p = instance();
+        std::lock_guard<std::mutex> lk(p.mu);
+        for (int i = 0; i < 2; ++i) {
+            if (p.ptr[i]) {
+                (void)hipHostFree(p.ptr[i]);
+                p.ptr[i] = nullptr;
+                p.cap[i] = 0;
+            }
+        }
+        p.in_use = false;
+    }
+
+    bool acquire(size_t need_bytes, uint8_t* out_ptr[2], bool out_pooled[2]) {
+        out_ptr[0] = out_ptr[1] = nullptr;
+        out_pooled[0] = out_pooled[1] = false;
+        if (need_bytes <= kMaxSlotBytes) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!atexit_registered) {
+                std::atexit(cleanup_at_exit);
+                atexit_registered = true;
+            }
+            if (!in_use) {
+                for (int i = 0; i < 2; ++i) {
+                    if (ptr[i] && cap[i] < need_bytes) {
+                        (void)hipHostFree(ptr[i]);
+                        ptr[i] = nullptr;
+                        cap[i] = 0;
+                    }
+                    if (!ptr[i]) {
+                        if (hipHostMalloc(reinterpret_cast<void**>(&ptr[i]), need_bytes, hipHostMallocDefault) != hipSuccess || !ptr[i]) {
+                            ptr[i] = nullptr;
+                            cap[i] = 0;
+                            return false;
+                        }
+                        cap[i] = need_bytes;
+                    }
+                }
+                in_use = true;
+                out_ptr[0] = ptr[0]; out_pooled[0] = true;
+                out_ptr[1] = ptr[1]; out_pooled[1] = true;
+                return true;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (hipHostMalloc(reinterpret_cast<void**>(&out_ptr[i]), need_bytes, hipHostMallocDefault) != hipSuccess || !out_ptr[i]) {
+                for (int j = 0; j < i; ++j) {
+                    if (out_ptr[j]) { (void)hipHostFree(out_ptr[j]); out_ptr[j] = nullptr; }
+                }
+                out_ptr[i] = nullptr;
+                return false;
+            }
+            out_pooled[i] = false;
+        }
+        return true;
+    }
+
+    void release(uint8_t* ptrs[2], bool pooled[2]) noexcept {
+        bool any_pooled = (pooled[0] || pooled[1]);
+        if (any_pooled) {
+            std::lock_guard<std::mutex> lk(mu);
+            in_use = false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!pooled[i] && ptrs[i]) {
+                (void)hipHostFree(ptrs[i]);
+            }
+            ptrs[i] = nullptr;
+            pooled[i] = false;
+        }
+    }
+};
+
+} // namespace
+
 struct StreamingMp4Muxer::Impl {
     enum class SlotState { Free = 0, Queued = 1 };
 
     bool open_ = false;
     bool has_audio_ = false;
+    MuxPixelFormat pix_fmt_ = MuxPixelFormat::Yuv420pBt709;
     int32_t total_frames_ = 0;
     int32_t submitted_frames_ = 0;
     int32_t height_ = 0;
@@ -503,10 +654,12 @@ struct StreamingMp4Muxer::Impl {
     std::string out_mp4_path_;
     std::string tmp_pcm_path_;
     StreamingChunkHostCallback on_host_chunk_;
+    std::vector<uint8_t> qa_rgb24_scratch_;
 
     hipStream_t d2h_stream_ = nullptr;
     hipStream_t owned_d2h_stream_ = nullptr;
     uint8_t* pinned_[2] = {nullptr, nullptr};
+    bool pinned_pooled_[2] = {false, false};
     hipEvent_t compute_ready_ev_[2] = {nullptr, nullptr};
     hipEvent_t d2h_done_ev_[2] = {nullptr, nullptr};
     bool d2h_recorded_[2] = {false, false};
@@ -639,7 +792,12 @@ struct StreamingMp4Muxer::Impl {
             }
 
             if (on_host_chunk_) {
-                on_host_chunk_(pinned_[slot], f_start, f_cnt, height_, width_);
+                if (pix_fmt_ == MuxPixelFormat::Yuv420pBt709) {
+                    convert_yuv420p_bt709_chunk_to_rgb24(pinned_[slot], f_cnt, height_, width_, qa_rgb24_scratch_);
+                    on_host_chunk_(qa_rgb24_scratch_.data(), f_start, f_cnt, height_, width_);
+                } else {
+                    on_host_chunk_(pinned_[slot], f_start, f_cnt, height_, width_);
+                }
             }
 
             size_t written = 0;
@@ -731,10 +889,10 @@ struct StreamingMp4Muxer::Impl {
         for (int i = 0; i < 2; ++i) {
             if (d2h_done_ev_[i]) { (void)hipEventDestroy(d2h_done_ev_[i]); d2h_done_ev_[i] = nullptr; }
             if (compute_ready_ev_[i]) { (void)hipEventDestroy(compute_ready_ev_[i]); compute_ready_ev_[i] = nullptr; }
-            if (pinned_[i]) { (void)hipHostFree(pinned_[i]); pinned_[i] = nullptr; }
             d2h_recorded_[i] = false;
             slot_state_[i] = SlotState::Free;
         }
+        PinnedMuxSlotPool::instance().release(pinned_, pinned_pooled_);
         if (owned_d2h_stream_) {
             (void)hipStreamDestroy(owned_d2h_stream_);
             owned_d2h_stream_ = nullptr;
@@ -757,6 +915,10 @@ bool StreamingMp4Muxer::is_open() const { return impl_ && impl_->open_; }
 
 int StreamingMp4Muxer::current_slot() const { return impl_ ? impl_->next_slot_ : 0; }
 
+MuxPixelFormat StreamingMp4Muxer::pixel_format() const {
+    return impl_ ? impl_->pix_fmt_ : MuxPixelFormat::Yuv420pBt709;
+}
+
 bool StreamingMp4Muxer::open(
     int32_t total_frames,
     int32_t height,
@@ -770,7 +932,8 @@ bool StreamingMp4Muxer::open(
     int32_t max_chunk_frames,
     hipStream_t d2h_stream,
     StreamingChunkHostCallback on_host_chunk,
-    std::string* err)
+    std::string* err,
+    MuxPixelFormat pix_fmt)
 {
     abort();
     if (total_frames <= 0 || height <= 0 || width <= 0 || fps <= 0 || max_chunk_frames <= 0) {
@@ -784,14 +947,26 @@ bool StreamingMp4Muxer::open(
     }
     if (!ensure_parent_dir(out_mp4_path, err)) return false;
 
+    if (const char* env_rgb24 = std::getenv("XUAN_MUX_RGB24");
+        env_rgb24 != nullptr && env_rgb24[0] != '\0' && std::strcmp(env_rgb24, "0") != 0) {
+        pix_fmt = MuxPixelFormat::Rgb24;
+    }
+    if (pix_fmt == MuxPixelFormat::Yuv420pBt709 && ((height & 1) != 0 || (width & 1) != 0)) {
+        pix_fmt = MuxPixelFormat::Rgb24;
+    }
+
     auto& st = *impl_;
+    st.pix_fmt_ = pix_fmt;
     st.total_frames_ = total_frames;
     st.submitted_frames_ = 0;
     st.height_ = height;
     st.width_ = width;
-    st.frame_bytes_ = static_cast<size_t>(height) * static_cast<size_t>(width) * 3ULL;
+    st.frame_bytes_ = (pix_fmt == MuxPixelFormat::Yuv420pBt709)
+        ? ((static_cast<size_t>(height) * static_cast<size_t>(width) * 3ULL) / 2ULL)
+        : (static_cast<size_t>(height) * static_cast<size_t>(width) * 3ULL);
     const size_t max_chunk_bytes = static_cast<size_t>(max_chunk_frames) * st.frame_bytes_;
-    st.slot_cap_bytes_ = std::max<size_t>(120ULL << 20, max_chunk_bytes);
+    const size_t min_slot_bytes = (pix_fmt == MuxPixelFormat::Yuv420pBt709) ? (64ULL << 20) : (120ULL << 20);
+    st.slot_cap_bytes_ = std::max<size_t>(min_slot_bytes, max_chunk_bytes);
     st.next_slot_ = 0;
     st.has_audio_ = has_audio;
     st.out_mp4_path_ = out_mp4_path;
@@ -859,13 +1034,16 @@ bool StreamingMp4Muxer::open(
         st.d2h_stream_ = st.owned_d2h_stream_;
     }
 
+    if (!PinnedMuxSlotPool::instance().acquire(st.slot_cap_bytes_, st.pinned_, st.pinned_pooled_)) {
+        st.release_hip_and_files();
+        if (err) *err = "StreamingMp4Muxer failed to allocate 2x pinned ring";
+        return false;
+    }
     for (int i = 0; i < 2; ++i) {
-        if (hipHostMalloc(reinterpret_cast<void**>(&st.pinned_[i]), st.slot_cap_bytes_, hipHostMallocDefault) != hipSuccess ||
-            !st.pinned_[i] ||
-            hipEventCreateWithFlags(&st.compute_ready_ev_[i], hipEventDisableTiming) != hipSuccess ||
+        if (hipEventCreateWithFlags(&st.compute_ready_ev_[i], hipEventDisableTiming) != hipSuccess ||
             hipEventCreateWithFlags(&st.d2h_done_ev_[i], hipEventDisableTiming) != hipSuccess) {
             st.release_hip_and_files();
-            if (err) *err = "StreamingMp4Muxer failed to allocate 2x pinned ring or HIP events";
+            if (err) *err = "StreamingMp4Muxer failed to allocate HIP events";
             return false;
         }
         st.d2h_recorded_[i] = false;
@@ -881,12 +1059,28 @@ bool StreamingMp4Muxer::open(
         kFfmpegBin,
         "-y",
         "-loglevel", "error",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "-s", size_arg,
-        "-r", fps_arg,
-        "-i", "pipe:0"
+        "-f", "rawvideo"
     };
+    if (st.pix_fmt_ == MuxPixelFormat::Yuv420pBt709) {
+        args.insert(args.end(), {
+            "-pix_fmt", "yuv420p",
+            "-s", size_arg,
+            "-r", fps_arg,
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-chroma_sample_location", "left",
+            "-i", "pipe:0"
+        });
+    } else {
+        args.insert(args.end(), {
+            "-pix_fmt", "rgb24",
+            "-s", size_arg,
+            "-r", fps_arg,
+            "-i", "pipe:0"
+        });
+    }
     if (has_audio) {
         const std::string ar_arg = std::to_string(audio_sample_rate);
         const std::string in_pcm_arg = "file:" + st.tmp_pcm_path_;
@@ -901,19 +1095,35 @@ bool StreamingMp4Muxer::open(
     } else {
         args.insert(args.end(), {"-map", "0:v:0"});
     }
-    args.insert(args.end(), {
-        "-threads", "12",
-        "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
-        "-c:v", "libx264",
-        "-preset", "medium",
-        "-crf", "16",
-        "-pix_fmt", "yuv420p",
-        "-color_range", "tv",
-        "-colorspace", "bt709",
-        "-color_primaries", "bt709",
-        "-color_trc", "bt709",
-        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off"
-    });
+    if (st.pix_fmt_ == MuxPixelFormat::Yuv420pBt709) {
+        args.insert(args.end(), {
+            "-threads", "12",
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "16",
+            "-pix_fmt", "yuv420p",
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-chroma_sample_location", "left",
+            "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off:chromaloc=0"
+        });
+    } else {
+        args.insert(args.end(), {
+            "-threads", "12",
+            "-vf", "scale=in_range=full:out_range=tv:out_color_matrix=bt709",
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "16",
+            "-pix_fmt", "yuv420p",
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off"
+        });
+    }
     if (has_audio) {
         const std::string ar_arg = std::to_string(audio_sample_rate);
         args.insert(args.end(), {
