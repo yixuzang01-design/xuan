@@ -801,6 +801,10 @@ bool H3CondIO::save_twopass_latent_bundle(
     if (bundle.has_control_latent) {
         writer.add_metadata("control_latent_shape", format_shape_csv(bundle.control_latent_shape));
     }
+    writer.add_metadata("has_stage2_control_latent", bundle.has_stage2_control_latent ? "1" : "0");
+    if (bundle.has_stage2_control_latent) {
+        writer.add_metadata("stage2_control_latent_shape", format_shape_csv(bundle.stage2_control_latent_shape));
+    }
 
     // Tensors
     const std::vector<int64_t> bv_shape(m.b1_video_shape.begin(), m.b1_video_shape.end());
@@ -889,6 +893,14 @@ bool H3CondIO::save_twopass_latent_bundle(
             ? csh
             : std::vector<int64_t>{static_cast<int64_t>(bundle.control_latent.size())};
         if (!writer.add_tensor("control_latent", DType::F32, use_sh, bundle.control_latent.data(), false, err)) return false;
+    }
+    if (bundle.has_stage2_control_latent && !bundle.stage2_control_latent.empty()) {
+        const std::vector<int64_t> csh(bundle.stage2_control_latent_shape.begin(), bundle.stage2_control_latent_shape.end());
+        const size_t cnum = shape_numel(csh);
+        const std::vector<int64_t> use_sh = (cnum == bundle.stage2_control_latent.size())
+            ? csh
+            : std::vector<int64_t>{static_cast<int64_t>(bundle.stage2_control_latent.size())};
+        if (!writer.add_tensor("stage2_control_latent", DType::F32, use_sh, bundle.stage2_control_latent.data(), false, err)) return false;
     }
 
     std::error_code ec;
@@ -1098,6 +1110,26 @@ bool H3CondIO::load_twopass_latent_bundle(
             }
         }
         if (!copy_f32("control_latent", out_bundle.control_latent, true)) return false;
+    }
+    out_bundle.has_stage2_control_latent = false;
+    out_bundle.stage2_control_latent_shape = {1, 0, 0, 0, 0};
+    out_bundle.stage2_control_latent.clear();
+    if (auto it_s2 = md.find("has_stage2_control_latent"); it_s2 != md.end()) {
+        bool has_s2 = false;
+        if (!parse_bool_str(it_s2->second, has_s2)) {
+            if (err) *err = "Invalid has_stage2_control_latent metadata";
+            return false;
+        }
+        out_bundle.has_stage2_control_latent = has_s2;
+        if (out_bundle.has_stage2_control_latent) {
+            if (auto it_sh = md.find("stage2_control_latent_shape"); it_sh != md.end()) {
+                if (!parse_shape_csv(it_sh->second, out_bundle.stage2_control_latent_shape)) {
+                    if (err) *err = "Invalid stage2_control_latent_shape metadata";
+                    return false;
+                }
+            }
+            if (!copy_f32("stage2_control_latent", out_bundle.stage2_control_latent, true)) return false;
+        }
     }
     return true;
 }

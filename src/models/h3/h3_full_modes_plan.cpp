@@ -620,6 +620,21 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
     if (!build_h3_cfg_plan(tp.stage2_cfg, bs.negative_prompt, out.stage2_cfg_plan, err)) return false;
     out.stage1_cfg_plan = s1.cfg_plan; out.stage1_loras = s1.loras; out.stage2_loras = tp.stage2_loras;
     out.requires_lora_refold_before_b2 = (out.stage1_loras != out.stage2_loras);
+    const bool s2_cn_enabled = bs.controlnet.enabled && bs.controlnet.pass2_enabled;
+    const float s2_cn_strength = s2_cn_enabled ? bs.controlnet.effective_pass2_strength() : 0.0f;
+    const float s2_cn_start = s2_cn_enabled ? bs.controlnet.effective_pass2_start_percent() : 0.0f;
+    const float s2_cn_end = s2_cn_enabled ? bs.controlnet.effective_pass2_end_percent() : 0.0f;
+    if (s2_cn_enabled) {
+        if (!std::isfinite(s2_cn_strength) || s2_cn_strength < 0.0f || s2_cn_strength > 2.0f) {
+            set_err(err, "pass2 controlnet strength must be in [0.0, 2.0]");
+            return false;
+        }
+        if (!std::isfinite(s2_cn_start) || !std::isfinite(s2_cn_end) ||
+            s2_cn_start < 0.0f || s2_cn_end > 1.0f || s2_cn_start > s2_cn_end) {
+            set_err(err, "bad pass2 controlnet range (expected 0.0 <= start <= end <= 1.0)");
+            return false;
+        }
+    }
     out.stage1_sigmas_v = s1.sigmas_v; out.stage1_sigmas_a = s1.sigmas_a; out.stage1_schedule = s1.schedule;
     if (lower_trim(bs.solver) == "abm32") {
         H3Abm32ScheduleConfig acfg{};
@@ -629,9 +644,9 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
         acfg.shift_a = tp.stage2_shift_a;
         acfg.gamma = bs.pass2_abm32_gamma;
         acfg.lock_audio = tp.stage2_lock_audio;
-        if (bs.controlnet.enabled && bs.controlnet.pass2_enabled && bs.controlnet.strength > 0.0f &&
-            bs.controlnet.end_percent > 0.0f && bs.controlnet.end_percent < 1.0f) {
-            acfg.knot_pin_b_values.push_back(1.0f - bs.controlnet.end_percent);
+        if (s2_cn_enabled && s2_cn_strength > 0.0f &&
+            s2_cn_end > 0.0f && s2_cn_end < 1.0f) {
+            acfg.knot_pin_b_values.push_back(1.0f - s2_cn_end);
         }
         H3Abm32Schedule abm_sched{};
         if (!build_abm32_schedule(acfg, abm_sched, err)) return false;
@@ -648,11 +663,22 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
     const double b2_act = (s2_tokens > 96000.0)
         ? (1800.0 + s2_tokens * 0.026)
         : (1024.0 + s2_tokens * 0.08);
+    // 2-slot INT8 ControlNet streaming adds ~900 MiB during Stage B2 when pass2 ControlNet is active
+    const bool s2_cn_vram = s2_cn_enabled && s2_cn_strength > 0.0f;
+    const double b2_weights = 20500.0 + (s2_cn_vram ? 900.0 : 0.0);
+    std::vector<std::string> b2_load{};
+    std::vector<std::string> b2_res{"h3_dit_int8"};
+    std::vector<std::string> b2_evict{"h3_dit_int8"};
+    if (s2_cn_vram) {
+        b2_load.push_back("controlnet_int8_2slot");
+        b2_res.push_back("controlnet_int8_2slot");
+        b2_evict.push_back("controlnet_int8_2slot");
+    }
     out.vram_stages = {
         {H3PipelineStageId::StageA_EncodeCond, "StageA_EncodeCond", {"qwen3_vl", "vae_enc"}, {"qwen3_vl", "vae_enc"}, {"qwen3_vl", "vae_enc"}, 9200.0, 2200.0, 11400.0},
         {H3PipelineStageId::StageB1_Pass1DiT, "StageB1_Pass1DiT", {"h3_dit_int8"}, {"h3_dit_int8"}, {}, 20500.0, 2400.0, 22900.0},
         {H3PipelineStageId::StageC_LatentUpscale3D, "StageC_LatentUpscale3D", {"upscaler_3d"}, {"h3_dit_int8", "upscaler_3d"}, {"upscaler_3d"}, 22100.0, 1800.0, 23900.0},
-        {H3PipelineStageId::StageB2_Pass2DiT, "StageB2_Pass2DiT", {}, {"h3_dit_int8"}, {"h3_dit_int8"}, 20500.0, b2_act, 20500.0 + b2_act},
+        {H3PipelineStageId::StageB2_Pass2DiT, "StageB2_Pass2DiT", std::move(b2_load), std::move(b2_res), std::move(b2_evict), b2_weights, b2_act, b2_weights + b2_act},
         {H3PipelineStageId::StageD_DecodeMux, "StageD_DecodeMux", {"vit3d_vae_dec", "bigvgan"}, {"vit3d_vae_dec", "bigvgan"}, {"vit3d_vae_dec", "bigvgan"}, 2600.0, 4800.0, 7400.0},
     };
     if (tp.stage2_spark_layer_mask_reuse != 1 && tp.stage2_spark_layer_mask_reuse != 2) {
@@ -670,14 +696,24 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
         return false;
     }
     const size_t s2_steps = out.stage2_sigmas_v.size() > 1 ? (out.stage2_sigmas_v.size() - 1) : 0;
-    if (bs.controlnet.enabled && bs.controlnet.pass2_enabled && bs.controlnet.strength > 0.0f) {
-        out.stage2_controlnet_active_steps = compute_controlnet_active_steps(
-            out.stage2_sigmas_v,
-            tp.stage2_shift_v,
-            bs.controlnet.start_percent,
-            bs.controlnet.end_percent,
-            bs.controlnet.strength);
+    if (s2_cn_enabled) {
+        out.stage2_controlnet_strength = s2_cn_strength;
+        out.stage2_controlnet_start_percent = s2_cn_start;
+        out.stage2_controlnet_end_percent = s2_cn_end;
+        if (s2_cn_strength > 0.0f) {
+            out.stage2_controlnet_active_steps = compute_controlnet_active_steps(
+                out.stage2_sigmas_v,
+                tp.stage2_shift_v,
+                s2_cn_start,
+                s2_cn_end,
+                s2_cn_strength);
+        } else {
+            out.stage2_controlnet_active_steps.assign(s2_steps, 0);
+        }
     } else {
+        out.stage2_controlnet_strength = 0.0f;
+        out.stage2_controlnet_start_percent = 0.0f;
+        out.stage2_controlnet_end_percent = 0.0f;
         out.stage2_controlnet_active_steps.assign(s2_steps, 0);
     }
     for (const auto& st : out.vram_stages) out.max_peak_vram_mib = std::max(out.max_peak_vram_mib, st.estimated_peak_mib);
@@ -781,12 +817,53 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
             set_err(err, "bad controlnet range");
             return false;
         }
+        if (!std::isfinite(sp.controlnet.pass2_strength) ||
+            (sp.controlnet.pass2_strength >= 0.0f && sp.controlnet.pass2_strength > 2.0f)) {
+            set_err(err, "pass2 controlnet strength must be in [0.0, 2.0]");
+            return false;
+        }
+        if (!std::isfinite(sp.controlnet.pass2_start_percent) ||
+            (sp.controlnet.pass2_start_percent >= 0.0f && sp.controlnet.pass2_start_percent > 1.0f)) {
+            set_err(err, "bad pass2 controlnet start_percent");
+            return false;
+        }
+        if (!std::isfinite(sp.controlnet.pass2_end_percent) ||
+            (sp.controlnet.pass2_end_percent >= 0.0f && sp.controlnet.pass2_end_percent > 1.0f)) {
+            set_err(err, "bad pass2 controlnet end_percent");
+            return false;
+        }
+        if (sp.controlnet.pass2_enabled) {
+            const float p2_strength = sp.controlnet.effective_pass2_strength();
+            const float p2_start = sp.controlnet.effective_pass2_start_percent();
+            const float p2_end = sp.controlnet.effective_pass2_end_percent();
+            if (!std::isfinite(p2_strength) || p2_strength < 0.0f || p2_strength > 2.0f) {
+                set_err(err, "pass2 controlnet strength must be in [0.0, 2.0]");
+                return false;
+            }
+            if (!std::isfinite(p2_start) || !std::isfinite(p2_end) ||
+                p2_start < 0.0f || p2_end > 1.0f || p2_start > p2_end) {
+                set_err(err, "bad pass2 controlnet range");
+                return false;
+            }
+        }
+        const bool any_cn_active =
+            (sp.controlnet.strength > 0.0f) ||
+            (sp.twopass.enabled && sp.controlnet.pass2_enabled && sp.controlnet.effective_pass2_strength() > 0.0f);
+        if (any_cn_active && !sp.controlnet.model_patch_path.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(sp.controlnet.model_patch_path, ec) && !ec) {
+                H3FunControlNetSchema cn_schema{};
+                if (!validate_h3_fun_controlnet_union20(sp.controlnet.model_patch_path, cn_schema, err)) {
+                    return false;
+                }
+            }
+        }
         if (sp.controlnet.strength == 0.0f) {
             if (sp.controlnet.start_percent > sp.controlnet.end_percent) {
                 set_err(err, "bad controlnet range");
                 return false;
             }
-            out.controlnet_active = false;
+            out.controlnet_active = (sp.twopass.enabled && sp.controlnet.pass2_enabled && sp.controlnet.effective_pass2_strength() > 0.0f);
             out.controlnet_sigma_start = 0.0f;
             out.controlnet_sigma_end = 0.0f;
             out.controlnet_active_steps.assign(n_steps, 0);
@@ -794,15 +871,6 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
             if (sp.controlnet.start_percent >= sp.controlnet.end_percent) {
                 set_err(err, "bad controlnet range");
                 return false;
-            }
-            if (!sp.controlnet.model_patch_path.empty()) {
-                std::error_code ec;
-                if (std::filesystem::exists(sp.controlnet.model_patch_path, ec) && !ec) {
-                    H3FunControlNetSchema cn_schema{};
-                    if (!validate_h3_fun_controlnet_union20(sp.controlnet.model_patch_path, cn_schema, err)) {
-                        return false;
-                    }
-                }
             }
             out.controlnet_active = true;
             out.controlnet_sigma_start = percent_to_h3_sigma(sp.controlnet.start_percent, sp.shift_v);
