@@ -1,3 +1,4 @@
+#include "app/h3_parity_cli_args.hpp"
 #include "models/h3/h3_cond_builder.hpp"
 #include "models/h3/h3_full_modes.hpp"
 #include "models/h3/h3_modules.hpp"
@@ -672,14 +673,84 @@ bool test_5batch_forward_compaction_non_overlap() {
     return true;
 }
 
+// ============================================================================
+// Test 5: v0.4.2 --cube-sparse & --fast-master Default cube_keep=0.15 + Explicit 0.11 Override
+// ============================================================================
+bool test_cube_keep_v042_defaults_and_override() {
+    using namespace r9700::app;
+    std::string err;
+
+    // 5a. --cube-sparse defaults to cube_keep == 0.15f and spark_topk == 0.15f
+    {
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--cube-sparse"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "--cube-sparse CLI plan failed");
+        CHECK(plan.request.cube_sparse, "--cube-sparse must set cube_sparse=true");
+        CHECK_NEAR(plan.request.cube_keep, 0.15f, 1e-6, "--cube-sparse default cube_keep must be 0.15");
+        CHECK_NEAR(plan.request.spark_topk, 0.15f, 1e-6, "--cube-sparse default spark_topk must be 0.15");
+        CHECK_NEAR(plan.validated.sample_cfg.spark_topk, 0.15f, 1e-6, "validated spark_topk must be 0.15");
+    }
+
+    // 5b. --fast-master defaults to cube_keep == 0.15f across both Stage B1 and Stage B2
+    {
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--twopass", "--fast-master"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "--fast-master CLI plan failed");
+        CHECK(plan.request.fast_master && plan.request.cube_sparse, "--fast-master enables cube_sparse");
+        CHECK_NEAR(plan.request.cube_keep, 0.15f, 1e-6, "--fast-master default cube_keep must be 0.15");
+        CHECK_NEAR(plan.request.spark_topk, 0.15f, 1e-6, "--fast-master default spark_topk must be 0.15");
+        CHECK_NEAR(plan.validated.sample_cfg.spark_topk, 0.15f, 1e-6, "B1 spark_topk must be 0.15");
+        CHECK(plan.validated.twopass_plan.has_value(), "expected twopass_plan");
+        CHECK_NEAR(plan.validated.twopass_plan->stage2_sample_cfg.spark_topk, 0.15f, 1e-6, "B2 spark_topk must be 0.15");
+    }
+
+    // 5c. Explicit --cube-keep 0.11 overrides --cube-sparse default
+    {
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--cube-sparse", "--cube-keep", "0.11"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "--cube-sparse --cube-keep 0.11 failed");
+        CHECK_NEAR(plan.request.cube_keep, 0.11f, 1e-6, "explicit --cube-keep 0.11 must resolve to 0.11");
+        CHECK_NEAR(plan.request.spark_topk, 0.11f, 1e-6, "explicit --cube-keep 0.11 spark_topk must be 0.11");
+        CHECK_NEAR(plan.validated.sample_cfg.spark_topk, 0.11f, 1e-6, "validated spark_topk must be 0.11");
+    }
+
+    // 5d. Explicit --cube-keep 0.11 overrides --fast-master default
+    {
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--twopass", "--fast-master", "--cube-keep", "0.11"
+        };
+        FullModeExecutionPlan plan{};
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "--fast-master --cube-keep 0.11 failed");
+        CHECK_NEAR(plan.request.cube_keep, 0.11f, 1e-6, "--fast-master explicit --cube-keep 0.11 must resolve to 0.11");
+        CHECK_NEAR(plan.request.spark_topk, 0.11f, 1e-6, "--fast-master explicit spark_topk must be 0.11");
+        CHECK_NEAR(plan.validated.sample_cfg.spark_topk, 0.11f, 1e-6, "B1 explicit spark_topk must be 0.11");
+        CHECK(plan.validated.twopass_plan.has_value(), "expected twopass_plan");
+        CHECK_NEAR(plan.validated.twopass_plan->stage2_sample_cfg.spark_topk, 0.11f, 1e-6, "B2 explicit spark_topk must be 0.11");
+    }
+
+    std::printf("[PASS] Test 5: v0.4.2 --cube-sparse & --fast-master default cube_keep=0.15 + explicit 0.11 override\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== r9700-h3-engine v0.4.1 Gate 2 CPU Verification ===\n");
+    std::printf("=== r9700-h3-engine v0.4.2 Gate 2 CPU Verification ===\n");
     if (!test_cube_permutation_bijection_and_phase_alignment()) return 1;
     if (!test_segment_order_decoupling_and_full_seq_perm()) return 1;
     if (!test_abm32_redteam_guardrails()) return 1;
     if (!test_5batch_forward_compaction_non_overlap()) return 1;
-    std::printf("ALL v0.4.1 CPU GATE 2 TESTS PASSED!\n");
+    if (!test_cube_keep_v042_defaults_and_override()) return 1;
+    std::printf("ALL v0.4.2 CPU GATE 2 TESTS PASSED!\n");
     return 0;
 }
