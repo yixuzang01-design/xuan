@@ -114,7 +114,8 @@ void print_usage() {
               << "    [--cube-sparse | --no-cube-sparse] [--cube-keep F] [--sink-decouple | --no-sink-decouple]\n"
               << "    [--outlier-protect | --no-outlier-protect] [--fast-master] (opt-in Wave 3; all default off)\n"
               << "    [--controlnet path] [--control-video mp4 | --control-image img] [--control-mode depth|canny|pose|tile|inpaint]\n"
-              << "    [--control-strength F] [--control-start F] [--control-end F] [--control-inpaint-mask path] [--control-source-video mp4] [--pass2-controlnet 0|1]\n"
+              << "    [--control-strength F] [--control-start F] [--control-end F] [--control-inpaint-mask path] [--control-source-video mp4]\n"
+              << "    [--pass2-controlnet 0|1] [--pass2-control-video mp4] [--pass2-control-strength F] [--pass2-control-start F] [--pass2-control-end F]\n"
               << "    [--prompt-cache-dir dir] [--no-prompt-cache] [--keep-qwen-pagecache]\n"
               << "    [--shift-v F] [--shift-a F] [--video-vae-mode fp16|int8] [--models-dir dir] [--tokenizer-dir dir]\n"
               << "    [--out out.mp4] [--plan-only] [--dry-run] [--json]\n"
@@ -427,7 +428,13 @@ std::string format_parity_plan_text(const FullModeExecutionPlan& plan, const Tie
            << " denoise=" << tp.stage2_sample_cfg.denoise
            << " cfg=" << tp.stage2_cfg_plan.cfg_scale
            << " lock_audio=" << (tp.stage2_sample_cfg.lock_audio ? "true" : "false")
-           << " turbo_loras=" << tp.stage2_loras.size() << "\n";
+           << " turbo_loras=" << tp.stage2_loras.size();
+        if (plan.full_spec.controlnet.enabled && plan.full_spec.controlnet.pass2_enabled) {
+            os << " pass2_controlnet=true"
+               << " strength=" << tp.stage2_controlnet_strength
+               << " range=[" << tp.stage2_controlnet_start_percent << "," << tp.stage2_controlnet_end_percent << "]";
+        }
+        os << "\n";
     }
     if (probe_info && probe_info->dit_probed_from_disk) {
         os << "  dit_probe: layers=" << probe_info->dit_probe.num_layers
