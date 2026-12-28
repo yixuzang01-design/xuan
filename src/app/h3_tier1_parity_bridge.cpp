@@ -126,7 +126,7 @@ bool Tier1ParityBridge::build_and_validate_plan(
         if (err) *err = "Canvas WxH must be positive multiples of 32";
         return false;
     }
-    if (req.twopass && (req.pass2_width > 0 || req.pass2_height > 0) &&
+    if (req.twopass && (req.pass2_width != 0 || req.pass2_height != 0) &&
         (req.pass2_width <= 0 || req.pass2_height <= 0 ||
          (req.pass2_width % 32) != 0 || (req.pass2_height % 32) != 0)) {
         if (err) *err = "Pass-2 canvas WxH must be positive multiples of 32";
@@ -244,9 +244,16 @@ TwoPassBackendHooks Tier1ParityBridge::make_orchestrator_hooks(
             std::filesystem::exists(ctrl_media)) {
             std::vector<float> raw_thwc, fitted_thwc, vae_in, hint_lat;
             int32_t ft = 0, fh = 0, fw = 0, oc = 0, ot = 0, oh = 0, ow = 0;
+            const int32_t crop_ref_w = (p.is_twopass && p.validated.twopass_plan.has_value())
+                ? p.validated.twopass_plan->stage2_width
+                : 0;
+            const int32_t crop_ref_h = (p.is_twopass && p.validated.twopass_plan.has_value())
+                ? p.validated.twopass_plan->stage2_height
+                : 0;
             if (!models::h3::load_control_media_frames_rgb_f32(ctrl_media, target_frames, raw_thwc, ft, fh, fw, err) ||
                 !models::h3::fit_and_upscale_control_frames(
-                    raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err)) {
+                    raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err,
+                    crop_ref_w, crop_ref_h)) {
                 return false;
             }
             models::h3::pack_control_thwc01_to_vae_ncthw_neg1_1(fitted_thwc.data(), target_frames, dst_h, dst_w, vae_in);
@@ -369,7 +376,9 @@ TwoPassBackendHooks Tier1ParityBridge::make_orchestrator_hooks(
                     : pass1_media;
                 if (tp.stage2_width == p.validated.aligned_width && tp.stage2_height == p.validated.aligned_height &&
                     eff_media == pass1_media && io_cond.has_control_latent &&
-                    io_cond.control_latent_shape[2] == t2) {
+                    io_cond.control_latent_shape[2] == t2 &&
+                    io_cond.control_latent_shape[3] == h2 &&
+                    io_cond.control_latent_shape[4] == w2) {
                     io_cond.stage2_control_latent_shape = io_cond.control_latent_shape;
                     io_cond.stage2_control_latent = io_cond.control_latent;
                 } else {

@@ -8,6 +8,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -268,9 +269,48 @@ bool build_stage2_cond_from_stage1(
         v2_shape[2] <= 0 || v2_shape[3] <= 0 || v2_shape[4] <= 0) {
         return set_err(err, "stage2_handoff: invalid video_upscaled shape");
     }
-    if (req.cfg.enforce_2x_spatial &&
-        (v2_shape[2] != s1_vshape[2] || v2_shape[3] != s1_vshape[3] * 2 || v2_shape[4] != s1_vshape[4] * 2)) {
-        return set_err(err, "stage2_handoff: Stage C video_upscaled shape must equal [1, 24, T1, 2*H1, 2*W1]");
+    if (v2_shape[2] != s1_vshape[2]) {
+        return set_err(err, "stage2_handoff: Stage C video_upscaled temporal dim T2 must equal Stage 1 T1");
+    }
+    if (req.cfg.enforce_2x_spatial) {
+        if (v2_shape[3] != s1_vshape[3] * 2 || v2_shape[4] != s1_vshape[4] * 2) {
+            return set_err(err, "stage2_handoff: Stage C video_upscaled shape must equal [1, 24, T1, 2*H1, 2*W1]");
+        }
+    } else {
+        const double min_s = static_cast<double>(req.cfg.min_spatial_scale);
+        const double max_s = static_cast<double>(req.cfg.max_spatial_scale);
+        const double max_drift = static_cast<double>(req.cfg.max_aspect_ratio_drift);
+        if (!std::isfinite(min_s) || !std::isfinite(max_s) || min_s <= 0.0 || min_s > max_s ||
+            !std::isfinite(max_drift) || max_drift < 0.0) {
+            return set_err(err, "stage2_handoff: invalid spatial scale or aspect_ratio_drift config");
+        }
+        const double scale_h = static_cast<double>(v2_shape[3]) / static_cast<double>(s1_vshape[3]);
+        const double scale_w = static_cast<double>(v2_shape[4]) / static_cast<double>(s1_vshape[4]);
+        if (scale_h < min_s - 1e-9 || scale_h > max_s + 1e-9 ||
+            scale_w < min_s - 1e-9 || scale_w > max_s + 1e-9) {
+            char buf[256];
+            std::snprintf(
+                buf, sizeof(buf),
+                "stage2_handoff: Stage C spatial scale (scale_w=%.3fx, scale_h=%.3fx) outside [%.2fx, %.2fx]",
+                scale_w, scale_h, min_s, max_s);
+            return set_err(err, buf);
+        }
+        const double ar1 = static_cast<double>(s1_vshape[4]) / static_cast<double>(s1_vshape[3]);
+        const double ar2 = static_cast<double>(v2_shape[4]) / static_cast<double>(v2_shape[3]);
+        const double signed_drift = (ar2 / ar1) - 1.0;
+        const double ar_drift = std::abs(signed_drift);
+        if (!req.cfg.allow_aspect_stretch && ar_drift > max_drift + 1e-9) {
+            char buf[384];
+            std::snprintf(
+                buf, sizeof(buf),
+                "stage2_handoff: Stage C aspect-ratio drift %+.2f%% exceeds %.2f%% limit "
+                "(latent %lldx%lld -> %lldx%lld; for 1920x1088 recommend 1344x768 (+0.84%%) or 1280x736 (+1.47%%), "
+                "or set allow_aspect_stretch=true)",
+                signed_drift * 100.0, max_drift * 100.0,
+                static_cast<long long>(s1_vshape[4]), static_cast<long long>(s1_vshape[3]),
+                static_cast<long long>(v2_shape[4]), static_cast<long long>(v2_shape[3]));
+            return set_err(err, buf);
+        }
     }
     const size_t v2_numel = static_cast<size_t>(kVideoChannels) * static_cast<size_t>(v2_shape[2]) *
                             static_cast<size_t>(v2_shape[3]) * static_cast<size_t>(v2_shape[4]);
