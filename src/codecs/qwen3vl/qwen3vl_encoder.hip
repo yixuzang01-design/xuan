@@ -836,14 +836,51 @@ void swiglu_bf16_kernel(
             po.v[i] = __float2bfloat16(silu * u);
         }
         *reinterpret_cast<BF16Pack8*>(out_bf16 + vec_idx) = po;
-        } else {
-            for (int64_t i = vec_idx; i < total_elems; ++i) {
-                const float g = __bfloat162float(gate_bf16[i]);
-                const float u = __bfloat162float(up_bf16[i]);
-                out_bf16[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
-            }
+    } else {
+        for (int64_t i = vec_idx; i < total_elems; ++i) {
+            const float g = __bfloat162float(gate_bf16[i]);
+            const float u = __bfloat162float(up_bf16[i]);
+            out_bf16[i] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
         }
     }
+}
+
+// SwiGLU Activation from concatenated [S, 2*I] buffer (row s: gate[0..I), up[I..2*I))
+__global__ __launch_bounds__(256)
+void swiglu_concat_bf16_kernel(
+    const __hip_bfloat16* __restrict__ gate_up_bf16,
+    __hip_bfloat16* __restrict__ out_bf16,
+    int32_t S,
+    int32_t I)
+{
+    const int32_t row = static_cast<int32_t>(blockIdx.y);
+    if (row >= S) return;
+    const int32_t col = (static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x)) * 8;
+    if (col >= I) return;
+    const __hip_bfloat16* gate_row = gate_up_bf16 + static_cast<int64_t>(row) * (static_cast<int64_t>(I) * 2);
+    const __hip_bfloat16* up_row   = gate_row + I;
+    __hip_bfloat16* out_row        = out_bf16 + static_cast<int64_t>(row) * I;
+    if (((I & 7) == 0) && (col + 8 <= I)) {
+        const BF16Pack8 pg = *reinterpret_cast<const BF16Pack8*>(gate_row + col);
+        const BF16Pack8 pu = *reinterpret_cast<const BF16Pack8*>(up_row + col);
+        BF16Pack8 po;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float g = __bfloat162float(pg.v[i]);
+            const float u = __bfloat162float(pu.v[i]);
+            const float silu = g / (1.0f + expf(-g));
+            po.v[i] = __float2bfloat16(silu * u);
+        }
+        *reinterpret_cast<BF16Pack8*>(out_row + col) = po;
+    } else {
+        const int32_t end_c = (col + 8 < I) ? (col + 8) : I;
+        for (int32_t c = col; c < end_c; ++c) {
+            const float g = __bfloat162float(gate_row[c]);
+            const float u = __bfloat162float(up_row[c]);
+            out_row[c] = __float2bfloat16((g / (1.0f + expf(-g))) * u);
+        }
+    }
+}
 
 constexpr int32_t kConvRotTileM = 128;
 constexpr int32_t kConvRotTileK = 64;
@@ -1043,6 +1080,80 @@ void swiglu_convrot_quant_i8_kernel(
         if (active && col + 8 <= K) {
             const BF16Pack8 pg = *reinterpret_cast<const BF16Pack8*>(gate_bf16 + row_off + col);
             const BF16Pack8 pu = *reinterpret_cast<const BF16Pack8*>(up_bf16 + row_off + col);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float g = __bfloat162float(pg.v[i]);
+                const float u = __bfloat162float(pu.v[i]);
+                vals[i] = (g / (1.0f + expf(-g))) * u;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) vals[i] = 0.0f;
+        }
+        if (active) wave32_convrot_f32(vals, group_size);
+    };
+
+    float local_max = 0.0f;
+    for (int32_t base = 0; base < K; base += 2048) {
+        const int32_t wave_col = base + wave_id * 256;
+        float vals[8];
+        load_swiglu_rot(wave_col, vals);
+        if (wave_col + lane * 8 + 8 <= K) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) local_max = fmaxf(local_max, fabsf(vals[i]));
+        }
+    }
+    const float row_scale = fmaxf(block256_max(local_max, s_red_max, wave_id, lane) / 127.0f, 1e-30f);
+    if (tid == 0) out_scale_f32[row] = row_scale;
+
+    for (int32_t base = 0; base < K; base += 2048) {
+        const int32_t wave_col = base + wave_id * 256;
+        float vals[8];
+        load_swiglu_rot(wave_col, vals);
+        const int32_t col = wave_col + lane * 8;
+        if (col + 8 <= K) {
+            I8Pack8 qp;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) qp.v[i] = quant_i8_rn(vals[i], row_scale);
+            store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, preswizzle_a, qp);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void swiglu_concat_convrot_quant_i8_kernel(
+    const __hip_bfloat16* __restrict__ gate_up_bf16,
+    int8_t* __restrict__ out_q_i8,
+    float* __restrict__ out_scale_f32,
+    int32_t S,
+    int32_t K,
+    int32_t group_size,
+    bool tiled_a,
+    bool preswizzle_a)
+{
+    __shared__ float s_red_max[8];
+
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane = tid & 31;
+
+    if (row >= S) {
+        I8Pack8 z{};
+        for (int32_t col = tid * 8; col < K; col += 2048) {
+            if (col + 8 <= K) store_q_i8_vec8(out_q_i8, row, col, K, tiled_a, preswizzle_a, z);
+        }
+        return;
+    }
+
+    const __hip_bfloat16* gate_row = gate_up_bf16 + static_cast<int64_t>(row) * (static_cast<int64_t>(K) * 2);
+    const __hip_bfloat16* up_row   = gate_row + K;
+    auto load_swiglu_rot = [&](int32_t wave_col, float (&vals)[8]) {
+        const bool active = (wave_col < K);
+        const int32_t col = wave_col + lane * 8;
+        if (active && col + 8 <= K) {
+            const BF16Pack8 pg = *reinterpret_cast<const BF16Pack8*>(gate_row + col);
+            const BF16Pack8 pu = *reinterpret_cast<const BF16Pack8*>(up_row + col);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float g = __bfloat162float(pg.v[i]);
@@ -2060,6 +2171,21 @@ void launch_swiglu_bf16(
         gate_bf16, up_bf16, out_bf16, total);
 }
 
+void launch_swiglu_concat_bf16(
+    const __hip_bfloat16* gate_up_bf16,
+    __hip_bfloat16* out_bf16,
+    int32_t S,
+    int32_t I,
+    hipStream_t stream)
+{
+    if (S <= 0 || I <= 0) return;
+    const int64_t vecs_x = (static_cast<int64_t>(I) + 7) / 8;
+    const uint32_t grid_x = static_cast<uint32_t>((vecs_x + 255) / 256);
+    hipLaunchKernelGGL(swiglu_concat_bf16_kernel,
+        dim3(grid_x, static_cast<uint32_t>(S), 1), dim3(256), 0, stream,
+        gate_up_bf16, out_bf16, S, I);
+}
+
 void launch_rmsnorm_f32_convrot_quant_i8(
     const float* x_f32,
     const __hip_bfloat16* norm_w,
@@ -2097,6 +2223,24 @@ void launch_swiglu_convrot_quant_i8(
     hipLaunchKernelGGL(swiglu_convrot_quant_i8_kernel,
         dim3(static_cast<uint32_t>(grid_rows)), dim3(256), 0, stream,
         gate_bf16, up_bf16, out_q_i8, out_scale_f32, S, K, group_size, tiled_a, preswizzle_a);
+}
+
+void launch_swiglu_concat_convrot_quant_i8(
+    const __hip_bfloat16* gate_up_bf16,
+    int8_t* out_q_i8,
+    float* out_scale_f32,
+    int32_t S,
+    int32_t K,
+    int32_t group_size,
+    bool tiled_a,
+    hipStream_t stream,
+    bool preswizzle_a)
+{
+    if (S <= 0 || K <= 0) return;
+    const int32_t grid_rows = tiled_a ? (((S + kConvRotTileM - 1) / kConvRotTileM) * kConvRotTileM) : S;
+    hipLaunchKernelGGL(swiglu_concat_convrot_quant_i8_kernel,
+        dim3(static_cast<uint32_t>(grid_rows)), dim3(256), 0, stream,
+        gate_up_bf16, out_q_i8, out_scale_f32, S, K, group_size, tiled_a, preswizzle_a);
 }
 
 void launch_vis_linear_bf16_wmma_f32(
