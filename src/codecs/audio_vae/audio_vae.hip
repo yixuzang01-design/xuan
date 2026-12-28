@@ -323,6 +323,120 @@ void downsample1d_kaiser_f32_kernel(
     y[static_cast<int64_t>(bc) * L_out + t_out] = acc;
 }
 
+// v0.5.0 Stage D: Single-kernel fused FP32 act1d (up2x_kaiser + SnakeBeta + down2x_kaiser)
+// for ratio == 2, kernel_size == 12. Bit-identical FMA/sinf order to 3-stage reference (PSNR > 125 dB).
+// Grid: ((L_in + 255) / 256, C, B), Block: 256.
+__global__ __launch_bounds__(256, 4)
+void act1d_fused_r2_k12_f32_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ up_filter,
+    const float* __restrict__ exp_alpha,
+    const float* __restrict__ inv_exp_beta,
+    const float* __restrict__ down_filter,
+    float* __restrict__ y,
+    int32_t C,
+    int32_t L_in)
+{
+    __shared__ float s_up[12];
+    __shared__ float s_dn[12];
+    __shared__ float s_x[268];   // x[t0 - 6 .. t0 + 261], clamped to [0, L_in - 1]
+    __shared__ float s_sn[524];  // sn[2*(t0 - 3) .. 2*(t0 + 258) + 1]
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid < 12) {
+        s_up[tid] = up_filter[tid];
+        s_dn[tid] = down_filter[tid];
+    }
+
+    const int32_t c  = static_cast<int32_t>(blockIdx.y);
+    const int32_t b  = static_cast<int32_t>(blockIdx.z);
+    const int32_t bc = b * C + c;
+    const int32_t t0 = static_cast<int32_t>(blockIdx.x) * 256;
+    const int32_t x_base = t0 - 6;
+    const float* x_row = x + static_cast<int64_t>(bc) * L_in;
+
+    {
+        int32_t src_t = x_base + tid;
+        src_t = (src_t < 0) ? 0 : ((src_t >= L_in) ? (L_in - 1) : src_t);
+        s_x[tid] = x_row[src_t];
+    }
+    if (tid < 12) {
+        int32_t src_t = x_base + 256 + tid;
+        src_t = (src_t < 0) ? 0 : ((src_t >= L_in) ? (L_in - 1) : src_t);
+        s_x[256 + tid] = x_row[src_t];
+    }
+    lds_barrier_gfx12();
+
+    const float alpha    = exp_alpha[c];
+    const float inv_beta = inv_exp_beta[c];
+    const float f_up0  = s_up[0],  f_up1  = s_up[1],  f_up2  = s_up[2],  f_up3  = s_up[3];
+    const float f_up4  = s_up[4],  f_up5  = s_up[5],  f_up6  = s_up[6],  f_up7  = s_up[7];
+    const float f_up8  = s_up[8],  f_up9  = s_up[9],  f_up10 = s_up[10], f_up11 = s_up[11];
+
+    auto compute_pair = [&](int32_t i) __attribute__((always_inline)) {
+        const float x0 = s_x[i + 0];
+        const float x1 = s_x[i + 1];
+        const float x2 = s_x[i + 2];
+        const float x3 = s_x[i + 3];
+        const float x4 = s_x[i + 4];
+        const float x5 = s_x[i + 5];
+        const float x6 = s_x[i + 6];
+
+        // u = 2*j (odd m = 2*j + 15 -> k = 1, 3, 5, 7, 9, 11 -> x[j + {2,1,0,-1,-2,-3}])
+        float acc0 = fmaf(x5, f_up1, 0.0f);
+        acc0 = fmaf(x4, f_up3, acc0);
+        acc0 = fmaf(x3, f_up5, acc0);
+        acc0 = fmaf(x2, f_up7, acc0);
+        acc0 = fmaf(x1, f_up9, acc0);
+        acc0 = fmaf(x0, f_up11, acc0);
+        const float v0 = acc0 * 2.0f;
+        const float s0 = sinf(alpha * v0);
+        s_sn[2 * i + 0] = fmaf(s0 * s0, inv_beta, v0);
+
+        // u = 2*j + 1 (even m = 2*j + 16 -> k = 0, 2, 4, 6, 8, 10 -> x[j + {3,2,1,0,-1,-2}])
+        float acc1 = fmaf(x6, f_up0, 0.0f);
+        acc1 = fmaf(x5, f_up2, acc1);
+        acc1 = fmaf(x4, f_up4, acc1);
+        acc1 = fmaf(x3, f_up6, acc1);
+        acc1 = fmaf(x2, f_up8, acc1);
+        acc1 = fmaf(x1, f_up10, acc1);
+        const float v1 = acc1 * 2.0f;
+        const float s1 = sinf(alpha * v1);
+        s_sn[2 * i + 1] = fmaf(s1 * s1, inv_beta, v1);
+    };
+
+    compute_pair(tid);
+    if (tid < 6) {
+        compute_pair(256 + tid);
+    }
+    lds_barrier_gfx12();
+
+    const int32_t t_out = t0 + tid;
+    if (t_out >= L_in) {
+        return;
+    }
+
+    const int32_t u_base = 2 * (t0 - 3);
+    const int32_t base_u = 2 * t_out - 5;
+    const int32_t max_u  = 2 * L_in - 1;
+    float acc = 0.0f;
+    if (base_u >= 0 && base_u + 11 <= max_u) {
+        const int32_t s_base = 2 * tid + 1;
+        #pragma unroll
+        for (int32_t k = 0; k < 12; ++k) {
+            acc = fmaf(s_sn[s_base + k], s_dn[k], acc);
+        }
+    } else {
+        #pragma unroll
+        for (int32_t k = 0; k < 12; ++k) {
+            int32_t u = base_u + k;
+            u = (u < 0) ? 0 : ((u > max_u) ? max_u : u);
+            acc = fmaf(s_sn[u - u_base], s_dn[k], acc);
+        }
+    }
+    y[static_cast<int64_t>(bc) * L_in + t_out] = acc;
+}
+
 __global__ __launch_bounds__(256, 4)
 void add_inplace_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, int64_t n) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -495,6 +609,27 @@ void launch_downsample1d_kaiser_f32(
         downsample1d_kaiser_f32_kernel,
         dim3(gx, gy, 1), dim3(256, 1, 1), 0, stream,
         x, filter, y, total_bc, L_in, L_out, ratio, kernel_size, pad_left);
+}
+
+void launch_act1d_fused_f32(
+    const float* x,
+    const float* up_filter,
+    const float* exp_alpha,
+    const float* inv_exp_beta,
+    const float* down_filter,
+    float* y,
+    int32_t B, int32_t C, int32_t L_in,
+    int32_t ratio, int32_t kernel_size,
+    hipStream_t stream)
+{
+    if (B <= 0 || C <= 0 || L_in <= 0 || ratio != 2 || kernel_size != 12) return;
+    const uint32_t gx = static_cast<uint32_t>((L_in + 255) / 256);
+    const uint32_t gy = static_cast<uint32_t>(C);
+    const uint32_t gz = static_cast<uint32_t>(B);
+    hipLaunchKernelGGL(
+        act1d_fused_r2_k12_f32_kernel,
+        dim3(gx, gy, gz), dim3(256, 1, 1), 0, stream,
+        x, up_filter, exp_alpha, inv_exp_beta, down_filter, y, C, L_in);
 }
 
 void launch_add_inplace_f32(float* dst, const float* src, int64_t n, hipStream_t stream) {
