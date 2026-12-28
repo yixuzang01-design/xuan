@@ -1,4 +1,6 @@
 #include "r9700/paths.hpp"
+#include "r9700/safetensors.hpp"
+#include "r9700/safetensors_writer.hpp"
 #include "app/h3_parity_cli_args.hpp"
 #include "app/h3_twopass_orchestrator.hpp"
 
@@ -554,6 +556,190 @@ bool test_9_latent_media_cache_hit_and_lru(const std::filesystem::path& dir) {
     return true;
 }
 
+bool test_10_stage2_control_latent_and_pass2_controlnet(const std::filesystem::path& dir) {
+    const std::string out_mp4 = (dir / "p2cn_twopass.mp4").string();
+    const std::string bundle_with_s2 = (dir / "p2cn_with_s2.latent.safetensors").string();
+    const std::string bundle_legacy = (dir / "p2cn_legacy_no_s2.latent.safetensors").string();
+    const std::string refine_with_s2_mp4 = (dir / "p2cn_refine_with_s2.mp4").string();
+    const std::string refine_no_s2_mp4 = (dir / "p2cn_refine_no_s2.mp4").string();
+
+    // 1. Two-pass execution with --pass2-controlnet 1 + ABM32 independent pass2_control_end knot-pinning
+    //    + --save-latent persisting stage2_control_latent.
+    std::vector<std::string> args = {
+        "--mode", "t2va", "--width", "640", "--height", "384", "--frames", "22",
+        "--steps", "6", "--dense-steps", "1", "--seed", "4242",
+        "--solver", "abm32",
+        "--twopass", "--pass2-width", "1280", "--pass2-height", "768",
+        "--pass2-steps", "4", "--pass2-denoise", "0.65", "--pass2-dense-steps", "1", "--pass2-seed", "5252",
+        "--controlnet", "synth://union20.safetensors",
+        "--control-video", "synth://depth_544p.mp4",
+        "--control-strength", "0.70", "--control-start", "0.0", "--control-end", "0.40",
+        "--pass2-controlnet", "1",
+        "--pass2-control-video", "synth://depth_1088p.mp4",
+        "--pass2-control-strength", "0.55",
+        "--pass2-control-start", "0.35", "--pass2-control-end", "0.70",
+        "--save-latent", bundle_with_s2, "--out", out_mp4
+    };
+    ParityCliRequest req1{};
+    std::string err;
+    CHECK_TRUE(parse_parity_cli_args(args, req1, &err), err);
+
+    const std::array<int64_t, 5> expected_s2_shape{1, 24, 2, 4, 4};
+    const size_t s2_numel = 24u * 2u * 4u * 4u;
+    std::vector<float> expected_s2_latent(s2_numel);
+    for (size_t i = 0; i < s2_numel; ++i) {
+        expected_s2_latent[i] = -0.5f + 0.00390625f * static_cast<float>((i * 29u + 7u) % 257u);
+    }
+
+    MockBackendState st1{};
+    TwoPassBackendHooks h1 = make_mock_hooks(st1);
+    auto orig_stage_a = h1.run_stage_a;
+    h1.run_stage_a = [&](const FullModeExecutionPlan& plan, StageACondArtifacts& cond, std::string* e) -> bool {
+        if (!orig_stage_a(plan, cond, e)) return false;
+        cond.has_control_latent = true;
+        cond.control_latent_shape = {1, 24, 2, 2, 2};
+        cond.control_latent.assign(24u * 2u * 2u * 2u, 0.25f);
+        cond.has_stage2_control_latent = true;
+        cond.stage2_control_latent_shape = expected_s2_shape;
+        cond.stage2_control_latent = expected_s2_latent;
+        return true;
+    };
+
+    TwoPassExecutionResult res1{};
+    CHECK_TRUE(execute_parity_pipeline(req1, h1, res1, &err), err);
+    CHECK_TRUE(res1.completed && res1.is_twopass, "two-pass with pass2-controlnet completed");
+    CHECK_TRUE(st1.dit_calls.size() == 2, "expected B1 + B2 calls");
+
+    // Verify ABM32 knot-pinning uses control_end (0.40 -> b=0.60) in B1 and pass2_control_end (0.70 -> b=0.30) in B2.
+    const auto& b1_ctx = st1.dit_calls[0];
+    const auto& b2_ctx = st1.dit_calls[1];
+    CHECK_TRUE(b1_ctx.schedule_cfg.use_abm32 && b1_ctx.schedule_cfg.abm32_knot_pin_b.size() == 1 &&
+               std::fabs(b1_ctx.schedule_cfg.abm32_knot_pin_b[0] - 0.60f) < 1e-6f,
+               "B1 ABM32 knot pin must be 1.0 - control_end = 0.60");
+    CHECK_TRUE(b2_ctx.schedule_cfg.use_abm32 && b2_ctx.schedule_cfg.abm32_knot_pin_b.size() == 1 &&
+               std::fabs(b2_ctx.schedule_cfg.abm32_knot_pin_b[0] - 0.30f) < 1e-6f,
+               "B2 ABM32 knot pin must be 1.0 - pass2_control_end = 0.30 (independent of Pass-1 0.40)");
+    bool found_b2_pin_030 = false;
+    for (const auto& step : b2_ctx.schedule_table.abm32_sched.steps) {
+        if (step.is_pinned_knot && std::fabs(step.b - 0.30) < 1e-5) {
+            found_b2_pin_030 = true;
+        }
+    }
+    CHECK_TRUE(found_b2_pin_030, "B2 ABM32 schedule must contain pinned knot at b=0.30");
+    CHECK_TRUE(b2_ctx.cond != nullptr && b2_ctx.cond->has_stage2_control_latent &&
+               b2_ctx.cond->stage2_control_latent_shape == expected_s2_shape,
+               "B2 received stage2_control_latent");
+
+    // 2. Bit-exact .latent.safetensors round-trip of stage2_control_latent.
+    H3TwoPassLatentBundle loaded_s2{};
+    CHECK_TRUE(H3CondIO::load_twopass_latent_bundle(bundle_with_s2, loaded_s2, &err), err);
+    CHECK_TRUE(loaded_s2.has_stage2_control_latent, "loaded bundle must have has_stage2_control_latent == true");
+    CHECK_TRUE(loaded_s2.stage2_control_latent_shape == expected_s2_shape, "loaded stage2_control_latent_shape exact");
+    CHECK_TRUE(loaded_s2.stage2_control_latent.size() == expected_s2_latent.size() &&
+               std::memcmp(loaded_s2.stage2_control_latent.data(), expected_s2_latent.data(),
+                           expected_s2_latent.size() * sizeof(float)) == 0,
+               "stage2_control_latent bit-exact memcmp == 0");
+
+    // 3. Backward-compatible load of a legacy .latent.safetensors lacking has_stage2_control_latent metadata.
+    {
+        r9700::SafetensorsMmap raw_st;
+        CHECK_TRUE(raw_st.open(bundle_with_s2, &err), err);
+        r9700::SafetensorsWriter legacy_writer;
+        for (const auto& [mk, mv] : raw_st.metadata()) {
+            if (mk == "has_stage2_control_latent" || mk == "stage2_control_latent_shape") continue;
+            legacy_writer.add_metadata(mk, mv);
+        }
+        for (const auto& tk : raw_st.keys()) {
+            if (tk == "stage2_control_latent") continue;
+            const auto& e = raw_st.at(tk);
+            CHECK_TRUE(legacy_writer.add_tensor(tk, e.dtype, e.shape, e.host_ptr, e.nbytes(), false, &err), err);
+        }
+        CHECK_TRUE(legacy_writer.write_to_file(bundle_legacy, &err), err);
+    }
+    H3TwoPassLatentBundle loaded_legacy{};
+    CHECK_TRUE(H3CondIO::load_twopass_latent_bundle(bundle_legacy, loaded_legacy, &err),
+               "legacy bundle without has_stage2_control_latent must load cleanly: " + err);
+    CHECK_TRUE(!loaded_legacy.has_stage2_control_latent, "legacy bundle has_stage2_control_latent == false");
+    CHECK_TRUE(loaded_legacy.stage2_control_latent.empty(), "legacy bundle stage2_control_latent empty");
+    CHECK_TRUE((loaded_legacy.stage2_control_latent_shape == std::array<int64_t, 5>{1, 0, 0, 0, 0}),
+               "legacy bundle stage2_control_latent_shape == {1,0,0,0,0}");
+    CHECK_TRUE(loaded_legacy.b1_video_latent.size() == res1.b1_video_latent.size() &&
+               std::memcmp(loaded_legacy.b1_video_latent.data(), res1.b1_video_latent.data(),
+                           res1.b1_video_latent.size() * sizeof(float)) == 0,
+               "legacy bundle b1_video_latent bit-exact");
+
+    // 4a. --from-latent + --pass2-controlnet 1 with bundle ALREADY containing stage2_control_latent -> SKIP prepare hook.
+    {
+        std::vector<std::string> refine_args = {
+            "--from-latent", bundle_with_s2,
+            "--pass2-width", "1280", "--pass2-height", "768",
+            "--pass2-steps", "4", "--pass2-denoise", "0.65", "--pass2-seed", "5252",
+            "--controlnet", "synth://union20.safetensors",
+            "--pass2-controlnet", "1",
+            "--pass2-control-strength", "0.55", "--pass2-control-start", "0.35", "--pass2-control-end", "0.70",
+            "--out", refine_with_s2_mp4
+        };
+        ParityCliRequest req_a{};
+        CHECK_TRUE(parse_parity_cli_args(refine_args, req_a, &err), err);
+        MockBackendState st_a{};
+        TwoPassBackendHooks h_a = make_mock_hooks(st_a);
+        int32_t prepare_calls = 0;
+        h_a.prepare_stage2_control_latent = [&](const FullModeExecutionPlan&, StageACondArtifacts&, std::string*) -> bool {
+            ++prepare_calls;
+            return true;
+        };
+        TwoPassExecutionResult res_a{};
+        CHECK_TRUE(execute_parity_pipeline(req_a, h_a, res_a, &err), err);
+        CHECK_TRUE(prepare_calls == 0, "prepare_stage2_control_latent must be SKIPPED when bundle already has stage2_control_latent");
+        CHECK_TRUE(st_a.stage_a_calls == 0, "--from-latent must skip Stage A");
+        CHECK_TRUE(res_a.stage_order == (std::vector<std::string>{"C", "B2", "D"}), "stage_order == {C, B2, D}");
+        CHECK_TRUE(res_a.stage_a.has_stage2_control_latent &&
+                   res_a.stage_a.stage2_control_latent.size() == expected_s2_latent.size() &&
+                   std::memcmp(res_a.stage_a.stage2_control_latent.data(), expected_s2_latent.data(),
+                               expected_s2_latent.size() * sizeof(float)) == 0,
+                   "pre-bundled stage2_control_latent preserved bit-exact");
+    }
+
+    // 4b. --from-latent + --pass2-controlnet 1 with bundle LACKING stage2_control_latent -> INVOKE prepare hook.
+    {
+        std::vector<std::string> refine_args = {
+            "--from-latent", bundle_legacy,
+            "--pass2-width", "1280", "--pass2-height", "768",
+            "--pass2-steps", "4", "--pass2-denoise", "0.65", "--pass2-seed", "5252",
+            "--controlnet", "synth://union20.safetensors",
+            "--pass2-controlnet", "1",
+            "--pass2-control-video", "synth://depth_1088p.mp4",
+            "--pass2-control-strength", "0.55", "--pass2-control-start", "0.35", "--pass2-control-end", "0.70",
+            "--out", refine_no_s2_mp4
+        };
+        ParityCliRequest req_b{};
+        CHECK_TRUE(parse_parity_cli_args(refine_args, req_b, &err), err);
+        MockBackendState st_b{};
+        TwoPassBackendHooks h_b = make_mock_hooks(st_b);
+        int32_t prepare_calls = 0;
+        const std::vector<float> prepared_latent(s2_numel, 0.625f);
+        h_b.prepare_stage2_control_latent = [&](const FullModeExecutionPlan&, StageACondArtifacts& cond, std::string*) -> bool {
+            ++prepare_calls;
+            cond.has_stage2_control_latent = true;
+            cond.stage2_control_latent_shape = expected_s2_shape;
+            cond.stage2_control_latent = prepared_latent;
+            return true;
+        };
+        TwoPassExecutionResult res_b{};
+        CHECK_TRUE(execute_parity_pipeline(req_b, h_b, res_b, &err), err);
+        CHECK_TRUE(prepare_calls == 1, "prepare_stage2_control_latent must be INVOKED once when bundle lacks stage2_control_latent");
+        CHECK_TRUE(st_b.stage_a_calls == 0, "--from-latent must skip Stage A");
+        CHECK_TRUE(res_b.stage_order == (std::vector<std::string>{"C", "B2", "D"}), "stage_order remains {C, B2, D}");
+        CHECK_TRUE(st_b.dit_calls.size() == 1 && st_b.dit_calls[0].cond != nullptr &&
+                   st_b.dit_calls[0].cond->has_stage2_control_latent &&
+                   st_b.dit_calls[0].cond->stage2_control_latent == prepared_latent,
+                   "B2 received lazily prepared stage2_control_latent");
+    }
+
+    std::cout << "[PASS 10] stage2_control_latent round-trip, legacy load, B2 ABM32 knot-pin & --from-latent prepare hook PASSED!\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -570,7 +756,8 @@ int main() {
               test_5_and_6_rv2v_and_locked_ref_audio(scratch) &&
               test_7_multilora_cfg_and_rejections(scratch) &&
               test_8_self_contained_latent_bundle_and_from_latent(scratch) &&
-              test_9_latent_media_cache_hit_and_lru(scratch);
+              test_9_latent_media_cache_hit_and_lru(scratch) &&
+              test_10_stage2_control_latent_and_pass2_controlnet(scratch);
 
     std::filesystem::remove_all(scratch, ec);
     if (!ok) return 1;
