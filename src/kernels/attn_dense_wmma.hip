@@ -569,20 +569,6 @@ void attn_dense_wmma_kernel(
     const uint32_t sw_vt      = static_cast<uint32_t>((idx16 >> 1) & 3);
     const uint32_t vt_row_off = static_cast<uint32_t>(idx16 * 64) + ph_k * 8u;
 
-    // Precompute constant LDS load offsets in prologue (zero inner-loop dynamic XOR/shift)
-    uint32_t k_off_s0[8];
-    #pragma unroll
-    for (int32_t ds = 0; ds < 8; ++ds) {
-        k_off_s0[ds] = k_row_off + ((static_cast<uint32_t>(ds) ^ sw_k) << 4);
-    }
-    uint32_t vt_off_s0[4];
-    #pragma unroll
-    for (int32_t ks = 0; ks < 4; ++ks) {
-        vt_off_s0[ks] = vt_row_off + ((static_cast<uint32_t>(ks) ^ sw_vt) << 4);
-    }
-
-    static constexpr float kDenseEarlyOutLog2 = -24.0f;
-
     auto run_pair_full = [&](uint32_t stage_bytes, int32_t ks_base) __attribute__((always_inline)) {
         i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
         i32x8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -590,7 +576,7 @@ void attn_dense_wmma_kernel(
         const uint8_t* vt_stage_ptr = smem_vt_u8 + stage_bytes;
         #pragma unroll
         for (int32_t ds = 0; ds < 8; ++ds) {
-            const uint32_t off = k_off_s0[ds];
+            const uint32_t off = k_row_off + ((static_cast<uint32_t>(ds) ^ sw_k) << 4);
             i32x2 a_k0 = lds_load_b64_off(k_stage_ptr, off);
             i32x2 a_k1 = lds_load_b64_off(k_stage_ptr, off + 2048u);
             acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
@@ -605,7 +591,7 @@ void attn_dense_wmma_kernel(
         for (int32_t r = 0; r < 8; ++r) m_i32 = max(m_i32, acc1[r]);
         const int32_t m_i32_wave = max(m_i32, swap_half_wave32_i32(m_i32));
         const float   m_pair     = static_cast<float>(m_i32_wave) * s_scale;
-        if (!wave32_any((l_i <= 0.0f) || ((m_pair - m_i) >= kDenseEarlyOutLog2))) {
+        if (!wave32_any((l_i <= 0.0f) || ((m_pair - m_i) >= kPvTauLog2))) {
             return;
         }
         if (m_pair > m_i) {
@@ -637,7 +623,7 @@ void attn_dense_wmma_kernel(
         __builtin_amdgcn_sched_barrier(0);
 
         // Interleave sub=0 P*V WMMAs (Matrix pipe) with sub=1 exp2f (SFU pipe)
-        const uint32_t vt_off0 = vt_off_s0[ks_base + 0];
+        const uint32_t vt_off0 = vt_row_off + ((static_cast<uint32_t>(ks_base + 0) ^ sw_vt) << 4);
         #pragma unroll
         for (int32_t dt = 0; dt < 4; ++dt) {
             i32x2 a_vt = lds_load_b64_off(vt_stage_ptr, vt_off0 + static_cast<uint32_t>(dt * 1024));
@@ -668,7 +654,7 @@ void attn_dense_wmma_kernel(
         p_fp8_1[1] = pack_4xf32_prob_to_fp8_e4m3(q4, q5, q6, q7);
         l_i += p_sum_local + swap_half_wave32(p_sum_local);
 
-        const uint32_t vt_off1 = vt_off_s0[ks_base + 1];
+        const uint32_t vt_off1 = vt_row_off + ((static_cast<uint32_t>(ks_base + 1) ^ sw_vt) << 4);
         __builtin_amdgcn_sched_barrier(0);
         #pragma unroll
         for (int32_t dt = 0; dt < 4; ++dt) {
@@ -685,28 +671,15 @@ void attn_dense_wmma_kernel(
         }
     };
 
-    const int32_t full_nk  = S_kv >> 6;
-    const int32_t ring_len = (full_nk > 2) ? (full_nk - 2) : 0;
-    const int32_t kb_start = (full_nk > 0) ? min(((qb128 >> 4) << 5), full_nk - 1) : 0;
-    const int32_t ring_off = (ring_len > 0 && kb_start >= 2) ? (kb_start - 2) : 0;
-
-    // 16-CTA clustered lockstep diagonal ring sweep: global sink kb=0..1, then diagonal ring [2, full_nk)
-    auto kb_of_step = [&](int32_t step) __attribute__((always_inline)) -> int32_t {
-        if (step < 2) return step;
-        int32_t r = ring_off + (step - 2);
-        if (r >= ring_len) r -= ring_len;
-        return 2 + r;
-    };
+    const int32_t full_nk = S_kv >> 6;
 
     // Fast main loop over full 64-token KV blocks (branchless clamped VMEM prefetch overlapped with WMMA)
-    for (int32_t step = 0; step < full_nk; ++step) {
-        const int32_t  cur         = step & 1;
+    for (int32_t kb = 0; kb < full_nk; ++kb) {
+        const int32_t  cur         = kb & 1;
         const int32_t  nxt         = cur ^ 1;
         const uint32_t stage_bytes = static_cast<uint32_t>(cur) << 13;
-        const bool     has_next    = (step + 1 < NK);
-        const int32_t  pf_kb       = (step + 1 < full_nk)
-                                         ? kb_of_step(step + 1)
-                                         : (has_next ? full_nk : kb_of_step(step));
+        const bool     has_next    = (kb + 1 < NK);
+        const int32_t  pf_kb       = has_next ? (kb + 1) : kb;
 
         const uint4* next_k4 = reinterpret_cast<const uint4*>(
             k_head_base + static_cast<size_t>(pf_kb) * (64 * kAttnD));

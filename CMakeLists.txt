@@ -540,9 +540,11 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_image_vae_offline.cpp")
     r9700_add_hip_executable(test_h3_image_vae_offline
         src/codecs/image_vae/h3_image_vae_probe.cpp
         src/codecs/image_vae/h3_image_vae_cpu.cpp
+        src/codecs/image_vae/h3_image_vae.cpp
         tests/test_h3_image_vae_offline.cpp
     )
     if(TARGET test_h3_image_vae_offline)
+        target_compile_definitions(test_h3_image_vae_offline PRIVATE R9700_H3_IMAGE_VAE_CPU_ONLY=1)
         target_link_libraries(test_h3_image_vae_offline PRIVATE r9700_runtime)
     endif()
 endif()

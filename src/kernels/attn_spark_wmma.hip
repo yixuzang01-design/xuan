@@ -1275,18 +1275,6 @@ void attn_spark_wmma_kernel(
     }
     float m_i = -1e30f;
     float l_i = 0.0f;
-    // K2-4: FA4 block-mean pre-anchored m_i from pooled-tail max (eliminates 90%+ of 64x v_mul_f32 rescales)
-    if constexpr (!ForceDense) {
-        if (include_tail && spark_tail_ml != nullptr) {
-            const float l_anchor = spark_tail_ml[hq_idx * 2 + 1];
-            if (l_anchor > 0.0f) {
-                const float m_anchor = spark_tail_ml[hq_idx * 2 + 0];
-                if (m_anchor > m_i) {
-                    m_i = m_anchor;
-                }
-            }
-        }
-    }
     float neg_m_shifted = 8.0f - fmaxf(m_i, -1e20f);
 
     const int8_t*  k_head_base  = k_i8    + static_cast<size_t>(h) * k_s_pad * kAttnD;

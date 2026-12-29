@@ -1413,7 +1413,8 @@ bool H3Model::init_session(
 
     const size_t branch_a_bytes = blocks_[0].workspace_bytes(
         alloc_seq_len, unique_t_count_, opts.mlp_chunk_tokens,
-        /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask);
+        /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask,
+        opts.ctrl_active);
 
     const size_t l_txt_sz = static_cast<size_t>(alloc_text_len);
     size_t max_init_stage_bytes = align256(static_cast<size_t>(alloc_seq_len) * 3 * sizeof(double));
@@ -1569,7 +1570,7 @@ bool H3Model::init_session(
     if (!blocks_[0].allocate_workspace(
             act_arena_, alloc_seq_len, unique_t_count_, shared_bws, err,
             opts.mlp_chunk_tokens, /*alloc_adaln_ws=*/false,
-            spark_exact_stride_cap_, preserve_spark_mask)) {
+            spark_exact_stride_cap_, preserve_spark_mask, opts.ctrl_active)) {
         return false;
     }
     const size_t end_branch_a = act_arena_.mark();

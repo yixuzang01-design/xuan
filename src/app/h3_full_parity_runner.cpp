@@ -182,6 +182,13 @@ using VideoEncodeFn = std::function<bool(
     std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
     std::string* err)>;
 
+using VideoControlEncodeU8Fn = std::function<bool(
+    const uint8_t* src_thwc_u8, int32_t src_t, int32_t src_h, int32_t src_w,
+    int32_t target_frames, int32_t dst_h, int32_t dst_w,
+    int32_t crop_ref_w, int32_t crop_ref_h,
+    std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
+    std::string* err)>;
+
 std::string build_encoded_prompt_extra_tag(
     const codecs::qwen3vl::H3EncodedPrompt& ep,
     const char* branch_label) {
@@ -590,7 +597,10 @@ bool encode_controlnet_latent_for_canvas(
     const VideoEncodeFn& video_encode_fn,
     std::array<int64_t, 5>& out_shape,
     std::vector<float>& out_latent,
-    std::string* err) {
+    std::string* err,
+    int32_t crop_ref_w = 0,
+    int32_t crop_ref_h = 0,
+    const VideoControlEncodeU8Fn& video_encode_u8_fn = nullptr) {
     if (ctrl_media.empty() || !fs::exists(ctrl_media)) {
         if (err) {
             *err = "ControlNet Stage-A prep requires existing control media: " + ctrl_media;
@@ -609,6 +619,9 @@ bool encode_controlnet_latent_for_canvas(
     ckin.target_height = dst_h;
     ckin.target_frames = target_frames;
     ckin.extra_tag = is_inpaint ? "inpaint_hint" : "hint_24ch";
+    if (crop_ref_w > 0 && crop_ref_h > 0 && (crop_ref_w != dst_w || crop_ref_h != dst_h)) {
+        ckin.extra_tag += ";cref=" + std::to_string(crop_ref_w) + "x" + std::to_string(crop_ref_h);
+    }
     std::string ctrl_key;
     EncodedRefVideoPayload cached_hint{};
     const bool ctrl_hit = ctrl_cache.enabled() &&
@@ -622,22 +635,33 @@ bool encode_controlnet_latent_for_canvas(
         hint_lat = std::move(cached_hint.video_latent);
         std::fprintf(stderr, "[STAGE-A-CACHE] LatentMediaCache HIT control_video [1,%d,%d,%d,%d]\n", oc, ot, oh, ow);
     } else {
-        if (!video_encode_fn) {
-            if (err) {
-                *err = "ControlNet Stage-A prep requires VideoVAE encoder for control media: " + ctrl_media;
+        if (video_encode_u8_fn) {
+            std::vector<uint8_t> raw_u8;
+            int32_t ft = 0, fh = 0, fw = 0;
+            if (!load_control_media_frames_rgb_u8(ctrl_media, target_frames, raw_u8, ft, fh, fw, err) ||
+                !video_encode_u8_fn(raw_u8.data(), ft, fh, fw, target_frames, dst_h, dst_w,
+                                    crop_ref_w, crop_ref_h, hint_lat, oc, ot, oh, ow, err)) {
+                return false;
             }
-            return false;
-        }
-        std::vector<float> raw_thwc, fitted_thwc, vae_in;
-        int32_t ft = 0, fh = 0, fw = 0;
-        if (!load_control_media_frames_rgb_f32(ctrl_media, target_frames, raw_thwc, ft, fh, fw, err) ||
-            !fit_and_upscale_control_frames(
-                raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err)) {
-            return false;
-        }
-        pack_control_thwc01_to_vae_ncthw_neg1_1(fitted_thwc.data(), target_frames, dst_h, dst_w, vae_in);
-        if (!video_encode_fn(vae_in.data(), target_frames, dst_h, dst_w, hint_lat, oc, ot, oh, ow, err)) {
-            return false;
+        } else {
+            if (!video_encode_fn) {
+                if (err) {
+                    *err = "ControlNet Stage-A prep requires VideoVAE encoder for control media: " + ctrl_media;
+                }
+                return false;
+            }
+            std::vector<float> raw_thwc, fitted_thwc, vae_in;
+            int32_t ft = 0, fh = 0, fw = 0;
+            if (!load_control_media_frames_rgb_f32(ctrl_media, target_frames, raw_thwc, ft, fh, fw, err) ||
+                !fit_and_upscale_control_frames(
+                    raw_thwc.data(), ft, fh, fw, 3, target_frames, dst_w, dst_h, fitted_thwc, err,
+                    crop_ref_w, crop_ref_h)) {
+                return false;
+            }
+            pack_control_thwc01_to_vae_ncthw_neg1_1(fitted_thwc.data(), target_frames, dst_h, dst_w, vae_in);
+            if (!video_encode_fn(vae_in.data(), target_frames, dst_h, dst_w, hint_lat, oc, ot, oh, ow, err)) {
+                return false;
+            }
         }
         if (ctrl_cache.enabled() && !ctrl_key.empty()) {
             EncodedRefVideoPayload to_put{};
@@ -692,7 +716,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
     std::shared_ptr<LiveParityTelemetry> telem,
     std::shared_ptr<SharedDitResidency> dit_residency = nullptr,
     ParityWarmContext* warm_ctx = nullptr,
-    VideoEncodeFn control_video_encode_fn = nullptr) {
+    VideoEncodeFn control_video_encode_fn = nullptr,
+    VideoControlEncodeU8Fn control_video_encode_u8_fn = nullptr) {
     TwoPassBackendHooks hooks{};
     hooks.max_allowed_post_free_delta_mib = kParityVmmPostFreeGateMiB;
     if (!dit_residency) {
@@ -700,7 +725,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         dit_residency->warm_ctx = warm_ctx;
     }
 
-    hooks.run_stage_a = [trace_sink, telem, warm_ctx, control_video_encode_fn](
+    hooks.run_stage_a = [trace_sink, telem, warm_ctx, control_video_encode_fn, control_video_encode_u8_fn](
         const FullModeExecutionPlan& plan, StageACondArtifacts& io_cond, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -859,10 +884,17 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 req.pass2_controlnet && !req.pass2_control_video_path.empty();
             if (!only_pass2_media) {
                 const int32_t t_lat = std::max<int32_t>(1, static_cast<int32_t>(val.video_latent_shape[2]));
+                const int32_t crop_ref_w = (plan.is_twopass && val.twopass_plan.has_value())
+                    ? val.twopass_plan->stage2_width
+                    : val.aligned_width;
+                const int32_t crop_ref_h = (plan.is_twopass && val.twopass_plan.has_value())
+                    ? val.twopass_plan->stage2_height
+                    : val.aligned_height;
                 if (!encode_controlnet_latent_for_canvas(
                         req, paths.video_vae_enc_path, val.aligned_width, val.aligned_height, t_lat,
                         pass1_ctrl_media, cn_is_inpaint, control_video_encode_fn,
-                        io_cond.control_latent_shape, io_cond.control_latent, err)) {
+                        io_cond.control_latent_shape, io_cond.control_latent, err,
+                        crop_ref_w, crop_ref_h, control_video_encode_u8_fn)) {
                     return false;
                 }
                 io_cond.has_control_latent = true;
@@ -899,7 +931,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                     if (!encode_controlnet_latent_for_canvas(
                             req, paths.video_vae_enc_path, dst_w_s2, dst_h_s2, t_lat_s2,
                             eff_media, cn_is_inpaint, control_video_encode_fn,
-                            io_cond.stage2_control_latent_shape, io_cond.stage2_control_latent, err)) {
+                            io_cond.stage2_control_latent_shape, io_cond.stage2_control_latent, err,
+                            dst_w_s2, dst_h_s2, control_video_encode_u8_fn)) {
                         return false;
                     }
                 }
@@ -1016,10 +1049,50 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 }
                 return ok;
             };
+            VideoControlEncodeU8Fn lazy_encode_u8 = nullptr;
+            if (use_gpu_enc) {
+                lazy_encode_u8 = [&](const uint8_t* src_u8, int32_t src_t, int32_t src_h, int32_t src_w,
+                                     int32_t target_f, int32_t dh, int32_t dw,
+                                     int32_t cref_w, int32_t cref_h,
+                                     std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
+                                     std::string* e) -> bool {
+                    const auto t_enc0 = std::chrono::steady_clock::now();
+                    if (!local_v_enc_gpu.is_loaded() && !local_v_enc_gpu.load(paths.video_vae_enc_path, e)) {
+                        return false;
+                    }
+                    if (warm_ctx && warm_ctx->dit_currently_resident()) {
+                        size_t free_b = 0, total_b = 0;
+                        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (6ULL << 30)) {
+                            warm_ctx->release_gpu_residency();
+                        }
+                    }
+                    hipStream_t s = gpu_backend_compute_stream();
+                    if (s == nullptr) {
+                        if (e) *e = "Persistent compute stream is null in VideoVaeEncoderGpu (A_ctrl2_u8)";
+                        return false;
+                    }
+                    used_gpu_enc = true;
+                    VmmPool& pool = gpu_backend_vmm_pool();
+                    bool ok = local_v_enc_gpu.encode_control_video_u8_vmm(
+                        pool, src_u8, src_t, src_h, src_w, target_f, dh, dw,
+                        cref_w, cref_h, out_lat, oc, ot, oh, ow, s, e);
+                    ok = ok && sync_persistent_streams();
+                    if (telem) telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
+                    local_v_enc_gpu.release_gpu();
+                    pool.release_stage();
+                    if (ok) {
+                        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+                        std::fprintf(stderr, "[STAGE-A-CTRL2-ENC] VideoVaeEncoderGpu(u8) T=%d %dx%d -> [1,%d,%d,%d,%d] in %.2f ms\n",
+                                     target_f, dw, dh, oc, ot, oh, ow, ms);
+                    }
+                    return ok;
+                };
+            }
             enc_ok = encode_controlnet_latent_for_canvas(
                 req, paths.video_vae_enc_path, dst_w, dst_h, t_lat,
                 eff_media, is_inpaint, lazy_encode,
-                io_cond.stage2_control_latent_shape, io_cond.stage2_control_latent, err);
+                io_cond.stage2_control_latent_shape, io_cond.stage2_control_latent, err,
+                dst_w, dst_h, lazy_encode_u8);
             local_v_enc_gpu.release_gpu();
         }
         (void)sync_persistent_streams();
@@ -1192,6 +1265,24 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             max_topk_hint = std::max(max_topk_hint, kDefaultOutlierB2Topk);
         }
 
+        const std::vector<uint8_t>* pass_cn_active_steps = nullptr;
+        if (plan.validated.controlnet_active) {
+            if (ctx.pass_index == 1) {
+                pass_cn_active_steps = &plan.validated.controlnet_active_steps;
+            } else if (ctx.pass_index == 2 && plan.request.pass2_controlnet &&
+                       plan.validated.twopass_plan.has_value()) {
+                pass_cn_active_steps = &plan.validated.twopass_plan->stage2_controlnet_active_steps;
+            }
+        }
+        const float eff_cn_strength = (ctx.pass_index == 1)
+            ? plan.request.control_strength
+            : plan.request.effective_pass2_control_strength();
+        const bool cn_has_active_step =
+            (pass_cn_active_steps != nullptr) &&
+            std::any_of(pass_cn_active_steps->begin(), pass_cn_active_steps->end(),
+                        [](uint8_t x) { return x != 0u; });
+        const bool cn_enabled_this_pass = cn_has_active_step && (eff_cn_strength > 0.0f);
+
         H3ModelLoadOptions lo{};
         lo.model_path = paths.dit_path;
         lo.reuse_kv = run_cfg.reuse_kv;
@@ -1207,6 +1298,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.outlier_layer_protect = plan.request.outlier_protect;
         lo.outlier_qk_threshold = kDefaultOutlierQkThreshold;
         lo.outlier_b2_topk = kDefaultOutlierB2Topk;
+        lo.ctrl_active = cn_enabled_this_pass;
 
         const int32_t eff_dense = std::clamp(run_cfg.dense_steps, 0, run_cfg.steps);
         std::fprintf(stderr,
@@ -1245,24 +1337,10 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             return false;
         }
 
-        const std::vector<uint8_t>* pass_cn_active_steps = nullptr;
-        if (plan.validated.controlnet_active) {
-            if (ctx.pass_index == 1) {
-                pass_cn_active_steps = &plan.validated.controlnet_active_steps;
-            } else if (ctx.pass_index == 2 && plan.request.pass2_controlnet &&
-                       plan.validated.twopass_plan.has_value()) {
-                pass_cn_active_steps = &plan.validated.twopass_plan->stage2_controlnet_active_steps;
-            }
-        }
-        const float eff_cn_strength = (ctx.pass_index == 1)
-            ? plan.request.control_strength
-            : plan.request.effective_pass2_control_strength();
-        const bool cn_has_active_step =
-            (pass_cn_active_steps != nullptr) &&
-            std::any_of(pass_cn_active_steps->begin(), pass_cn_active_steps->end(),
-                        [](uint8_t x) { return x != 0u; });
-        const bool cn_enabled_this_pass = cn_has_active_step && (eff_cn_strength > 0.0f);
         H3ControlNetGpu ctrl;
+        const bool keep_cn_pinned_for_b2 =
+            (ctx.pass_index == 1 && plan.is_twopass && plan.request.pass2_controlnet);
+        ctrl.set_keep_pinned_cache_for_b2(keep_cn_pinned_for_b2);
         struct ControlNetDetachGuard {
             H3Model* model = nullptr;
             H3ControlNetGpu* ctrl = nullptr;
@@ -1324,7 +1402,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 static_cast<size_t>(vt) *
                 static_cast<size_t>((lh + 1) / 2) *
                 static_cast<size_t>((lw + 1) / 2);
-            const size_t embed_est_bytes = n_vid_tokens * hidden_sz * sizeof(__hip_bfloat16);
+            const size_t embed_est_bytes = n_vid_tokens * 196ULL * sizeof(float);
             const size_t max_branch_seq = static_cast<size_t>(std::max<int32_t>(
                 0, use_cfg ? std::max(model.seq_len(), model.uncond_seq_len()) : model.seq_len()));
             const size_t stream_est_bytes =
@@ -1728,8 +1806,47 @@ int execute_full_h3_parity_render(
         return ok;
     };
 
+    VideoControlEncodeU8Fn run_control_video_encode_u8 = nullptr;
+    if (use_gpu_enc) {
+        run_control_video_encode_u8 = [&](const uint8_t* src_u8, int32_t src_t, int32_t src_h, int32_t src_w,
+                                          int32_t target_f, int32_t dh, int32_t dw,
+                                          int32_t cref_w, int32_t cref_h,
+                                          std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
+                                          std::string* e) -> bool {
+            const auto t_enc0 = std::chrono::steady_clock::now();
+            if (!gpu_backend_ensure_baseline(e)) return false;
+            if (warm_ctx && warm_ctx->dit_currently_resident()) {
+                size_t free_b = 0, total_b = 0;
+                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (6ULL << 30)) {
+                    warm_ctx->release_gpu_residency();
+                }
+            }
+            hipStream_t s = gpu_backend_compute_stream();
+            if (s == nullptr) {
+                if (e) *e = "Persistent compute stream is null in VideoVaeEncoderGpu(u8)";
+                return false;
+            }
+            const int64_t pf0 = gpu_backend_read_pf_count();
+            VmmPool& pool = gpu_backend_vmm_pool();
+            bool ok = v_enc_gpu.encode_control_video_u8_vmm(
+                pool, src_u8, src_t, src_h, src_w, target_f, dh, dw,
+                cref_w, cref_h, out_lat, oc, ot, oh, ow, s, e);
+            ok = ok && sync_persistent_streams();
+            telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
+            v_enc_gpu.release_gpu();
+            pool.release_stage();
+            telem->add_pf_delta(0, pf0, gpu_backend_read_pf_count());
+            if (ok) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count();
+                std::fprintf(stderr, "[STAGE-A-ENC] VideoVaeEncoderGpu(u8) T=%d %dx%d -> [1,%d,%d,%d,%d] in %.2f ms\n",
+                             target_f, dw, dh, oc, ot, oh, ow, ms);
+            }
+            return ok;
+        };
+    }
+
     bcfg.external_hook_overrides = make_gpu_parity_backend_hooks_impl(
-        &res, telem, dit_residency, warm_ctx, run_video_encode);
+        &res, telem, dit_residency, warm_ctx, run_video_encode, run_control_video_encode_u8);
 
     auto run_audio_encode = [&](const float* wave_2xn, int32_t samples,
                                 std::vector<float>& out_lat, int32_t& oc, int32_t& os, int32_t& ot,
@@ -1878,6 +1995,7 @@ int execute_full_h3_parity_render(
     const int64_t pf_before_all = gpu_backend_read_pf_count();
     Tier1ParityBridge bridge(std::move(bcfg));
     const bool exec_ok = bridge.execute_plan(plan, res, err);
+    H3ControlNetGpu::release_shared_pinned_cache();
     const int64_t pf_after_all = gpu_backend_read_pf_count();
     const uint64_t total_pf_delta = (pf_after_all > pf_before_all)
         ? static_cast<uint64_t>(pf_after_all - pf_before_all)

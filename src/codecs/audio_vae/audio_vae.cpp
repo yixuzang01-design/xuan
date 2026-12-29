@@ -250,6 +250,8 @@ __attribute__((weak)) void launch_snake_beta_f32(
     const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, hipStream_t) {}
 __attribute__((weak)) void launch_downsample1d_kaiser_f32(
     const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, hipStream_t) {}
+__attribute__((weak)) void launch_act1d_fused_f32(
+    const float*, const float*, const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, hipStream_t) {}
 __attribute__((weak)) void launch_add_inplace_f32(float*, const float*, int64_t, hipStream_t) {}
 __attribute__((weak)) void launch_scale_inplace_f32(float*, float, int64_t, hipStream_t) {}
 __attribute__((weak)) void launch_add_scale_inplace_f32(float*, const float*, float, int64_t, hipStream_t) {}

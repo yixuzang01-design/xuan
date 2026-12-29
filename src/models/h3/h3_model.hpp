@@ -43,6 +43,7 @@ struct H3ModelLoadOptions {
     bool outlier_layer_protect = false;
     float outlier_qk_threshold = 50.0f;
     float outlier_b2_topk = 0.38f;
+    bool ctrl_active = false;
 };
 
 struct H3OracleStepInputs {

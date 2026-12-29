@@ -210,15 +210,17 @@ void ref_kv_partial_stats_kernel(
     const __hip_bfloat16* __restrict__ v_bf16,
     int64_t row_stride,
     float* __restrict__ partial_ksum,
+    float* __restrict__ partial_vsum,
     float* __restrict__ partial_vmax,
+    float* __restrict__ partial_vmin,
     int32_t chunk_rows,
     int32_t H,
     int32_t stat_slot_base,
     int32_t stat_slots)
 {
     namespace ad = r9700::kernels::attn_detail;
-    __shared__ float smem_ks[16][ad::kAttnD];
-    __shared__ float smem_vm[16][ad::kAttnD];
+    __shared__ float smem_a[16][ad::kAttnD];
+    __shared__ float smem_b[16][ad::kAttnD];
 
     const int32_t local_slot = static_cast<int32_t>(blockIdx.x);
     const int32_t out_slot   = stat_slot_base + local_slot;
@@ -228,8 +230,10 @@ void ref_kv_partial_stats_kernel(
     const int32_t col8       = (tid & 15) * 8;
 
     const int64_t hd_off = static_cast<int64_t>(h) * ad::kAttnD + col8;
-    float k_acc[8]  = {0, 0, 0, 0, 0, 0, 0, 0};
-    float v_amax[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float k_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float v_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float v_max[8] = {-1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f, -1e30f};
+    float v_min[8] = { 1e30f,  1e30f,  1e30f,  1e30f,  1e30f,  1e30f,  1e30f,  1e30f};
 
     const int32_t rows_per_slot = (chunk_rows > 0) ? ((chunk_rows + stat_slots - 1) / stat_slots) : 0;
     const int32_t t_start = local_slot * rows_per_slot;
@@ -243,27 +247,48 @@ void ref_kv_partial_stats_kernel(
         const __hip_bfloat16* vp = reinterpret_cast<const __hip_bfloat16*>(&vr);
         #pragma unroll
         for (int32_t c = 0; c < 8; ++c) {
-            k_acc[c]  += static_cast<float>(kp[c]);
-            v_amax[c]  = fmaxf(v_amax[c], fabsf(static_cast<float>(vp[c])));
+            float vv = static_cast<float>(vp[c]);
+            k_acc[c] += static_cast<float>(kp[c]);
+            v_acc[c] += vv;
+            v_max[c]  = fmaxf(v_max[c], vv);
+            v_min[c]  = fminf(v_min[c], vv);
         }
     }
+    const size_t out_off = (static_cast<size_t>(out_slot) * H + h) * ad::kAttnD + tid;
     #pragma unroll
     for (int32_t c = 0; c < 8; ++c) {
-        smem_ks[sub_r][col8 + c] = k_acc[c];
-        smem_vm[sub_r][col8 + c] = v_amax[c];
+        smem_a[sub_r][col8 + c] = k_acc[c];
+        smem_b[sub_r][col8 + c] = v_acc[c];
     }
     ad::lds_barrier_gfx12();
     if (tid < ad::kAttnD) {
         float ks = 0.0f;
-        float vm = 0.0f;
+        float vs = 0.0f;
         #pragma unroll
         for (int32_t r = 0; r < 16; ++r) {
-            ks += smem_ks[r][tid];
-            vm  = fmaxf(vm, smem_vm[r][tid]);
+            ks += smem_a[r][tid];
+            vs += smem_b[r][tid];
         }
-        const size_t out_off = (static_cast<size_t>(out_slot) * H + h) * ad::kAttnD + tid;
         partial_ksum[out_off] = ks;
-        partial_vmax[out_off] = vm;
+        partial_vsum[out_off] = vs;
+    }
+    ad::lds_barrier_gfx12();
+    #pragma unroll
+    for (int32_t c = 0; c < 8; ++c) {
+        smem_a[sub_r][col8 + c] = v_max[c];
+        smem_b[sub_r][col8 + c] = v_min[c];
+    }
+    ad::lds_barrier_gfx12();
+    if (tid < ad::kAttnD) {
+        float vm_hi = -1e30f;
+        float vm_lo =  1e30f;
+        #pragma unroll
+        for (int32_t r = 0; r < 16; ++r) {
+            vm_hi = fmaxf(vm_hi, smem_a[r][tid]);
+            vm_lo = fminf(vm_lo, smem_b[r][tid]);
+        }
+        partial_vmax[out_off] = vm_hi;
+        partial_vmin[out_off] = vm_lo;
     }
 }
 
@@ -654,7 +679,8 @@ int main() {
             dim3 stats_grid(static_cast<uint32_t>(ad::kStatChunks), static_cast<uint32_t>(H), 1);
             ref_kv_partial_stats_kernel<<<stats_grid, 256, 0, nullptr>>>(
                 d_qkv_ref + inner, d_qkv_ref + 2 * inner, qkv_stride,
-                ws_ref.partial_ksum, ws_ref.partial_vmax, S_test, H, 0, ad::kStatChunks);
+                ws_ref.partial_ksum, ws_ref.partial_vsum, ws_ref.partial_vmax, ws_ref.partial_vmin,
+                S_test, H, 0, ad::kStatChunks);
             dim3 q_grid(static_cast<uint32_t>(nq_act), static_cast<uint32_t>(H), 1);
             if (write_q_blk_mean) {
                 ref_preprocess_q_kernel<true><<<q_grid, 256, 0, nullptr>>>(
@@ -724,26 +750,41 @@ int main() {
                 act_qi8_ref.data(), act_qs_ref.data(),
                 H * act_rows_per_h, D);
 
-            // Compare reduced partial_ksum and partial_vmax across all 128 stat slots
+            // Compare reduced partial_ksum, partial_vsum, partial_vmax, partial_vmin across all 128 stat slots
             const size_t pstat_n = static_cast<size_t>(ad::kStatChunks) * H * D;
-            std::vector<float> h_ks_ref(pstat_n), h_ks_fus(pstat_n), h_vm_ref(pstat_n), h_vm_fus(pstat_n);
+            std::vector<float> h_ks_ref(pstat_n), h_ks_fus(pstat_n);
+            std::vector<float> h_vs_ref(pstat_n), h_vs_fus(pstat_n);
+            std::vector<float> h_vm_ref(pstat_n), h_vm_fus(pstat_n);
+            std::vector<float> h_vn_ref(pstat_n), h_vn_fus(pstat_n);
             HIP_CHECK(hipMemcpy(h_ks_ref.data(), ws_ref.partial_ksum, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
             HIP_CHECK(hipMemcpy(h_ks_fus.data(), ws_fus.partial_ksum, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_vs_ref.data(), ws_ref.partial_vsum, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_vs_fus.data(), ws_fus.partial_vsum, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
             HIP_CHECK(hipMemcpy(h_vm_ref.data(), ws_ref.partial_vmax, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
             HIP_CHECK(hipMemcpy(h_vm_fus.data(), ws_fus.partial_vmax, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_vn_ref.data(), ws_ref.partial_vmin, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(h_vn_fus.data(), ws_fus.partial_vmin, pstat_n * sizeof(float), hipMemcpyDeviceToHost));
             std::vector<float> red_ks_ref(inner, 0.0f), red_ks_fus(inner, 0.0f);
-            std::vector<float> red_vm_ref(inner, 0.0f), red_vm_fus(inner, 0.0f);
+            std::vector<float> red_vs_ref(inner, 0.0f), red_vs_fus(inner, 0.0f);
+            std::vector<float> red_vm_ref(inner, -1e30f), red_vm_fus(inner, -1e30f);
+            std::vector<float> red_vn_ref(inner,  1e30f), red_vn_fus(inner,  1e30f);
             for (int32_t slot = 0; slot < ad::kStatChunks; ++slot) {
                 for (int32_t idx = 0; idx < inner; ++idx) {
                     const size_t off = static_cast<size_t>(slot) * inner + idx;
                     red_ks_ref[idx] += h_ks_ref[off];
                     red_ks_fus[idx] += h_ks_fus[off];
+                    red_vs_ref[idx] += h_vs_ref[off];
+                    red_vs_fus[idx] += h_vs_fus[off];
                     red_vm_ref[idx]  = std::max(red_vm_ref[idx], h_vm_ref[off]);
                     red_vm_fus[idx]  = std::max(red_vm_fus[idx], h_vm_fus[off]);
+                    red_vn_ref[idx]  = std::min(red_vn_ref[idx], h_vn_ref[off]);
+                    red_vn_fus[idx]  = std::min(red_vn_fus[idx], h_vn_fus[off]);
                 }
             }
             auto mks = compute_f32_metrics(red_ks_fus.data(), red_ks_ref.data(), inner);
+            auto mvs = compute_f32_metrics(red_vs_fus.data(), red_vs_ref.data(), inner);
             auto mvm = compute_f32_metrics(red_vm_fus.data(), red_vm_ref.data(), inner);
+            auto mvn = compute_f32_metrics(red_vn_fus.data(), red_vn_ref.data(), inner);
 
             double qbm_rel_l2 = 0.0;
             if (write_q_blk_mean) {
@@ -762,13 +803,13 @@ int main() {
                 qbm_rel_l2 = compute_f32_metrics(act_qbm_fus.data(), act_qbm_ref.data(), act_qbm_ref.size()).rel_l2;
             }
 
-            std::printf("[R2-3 FusedQK S=%d q0=%d blk=%d] K_relL2=%.3e V_max=%.1e Q_exact=%.3f%% Q_sc=%.3e Q_blk=%.3e ksum=%.3e vmax=%.1e pad=%s\n",
+            std::printf("[R2-3 FusedQK S=%d q0=%d blk=%d] K_relL2=%.3e V_max=%.1e Q_exact=%.3f%% Q_sc=%.3e Q_blk=%.3e ksum=%.3e vsum=%.3e vmax=%.1e vmin=%.1e pad=%s\n",
                         S_test, q_row_start, write_q_blk_mean ? 1 : 0,
                         mk.rel_l2, mv.max_abs, qm.exact_pct, qm.scale_rel_l2, qbm_rel_l2,
-                        mks.rel_l2, mvm.max_abs, pad_ok ? "OK" : "FAIL");
+                        mks.rel_l2, mvs.rel_l2, mvm.max_abs, mvn.max_abs, pad_ok ? "OK" : "FAIL");
             if (mk.rel_l2 > 1e-6 || mv.max_abs > 0.0 || qm.exact_pct < 99.99 ||
                 qm.scale_rel_l2 > 1e-6 || qbm_rel_l2 > 1e-5 || mks.rel_l2 > 1e-5 ||
-                mvm.max_abs > 0.0 || !pad_ok) {
+                mvs.rel_l2 > 1e-5 || mvm.max_abs > 0.0 || mvn.max_abs > 0.0 || !pad_ok) {
                 all_pass = false;
             }
 
@@ -870,7 +911,8 @@ int main() {
             dim3 stats_grid(static_cast<uint32_t>(ad::kStatChunks), static_cast<uint32_t>(H), 1);
             ref_kv_partial_stats_kernel<<<stats_grid, 256, 0, nullptr>>>(
                 d_qkv_ref + inner, d_qkv_ref + 2 * inner, qkv_stride,
-                kv_ref.partial_ksum, kv_ref.partial_vmax, S_orc, H, 0, ad::kStatChunks);
+                kv_ref.partial_ksum, kv_ref.partial_vsum, kv_ref.partial_vmax, kv_ref.partial_vmin,
+                S_orc, H, 0, ad::kStatChunks);
 
             // Chunked 1-pass K: [0..600) in slots [0..32), [600..1024) in slots [32..64), empty in [64..128)
             const int32_t c0 = 600;
@@ -1101,7 +1143,8 @@ int main() {
                 dim3 sg(static_cast<uint32_t>(ad::kStatChunks), static_cast<uint32_t>(H), 1);
                 ref_kv_partial_stats_kernel<<<sg, 256, 0, st>>>(
                     d_qkv + inner, d_qkv + 2 * inner, qkv_stride,
-                    ws.partial_ksum, ws.partial_vmax, S_b, H, 0, ad::kStatChunks);
+                    ws.partial_ksum, ws.partial_vsum, ws.partial_vmax, ws.partial_vmin,
+                    S_b, H, 0, ad::kStatChunks);
                 dim3 qg(static_cast<uint32_t>(nq), static_cast<uint32_t>(H), 1);
                 ref_preprocess_q_kernel<true><<<qg, 256, 0, st>>>(
                     d_qkv, qkv_stride, ws.q_i8, ws.q_scale, ws.q_blk_mean, S_b, nq, 0);

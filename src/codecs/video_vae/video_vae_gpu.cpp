@@ -328,8 +328,13 @@ bool decode_video_vae_latents_core(
     }
     const int32_t chunk_dec = tok_chunk * pt;
 
-    const SpatialTilePlan tiles_h = plan_spatial_tiles(out_height, cfg.tile_size, cfg.tile_overlap_min, p);
-    const SpatialTilePlan tiles_w = plan_spatial_tiles(out_width, cfg.tile_size, cfg.tile_overlap_min, p);
+    int32_t tile_overlap_min = cfg.tile_overlap_min;
+    if (const char* ov_env = std::getenv("R9700_VAE_TILE_OVERLAP_MIN"); ov_env && *ov_env) {
+        int32_t parsed = std::atoi(ov_env);
+        if (parsed >= 0 && parsed < cfg.tile_size) tile_overlap_min = parsed;
+    }
+    const SpatialTilePlan tiles_h = plan_spatial_tiles(out_height, cfg.tile_size, tile_overlap_min, p);
+    const SpatialTilePlan tiles_w = plan_spatial_tiles(out_width, cfg.tile_size, tile_overlap_min, p);
     const int32_t nh = static_cast<int32_t>(tiles_h.starts.size());
     const int32_t nw = static_cast<int32_t>(tiles_w.starts.size());
     const size_t frame_elems = static_cast<size_t>(out_height) * out_width * cfg.out_channels;

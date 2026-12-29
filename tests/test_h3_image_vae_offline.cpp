@@ -131,8 +131,10 @@ def dec_tile(z_chw):
     x = torch.cat([x, w["decoder.register_tokens"].squeeze(0), torch.zeros(1, D)], dim=0)
     rot_d = Dh // 2; ax_d = rot_d // 2
     inv = 1.0 / (100.0 ** (torch.arange(0, ax_d, 2, dtype=torch.float32) / ax_d))
-    gy, gx = torch.meshgrid(torch.arange(lh, dtype=torch.float32), torch.arange(lw, dtype=torch.float32), indexing="ij")
-    ang = torch.cat([torch.cat([gy.reshape(-1, 1) * inv, gx.reshape(-1, 1) * inv], dim=-1), torch.zeros(Nreg + 1, rot_d // 2)], dim=0)
+    cy = 2.0 * ((torch.arange(lh, dtype=torch.float32) + 0.5) / float(lh)) - 1.0
+    cx = 2.0 * ((torch.arange(lw, dtype=torch.float32) + 0.5) / float(lw)) - 1.0
+    gy, gx = torch.meshgrid(cy, cx, indexing="ij")
+    ang = torch.cat([torch.cat([(2.0 * torch.pi) * gy.reshape(-1, 1) * inv, (2.0 * torch.pi) * gx.reshape(-1, 1) * inv], dim=-1), torch.zeros(Nreg + 1, rot_d // 2)], dim=0)
     cs, sn = ang.cos().unsqueeze(1), ang.sin().unsqueeze(1)
     for i in range(2):
         p = f"decoder.transformer_blocks.{i}."
@@ -164,8 +166,11 @@ def dec_full(z_norm, tiled):
     return (raw * st + mn).clamp(0.0, 1.0)
 
 def cconv(x, wn, bn, stride=1):
-    wt = w[wn].sum(dim=2); b = w[bn]
-    return F.conv2d(F.pad(x, (0, 1, 0, 1)), wt, b, stride=2) if stride == 2 else F.conv2d(x, wt, b, padding=wt.shape[-1]//2)
+    wt = w[wn][:, :, -1, :, :]; b = w[bn]
+    if stride == 2:
+        return F.conv2d(F.pad(x, (0, 1, 0, 1), mode="reflect"), wt, b, stride=2)
+    p = wt.shape[-1] // 2
+    return F.conv2d(F.pad(x, (p, p, p, p), mode="reflect") if p > 0 else x, wt, b, padding=0)
 
 def enc_tile(img):
     h = cconv(img.unsqueeze(0), "encoder.conv_in.weight", "encoder.conv_in.bias")
@@ -179,6 +184,8 @@ def enc_tile(img):
     return cconv(h, "quant_conv.weight", "quant_conv.bias").squeeze(0)
 
 def enc_full(img, tiled):
+    mn = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1); st = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+    img = ((img * 0.5 + 0.5) - mn) / st
     _, Hh, Ww = img.shape
     if not tiled or (Hh <= 256 and Ww <= 256): mom = enc_tile(img)
     else:
