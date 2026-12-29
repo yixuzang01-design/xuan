@@ -238,7 +238,8 @@ void ctrl_scatter_init_stream_vec8_kernel(
     int32_t hidden,
     int32_t row_offset,
     int32_t video_start,
-    const int32_t* __restrict__ d_perm_idx)
+    const int32_t* __restrict__ d_perm_idx,
+    int32_t embed_base_vid_row)
 {
     const int32_t vcol = static_cast<int32_t>(blockIdx.x) * THREADS + static_cast<int32_t>(threadIdx.x);
     const int32_t hidden_vec8 = hidden >> 3;
@@ -260,7 +261,7 @@ void ctrl_scatter_init_stream_vec8_kernel(
         uint4 val;
         if (kind == 2u) {
             const int32_t lin_row = d_perm_idx ? d_perm_idx[global_row] : global_row;
-            const int32_t vid_row = lin_row - video_start;
+            const int32_t vid_row = (lin_row - video_start) - embed_base_vid_row;
             val = embed_v4[static_cast<int64_t>(vid_row) * hidden_vec8 + vcol];
         } else if (kind == 1u) {
             val = zbias_v4[vcol];
@@ -282,7 +283,8 @@ void ctrl_scatter_init_stream_scalar_kernel(
     int32_t hidden,
     int32_t row_offset,
     int32_t video_start,
-    const int32_t* __restrict__ d_perm_idx)
+    const int32_t* __restrict__ d_perm_idx,
+    int32_t embed_base_vid_row)
 {
     const int32_t col = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
     if (col >= hidden) return;
@@ -296,7 +298,8 @@ void ctrl_scatter_init_stream_scalar_kernel(
         __hip_bfloat16 val;
         if (kind == 2u) {
             const int32_t lin_row = d_perm_idx ? d_perm_idx[global_row] : global_row;
-            val = d_ctrl_embed[static_cast<int64_t>(lin_row - video_start) * hidden + col];
+            const int32_t vid_row = (lin_row - video_start) - embed_base_vid_row;
+            val = d_ctrl_embed[static_cast<int64_t>(vid_row) * hidden + col];
         } else if (kind == 1u) {
             val = d_ctrl_zero_bias[col];
         } else {
@@ -571,7 +574,8 @@ void launch_ctrl_scatter_init_stream_bf16(
     int32_t row_offset,
     int32_t video_start,
     hipStream_t stream,
-    const int32_t* d_perm_idx)
+    const int32_t* d_perm_idx,
+    int32_t embed_base_vid_row)
 {
     if (c_len <= 0 || hidden <= 0) return;
     const uintptr_t align_mask =
@@ -587,20 +591,20 @@ void launch_ctrl_scatter_init_stream_bf16(
                 (ctrl_scatter_init_stream_vec8_kernel<224, 4>),
                 dim3(static_cast<uint32_t>(vec_cols / 224), blocks_y, 1u), dim3(224u), 0, stream,
                 d_h_work, d_ctrl_embed, d_ctrl_zero_bias, d_row_kind, out_c_init,
-                c_len, hidden, row_offset, video_start, d_perm_idx);
+                c_len, hidden, row_offset, video_start, d_perm_idx, embed_base_vid_row);
         } else {
             hipLaunchKernelGGL(
                 (ctrl_scatter_init_stream_vec8_kernel<256, 4>),
                 dim3(static_cast<uint32_t>((vec_cols + 255) / 256), blocks_y, 1u), dim3(256u), 0, stream,
                 d_h_work, d_ctrl_embed, d_ctrl_zero_bias, d_row_kind, out_c_init,
-                c_len, hidden, row_offset, video_start, d_perm_idx);
+                c_len, hidden, row_offset, video_start, d_perm_idx, embed_base_vid_row);
         }
     } else {
         hipLaunchKernelGGL(
             ctrl_scatter_init_stream_scalar_kernel,
             dim3(static_cast<uint32_t>((hidden + 255) / 256), blocks_y, 1u), dim3(256u), 0, stream,
             d_h_work, d_ctrl_embed, d_ctrl_zero_bias, d_row_kind, out_c_init,
-            c_len, hidden, row_offset, video_start, d_perm_idx);
+            c_len, hidden, row_offset, video_start, d_perm_idx, embed_base_vid_row);
     }
 }
 
@@ -702,6 +706,51 @@ void ctrl_fill_bf16_kernel(
     }
 }
 
+__global__ __launch_bounds__(256, 4)
+void ctrl_gather_perm_patches_f32_kernel(
+    const float* __restrict__ d_ctrl_patches,
+    const uint8_t* __restrict__ d_row_kind,
+    const int32_t* __restrict__ d_perm_idx,
+    float* __restrict__ out_patches_f32,
+    int32_t c_len,
+    int32_t in_dim,
+    int32_t row_offset,
+    int32_t video_start,
+    int32_t n_vid_tokens)
+{
+    const int64_t total = static_cast<int64_t>(c_len) * static_cast<int64_t>(in_dim);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * 256LL;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * 256LL + threadIdx.x; idx < total; idx += stride) {
+        const int32_t local_row = static_cast<int32_t>(idx / in_dim);
+        const int32_t col = static_cast<int32_t>(idx - static_cast<int64_t>(local_row) * in_dim);
+        const int32_t global_row = row_offset + local_row;
+        float v = 0.0f;
+        if (d_row_kind[global_row] == 2u) {
+            const int32_t lin_row = d_perm_idx[global_row];
+            const int32_t vid_row = lin_row - video_start;
+            if (vid_row >= 0 && vid_row < n_vid_tokens) {
+                v = d_ctrl_patches[static_cast<int64_t>(vid_row) * in_dim + col];
+            }
+        }
+        out_patches_f32[idx] = v;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void ctrl_interleave_scale_64_f32_kernel(
+    const float* __restrict__ src_scale,
+    float* __restrict__ dst_scale,
+    int32_t N)
+{
+    const int32_t dst_i = static_cast<int32_t>(blockIdx.x) * 256 + static_cast<int32_t>(threadIdx.x);
+    if (dst_i >= N) return;
+    const int32_t F = N >> 1;
+    const int32_t tile = dst_i >> 7;
+    const int32_t in_tile = dst_i & 127;
+    const int32_t src_i = (in_tile < 64) ? (tile * 64 + in_tile) : (F + tile * 64 + (in_tile - 64));
+    dst_scale[dst_i] = src_scale[src_i];
+}
+
 } // namespace
 
 void launch_ctrl_fill_bf16(
@@ -717,6 +766,45 @@ void launch_ctrl_fill_bf16(
         ctrl_fill_bf16_kernel,
         dim3(blocks), dim3(256u), 0, stream,
         dst_bf16, v, N);
+}
+
+void launch_ctrl_gather_perm_patches_f32(
+    const float* d_ctrl_patches,
+    const uint8_t* d_row_kind,
+    const int32_t* d_perm_idx,
+    float* out_patches_f32,
+    int32_t c_len,
+    int32_t in_dim,
+    int32_t row_offset,
+    int32_t video_start,
+    int32_t n_vid_tokens,
+    hipStream_t stream)
+{
+    if (!d_ctrl_patches || !d_row_kind || !d_perm_idx || !out_patches_f32 || c_len <= 0 || in_dim <= 0) {
+        return;
+    }
+    const int64_t total = static_cast<int64_t>(c_len) * static_cast<int64_t>(in_dim);
+    const int64_t needed = (total + 255LL) / 256LL;
+    const uint32_t blocks = static_cast<uint32_t>(needed > 65535LL ? 65535LL : needed);
+    hipLaunchKernelGGL(
+        ctrl_gather_perm_patches_f32_kernel,
+        dim3(blocks), dim3(256u), 0, stream,
+        d_ctrl_patches, d_row_kind, d_perm_idx, out_patches_f32,
+        c_len, in_dim, row_offset, video_start, n_vid_tokens);
+}
+
+void launch_ctrl_interleave_scale_64_f32(
+    const float* src_scale,
+    float* dst_scale,
+    int32_t N,
+    hipStream_t stream)
+{
+    if (!src_scale || !dst_scale || N <= 0 || (N & 127) != 0) return;
+    const uint32_t blocks = static_cast<uint32_t>((N + 255) / 256);
+    hipLaunchKernelGGL(
+        ctrl_interleave_scale_64_f32_kernel,
+        dim3(blocks), dim3(256u), 0, stream,
+        src_scale, dst_scale, N);
 }
 
 } // namespace r9700::models::h3
