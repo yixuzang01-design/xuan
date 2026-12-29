@@ -134,6 +134,125 @@ int32_t find_timestep_index(const std::vector<float>& unique_t, float val) {
     return best;
 }
 
+// Apply ControlNet knot pinning to a strictly decreasing base-clock grid [b_0 -> ... -> 0.0].
+// v0.5.0 fix: never snap the final interior knot (k == steps - 1) onto bp, which for end=0.85
+// (bp=0.15) would force 3/3 steps to run ControlNet (sigma_end <= sv) and trigger a history reset
+// dropping the final step to 1st-order Euler. Instead, ensure grid[steps - 1] stays strictly below
+// bp without marking pinned[steps - 1].
+void apply_knot_pins_to_grid(
+    std::vector<double>& grid,
+    const std::vector<float>& knot_pin_b_values,
+    std::vector<bool>& pinned) {
+    const int32_t steps = static_cast<int32_t>(grid.size()) - 1;
+    pinned.assign(grid.size(), false);
+    if (knot_pin_b_values.empty() || steps < 2) {
+        return;
+    }
+    const double b0 = grid.front();
+    std::vector<double> valid_pins;
+    valid_pins.reserve(knot_pin_b_values.size());
+    for (float bp : knot_pin_b_values) {
+        if (std::isfinite(bp) && static_cast<double>(bp) > 1e-9 && static_cast<double>(bp) < b0 - 1e-9) {
+            valid_pins.push_back(static_cast<double>(bp));
+        }
+    }
+    // Sort descending and deduplicate near-identical pin requests.
+    std::sort(valid_pins.begin(), valid_pins.end(), std::greater<double>());
+    valid_pins.erase(
+        std::unique(valid_pins.begin(), valid_pins.end(),
+                    [](double a, double b) { return std::fabs(a - b) <= 1e-9; }),
+        valid_pins.end());
+
+    for (double bp : valid_pins) {
+        int32_t best_k = -1;
+        double best_dist = std::numeric_limits<double>::infinity();
+        for (int32_t k = 1; k < steps; ++k) {
+            if (pinned[static_cast<size_t>(k)]) {
+                if (std::fabs(grid[static_cast<size_t>(k)] - bp) <= 1e-9) {
+                    best_k = k;
+                    break;
+                }
+                continue;
+            }
+            // Preserve strict monotonicity against adjacent grid points.
+            if (bp < grid[static_cast<size_t>(k - 1)] - 1e-9 &&
+                bp > grid[static_cast<size_t>(k + 1)] + 1e-9) {
+                const double d = std::fabs(grid[static_cast<size_t>(k)] - bp);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best_k = k;
+                }
+            }
+        }
+        if (best_k == steps - 1) {
+            // Terminal interior knot guardrail (fixes end=0.85 degradation):
+            // Keep pinned[steps - 1] = false so the final step never resets to 1st-order Euler,
+            // and if grid[steps - 1] >= bp, nudge it strictly below bp so the final step exits CN.
+            if (grid[static_cast<size_t>(best_k)] >= bp - 1e-6) {
+                const double nudged = bp * (1.0 - 1e-3);
+                if (nudged > grid[static_cast<size_t>(best_k + 1)] + 1e-9 &&
+                    nudged < grid[static_cast<size_t>(best_k - 1)] - 1e-9) {
+                    grid[static_cast<size_t>(best_k)] = nudged;
+                }
+            }
+        } else if (best_k >= 1 && best_k < steps - 1) {
+            grid[static_cast<size_t>(best_k)] = bp;
+            pinned[static_cast<size_t>(best_k)] = true;
+        }
+    }
+}
+
+// Shift-invariant semi-log SNR step: delta_lambda = ln(((1 - b_next) * b_curr) / (b_next * (1 - b_curr))).
+// Endpoints at b == 1.0 or b == 0.0 are softly regularized for finite log-SNR arithmetic.
+double compute_shift_invariant_delta_lambda(double b_curr, double b_next) {
+    constexpr double kEps = 1e-4;
+    const double bc = std::clamp(b_curr, kEps, 1.0 - kEps);
+    const double bn = std::clamp(b_next, kEps, 1.0 - kEps);
+    if (bc <= bn) {
+        return 0.0;
+    }
+    const double ratio = ((1.0 - bn) * bc) / (bn * (1.0 - bc));
+    return (ratio > 1.0) ? std::log(ratio) : 0.0;
+}
+
+// A-stable UniC-2 (bh2) implicit corrector weight theta(h) = 1/(1 - exp(-h)) - 1/h in [0.5, 1.0).
+// Approaches exact 2nd-order trapezoidal 0.5 as h -> 0+ and L-stable 1.0 as h -> +inf.
+double unic2_theta_bh2(double h) {
+    if (!(h > 1e-6)) {
+        return 0.5;
+    }
+    if (h > 40.0) {
+        return 1.0 - 1.0 / h;
+    }
+    const double emh = std::exp(-h);
+    const double denom = 1.0 - emh;
+    const double theta = (denom > 1e-15) ? (1.0 / denom - 1.0 / h) : 0.5;
+    return std::clamp(theta, 0.5, 1.0);
+}
+
+// UniP-2 (bh2) predictor numerator psi(h) = 1 - h / (exp(h) - 1) in (0, 1).
+// Satisfies psi(h) = h/2 - h^2/12 + O(h^4) for small h (exact 2nd-order midpoint) and bounded < 1 for large h.
+double unip2_psi_bh2(double h) {
+    if (!(h > 1e-6)) {
+        return 0.5 * std::max(h, 0.0);
+    }
+    if (h > 40.0) {
+        return 1.0;
+    }
+    const double exm1 = std::expm1(h);
+    const double psi = (exm1 > 1e-15) ? (1.0 - h / exm1) : (0.5 * h);
+    return std::clamp(psi, 0.0, 1.0);
+}
+
+// Shift-invariant regularized final-step midpoint log-SNR increment
+// tilde_h_m = delta_lambda(b_curr, 0.5 * b_curr) = ln((2 - b_curr) / (1 - b_curr)).
+// Preserves delta_lambda_v == delta_lambda_a on the final closure step while eliminating Mobius overshoot.
+double compute_final_midpoint_tilde_h(double b_curr, double /*shift*/) {
+    constexpr double kEps = 1e-4;
+    const double bc = std::clamp(b_curr, kEps, 1.0 - kEps);
+    return std::log((2.0 - bc) / (1.0 - bc));
+}
+
 } // namespace
 
 H3BufferOps H3BufferOps::host_f32() {
@@ -271,49 +390,44 @@ std::vector<double> build_base_clock_grid(
     }
     grid[static_cast<size_t>(steps)] = 0.0;
 
-    if (!knot_pin_b_values.empty() && steps >= 2) {
-        std::vector<double> valid_pins;
-        valid_pins.reserve(knot_pin_b_values.size());
-        for (float bp : knot_pin_b_values) {
-            if (std::isfinite(bp) && static_cast<double>(bp) > 1e-9 && static_cast<double>(bp) < b0 - 1e-9) {
-                valid_pins.push_back(static_cast<double>(bp));
-            }
-        }
-        // Sort descending and deduplicate near-identical pin requests.
-        std::sort(valid_pins.begin(), valid_pins.end(), std::greater<double>());
-        valid_pins.erase(
-            std::unique(valid_pins.begin(), valid_pins.end(),
-                        [](double a, double b) { return std::fabs(a - b) <= 1e-9; }),
-            valid_pins.end());
+    apply_knot_pins_to_grid(grid, knot_pin_b_values, pinned);
 
-        for (double bp : valid_pins) {
-            int32_t best_k = -1;
-            double best_dist = std::numeric_limits<double>::infinity();
-            for (int32_t k = 1; k < steps; ++k) {
-                if (pinned[static_cast<size_t>(k)]) {
-                    if (std::fabs(grid[static_cast<size_t>(k)] - bp) <= 1e-9) {
-                        best_k = k;
-                        break;
-                    }
-                    continue;
-                }
-                // Preserve strict monotonicity against adjacent grid points.
-                if (bp < grid[static_cast<size_t>(k - 1)] - 1e-9 &&
-                    bp > grid[static_cast<size_t>(k + 1)] + 1e-9) {
-                    const double d = std::fabs(grid[static_cast<size_t>(k)] - bp);
-                    if (d < best_dist) {
-                        best_dist = d;
-                        best_k = k;
-                    }
-                }
-            }
-            if (best_k >= 1 && best_k < steps) {
-                grid[static_cast<size_t>(best_k)] = bp;
-                pinned[static_cast<size_t>(best_k)] = true;
-            }
+    if (out_is_pinned) {
+        *out_is_pinned = std::move(pinned);
+    }
+    return grid;
+}
+
+std::vector<double> build_pass2_curvature_grid(
+    int32_t steps,
+    float denoise,
+    const std::vector<float>& knot_pin_b_values,
+    std::vector<bool>* out_is_pinned) {
+    if (out_is_pinned) {
+        out_is_pinned->clear();
+    }
+    if (steps <= 0 || !std::isfinite(denoise) || denoise <= 0.0f) {
+        return {};
+    }
+    const double b0 = static_cast<double>(std::clamp(denoise, 0.0f, 1.0f));
+    std::vector<double> grid;
+    if (std::fabs(b0 - 0.50) <= 1e-4 && steps == 3) {
+        grid = {0.5000, 0.1321, 0.0367, 0.0};
+    } else if (std::fabs(b0 - 0.50) <= 1e-4 && steps == 2) {
+        grid = {0.5000, 0.0740, 0.0};
+    } else {
+        // Curvature-optimal power-law grid concentrating nodes in the high-curvature low-b regime.
+        constexpr double kCurvaturePower = 2.5;
+        grid.assign(static_cast<size_t>(steps) + 1u, 0.0);
+        for (int32_t k = 0; k < steps; ++k) {
+            const double u = 1.0 - static_cast<double>(k) / static_cast<double>(steps);
+            grid[static_cast<size_t>(k)] = b0 * std::pow(u, kCurvaturePower);
         }
+        grid[static_cast<size_t>(steps)] = 0.0;
     }
 
+    std::vector<bool> pinned;
+    apply_knot_pins_to_grid(grid, knot_pin_b_values, pinned);
     if (out_is_pinned) {
         *out_is_pinned = std::move(pinned);
     }
@@ -484,7 +598,7 @@ bool build_abm32_schedule(
         return false;
     }
     std::vector<bool> restart_flags(static_cast<size_t>(cfg.steps), false);
-    for (int32_t k = 1; k < cfg.steps; ++k) {
+    for (int32_t k = 1; k + 1 < cfg.steps; ++k) {
         if (pinned[static_cast<size_t>(k)]) {
             restart_flags[static_cast<size_t>(k)] = true;
         }
@@ -501,14 +615,15 @@ bool build_abm32_schedule(
         err);
 }
 
-void abm32_step_host(
+void abm32_step_host_ex(
     float* x,
     const float* v_curr,
     float* v_prev1,
     float* v_prev2,
     size_t numel,
     const StepAbmCoeffs& coeffs,
-    const float* mask_t) {
+    const float* mask_t,
+    bool update_history) {
     if (numel == 0 || x == nullptr || v_curr == nullptr) {
         return;
     }
@@ -531,11 +646,296 @@ void abm32_step_host(
             x[i] += c0 * vc + c1 * vp1 + c2 * vp2;
         }
 
-        if (v_prev2 != nullptr) {
-            v_prev2[i] = reset ? 0.0f : vp1;
+        if (update_history) {
+            if (v_prev2 != nullptr) {
+                v_prev2[i] = reset ? 0.0f : vp1;
+            }
+            if (v_prev1 != nullptr) {
+                v_prev1[i] = vc;
+            }
         }
-        if (v_prev1 != nullptr) {
-            v_prev1[i] = vc;
+    }
+}
+
+void abm32_step_host(
+    float* x,
+    const float* v_curr,
+    float* v_prev1,
+    float* v_prev2,
+    size_t numel,
+    const StepAbmCoeffs& coeffs,
+    const float* mask_t) {
+    abm32_step_host_ex(x, v_curr, v_prev1, v_prev2, numel, coeffs, mask_t, true);
+}
+
+bool build_unipc_schedule(
+    const H3UniPcScheduleConfig& cfg,
+    H3UniPcSchedule& out_sched,
+    std::string* err) {
+    out_sched = H3UniPcSchedule{};
+    if (cfg.steps <= 0) {
+        if (err) *err = "build_unipc_schedule: steps must be >= 1";
+        return false;
+    }
+    if (!std::isfinite(cfg.denoise) || cfg.denoise <= 0.0f || cfg.denoise > 1.0f) {
+        if (err) *err = "build_unipc_schedule: denoise must be in (0, 1]";
+        return false;
+    }
+    if (!std::isfinite(cfg.shift_v) || cfg.shift_v <= 0.0f || !std::isfinite(cfg.shift_a) || cfg.shift_a <= 0.0f) {
+        if (err) *err = "build_unipc_schedule: shift_v and shift_a must be finite and > 0";
+        return false;
+    }
+    if (!std::isfinite(cfg.gamma) || cfg.gamma <= 0.0f) {
+        if (err) *err = "build_unipc_schedule: gamma must be finite and > 0";
+        return false;
+    }
+
+    std::vector<bool> pinned;
+    const std::vector<double> grid = cfg.use_pass2_curvature_grid
+        ? build_pass2_curvature_grid(cfg.steps, cfg.denoise, cfg.knot_pin_b_values, &pinned)
+        : build_base_clock_grid(cfg.steps, cfg.denoise, cfg.gamma, cfg.knot_pin_b_values, &pinned);
+    if (grid.size() < 2u) {
+        if (err) *err = "build_unipc_schedule: failed to construct base-clock grid";
+        return false;
+    }
+
+    const int32_t num_steps = static_cast<int32_t>(grid.size() - 1u);
+    const int32_t eff_max_order = std::clamp(cfg.max_order, 1, 2);
+
+    std::vector<bool> restart_flags(static_cast<size_t>(num_steps), false);
+    for (int32_t k = 1; k + 1 < num_steps; ++k) {
+        if (static_cast<size_t>(k) < pinned.size() && pinned[static_cast<size_t>(k)]) {
+            restart_flags[static_cast<size_t>(k)] = true;
+        }
+    }
+
+    out_sched.base_clock_b = grid;
+    out_sched.sigmas_v.resize(grid.size(), 0.0f);
+    out_sched.sigmas_a.resize(grid.size(), 0.0f);
+    for (size_t i = 0; i < grid.size(); ++i) {
+        const double b = grid[i];
+        out_sched.sigmas_v[i] = (b <= 0.0) ? 0.0f : time_snr_shift_f32(cfg.shift_v, static_cast<float>(b));
+        out_sched.sigmas_a[i] = (cfg.lock_audio || b <= 0.0)
+            ? 0.0f
+            : static_cast<float>(sigma_from_base_clock(b, static_cast<double>(cfg.shift_a)));
+    }
+
+    auto build_modality = [&](double shift_m, bool disabled) -> std::vector<StepUniPcCoeffs> {
+        std::vector<StepUniPcCoeffs> coeffs(static_cast<size_t>(num_steps));
+        if (disabled) {
+            for (int32_t n = 0; n < num_steps; ++n) {
+                coeffs[static_cast<size_t>(n)].reset_history = (n == 0);
+                coeffs[static_cast<size_t>(n)].is_final_closure = (n == num_steps - 1);
+                coeffs[static_cast<size_t>(n)].order = 1;
+            }
+            return coeffs;
+        }
+
+        int32_t hist_len = 0;
+        double prev_dt = 0.0;
+        double prev_h = 0.0;
+        double prev_p0 = 0.0;
+        double prev_p1 = 0.0;
+
+        for (int32_t n = 0; n < num_steps; ++n) {
+            const bool is_restart = (n == 0) || restart_flags[static_cast<size_t>(n)];
+            if (is_restart) {
+                hist_len = 0;
+                prev_dt = 0.0;
+                prev_h = 0.0;
+                prev_p0 = 0.0;
+                prev_p1 = 0.0;
+            }
+
+            const double bn = grid[static_cast<size_t>(n)];
+            const double b_next = grid[static_cast<size_t>(n + 1)];
+            const bool is_final = (n == num_steps - 1) || (b_next <= 1e-12);
+            const double dt_exact = sigma_from_base_clock(b_next, shift_m) - sigma_from_base_clock(bn, shift_m);
+            const double h_step = is_final
+                ? compute_final_midpoint_tilde_h(bn, shift_m)
+                : compute_shift_invariant_delta_lambda(bn, b_next);
+
+            StepUniPcCoeffs sc{};
+            sc.dt_euler = static_cast<float>(dt_exact);
+            sc.delta_lambda = static_cast<float>(h_step);
+            sc.reset_history = is_restart;
+            sc.is_final_closure = is_final;
+
+            if (eff_max_order == 1 || hist_len == 0) {
+                sc.order = 1;
+                sc.c0 = static_cast<float>(dt_exact);
+                sc.c1 = 0.0f;
+                sc.c2 = 0.0f;
+                prev_dt = dt_exact;
+                prev_h = h_step;
+                prev_p0 = dt_exact;
+                prev_p1 = 0.0;
+                hist_len = 1;
+            } else {
+                // 1) Free-NFE A-stable UniC-2 corrector on previous interval [b_{n-1}, b_n].
+                const double theta = unic2_theta_bh2(prev_h);
+                const double alpha0 = theta * prev_dt;
+                const double alpha1 = (1.0 - theta) * prev_dt;
+
+                // 2) UniP-2 (bh2) predictor on [b_n, b_{n+1}], or regularized tilde_lambda_m midpoint closure on final step.
+                const double psi = unip2_psi_bh2(h_step);
+                double omega = (prev_h > 1e-9) ? (psi / prev_h) : 0.0;
+                omega = is_final ? std::clamp(omega, 0.0, 0.5) : std::clamp(omega, 0.0, 1.0);
+                const double p0 = dt_exact * (1.0 + omega);
+                const double p1 = -dt_exact * omega;
+
+                // 3) Folded PEC update: x_tilde^{(n+1)} = x_tilde^{(n)} + (x^{(n)} - x_tilde^{(n)}) + (x_tilde^{(n+1)} - x^{(n)})
+                const double c0 = alpha0 + p0;
+                const double c1 = (alpha1 - prev_p0) + p1;
+                const double c2 = -prev_p1;
+
+                sc.order = 2;
+                sc.c0 = static_cast<float>(c0);
+                sc.c1 = static_cast<float>(c1);
+                sc.c2 = static_cast<float>(c2);
+
+                prev_dt = dt_exact;
+                prev_h = h_step;
+                prev_p0 = p0;
+                prev_p1 = p1;
+                hist_len = std::min(hist_len + 1, 2);
+            }
+            coeffs[static_cast<size_t>(n)] = sc;
+        }
+        return coeffs;
+    };
+
+    const std::vector<StepUniPcCoeffs> video_coeffs = build_modality(static_cast<double>(cfg.shift_v), false);
+    const std::vector<StepUniPcCoeffs> audio_coeffs = build_modality(static_cast<double>(cfg.shift_a), cfg.lock_audio);
+
+    out_sched.steps.resize(static_cast<size_t>(num_steps));
+    for (int32_t n = 0; n < num_steps; ++n) {
+        H3UniPcStepPlan plan{};
+        plan.step = n;
+        plan.b = grid[static_cast<size_t>(n)];
+        plan.b_next = grid[static_cast<size_t>(n + 1)];
+        plan.sigma_v = out_sched.sigmas_v[static_cast<size_t>(n)];
+        plan.sigma_v_next = out_sched.sigmas_v[static_cast<size_t>(n + 1)];
+        plan.sigma_a = out_sched.sigmas_a[static_cast<size_t>(n)];
+        plan.sigma_a_next = out_sched.sigmas_a[static_cast<size_t>(n + 1)];
+        plan.is_pinned_knot = restart_flags[static_cast<size_t>(n)];
+        plan.video = video_coeffs[static_cast<size_t>(n)];
+        plan.audio = audio_coeffs[static_cast<size_t>(n)];
+        out_sched.steps[static_cast<size_t>(n)] = plan;
+    }
+    return true;
+}
+
+StepUniPcCoeffs reintegrate_unipc_true_nodes(
+    double b_curr,
+    double b_next,
+    double b_prev_true,
+    double b_prev2_true,
+    float shift,
+    int32_t avail_history,
+    bool is_final_step) {
+    StepUniPcCoeffs sc{};
+    const double s = static_cast<double>(shift);
+    const double dt_exact = sigma_from_base_clock(b_next, s) - sigma_from_base_clock(b_curr, s);
+    const bool final_leg = is_final_step || (b_next <= 1e-12);
+    const double h_step = final_leg
+        ? compute_final_midpoint_tilde_h(b_curr, s)
+        : compute_shift_invariant_delta_lambda(b_curr, b_next);
+
+    sc.dt_euler = static_cast<float>(dt_exact);
+    sc.delta_lambda = static_cast<float>(h_step);
+    sc.is_final_closure = final_leg;
+
+    if (avail_history <= 0 || !(b_prev_true > b_curr + 1e-12) || !std::isfinite(s) || s <= 0.0) {
+        sc.reset_history = (avail_history <= 0);
+        sc.order = 1;
+        sc.c0 = static_cast<float>(dt_exact);
+        sc.c1 = 0.0f;
+        sc.c2 = 0.0f;
+        return sc;
+    }
+
+    // Compute true shift-invariant log-SNR spacing from the last genuinely evaluated node b_prev_true.
+    const double h_prev_true = compute_shift_invariant_delta_lambda(b_prev_true, b_curr);
+    if (!(h_prev_true > 1e-9)) {
+        sc.reset_history = false;
+        sc.order = 1;
+        sc.c0 = static_cast<float>(dt_exact);
+        sc.c1 = 0.0f;
+        sc.c2 = 0.0f;
+        return sc;
+    }
+
+    const double psi = unip2_psi_bh2(h_step);
+    double omega = psi / h_prev_true;
+    omega = final_leg ? std::clamp(omega, 0.0, 0.5) : std::clamp(omega, 0.0, 1.0);
+
+    // Optional 3-node true-node curvature refinement on interior steps when 2 true history nodes exist
+    // (still preserving exact c0 + c1 + c2 == dt_euler and bounded non-overshooting weights).
+    if (!final_leg && avail_history >= 2 && b_prev2_true > b_prev_true + 1e-12) {
+        const double h_prev2_true = compute_shift_invariant_delta_lambda(b_prev2_true, b_prev_true);
+        if (h_prev2_true > 1e-9) {
+            const double h_span = h_prev_true + h_prev2_true;
+            const double c2_raw = dt_exact * (0.25 * psi * (h_step / h_span)) * (h_prev_true / h_prev2_true);
+            const double c2_lim = 0.15 * std::fabs(dt_exact);
+            const double c2 = std::clamp(c2_raw, -c2_lim, c2_lim);
+            const double p0 = dt_exact * (1.0 + omega) + c2 * (h_prev2_true / h_span);
+            const double p1 = -dt_exact * omega - c2 * (1.0 + h_prev2_true / h_span);
+            sc.order = 2;
+            sc.reset_history = false;
+            sc.c0 = static_cast<float>(p0);
+            sc.c1 = static_cast<float>(p1);
+            sc.c2 = static_cast<float>(c2);
+            return sc;
+        }
+    }
+
+    sc.order = 2;
+    sc.reset_history = false;
+    sc.c0 = static_cast<float>(dt_exact * (1.0 + omega));
+    sc.c1 = static_cast<float>(-dt_exact * omega);
+    sc.c2 = 0.0f;
+    return sc;
+}
+
+void unipc_step_host(
+    float* x,
+    const float* v_curr,
+    float* v_prev1,
+    float* v_prev2,
+    size_t numel,
+    const StepUniPcCoeffs& coeffs,
+    const float* mask_t,
+    bool update_history) {
+    if (numel == 0 || x == nullptr || v_curr == nullptr) {
+        return;
+    }
+    const float c0 = coeffs.c0;
+    const float c1 = coeffs.c1;
+    const float c2 = coeffs.c2;
+    const float dt_euler = coeffs.dt_euler;
+    const bool reset = coeffs.reset_history;
+    const bool first_order = (coeffs.order <= 1);
+
+    for (size_t i = 0; i < numel; ++i) {
+        const float vc = v_curr[i];
+        const float vp1 = (!reset && v_prev1 != nullptr) ? v_prev1[i] : 0.0f;
+        const float vp2 = (!reset && v_prev2 != nullptr) ? v_prev2[i] : 0.0f;
+
+        const bool force_euler = (mask_t != nullptr && mask_t[i] > 0.0f);
+        if (force_euler || reset || first_order) {
+            x[i] += dt_euler * vc;
+        } else {
+            x[i] += c0 * vc + c1 * vp1 + c2 * vp2;
+        }
+
+        if (update_history) {
+            if (v_prev2 != nullptr) {
+                v_prev2[i] = reset ? 0.0f : vp1;
+            }
+            if (v_prev1 != nullptr) {
+                v_prev1[i] = vc;
+            }
         }
     }
 }
