@@ -86,7 +86,6 @@ struct alignas(64) H3LatentV2Header {
     uint64_t video_data_bytes = 0;
     uint64_t audio_data_offset = 0;
     uint64_t audio_data_bytes = 0;
-    uint64_t reserved[2] = {0, 0};
 };
 static_assert(sizeof(H3LatentV2Header) == 128, "H3LatentV2Header must be exactly 128 bytes");
 
