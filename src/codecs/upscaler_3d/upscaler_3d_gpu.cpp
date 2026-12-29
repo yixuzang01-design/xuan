@@ -594,6 +594,101 @@ bool LatentUpscaler3D::upscale_host_to_host(
     return check_hip(hipStreamSynchronize(stream), "sync", err);
 }
 
+bool LatentUpscaler3D::upscale_chunked_host_to_host(
+    VmmPool& pool,
+    const float* h_in_ncthw,
+    float* h_out_ncthw,
+    int32_t batch,
+    int32_t t,
+    int32_t in_h,
+    int32_t in_w,
+    int32_t out_h,
+    int32_t out_w,
+    hipStream_t stream,
+    int32_t window_t,
+    int32_t halo_t,
+    std::string* err)
+{
+    if (!h_in_ncthw || !h_out_ncthw) {
+        if (err) *err = "upscale_chunked_host_to_host requires non-null host pointers";
+        return false;
+    }
+    if (batch <= 0 || t <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0 ||
+        window_t <= 0 || halo_t < 0) {
+        if (err) *err = "upscale_chunked_host_to_host received invalid shape or window parameters";
+        return false;
+    }
+    if (cfg_.model_channels <= 0 || cfg_.in_channels <= 0 || cfg_.out_channels <= 0) {
+        if (err) *err = "LatentUpscaler3D weights not loaded";
+        return false;
+    }
+
+    const int32_t req_hw = std::max(in_h * in_w, out_h * out_w);
+    if (t <= window_t) {
+        if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < t || gpu_->max_hw < req_hw) {
+            if (!stage_to_vmm(pool, batch, t, in_h, in_w, out_h, out_w, stream, err)) {
+                return false;
+            }
+        }
+        return upscale_host_to_host(
+            h_in_ncthw, h_out_ncthw, batch, t, in_h, in_w, out_h, out_w, stream, err);
+    }
+
+    const int32_t max_win_t = std::min(t, window_t + 2 * halo_t);
+    if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < max_win_t || gpu_->max_hw < req_hw) {
+        if (!stage_to_vmm(pool, batch, max_win_t, in_h, in_w, out_h, out_w, stream, err)) {
+            return false;
+        }
+    }
+
+    const std::vector<TemporalSlab> slabs = build_temporal_slabs(t, halo_t, window_t);
+    const size_t c_in = static_cast<size_t>(cfg_.in_channels);
+    const size_t c_out = static_cast<size_t>(cfg_.out_channels);
+    const size_t in_hw = static_cast<size_t>(in_h) * static_cast<size_t>(in_w);
+    const size_t out_hw = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
+    const size_t total_t = static_cast<size_t>(t);
+
+    std::vector<float> win_in(static_cast<size_t>(batch) * c_in * static_cast<size_t>(max_win_t) * in_hw);
+    std::vector<float> win_out(static_cast<size_t>(batch) * c_out * static_cast<size_t>(max_win_t) * out_hw);
+
+    for (const auto& slab : slabs) {
+        const int32_t win_t = slab.b - slab.a;
+        const int32_t core_off = slab.t0 - slab.a;
+        const int32_t core_t = slab.t1 - slab.t0;
+        if (win_t <= 0 || win_t > max_win_t || core_off < 0 || core_t <= 0 || core_off + core_t > win_t) {
+            if (err) *err = "upscale_chunked_host_to_host internal slab bounds error";
+            return false;
+        }
+
+        const size_t win_t_sz = static_cast<size_t>(win_t);
+        const size_t slice_in_elems = win_t_sz * in_hw;
+        for (int32_t bi = 0; bi < batch; ++bi) {
+            for (size_t c = 0; c < c_in; ++c) {
+                const size_t bc = static_cast<size_t>(bi) * c_in + c;
+                const float* src = h_in_ncthw + (bc * total_t + static_cast<size_t>(slab.a)) * in_hw;
+                float* dst = win_in.data() + (bc * win_t_sz) * in_hw;
+                std::memcpy(dst, src, slice_in_elems * sizeof(float));
+            }
+        }
+
+        if (!upscale_host_to_host(
+                win_in.data(), win_out.data(), batch, win_t, in_h, in_w, out_h, out_w, stream, err)) {
+            return false;
+        }
+
+        const size_t core_out_elems = static_cast<size_t>(core_t) * out_hw;
+        for (int32_t bi = 0; bi < batch; ++bi) {
+            for (size_t c = 0; c < c_out; ++c) {
+                const size_t bc = static_cast<size_t>(bi) * c_out + c;
+                const float* src = win_out.data() + (bc * win_t_sz + static_cast<size_t>(core_off)) * out_hw;
+                float* dst = h_out_ncthw + (bc * total_t + static_cast<size_t>(slab.t0)) * out_hw;
+                std::memcpy(dst, src, core_out_elems * sizeof(float));
+            }
+        }
+    }
+    return true;
+}
+
 void LatentUpscaler3D::release_gpu(VmmPool* pool) {
     if (gpu_ && gpu_deleter_) gpu_deleter_(gpu_);
     gpu_ = nullptr; gpu_deleter_ = nullptr;

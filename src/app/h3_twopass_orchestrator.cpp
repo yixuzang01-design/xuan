@@ -757,9 +757,14 @@ bool execute_parity_pipeline_plan(
                 val.sample_cfg.shift_v, val.sample_cfg.shift_a, val.sample_cfg.dense_steps,
                 val.sample_cfg.spark_topk, val.sample_cfg.lock_audio, val.sample_cfg.reuse_kv};
             b1_sc.use_abm32 = (plan.request.solver == "abm32");
+            b1_sc.use_unipc = (plan.request.solver == "unipc");
+            b1_sc.use_pass2_curvature_grid = false;
+            b1_sc.tvd_beta = plan.request.tvd_beta;
+            b1_sc.cfg_cache = plan.request.cfg_cache;
+            b1_sc.dc_fbcache = plan.request.dc_fbcache;
             b1_sc.abm32_gamma = plan.request.abm32_gamma;
             b1_sc.abm32_max_order = 3;
-            if (b1_sc.use_abm32 && val.controlnet_active &&
+            if ((b1_sc.use_abm32 || b1_sc.use_unipc) && val.controlnet_active &&
                 plan.request.control_strength > 0.0f &&
                 plan.request.control_end > 0.0f && plan.request.control_end < 1.0f) {
                 b1_sc.abm32_knot_pin_b.push_back(1.0f - plan.request.control_end);
@@ -829,26 +834,38 @@ bool execute_parity_pipeline_plan(
             b2_sc.spark_topk = tp.stage2_sample_cfg.spark_topk;
             b2_sc.reuse_kv = tp.stage2_sample_cfg.reuse_kv;
             b2_sc.use_abm32 = (plan.request.solver == "abm32");
+            b2_sc.use_unipc = (plan.request.solver == "unipc");
+            b2_sc.use_pass2_curvature_grid = plan.request.pass2_curvature_grid;
+            b2_sc.tvd_beta = plan.request.tvd_beta;
+            b2_sc.cfg_cache = plan.request.cfg_cache;
+            b2_sc.dc_fbcache = false; // Hard-locked OFF in Stage B2 (+0 B VRAM)
             b2_sc.abm32_gamma = plan.request.pass2_abm32_gamma;
             b2_sc.abm32_max_order = 3;
             const float eff_p2_cn_strength = plan.request.effective_pass2_control_strength();
             const float eff_p2_cn_end = plan.request.effective_pass2_control_end();
-            if (b2_sc.use_abm32 && val.controlnet_active && plan.request.pass2_controlnet &&
+            if ((b2_sc.use_abm32 || b2_sc.use_unipc) && val.controlnet_active && plan.request.pass2_controlnet &&
                 eff_p2_cn_strength > 0.0f &&
                 eff_p2_cn_end > 0.0f && eff_p2_cn_end < 1.0f) {
                 b2_sc.abm32_knot_pin_b.push_back(1.0f - eff_p2_cn_end);
             }
             H3DualPassScheduleTable b2_tbl{};
             if (!H3DualPassScheduler::build_schedule(b2_sc, b2_tbl, err)) return false;
+            // Stage B2 locks B1 audio via b2_sc.lock_audio=true + audio_init=b1_audio_latent;
+            // skip redundant audio_guides binding so H3Model's locked-audio pre-embed path stays active.
             KeyframeReinjectEngine reinject_b2;
-            if (a_numel > 0 && !reinject_b2.configure_audio(32, 2, val.temporal.audio_latent_t, true, out_result.b1_audio_latent.data(), {}, err)) {
-                return false;
+            bool use_reinject_b2 = false;
+            if (!b2_sc.lock_audio && a_numel > 0 && !out_result.stage_a.resolved_audio_guides.empty()) {
+                if (!reinject_b2.configure_audio(32, 2, val.temporal.audio_latent_t, false, nullptr,
+                                                 out_result.stage_a.resolved_audio_guides, err)) {
+                    return false;
+                }
+                use_reinject_b2 = true;
             }
             DitPassInvokeContext b2_ctx{
                 2, "B2", tp.stage2_width, tp.stage2_height, val.temporal.frame_count, tp.stage2_seed,
                 tp.stage2_video_latent_shape, tp.audio_latent_shape, b2_sc, std::move(b2_tbl),
                 tp.stage2_loras, tp.requires_lora_refold_before_b2, &out_result.stage_a,
-                a_numel > 0 ? &reinject_b2 : nullptr,
+                use_reinject_b2 ? &reinject_b2 : nullptr,
                 out_result.c_upscaled_video_latent.data(), b2_v_numel,
                 a_numel > 0 ? out_result.b1_audio_latent.data() : nullptr, a_numel};
             DitPassResult b2_res{};
@@ -882,7 +899,8 @@ bool execute_parity_pipeline_plan(
         const auto t0 = std::chrono::steady_clock::now();
         VaeMuxInvokeContext d_ctx{final_w, final_h, val.temporal.frame_count, plan.is_twopass || val.sample_cfg.lock_audio,
                                   final_v_shape, val.audio_latent_shape, final_video->data(), final_video->size(),
-                                  a_numel > 0 ? final_audio->data() : nullptr, a_numel, plan.request.out_path};
+                                  a_numel > 0 ? final_audio->data() : nullptr, a_numel, plan.request.out_path,
+                                  plan.request.mux_rgb24};
         if (!hooks.run_vae_mux(plan, d_ctx, err)) return false;
         out_result.muxed_output_path = plan.request.out_path;
         const double dt_d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -891,6 +909,230 @@ bool execute_parity_pipeline_plan(
 
     out_result.completed = true;
     return true;
+}
+
+std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
+    int32_t total_latent_t,
+    int32_t window_t,
+    int32_t overlap_t) {
+    std::vector<TemporalSlidingWindow> windows;
+    if (total_latent_t <= 0) {
+        return windows;
+    }
+    if (window_t <= 0) {
+        window_t = kLongTakeB2WindowLatentT;
+    }
+    if (overlap_t < 0) {
+        overlap_t = 0;
+    }
+    if (overlap_t >= window_t) {
+        overlap_t = window_t - 1;
+    }
+
+    if (total_latent_t <= window_t || total_latent_t <= kLongTakeB2MaxGlobalLatentT) {
+        TemporalSlidingWindow w;
+        w.t_start = 0;
+        w.t_end = total_latent_t;
+        w.weights.assign(static_cast<size_t>(total_latent_t), 1.0f);
+        windows.push_back(std::move(w));
+        return windows;
+    }
+
+    const int32_t stride = window_t - overlap_t;
+    for (int32_t s = 0; s < total_latent_t; s += stride) {
+        const int32_t e = std::min(s + window_t, total_latent_t);
+        TemporalSlidingWindow w;
+        w.t_start = s;
+        w.t_end = e;
+        windows.push_back(std::move(w));
+        if (e >= total_latent_t) {
+            break;
+        }
+    }
+
+    constexpr double kPi = 3.14159265358979323846;
+    const size_t num_win = windows.size();
+    for (size_t m = 0; m < num_win; ++m) {
+        auto& win = windows[m];
+        const int32_t len = win.valid_len();
+        win.weights.assign(static_cast<size_t>(len), 1.0f);
+        const int32_t ramp_l = (m > 0) ? std::max(0, windows[m - 1].t_end - win.t_start) : 0;
+        const int32_t ramp_r = (m + 1 < num_win) ? std::max(0, win.t_end - windows[m + 1].t_start) : 0;
+        for (int32_t lt = 0; lt < len; ++lt) {
+            double w = 1.0;
+            if (ramp_l > 0 && lt < ramp_l) {
+                const double u = (static_cast<double>(lt) + 0.5) / static_cast<double>(ramp_l);
+                w *= 0.5 * (1.0 - std::cos(kPi * u));
+            }
+            const int32_t right_start = len - ramp_r;
+            if (ramp_r > 0 && lt >= right_start) {
+                const int32_t j = lt - right_start;
+                const double u = (static_cast<double>(j) + 0.5) / static_cast<double>(ramp_r);
+                w *= 0.5 * (1.0 + std::cos(kPi * u));
+            }
+            win.weights[static_cast<size_t>(lt)] = static_cast<float>(w);
+        }
+    }
+    return windows;
+}
+
+bool blend_multidiffusion_velocities(
+    const std::vector<TemporalSlidingWindow>& windows,
+    const std::vector<const float*>& window_velocities,
+    float* out_global_velocity,
+    int32_t C,
+    int32_t total_latent_t,
+    int32_t H,
+    int32_t W,
+    std::string* err) {
+    if (C <= 0 || total_latent_t <= 0 || H <= 0 || W <= 0) {
+        set_err(err, "blend_multidiffusion_velocities: invalid tensor dimensions");
+        return false;
+    }
+    if (out_global_velocity == nullptr) {
+        set_err(err, "blend_multidiffusion_velocities: out_global_velocity is null");
+        return false;
+    }
+    if (windows.empty() || window_velocities.size() != windows.size()) {
+        set_err(err, "blend_multidiffusion_velocities: windows/velocities size mismatch or empty");
+        return false;
+    }
+
+    std::vector<double> weight_sum(static_cast<size_t>(total_latent_t), 0.0);
+    struct FrameContrib {
+        size_t win_idx = 0;
+        int32_t local_t = 0;
+        double weight = 0.0;
+    };
+    std::vector<std::vector<FrameContrib>> frame_contribs(static_cast<size_t>(total_latent_t));
+
+    for (size_t m = 0; m < windows.size(); ++m) {
+        const auto& win = windows[m];
+        if (window_velocities[m] == nullptr) {
+            set_err(err, "blend_multidiffusion_velocities: null velocity pointer at window " + std::to_string(m));
+            return false;
+        }
+        const int32_t len = win.valid_len();
+        if (win.t_start < 0 || win.t_end > total_latent_t || len <= 0) {
+            set_err(err, "blend_multidiffusion_velocities: window bounds out of range");
+            return false;
+        }
+        if (static_cast<int32_t>(win.weights.size()) != len) {
+            set_err(err, "blend_multidiffusion_velocities: window weights size mismatch");
+            return false;
+        }
+        for (int32_t lt = 0; lt < len; ++lt) {
+            const float wt = win.weights[static_cast<size_t>(lt)];
+            if (!std::isfinite(wt) || wt < 0.0f) {
+                set_err(err, "blend_multidiffusion_velocities: negative or non-finite weight");
+                return false;
+            }
+            if (wt > 0.0f) {
+                const size_t gt = static_cast<size_t>(win.t_start + lt);
+                weight_sum[gt] += static_cast<double>(wt);
+                frame_contribs[gt].push_back(FrameContrib{m, lt, static_cast<double>(wt)});
+            }
+        }
+    }
+
+    for (int32_t t = 0; t < total_latent_t; ++t) {
+        if (!(weight_sum[static_cast<size_t>(t)] > 0.0)) {
+            set_err(err, "blend_multidiffusion_velocities: uncovered latent frame t=" + std::to_string(t));
+            return false;
+        }
+    }
+
+    const size_t hw = static_cast<size_t>(H) * static_cast<size_t>(W);
+    const size_t total_t = static_cast<size_t>(total_latent_t);
+    for (int32_t c = 0; c < C; ++c) {
+        const size_t c_sz = static_cast<size_t>(c);
+        for (int32_t t = 0; t < total_latent_t; ++t) {
+            const size_t gt = static_cast<size_t>(t);
+            const auto& contribs = frame_contribs[gt];
+            const double inv_wsum = 1.0 / weight_sum[gt];
+            float* dst = out_global_velocity + (c_sz * total_t + gt) * hw;
+            if (contribs.size() == 1) {
+                const auto& fc = contribs[0];
+                const size_t win_len = static_cast<size_t>(windows[fc.win_idx].valid_len());
+                const float* src = window_velocities[fc.win_idx] +
+                                   (c_sz * win_len + static_cast<size_t>(fc.local_t)) * hw;
+                std::memcpy(dst, src, hw * sizeof(float));
+            } else {
+                for (size_t p = 0; p < hw; ++p) {
+                    double num = 0.0;
+                    for (const auto& fc : contribs) {
+                        const size_t win_len = static_cast<size_t>(windows[fc.win_idx].valid_len());
+                        const float* src = window_velocities[fc.win_idx] +
+                                           (c_sz * win_len + static_cast<size_t>(fc.local_t)) * hw;
+                        num += fc.weight * static_cast<double>(src[p]);
+                    }
+                    dst[p] = static_cast<float>(num * inv_wsum);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+void apply_cross_shot_latent_color_anchor(
+    float* target_latent_ncthw,
+    const float* anchor_latent_ncthw,
+    int32_t C,
+    int32_t target_t,
+    int32_t anchor_t,
+    int32_t H,
+    int32_t W,
+    float beta) {
+    if (target_latent_ncthw == nullptr || anchor_latent_ncthw == nullptr ||
+        C <= 0 || target_t <= 0 || anchor_t <= 0 || H <= 0 || W <= 0 ||
+        !std::isfinite(beta) || beta <= 0.0f) {
+        return;
+    }
+    const double b = static_cast<double>(std::clamp(beta, 0.0f, 1.0f));
+    const size_t hw = static_cast<size_t>(H) * static_cast<size_t>(W);
+    const size_t n_tgt = static_cast<size_t>(target_t) * hw;
+    const size_t n_anc = static_cast<size_t>(anchor_t) * hw;
+
+    for (int32_t c = 0; c < C; ++c) {
+        float* tgt = target_latent_ncthw + static_cast<size_t>(c) * n_tgt;
+        const float* anc = anchor_latent_ncthw + static_cast<size_t>(c) * n_anc;
+
+        double sum_a = 0.0;
+        for (size_t i = 0; i < n_anc; ++i) sum_a += static_cast<double>(anc[i]);
+        const double mean_a = sum_a / static_cast<double>(n_anc);
+        double var_a = 0.0;
+        for (size_t i = 0; i < n_anc; ++i) {
+            const double d = static_cast<double>(anc[i]) - mean_a;
+            var_a += d * d;
+        }
+        const double std_a = std::sqrt(var_a / static_cast<double>(n_anc));
+
+        double sum_t = 0.0;
+        for (size_t i = 0; i < n_tgt; ++i) sum_t += static_cast<double>(tgt[i]);
+        const double mean_t = sum_t / static_cast<double>(n_tgt);
+        double var_t = 0.0;
+        for (size_t i = 0; i < n_tgt; ++i) {
+            const double d = static_cast<double>(tgt[i]) - mean_t;
+            var_t += d * d;
+        }
+        const double std_t = std::sqrt(var_t / static_cast<double>(n_tgt));
+
+        const double desired_mean = (1.0 - b) * mean_t + b * mean_a;
+        const double desired_std = (1.0 - b) * std_t + b * std_a;
+        const double scale = (std_t > 1e-6) ? (desired_std / std_t) : 1.0;
+
+        for (size_t i = 0; i < n_tgt; ++i) {
+            const double val = (static_cast<double>(tgt[i]) - mean_t) * scale + desired_mean;
+            tgt[i] = static_cast<float>(val);
+        }
+    }
+}
+
+float compute_long_take_attn_temp(int32_t seq_len, int32_t ref_seq_362) noexcept {
+    if (ref_seq_362 <= 0 || seq_len <= ref_seq_362) {
+        return 1.0f;
+    }
+    return static_cast<float>(1.0 + 0.07 * std::log(static_cast<double>(seq_len) / static_cast<double>(ref_seq_362)));
 }
 
 LatentMediaCache::LatentMediaCache(std::string cache_dir, uint64_t max_bytes, bool enabled)
