@@ -12,6 +12,7 @@ constexpr int32_t kTileK = 64;
 
 using i32x2 = int __attribute__((ext_vector_type(2)));
 using i32x8 = int __attribute__((ext_vector_type(8)));
+using u32x4 = uint32_t __attribute__((ext_vector_type(4)));
 
 struct alignas(16) BF16x8 {
     __hip_bfloat16 v[8];
@@ -124,7 +125,7 @@ __device__ __forceinline__ void smem_store_tile16_rt(
 // 24-VGPR ping-pong ds_load, 1-barrier-exposed kk=3 pipeline, FastDivmod 2D L3 swizzle,
 // and wave-private BF16x8 coalesced epilogue.
 // Macro-tile: BM=128, BN=64 (64 Gate + 64 Up), BK=64. 8 Wave32s (4 in M x 2 in N).
-template <bool A_TILED, bool B_TILED, bool BOTH_PRESWIZ, bool INTERLEAVED = false>
+template <bool A_TILED, bool B_TILED, bool BOTH_PRESWIZ, bool INTERLEAVED = false, bool NT_STORE = false>
 __global__ __launch_bounds__(256, 4)
 void gemm_i8_paired_swiglu_128x64x64_kernel(
     const int8_t* __restrict__ a_i8,
@@ -141,7 +142,8 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
     int32_t num_k_tiles,
     PairedSwizzleDesc swizzle,
     bool a_preswiz_rt,
-    bool b_preswiz_rt)
+    bool b_preswiz_rt,
+    const int32_t* __restrict__ d_runtime_m)
 {
     __shared__ PairedSwigluShared sh;
 
@@ -165,6 +167,17 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
     }
     const int32_t pid_m = static_cast<int32_t>(first_pid_m + local_m_u);
     const int32_t pid_n = static_cast<int32_t>(pid_n_u);
+
+    // 5-instruction scalar early-out for device-side dynamic M (0 VGPR cost)
+    if (d_runtime_m != nullptr) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+        const int32_t rm = __builtin_amdgcn_readfirstlane(*d_runtime_m);
+#else
+        const int32_t rm = *d_runtime_m;
+#endif
+        if (pid_m * 128 >= rm) return;
+        M = rm;
+    }
 
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
@@ -467,10 +480,15 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
         if (fast_vec8_store && full_m_tile) {
             __hip_bfloat16* dst_base =
                 out_mid_bf16 + static_cast<int64_t>(tile_m_base + read_r_off) * ldc + gn_base;
-            const uint4 pak0 = *reinterpret_cast<const uint4*>(&wave_lds[read_r_off][read_c_vec8]);
-            const uint4 pak1 = *reinterpret_cast<const uint4*>(&wave_lds[8 + read_r_off][read_c_vec8 ^ 2]);
-            *reinterpret_cast<uint4*>(dst_base) = pak0;
-            *reinterpret_cast<uint4*>(dst_base + ldc * 8) = pak1;
+            const u32x4 pak0 = *reinterpret_cast<const u32x4*>(&wave_lds[read_r_off][read_c_vec8]);
+            const u32x4 pak1 = *reinterpret_cast<const u32x4*>(&wave_lds[8 + read_r_off][read_c_vec8 ^ 2]);
+            if constexpr (NT_STORE) {
+                __builtin_nontemporal_store(pak0, reinterpret_cast<u32x4*>(dst_base));
+                __builtin_nontemporal_store(pak1, reinterpret_cast<u32x4*>(dst_base + ldc * 8));
+            } else {
+                *reinterpret_cast<u32x4*>(dst_base) = pak0;
+                *reinterpret_cast<u32x4*>(dst_base + ldc * 8) = pak1;
+            }
         } else {
             #pragma nounroll
             for (int p = 0; p < 2; ++p) {
@@ -480,8 +498,12 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
                     const int32_t col_slot = read_c_vec8 ^ (p << 1);
                     __hip_bfloat16* dst = out_mid_bf16 + static_cast<int64_t>(gm) * ldc + gn_base;
                     if (fast_vec8_store) {
-                        *reinterpret_cast<uint4*>(dst) =
-                            *reinterpret_cast<const uint4*>(&wave_lds[row16][col_slot]);
+                        const u32x4 pak = *reinterpret_cast<const u32x4*>(&wave_lds[row16][col_slot]);
+                        if constexpr (NT_STORE) {
+                            __builtin_nontemporal_store(pak, reinterpret_cast<u32x4*>(dst));
+                        } else {
+                            *reinterpret_cast<u32x4*>(dst) = pak;
+                        }
                     } else {
                         #pragma nounroll
                         for (int i = 0; i < 8; ++i) {
@@ -589,8 +611,12 @@ void gemm_i8_paired_swiglu_fallback_kernel(
     bool b_tiled,
     bool a_preswizzled,
     bool b_preswizzled,
-    bool interleaved_gate_up)
+    bool interleaved_gate_up,
+    const int32_t* __restrict__ d_runtime_m)
 {
+    if (d_runtime_m != nullptr) {
+        M = *d_runtime_m;
+    }
     const int32_t wave_id = static_cast<int32_t>(threadIdx.x) >> 5;
     const int32_t lane    = static_cast<int32_t>(threadIdx.x) & 31;
     const int32_t m  = static_cast<int32_t>(blockIdx.y);
@@ -923,7 +949,9 @@ void launch_gemm_i8_paired_swiglu_bf16(
     int32_t M, bool a_tiled, hipStream_t stream,
     bool a_preswizzled,
     int64_t out_row_stride_elems,
-    bool interleaved_gate_up)
+    bool interleaved_gate_up,
+    const int32_t* d_runtime_m,
+    bool nt_store_out)
 {
     if (M <= 0 || w_gate_up.N <= 0 || (w_gate_up.N & 1) != 0 || w_gate_up.K <= 0 ||
         a_i8 == nullptr || w_gate_up.qdata == nullptr || a_scale_f32 == nullptr ||
@@ -946,7 +974,33 @@ void launch_gemm_i8_paired_swiglu_bf16(
         const dim3 grid(static_cast<uint32_t>(grid_m * grid_n));
         const dim3 block(256);
 
-        int32_t group_m = (grid_m >= 32 && grid_n >= 64) ? std::min<int32_t>(48, grid_m) : 8;
+        int32_t group_m = 8;
+        if (grid_m >= 32 && grid_n >= 64) {
+            group_m = std::min<int32_t>(64, grid_m);
+            const int32_t rem64 = grid_m % group_m;
+            if (rem64 > 0 && rem64 < 16) {
+                int32_t chosen = 0;
+                for (int32_t cand : {48, 32}) {
+                    if (cand <= grid_m) {
+                        const int32_t r = grid_m % cand;
+                        if (r == 0 || r >= 16) {
+                            chosen = cand;
+                            break;
+                        }
+                    }
+                }
+                if (chosen > 0) {
+                    group_m = chosen;
+                } else {
+                    const int32_t n_groups = (grid_m + 63) / 64;
+                    const int32_t balanced = (grid_m + n_groups - 1) / n_groups;
+                    const int32_t r_bal = grid_m % balanced;
+                    if (balanced >= 32 && balanced <= 64 && (r_bal == 0 || r_bal >= 16)) {
+                        group_m = balanced;
+                    }
+                }
+            }
+        }
         if (group_m > grid_m) {
             group_m = grid_m;
         }
@@ -961,35 +1015,43 @@ void launch_gemm_i8_paired_swiglu_bf16(
         // W0-A: Lower N-strip threshold from 24576 to 12288 on F (so H3 F=14336 enables 4-wide N-strips)
         swizzle.n_full_strips = (F >= 12288 && grid_n >= 4) ? (static_cast<uint32_t>(grid_n) & ~3u) : 0u;
 
-        auto launch_wmma = [&]<bool ILV>() {
+        auto launch_wmma = [&]<bool ILV, bool NT>() {
             if (a_tiled_eff && w_gate_up.weight_tiled) {
                 if (a_preswiz_eff && b_preswiz_eff) {
-                    hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, true, ILV>), grid, block, 0, stream,
+                    hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, true, ILV, NT>), grid, block, 0, stream,
                         a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                        M, F, K, ldc, grid_m, num_k_tiles, swizzle, true, true);
+                        M, F, K, ldc, grid_m, num_k_tiles, swizzle, true, true, d_runtime_m);
                 } else {
-                    hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, false, ILV>), grid, block, 0, stream,
+                    hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, true, false, ILV, NT>), grid, block, 0, stream,
                         a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                        M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, b_preswiz_eff);
+                        M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, b_preswiz_eff, d_runtime_m);
                 }
             } else if (!a_tiled_eff && w_gate_up.weight_tiled) {
-                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, true, false, ILV>), grid, block, 0, stream,
+                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, true, false, ILV, false>), grid, block, 0, stream,
                     a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, b_preswiz_eff);
+                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, b_preswiz_eff, d_runtime_m);
             } else if (a_tiled_eff && !w_gate_up.weight_tiled) {
-                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, false, false, ILV>), grid, block, 0, stream,
+                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<true, false, false, ILV, false>), grid, block, 0, stream,
                     a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, false);
+                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, a_preswiz_eff, false, d_runtime_m);
             } else {
-                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, false, false, ILV>), grid, block, 0, stream,
+                hipLaunchKernelGGL((gemm_i8_paired_swiglu_128x64x64_kernel<false, false, false, ILV, false>), grid, block, 0, stream,
                     a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
-                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, false);
+                    M, F, K, ldc, grid_m, num_k_tiles, swizzle, false, false, d_runtime_m);
             }
         };
         if (interleaved_gate_up) {
-            launch_wmma.template operator()<true>();
+            if (nt_store_out) {
+                launch_wmma.template operator()<true, true>();
+            } else {
+                launch_wmma.template operator()<true, false>();
+            }
         } else {
-            launch_wmma.template operator()<false>();
+            if (nt_store_out) {
+                launch_wmma.template operator()<false, true>();
+            } else {
+                launch_wmma.template operator()<false, false>();
+            }
         }
         return;
     }
@@ -998,7 +1060,7 @@ void launch_gemm_i8_paired_swiglu_bf16(
     hipLaunchKernelGGL(gemm_i8_paired_swiglu_fallback_kernel, fb_grid, dim3(256), 0, stream,
         a_i8, w_gate_up.qdata, a_scale_f32, w_gate_up.scale, w_gate_up.bias, out_mid_bf16,
         M, F, K, ldc, a_tiled_eff, w_gate_up.weight_tiled, a_preswiz_eff, b_preswiz_eff,
-        interleaved_gate_up);
+        interleaved_gate_up, d_runtime_m);
 }
 
 } // namespace r9700::kernels
