@@ -764,6 +764,244 @@ void k_conv3d_wmma_128x64x32(Conv3dWmmaParams p) {
 #endif
 }
 
+// General 128x128x32 native gfx1201 Wave32 implicit-GEMM 3D convolution kernel for c_out >= 128
+// when C_in is not divisible by 32 (supports both CInVec8=true e.g. C_in=8/16/24 and CInVec8=false e.g. C_in=3).
+// Tile: BM=128, BN=128, BK=32; Block: 256 threads (8 Wave32 = 4 M-waves x 2 N-waves, 32x64/wave).
+// Uses single-stage 16 KiB XOR-swizzled LDS + single live Frag6U4 to keep VGPRs well below spill threshold.
+template <bool IsBF16, bool CInVec8, Conv3dPadMode PadMode>
+__global__ __attribute__((amdgpu_flat_work_group_size(256, 256))) __launch_bounds__(256)
+void k_conv3d_wmma_128x128x32_gen(Conv3dWmmaParams p) {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    __shared__ uint4 smem_a[128][4];
+    __shared__ uint4 smem_b[128][4];
+
+    int32_t pid_m = 0, pid_n = 0;
+    decode_cta_swizzle(p, pid_m, pid_n);
+    const int32_t m_base = pid_m * 128;
+    const int32_t n_base = pid_n * 128;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t r0 = tid >> 2;       // 0..63
+    const int32_t r1 = r0 + 64;        // 64..127
+    const int32_t c_ld = tid & 3;      // 0..3
+    const int32_t swiz_ld = c_ld ^ ((r0 >> 1) & 3);
+
+    const int32_t gm0_ld = m_base + r0;
+    const int32_t gm1_ld = m_base + r1;
+    const int32_t gn0_ld = n_base + r0;
+    const int32_t gn1_ld = n_base + r1;
+
+    // bt0/bt1 == -1 encodes out-of-bounds M rows without extra VGPR flags.
+    int32_t bt0 = -1, ot0_s = 0, oh0_s = 0, ow0_s = 0;
+    int32_t bt1 = -1, ot1_s = 0, oh1_s = 0, ow1_s = 0;
+    if (gm0_ld < p.M) decode_out_row(p, gm0_ld, bt0, ot0_s, oh0_s, ow0_s);
+    if (gm1_ld < p.M) decode_out_row(p, gm1_ld, bt1, ot1_s, oh1_s, ow1_s);
+
+    const uint4 zero_u4 = make_uint4(0u, 0u, 0u, 0u);
+    const uint4* in_vec = reinterpret_cast<const uint4*>(p.input);
+    const uint16_t* in_u16 = static_cast<const uint16_t*>(p.input);
+    const uint4* w_vec = reinterpret_cast<const uint4*>(p.weight);
+    const uint16_t* w_u16 = static_cast<const uint16_t*>(p.weight);
+
+    const int64_t w0_row_off = (gn0_ld < p.c_out) ? (static_cast<int64_t>(gn0_ld) * p.K) : 0LL;
+    const int64_t w1_row_off = (gn1_ld < p.c_out) ? (static_cast<int64_t>(gn1_ld) * p.K) : 0LL;
+    const int64_t w0_row_vec = (gn0_ld < p.c_out) ? (static_cast<int64_t>(gn0_ld) * p.K_vec) : 0LL;
+    const int64_t w1_row_vec = (gn1_ld < p.c_out) ? (static_cast<int64_t>(gn1_ld) * p.K_vec) : 0LL;
+
+    uint32_t sA_off0 = 0u, sB_off0 = 0u;
+    {
+        const int32_t k_wave = tid >> 5;
+        const int32_t k_half = (tid >> 4) & 1;
+        const int32_t k_idx16 = tid & 15;
+        const int32_t rA0 = (k_wave >> 1) * 32 + k_idx16;
+        const int32_t rB0 = (k_wave & 1) * 64 + k_idx16;
+        const int32_t col0 = k_half ^ ((k_idx16 >> 1) & 3);
+        sA_off0 = static_cast<uint32_t>((rA0 * 4 + col0) * 16);
+        sB_off0 = static_cast<uint32_t>((rB0 * 4 + col0) * 16);
+    }
+
+    auto load_frag = [&](uint32_t offA, uint32_t offB, Frag6U4& f) __attribute__((always_inline)) {
+        const uint8_t* baseA = reinterpret_cast<const uint8_t*>(smem_a);
+        const uint8_t* baseB = reinterpret_cast<const uint8_t*>(smem_b);
+        f.a0 = *reinterpret_cast<const uint4*>(baseA + offA);
+        f.a1 = *reinterpret_cast<const uint4*>(baseA + offA + 1024u);
+        f.b0 = *reinterpret_cast<const uint4*>(baseB + offB);
+        f.b1 = *reinterpret_cast<const uint4*>(baseB + offB + 1024u);
+        f.b2 = *reinterpret_cast<const uint4*>(baseB + offB + 2048u);
+        f.b3 = *reinterpret_cast<const uint4*>(baseB + offB + 3072u);
+    };
+
+    f32x8 acc[2][4];
+    #pragma unroll
+    for (int wm = 0; wm < 2; ++wm) {
+        #pragma unroll
+        for (int wn = 0; wn < 4; ++wn) {
+            acc[wm][wn] = f32x8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        }
+    }
+
+    auto mma_step = [&](const Frag6U4& f) __attribute__((always_inline)) {
+        acc[0][0] = wmma_16x16x16_w32<IsBF16>(f.b0, f.a0, acc[0][0]);
+        acc[0][1] = wmma_16x16x16_w32<IsBF16>(f.b1, f.a0, acc[0][1]);
+        acc[0][2] = wmma_16x16x16_w32<IsBF16>(f.b2, f.a0, acc[0][2]);
+        acc[0][3] = wmma_16x16x16_w32<IsBF16>(f.b3, f.a0, acc[0][3]);
+        acc[1][0] = wmma_16x16x16_w32<IsBF16>(f.b0, f.a1, acc[1][0]);
+        acc[1][1] = wmma_16x16x16_w32<IsBF16>(f.b1, f.a1, acc[1][1]);
+        acc[1][2] = wmma_16x16x16_w32<IsBF16>(f.b2, f.a1, acc[1][2]);
+        acc[1][3] = wmma_16x16x16_w32<IsBF16>(f.b3, f.a1, acc[1][3]);
+    };
+
+    for (int32_t kb = 0; kb < p.K; kb += 32) {
+        if constexpr (CInVec8) {
+            const int32_t chunk_k = (kb >> 3) + c_ld;
+            uint4 va0 = zero_u4;
+            uint4 va1 = zero_u4;
+            uint4 vb0 = zero_u4;
+            uint4 vb1 = zero_u4;
+            if (chunk_k < p.K_vec) {
+                uint32_t ks = 0u, ci_v = 0u, ks_th = 0u, kw = 0u, kt = 0u, kh = 0u;
+                p.fd_cin.divmod(static_cast<uint32_t>(chunk_k), ks, ci_v);
+                p.fd_kw.divmod(ks, ks_th, kw);
+                p.fd_kh.divmod(ks_th, kt, kh);
+                const int32_t kt_i = static_cast<int32_t>(kt);
+                const int32_t kh_i = static_cast<int32_t>(kh);
+                const int32_t kw_i = static_cast<int32_t>(kw);
+                const int32_t civ_i = static_cast<int32_t>(ci_v);
+
+                if (bt0 >= 0) {
+                    int32_t it = 0, ih = 0, iw = 0;
+                    if (resolve_in_coord<PadMode>(p, ot0_s, oh0_s, ow0_s, kt_i, kh_i, kw_i, it, ih, iw)) {
+                        const int64_t off = ((static_cast<int64_t>(bt0 + it) * p.in_h + ih) * p.in_w + iw) * p.c_in_vec + civ_i;
+                        va0 = in_vec[off];
+                    }
+                }
+                if (bt1 >= 0) {
+                    int32_t it = 0, ih = 0, iw = 0;
+                    if (resolve_in_coord<PadMode>(p, ot1_s, oh1_s, ow1_s, kt_i, kh_i, kw_i, it, ih, iw)) {
+                        const int64_t off = ((static_cast<int64_t>(bt1 + it) * p.in_h + ih) * p.in_w + iw) * p.c_in_vec + civ_i;
+                        va1 = in_vec[off];
+                    }
+                }
+                if (gn0_ld < p.c_out) {
+                    vb0 = w_vec[w0_row_vec + chunk_k];
+                }
+                if (gn1_ld < p.c_out) {
+                    vb1 = w_vec[w1_row_vec + chunk_k];
+                }
+            }
+            smem_a[r0][swiz_ld] = va0;
+            smem_a[r1][swiz_ld] = va1;
+            smem_b[r0][swiz_ld] = vb0;
+            smem_b[r1][swiz_ld] = vb1;
+        } else {
+            const int32_t k0 = kb + (c_ld << 3);
+            uint16_t a0_buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            uint16_t a1_buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (k0 < p.K) {
+                uint32_t ks = 0u, ci = 0u;
+                p.fd_cin.divmod(static_cast<uint32_t>(k0), ks, ci);
+                uint32_t ks_th = 0u, kw = 0u, kt = 0u, kh = 0u;
+                p.fd_kw.divmod(ks, ks_th, kw);
+                p.fd_kh.divmod(ks_th, kt, kh);
+                int32_t it0 = 0, ih0 = 0, iw0 = 0, it1 = 0, ih1 = 0, iw1 = 0;
+                bool ok0 = (bt0 >= 0) && resolve_in_coord<PadMode>(
+                    p, ot0_s, oh0_s, ow0_s, static_cast<int32_t>(kt), static_cast<int32_t>(kh), static_cast<int32_t>(kw),
+                    it0, ih0, iw0);
+                bool ok1 = (bt1 >= 0) && resolve_in_coord<PadMode>(
+                    p, ot1_s, oh1_s, ow1_s, static_cast<int32_t>(kt), static_cast<int32_t>(kh), static_cast<int32_t>(kw),
+                    it1, ih1, iw1);
+                int64_t base0 = ok0 ? (((static_cast<int64_t>(bt0 + it0) * p.in_h + ih0) * p.in_w + iw0) * p.c_in) : 0LL;
+                int64_t base1 = ok1 ? (((static_cast<int64_t>(bt1 + it1) * p.in_h + ih1) * p.in_w + iw1) * p.c_in) : 0LL;
+
+                #pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    const int32_t gk = k0 + i;
+                    if (gk < p.K) {
+                        if (ok0) a0_buf[i] = in_u16[base0 + static_cast<int32_t>(ci)];
+                        if (ok1) a1_buf[i] = in_u16[base1 + static_cast<int32_t>(ci)];
+                        ++ci;
+                        if (static_cast<int32_t>(ci) == p.c_in && (i + 1 < 8) && (gk + 1 < p.K)) {
+                            ci = 0u;
+                            ++ks;
+                            p.fd_kw.divmod(ks, ks_th, kw);
+                            p.fd_kh.divmod(ks_th, kt, kh);
+                            ok0 = (bt0 >= 0) && resolve_in_coord<PadMode>(
+                                p, ot0_s, oh0_s, ow0_s, static_cast<int32_t>(kt), static_cast<int32_t>(kh), static_cast<int32_t>(kw),
+                                it0, ih0, iw0);
+                            ok1 = (bt1 >= 0) && resolve_in_coord<PadMode>(
+                                p, ot1_s, oh1_s, ow1_s, static_cast<int32_t>(kt), static_cast<int32_t>(kh), static_cast<int32_t>(kw),
+                                it1, ih1, iw1);
+                            base0 = ok0 ? (((static_cast<int64_t>(bt0 + it0) * p.in_h + ih0) * p.in_w + iw0) * p.c_in) : 0LL;
+                            base1 = ok1 ? (((static_cast<int64_t>(bt1 + it1) * p.in_h + ih1) * p.in_w + iw1) * p.c_in) : 0LL;
+                        }
+                    }
+                }
+            }
+            smem_a[r0][swiz_ld] = *reinterpret_cast<const uint4*>(a0_buf);
+            smem_a[r1][swiz_ld] = *reinterpret_cast<const uint4*>(a1_buf);
+
+            uint16_t b0_buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            uint16_t b1_buf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (k0 < p.K) {
+                const bool vb0_ok = (gn0_ld < p.c_out);
+                const bool vb1_ok = (gn1_ld < p.c_out);
+                #pragma unroll
+                for (int32_t i = 0; i < 8; ++i) {
+                    const int32_t gk = k0 + i;
+                    if (gk < p.K) {
+                        if (vb0_ok) b0_buf[i] = w_u16[w0_row_off + gk];
+                        if (vb1_ok) b1_buf[i] = w_u16[w1_row_off + gk];
+                    }
+                }
+            }
+            smem_b[r0][swiz_ld] = *reinterpret_cast<const uint4*>(b0_buf);
+            smem_b[r1][swiz_ld] = *reinterpret_cast<const uint4*>(b1_buf);
+        }
+
+        lds_barrier_gfx12();
+
+        Frag6U4 f;
+        load_frag(sA_off0, sB_off0, f);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(sA_off0 ^ 32u, sB_off0 ^ 32u, f);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f);
+        __builtin_amdgcn_sched_barrier(0);
+
+        lds_barrier_gfx12();
+    }
+
+    // Derive epilogue wave/lane indices after K-loop to minimize live VGPRs inside K-loop.
+    int32_t ep_tid = tid;
+    asm volatile("" : "+v"(ep_tid));
+    const int32_t wave_id = ep_tid >> 5;
+    const int32_t lane    = ep_tid & 31;
+    const int32_t half    = lane >> 4;
+    const int32_t idx16   = lane & 15;
+    const int32_t gm0     = m_base + (wave_id >> 1) * 32 + idx16;
+    const int32_t gm1     = gm0 + 16;
+    const int32_t wn_base = n_base + (wave_id & 1) * 64 + half * 8;
+
+    #pragma unroll
+    for (int wn = 0; wn < 4; ++wn) {
+        const int32_t nb = wn_base + wn * 16;
+        float bvec[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if (p.bias != nullptr) {
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                if (nb + r < p.c_out) bvec[r] = load_bias_f32(p.bias, p.bias_dtype, nb + r);
+            }
+        }
+        store_epilogue_8<IsBF16>(p, gm0, nb, acc[0][wn], bvec);
+        store_epilogue_8<IsBF16>(p, gm1, nb, acc[1][wn], bvec);
+    }
+#else
+    (void)p;
+#endif
+}
+
 template <bool IsBF16>
 void dispatch_128x128_pad_mode(const Conv3dWmmaParams& p, Conv3dPadMode mode, dim3 grid, dim3 block, hipStream_t stream) {
     switch (mode) {
@@ -778,6 +1016,25 @@ void dispatch_128x128_pad_mode(const Conv3dWmmaParams& p, Conv3dPadMode mode, di
         case Conv3dPadMode::Zero:
         default:
             hipLaunchKernelGGL((k_conv3d_wmma_128x128x32<IsBF16, Conv3dPadMode::Zero, false>),
+                               grid, block, 0, stream, p);
+            break;
+    }
+}
+
+template <bool IsBF16, bool CInVec8>
+void dispatch_128x128_gen_pad_mode(const Conv3dWmmaParams& p, Conv3dPadMode mode, dim3 grid, dim3 block, hipStream_t stream) {
+    switch (mode) {
+        case Conv3dPadMode::ReflectSpatialZeroTemporal:
+            hipLaunchKernelGGL((k_conv3d_wmma_128x128x32_gen<IsBF16, CInVec8, Conv3dPadMode::ReflectSpatialZeroTemporal>),
+                               grid, block, 0, stream, p);
+            break;
+        case Conv3dPadMode::ReplicateTemporalZeroSpatial:
+            hipLaunchKernelGGL((k_conv3d_wmma_128x128x32_gen<IsBF16, CInVec8, Conv3dPadMode::ReplicateTemporalZeroSpatial>),
+                               grid, block, 0, stream, p);
+            break;
+        case Conv3dPadMode::Zero:
+        default:
+            hipLaunchKernelGGL((k_conv3d_wmma_128x128x32_gen<IsBF16, CInVec8, Conv3dPadMode::Zero>),
                                grid, block, 0, stream, p);
             break;
     }
@@ -922,6 +1179,26 @@ bool launch_conv3d_wmma(const Conv3dWmmaDesc& desc, hipStream_t stream) {
             dispatch_128x128_pad_mode<true>(p, desc.pad_mode, grid, block, stream);
         } else {
             dispatch_128x128_pad_mode<false>(p, desc.pad_mode, grid, block, stream);
+        }
+        return true;
+    }
+
+    if (p.c_out >= 128) {
+        const uint32_t grid_n = static_cast<uint32_t>((p.c_out + 127) / 128);
+        fill_swizzle_desc(p, grid_m, grid_n);
+        const dim3 grid(grid_m * grid_n, 1, 1);
+        if (desc.dtype == DType::BF16) {
+            if (cin_vec8) {
+                dispatch_128x128_gen_pad_mode<true, true>(p, desc.pad_mode, grid, block, stream);
+            } else {
+                dispatch_128x128_gen_pad_mode<true, false>(p, desc.pad_mode, grid, block, stream);
+            }
+        } else {
+            if (cin_vec8) {
+                dispatch_128x128_gen_pad_mode<false, true>(p, desc.pad_mode, grid, block, stream);
+            } else {
+                dispatch_128x128_gen_pad_mode<false, false>(p, desc.pad_mode, grid, block, stream);
+            }
         }
         return true;
     }

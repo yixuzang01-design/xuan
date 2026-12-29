@@ -30,6 +30,15 @@ inline size_t align_up_256(size_t n) noexcept {
     return (n + 255ULL) & ~255ULL;
 }
 
+inline int32_t round_half_to_even(double v) noexcept {
+    const double f = std::floor(v);
+    const double frac = v - f;
+    if (frac > 0.5) return static_cast<int32_t>(f + 1.0);
+    if (frac < 0.5) return static_cast<int32_t>(f);
+    const int64_t fi = static_cast<int64_t>(f);
+    return static_cast<int32_t>((fi & 1LL) ? (fi + 1LL) : fi);
+}
+
 inline float fp16_to_f32(uint16_t h) noexcept {
     const uint32_t sign = uint32_t(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;
@@ -454,6 +463,9 @@ struct VideoVaeEncoderGpu::Impl {
     size_t weight_bytes = 0;
     size_t max_raw_weight_tensor_bytes = 0;
 
+    static constexpr int32_t kMaxTileBatch = 10;
+    static constexpr size_t kMaxEncoderVmmBudgetBytes = 2560ULL * 1024ULL * 1024ULL; // 2.5 GiB safe cap
+
     // GPU stage state
     bool staged = false;
     void* staged_pool_base = nullptr;
@@ -461,6 +473,10 @@ struct VideoVaeEncoderGpu::Impl {
     int32_t staged_max_t = 0;
     int32_t staged_max_h = 0;
     int32_t staged_max_w = 0;
+    size_t act_a_bytes = 0;
+    size_t act_b_bytes = 0;
+    size_t act_c_bytes = 0;
+    int32_t gn_max_btg = 0;
 
     void* pinned_staging = nullptr;
     DoublePinnedStagingBuffer tile_h2d_ring{};
@@ -479,15 +495,19 @@ struct VideoVaeEncoderGpu::Impl {
     uint32_t* d_nonfinite_flag = nullptr;
     float* d_latents_mean = nullptr;
     float* d_latents_inv_std = nullptr;
+    int32_t* d_tile_y0_list = nullptr;
+    int32_t* d_tile_x0_list = nullptr;
     float* d_strip_scratch = nullptr;
     size_t strip_scratch_bytes = 0;
     float* d_canvas_f32 = nullptr;
     size_t canvas_f32_bytes = 0;
 
     struct CachedTileGraph {
+        int32_t batch_tiles = 1;
         int32_t in_t = 0;
         int32_t in_h = 0;
         int32_t in_w = 0;
+        bool from_ndhwc_in_act_a = false;
         bool apply_imagenet_norm = false;
         bool check_in_nonfinite = false;
         int32_t out_c = 0;
@@ -570,6 +590,10 @@ struct VideoVaeEncoderGpu::Impl {
         staged_max_t = 0;
         staged_max_h = 0;
         staged_max_w = 0;
+        act_a_bytes = 0;
+        act_b_bytes = 0;
+        act_c_bytes = 0;
+        gn_max_btg = 0;
         d_act_a = nullptr;
         d_act_b = nullptr;
         d_act_c = nullptr;
@@ -581,6 +605,8 @@ struct VideoVaeEncoderGpu::Impl {
         d_nonfinite_flag = nullptr;
         d_latents_mean = nullptr;
         d_latents_inv_std = nullptr;
+        d_tile_y0_list = nullptr;
+        d_tile_x0_list = nullptr;
         d_strip_scratch = nullptr;
         strip_scratch_bytes = 0;
         d_canvas_f32 = nullptr;
@@ -620,27 +646,176 @@ struct VideoVaeEncoderGpu::Impl {
         return total;
     }
 
+    bool can_reuse_stage(const VmmPool& pool, int32_t need_t, int32_t need_h, int32_t need_w) const noexcept {
+        return staged && pool.has_active_stage() &&
+               pool.stage_base() == staged_pool_base &&
+               pool.sub_used() >= staged_sub_used &&
+               need_t <= staged_max_t &&
+               need_h <= staged_max_h &&
+               need_w <= staged_max_w;
+    }
+
+    bool estimate_tile_footprint(
+        int32_t in_t,
+        int32_t in_h,
+        int32_t in_w,
+        size_t& out_max_act_bytes,
+        size_t& out_in_f32_bytes,
+        size_t& out_out_f32_bytes,
+        int32_t& out_max_t_seen) const
+    {
+        const size_t eb = dtype_bytes(comp_dtype);
+        int32_t cur_t = in_t;
+        int32_t cur_h = in_h;
+        int32_t cur_w = in_w;
+        int32_t cur_c = schema.in_channels;
+
+        const int32_t cur_c_pad = std::max(cur_c, conv_in.effective_in_ch());
+        size_t max_act = static_cast<size_t>(cur_t) * static_cast<size_t>(cur_h) *
+                         static_cast<size_t>(cur_w) * static_cast<size_t>(cur_c_pad) * eb;
+        out_in_f32_bytes = static_cast<size_t>(cur_t) * static_cast<size_t>(cur_h) *
+                           static_cast<size_t>(cur_w) * static_cast<size_t>(cur_c) * sizeof(float);
+        int32_t max_t_seen = cur_t;
+
+        auto step_conv = [&](const HostCausalConv3D& cl) -> bool {
+            int32_t nt = 0, nh = 0, nw = 0;
+            if (!causal_conv3d_out_dims(cl, cur_t, cur_h, cur_w, nt, nh, nw)) return false;
+            cur_t = nt;
+            cur_h = nh;
+            cur_w = nw;
+            cur_c = cl.out_ch;
+            max_t_seen = std::max(max_t_seen, cur_t);
+            max_act = std::max(
+                max_act,
+                static_cast<size_t>(cur_t) * static_cast<size_t>(cur_h) *
+                static_cast<size_t>(cur_w) * static_cast<size_t>(cur_c) * eb);
+            return true;
+        };
+
+        if (!step_conv(conv_in)) return false;
+        for (const auto& dl : levels) {
+            for (const auto& rb : dl.blocks) {
+                if (rb.is_shortcut_only) {
+                    if (rb.has_nin_shortcut && !step_conv(rb.nin_shortcut)) return false;
+                    continue;
+                }
+                if (!step_conv(rb.conv1)) return false;
+                if (!step_conv(rb.conv2)) return false;
+            }
+            if (dl.has_downsample && !step_conv(dl.downsample)) return false;
+        }
+        if (!step_conv(conv_out)) return false;
+        if (schema.has_quant_conv && !step_conv(quant_conv)) return false;
+
+        out_max_act_bytes = max_act;
+        out_out_f32_bytes = static_cast<size_t>(cur_t) * static_cast<size_t>(cur_h) *
+                            static_cast<size_t>(cur_w) * static_cast<size_t>(cur_c) * sizeof(float);
+        out_max_t_seen = max_t_seen;
+        return true;
+    }
+
+    int32_t compute_max_tile_batch(
+        int32_t in_t,
+        int32_t in_h,
+        int32_t in_w,
+        bool has_f32_input) const
+    {
+        size_t peak_act = 0, in_f32 = 0, out_f32 = 0;
+        int32_t max_t_seen = in_t;
+        if (!estimate_tile_footprint(in_t, in_h, in_w, peak_act, in_f32, out_f32, max_t_seen) || peak_act == 0) {
+            return 1;
+        }
+        const size_t min_act = std::min({act_a_bytes, act_b_bytes, act_c_bytes});
+        size_t cap = min_act / peak_act;
+        if (out_f32 > 0) {
+            cap = std::min(cap, min_act / out_f32);
+        }
+        if (has_f32_input && in_f32 > 0) {
+            cap = std::min(cap, act_b_bytes / in_f32);
+        }
+        const int32_t tg_per_tile = max_t_seen * kGroupNormGroups;
+        if (tg_per_tile > 0 && gn_max_btg > 0) {
+            cap = std::min(cap, static_cast<size_t>(gn_max_btg / tg_per_tile));
+        }
+        return static_cast<int32_t>(std::clamp<size_t>(cap, 1ULL, static_cast<size_t>(kMaxTileBatch)));
+    }
+
+    bool compute_stage_layout(
+        int32_t max_clip_t,
+        int32_t max_tile_h,
+        int32_t max_tile_w,
+        size_t& out_act_a_b,
+        size_t& out_act_b_b,
+        size_t& out_act_c_b,
+        size_t& out_gn_scratch_b,
+        size_t& out_gn_stats_b,
+        int32_t& out_max_btg) const
+    {
+        size_t max_act_bytes = 0;
+        size_t in_f32_bytes = 0;
+        size_t out_f32_bytes = 0;
+        int32_t max_t_seen = max_clip_t;
+        if (!estimate_tile_footprint(max_clip_t, max_tile_h, max_tile_w, max_act_bytes, in_f32_bytes, out_f32_bytes, max_t_seen)) {
+            return false;
+        }
+
+        const size_t single_act_b = align_up_256(max_act_bytes);
+        const size_t single_tg = static_cast<size_t>(max_t_seen) * static_cast<size_t>(kGroupNormGroups);
+        const size_t single_gn_b =
+            align_up_256(2ULL * single_tg * static_cast<size_t>(gpu_enc_kernels::kMaxGnSpatialChunks) * sizeof(float)) +
+            2ULL * align_up_256(single_tg * sizeof(float));
+        const size_t fixed_b =
+            align_up_256(weight_bytes) + VideoVaeEncoderGpu::kL3MaxColBytes + VideoVaeEncoderGpu::kL3MaxAccBytes +
+            VideoVaeEncoderGpu::kBlasLtWorkspaceBytes + (64ULL << 20);
+
+        int32_t planned_b_tile = 1;
+        if (kMaxEncoderVmmBudgetBytes > fixed_b) {
+            const size_t avail_b = kMaxEncoderVmmBudgetBytes - fixed_b;
+            const size_t per_tile_b = 3ULL * single_act_b + single_gn_b;
+            if (per_tile_b > 0) {
+                planned_b_tile = static_cast<int32_t>(
+                    std::clamp<size_t>(avail_b / per_tile_b, 1ULL, static_cast<size_t>(kMaxTileBatch)));
+            }
+        }
+
+        const size_t bt = static_cast<size_t>(planned_b_tile);
+        out_act_a_b = align_up_256(max_act_bytes * bt);
+        out_act_b_b = align_up_256(std::max({
+            max_act_bytes * bt,
+            in_f32_bytes * bt,
+            out_f32_bytes * bt,
+            max_raw_weight_tensor_bytes}));
+        out_act_c_b = align_up_256(max_act_bytes * bt);
+
+        const size_t max_btg = bt * single_tg;
+        out_gn_scratch_b = align_up_256(2ULL * max_btg * static_cast<size_t>(gpu_enc_kernels::kMaxGnSpatialChunks) * sizeof(float));
+        out_gn_stats_b = align_up_256(max_btg * sizeof(float));
+        out_max_btg = static_cast<int32_t>(max_btg);
+        return true;
+    }
+
     bool run_gn_silu_gpu(
         const void* d_in,
         const HostNorm3D& norm,
         void* d_out,
+        int32_t batch_tiles,
         int32_t t,
         int32_t h,
         int32_t w,
         hipStream_t stream) const
     {
-        gpu_enc_kernels::launch_video_enc_temporal_groupnorm_stats_ndhwc(
-            d_in, comp_dtype, d_gn_scratch, d_gn_mean, d_gn_rstd,
-            t, h, w, norm.channels, kGroupNormGroups, kGroupNormEps, stream);
-        gpu_enc_kernels::launch_video_enc_temporal_groupnorm_silu_ndhwc(
-            d_in, comp_dtype, norm.d_weight, norm.d_bias, d_gn_mean, d_gn_rstd,
-            d_out, comp_dtype, t, h, w, norm.channels, kGroupNormGroups, stream);
+        gpu_enc_kernels::launch_video_enc_temporal_groupnorm_silu_2pass_ndhwc(
+            d_in, comp_dtype, norm.d_weight, norm.d_bias,
+            d_gn_scratch, d_gn_mean, d_gn_rstd,
+            d_out, comp_dtype,
+            batch_tiles, t, h, w, norm.channels, kGroupNormGroups, kGroupNormEps, stream);
         return true;
     }
 
     bool run_causal_conv3d_gpu(
         const HostCausalConv3D& cl,
         const void* d_in_ndhwc,
+        int32_t batch_tiles,
         int32_t in_t,
         int32_t in_h,
         int32_t in_w,
@@ -663,7 +838,7 @@ struct VideoVaeEncoderGpu::Impl {
         desc.output = d_out_ndhwc;
         desc.dtype = comp_dtype;
         desc.bias_dtype = DType::F32;
-        desc.batch = 1;
+        desc.batch = batch_tiles;
         desc.in_t = in_t;
         desc.in_h = in_h;
         desc.in_w = in_w;
@@ -696,9 +871,11 @@ struct VideoVaeEncoderGpu::Impl {
     }
 
     bool enqueue_tile_forward_device(
+        int32_t batch_tiles,
         int32_t in_t,
         int32_t in_h,
         int32_t in_w,
+        bool from_ndhwc_in_act_a,
         bool apply_imagenet_norm,
         bool check_in_nonfinite,
         float*& out_dev_f32,
@@ -709,11 +886,23 @@ struct VideoVaeEncoderGpu::Impl {
         hipStream_t stream,
         std::string* err)
     {
-        gpu_enc_kernels::launch_video_enc_ncthw_to_ndhwc(
-            static_cast<const float*>(d_act_b), d_act_a, comp_dtype,
-            schema.in_channels, in_t, in_h, in_w, apply_imagenet_norm, stream,
-            check_in_nonfinite ? d_nonfinite_flag : nullptr,
-            conv_in.effective_in_ch());
+        const size_t eb = dtype_bytes(comp_dtype);
+        if (!from_ndhwc_in_act_a) {
+            const size_t in_tile_f32_numel = static_cast<size_t>(schema.in_channels) *
+                                             static_cast<size_t>(in_t) * static_cast<size_t>(in_h) *
+                                             static_cast<size_t>(in_w);
+            const size_t in_tile_ndhwc_bytes = static_cast<size_t>(in_t) * static_cast<size_t>(in_h) *
+                                               static_cast<size_t>(in_w) * static_cast<size_t>(conv_in.effective_in_ch()) * eb;
+            for (int32_t b = 0; b < batch_tiles; ++b) {
+                const float* in_b = static_cast<const float*>(d_act_b) + static_cast<size_t>(b) * in_tile_f32_numel;
+                void* out_b = static_cast<uint8_t*>(d_act_a) + static_cast<size_t>(b) * in_tile_ndhwc_bytes;
+                gpu_enc_kernels::launch_video_enc_ncthw_to_ndhwc(
+                    in_b, out_b, comp_dtype,
+                    schema.in_channels, in_t, in_h, in_w, apply_imagenet_norm, stream,
+                    check_in_nonfinite ? d_nonfinite_flag : nullptr,
+                    conv_in.effective_in_ch());
+            }
+        }
 
         void* buf_cur = d_act_a;
         void* buf_tmp1 = d_act_b;
@@ -725,7 +914,7 @@ struct VideoVaeEncoderGpu::Impl {
         int32_t cur_w = in_w;
         int32_t nt = 0, nh = 0, nw = 0;
 
-        if (!run_causal_conv3d_gpu(conv_in, buf_cur, cur_t, cur_h, cur_w, nullptr, buf_tmp1, nt, nh, nw, stream, err)) {
+        if (!run_causal_conv3d_gpu(conv_in, buf_cur, batch_tiles, cur_t, cur_h, cur_w, nullptr, buf_tmp1, nt, nh, nw, stream, err)) {
             return false;
         }
         std::swap(buf_cur, buf_tmp1);
@@ -740,7 +929,7 @@ struct VideoVaeEncoderGpu::Impl {
                 if (rb.is_shortcut_only) {
                     if (rb.has_nin_shortcut) {
                         if (!run_causal_conv3d_gpu(
-                                rb.nin_shortcut, buf_cur, cur_t, cur_h, cur_w,
+                                rb.nin_shortcut, buf_cur, batch_tiles, cur_t, cur_h, cur_w,
                                 nullptr, buf_tmp1, nt, nh, nw, stream, err)) {
                             return false;
                         }
@@ -753,10 +942,10 @@ struct VideoVaeEncoderGpu::Impl {
                     continue;
                 }
 
-                run_gn_silu_gpu(buf_cur, rb.norm1, buf_tmp1, cur_t, cur_h, cur_w, stream);
+                run_gn_silu_gpu(buf_cur, rb.norm1, buf_tmp1, batch_tiles, cur_t, cur_h, cur_w, stream);
                 int32_t c1_t = 0, c1_h = 0, c1_w = 0;
                 if (!run_causal_conv3d_gpu(
-                        rb.conv1, buf_tmp1, cur_t, cur_h, cur_w,
+                        rb.conv1, buf_tmp1, batch_tiles, cur_t, cur_h, cur_w,
                         nullptr, buf_tmp2, c1_t, c1_h, c1_w, stream, err)) {
                     return false;
                 }
@@ -764,20 +953,20 @@ struct VideoVaeEncoderGpu::Impl {
                 if (rb.has_nin_shortcut) {
                     int32_t sc_t = 0, sc_h = 0, sc_w = 0;
                     if (!run_causal_conv3d_gpu(
-                            rb.nin_shortcut, buf_cur, cur_t, cur_h, cur_w,
+                            rb.nin_shortcut, buf_cur, batch_tiles, cur_t, cur_h, cur_w,
                             nullptr, buf_tmp1, sc_t, sc_h, sc_w, stream, err)) {
                         return false;
                     }
                 }
 
-                // In-place GroupNorm + SiLU on buf_tmp2 (stats finalized before elementwise pass)
-                run_gn_silu_gpu(buf_tmp2, rb.norm2, buf_tmp2, c1_t, c1_h, c1_w, stream);
+                // In-place GroupNorm + SiLU on buf_tmp2 (Pass 1 stats finalized before Pass 2)
+                run_gn_silu_gpu(buf_tmp2, rb.norm2, buf_tmp2, batch_tiles, c1_t, c1_h, c1_w, stream);
 
                 const void* sc_ptr = rb.has_nin_shortcut ? buf_tmp1 : buf_cur;
                 void* out_ptr = rb.has_nin_shortcut ? buf_cur : buf_tmp1;
                 int32_t c2_t = 0, c2_h = 0, c2_w = 0;
                 if (!run_causal_conv3d_gpu(
-                        rb.conv2, buf_tmp2, c1_t, c1_h, c1_w,
+                        rb.conv2, buf_tmp2, batch_tiles, c1_t, c1_h, c1_w,
                         sc_ptr, out_ptr, c2_t, c2_h, c2_w, stream, err)) {
                     return false;
                 }
@@ -792,7 +981,7 @@ struct VideoVaeEncoderGpu::Impl {
 
             if (dl.has_downsample) {
                 if (!run_causal_conv3d_gpu(
-                        dl.downsample, buf_cur, cur_t, cur_h, cur_w,
+                        dl.downsample, buf_cur, batch_tiles, cur_t, cur_h, cur_w,
                         nullptr, buf_tmp1, nt, nh, nw, stream, err)) {
                     return false;
                 }
@@ -804,9 +993,9 @@ struct VideoVaeEncoderGpu::Impl {
             }
         }
 
-        run_gn_silu_gpu(buf_cur, norm_out, buf_tmp1, cur_t, cur_h, cur_w, stream);
+        run_gn_silu_gpu(buf_cur, norm_out, buf_tmp1, batch_tiles, cur_t, cur_h, cur_w, stream);
         if (!run_causal_conv3d_gpu(
-                conv_out, buf_tmp1, cur_t, cur_h, cur_w,
+                conv_out, buf_tmp1, batch_tiles, cur_t, cur_h, cur_w,
                 nullptr, buf_cur, nt, nh, nw, stream, err)) {
             return false;
         }
@@ -817,7 +1006,7 @@ struct VideoVaeEncoderGpu::Impl {
 
         if (schema.has_quant_conv) {
             if (!run_causal_conv3d_gpu(
-                    quant_conv, buf_cur, cur_t, cur_h, cur_w,
+                    quant_conv, buf_cur, batch_tiles, cur_t, cur_h, cur_w,
                     nullptr, buf_tmp1, nt, nh, nw, stream, err)) {
                 return false;
             }
@@ -833,15 +1022,24 @@ struct VideoVaeEncoderGpu::Impl {
         out_h = cur_h;
         out_w = cur_w;
         out_dev_f32 = static_cast<float*>(buf_tmp1);
-        gpu_enc_kernels::launch_video_enc_ndhwc_to_ncthw_f32(
-            buf_cur, comp_dtype, out_dev_f32, out_c, out_t, out_h, out_w, stream);
+        const size_t tile_out_numel = static_cast<size_t>(out_c) * static_cast<size_t>(out_t) *
+                                      static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
+        const size_t tile_ndhwc_bytes = tile_out_numel * eb;
+        for (int32_t b = 0; b < batch_tiles; ++b) {
+            const void* src_b = static_cast<const uint8_t*>(buf_cur) + static_cast<size_t>(b) * tile_ndhwc_bytes;
+            float* dst_b = out_dev_f32 + static_cast<size_t>(b) * tile_out_numel;
+            gpu_enc_kernels::launch_video_enc_ndhwc_to_ncthw_f32(
+                src_b, comp_dtype, dst_b, out_c, out_t, out_h, out_w, stream);
+        }
         return true;
     }
 
     bool run_tile_forward_cached_gpu(
+        int32_t batch_tiles,
         int32_t in_t,
         int32_t in_h,
         int32_t in_w,
+        bool from_ndhwc_in_act_a,
         bool apply_imagenet_norm,
         bool check_in_nonfinite,
         float*& out_dev_f32,
@@ -856,7 +1054,8 @@ struct VideoVaeEncoderGpu::Impl {
         const bool allow_graph = (stream != nullptr) && !(dis_env != nullptr && dis_env[0] == '1');
         if (allow_graph) {
             for (const auto& g : tile_graphs) {
-                if (g.in_t == in_t && g.in_h == in_h && g.in_w == in_w &&
+                if (g.batch_tiles == batch_tiles && g.in_t == in_t && g.in_h == in_h && g.in_w == in_w &&
+                    g.from_ndhwc_in_act_a == from_ndhwc_in_act_a &&
                     g.apply_imagenet_norm == apply_imagenet_norm &&
                     g.check_in_nonfinite == check_in_nonfinite && g.exec != nullptr) {
                     hipError_t lst = hipGraphLaunch(g.exec, stream);
@@ -871,14 +1070,15 @@ struct VideoVaeEncoderGpu::Impl {
                     return true;
                 }
             }
-            if (tile_graphs.size() < 8) {
+            if (tile_graphs.size() < 16) {
                 hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
                 if (hipStreamIsCapturing(stream, &cap_st) == hipSuccess && cap_st == hipStreamCaptureStatusNone) {
                     if (hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed) == hipSuccess) {
                         float* cap_out = nullptr;
                         int32_t cap_c = 0, cap_t = 0, cap_h = 0, cap_w = 0;
                         const bool enq_ok = enqueue_tile_forward_device(
-                            in_t, in_h, in_w, apply_imagenet_norm, check_in_nonfinite,
+                            batch_tiles, in_t, in_h, in_w, from_ndhwc_in_act_a,
+                            apply_imagenet_norm, check_in_nonfinite,
                             cap_out, cap_c, cap_t, cap_h, cap_w, stream, err);
                         hipGraph_t gr = nullptr;
                         const hipError_t end_st = hipStreamEndCapture(stream, &gr);
@@ -886,9 +1086,11 @@ struct VideoVaeEncoderGpu::Impl {
                             hipGraphExec_t ex = nullptr;
                             if (hipGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == hipSuccess && ex != nullptr) {
                                 CachedTileGraph entry{};
+                                entry.batch_tiles = batch_tiles;
                                 entry.in_t = in_t;
                                 entry.in_h = in_h;
                                 entry.in_w = in_w;
+                                entry.from_ndhwc_in_act_a = from_ndhwc_in_act_a;
                                 entry.apply_imagenet_norm = apply_imagenet_norm;
                                 entry.check_in_nonfinite = check_in_nonfinite;
                                 entry.out_c = cap_c;
@@ -917,7 +1119,8 @@ struct VideoVaeEncoderGpu::Impl {
             }
         }
         return enqueue_tile_forward_device(
-            in_t, in_h, in_w, apply_imagenet_norm, check_in_nonfinite,
+            batch_tiles, in_t, in_h, in_w, from_ndhwc_in_act_a,
+            apply_imagenet_norm, check_in_nonfinite,
             out_dev_f32, out_c, out_t, out_h, out_w, stream, err);
     }
 
@@ -957,7 +1160,8 @@ struct VideoVaeEncoderGpu::Impl {
         }
         float* d_out = nullptr;
         if (!run_tile_forward_cached_gpu(
-                in_t, in_h, in_w, apply_imagenet_norm, /*check_in_nonfinite=*/false,
+                /*batch_tiles=*/1, in_t, in_h, in_w,
+                /*from_ndhwc_in_act_a=*/false, apply_imagenet_norm, /*check_in_nonfinite=*/false,
                 d_out, out_c, out_t, out_h, out_w, stream, err)) {
             return false;
         }
@@ -1005,14 +1209,15 @@ struct VideoVaeEncoderGpu::Impl {
         }
 
         std::vector<float> sub_in;
-        auto upload_subtile = [&](int32_t y0, int32_t sub_h, int32_t x0, int32_t sub_w) -> bool {
+        auto upload_subtile_slot = [&](int32_t y0, int32_t sub_h, int32_t x0, int32_t sub_w, size_t dst_byte_off) -> bool {
             const size_t tile_elems = static_cast<size_t>(in_ch) * static_cast<size_t>(in_t) *
                                       static_cast<size_t>(sub_h) * static_cast<size_t>(sub_w);
             const size_t tile_bytes = tile_elems * sizeof(float);
+            uint8_t* dst_ptr = static_cast<uint8_t*>(d_act_b) + dst_byte_off;
             const bool is_full_contiguous = (y0 == 0 && x0 == 0 && sub_h == in_h && sub_w == in_w &&
                                              f_start == 0 && f_valid >= in_t && src_total_frames == in_t);
             if (is_full_contiguous) {
-                return tile_h2d_ring.h2d_async(d_act_b, src_video_ncthw, tile_bytes, stream);
+                return tile_h2d_ring.h2d_async(dst_ptr, src_video_ncthw, tile_bytes, stream);
             }
             sub_in.resize(tile_elems);
             const size_t sub_hw = static_cast<size_t>(sub_h) * static_cast<size_t>(sub_w);
@@ -1035,17 +1240,18 @@ struct VideoVaeEncoderGpu::Impl {
                     }
                 }
             }
-            return tile_h2d_ring.h2d_async(d_act_b, sub_in.data(), tile_bytes, stream);
+            return tile_h2d_ring.h2d_async(dst_ptr, sub_in.data(), tile_bytes, stream);
         };
 
         if (!use_tiling || (in_h <= schema.tile_size && in_w <= schema.tile_size)) {
-            if (!upload_subtile(0, in_h, 0, in_w)) {
+            if (!upload_subtile_slot(0, in_h, 0, in_w, 0)) {
                 return fail(err, "H2D upload failed in single-tile VideoVaeEncoderGpu");
             }
             float* d_out = nullptr;
             int32_t mc = 0, mt = 0, mh = 0, mw = 0;
             if (!run_tile_forward_cached_gpu(
-                    in_t, in_h, in_w, apply_imagenet_norm, check_in_nonfinite,
+                    /*batch_tiles=*/1, in_t, in_h, in_w,
+                    /*from_ndhwc_in_act_a=*/false, apply_imagenet_norm, check_in_nonfinite,
                     d_out, mc, mt, mh, mw, stream, err)) {
                 return false;
             }
@@ -1183,55 +1389,75 @@ struct VideoVaeEncoderGpu::Impl {
             const int32_t ty0 = ys[static_cast<size_t>(iy)] / ratio;
             const int32_t o_top = (iy > 0) ? (yo[static_cast<size_t>(iy - 1)] / ratio) : 0;
             const int32_t o_bot = (iy + 1 < ny) ? (yo[static_cast<size_t>(iy)] / ratio) : 0;
+            const int32_t sub_h = yl[static_cast<size_t>(iy)];
             int32_t left_saved_w = 0;
-            for (int32_t ix = 0; ix < nx; ++ix) {
-                const int32_t sub_h = yl[static_cast<size_t>(iy)];
+            for (int32_t ix = 0; ix < nx;) {
                 const int32_t sub_w = xl[static_cast<size_t>(ix)];
-                if (!upload_subtile(ys[static_cast<size_t>(iy)], sub_h, xs[static_cast<size_t>(ix)], sub_w)) {
-                    return fail(err, "H2D upload failed in tiled VideoVaeEncoderGpu");
+                const int32_t max_b = compute_max_tile_batch(in_t, sub_h, sub_w, /*has_f32_input=*/true);
+                int32_t b_cur = 1;
+                while (b_cur < max_b && (ix + b_cur) < nx && xl[static_cast<size_t>(ix + b_cur)] == sub_w) {
+                    ++b_cur;
                 }
-                float* d_tile_out = nullptr;
+                const size_t tile_in_bytes = static_cast<size_t>(in_ch) * static_cast<size_t>(in_t) *
+                                             static_cast<size_t>(sub_h) * static_cast<size_t>(sub_w) * sizeof(float);
+                for (int32_t b = 0; b < b_cur; ++b) {
+                    if (!upload_subtile_slot(
+                            ys[static_cast<size_t>(iy)], sub_h, xs[static_cast<size_t>(ix + b)], sub_w,
+                            static_cast<size_t>(b) * tile_in_bytes)) {
+                        return fail(err, "H2D upload failed in tiled VideoVaeEncoderGpu");
+                    }
+                }
+                float* d_tile_out_batch = nullptr;
                 int32_t tc = 0, tt = 0, th = 0, tw = 0;
                 if (!run_tile_forward_cached_gpu(
-                        in_t, sub_h, sub_w, apply_imagenet_norm, check_in_nonfinite,
-                        d_tile_out, tc, tt, th, tw, stream, err)) {
+                        b_cur, in_t, sub_h, sub_w,
+                        /*from_ndhwc_in_act_a=*/false, apply_imagenet_norm, check_in_nonfinite,
+                        d_tile_out_batch, tc, tt, th, tw, stream, err)) {
                     return false;
                 }
                 m_ch = tc;
                 m_t = tt;
                 const int32_t c_keep = apply_latent_norm ? schema.z_channels : m_ch;
-                const int32_t tx0 = xs[static_cast<size_t>(ix)] / ratio;
-                const int32_t o_left = (ix > 0) ? (xo[static_cast<size_t>(ix - 1)] / ratio) : 0;
-                const int32_t o_right = (ix + 1 < nx) ? (xo[static_cast<size_t>(ix)] / ratio) : 0;
+                const size_t tile_out_numel = static_cast<size_t>(tc) * static_cast<size_t>(tt) *
+                                              static_cast<size_t>(th) * static_cast<size_t>(tw);
 
-                const int32_t top_sh = (iy > 0) ? top_saved_h_vec[static_cast<size_t>(ix)] : 0;
-                const int32_t ext_top = (iy > 0 && o_top > 0) ? std::min({top_sh, th, o_top}) : 0;
-                const int32_t ext_left = (ix > 0 && o_left > 0) ? std::min({left_saved_w, tw, o_left}) : 0;
-                const int32_t copy_h = th - o_bot;
-                const int32_t copy_w = tw - o_right;
+                for (int32_t b = 0; b < b_cur; ++b) {
+                    const int32_t cur_ix = ix + b;
+                    const float* d_tile_out = d_tile_out_batch + static_cast<size_t>(b) * tile_out_numel;
+                    const int32_t tx0 = xs[static_cast<size_t>(cur_ix)] / ratio;
+                    const int32_t o_left = (cur_ix > 0) ? (xo[static_cast<size_t>(cur_ix - 1)] / ratio) : 0;
+                    const int32_t o_right = (cur_ix + 1 < nx) ? (xo[static_cast<size_t>(cur_ix)] / ratio) : 0;
 
-                gpu_enc_kernels::launch_video_enc_feather_place_tile_f32(
-                    d_tile_out,
-                    (ext_top > 0) ? top_strip_ptr(ix) : nullptr,
-                    (ext_left > 0) ? d_left_strip : nullptr,
-                    d_canvas_f32,
-                    apply_latent_norm ? d_latents_mean : nullptr,
-                    apply_latent_norm ? d_latents_inv_std : nullptr,
-                    d_nonfinite_flag,
-                    c_keep, m_t, th, tw, top_sh, left_saved_w,
-                    ext_top, ext_left, copy_h, copy_w, lh, lw, ty0, tx0, stream);
+                    const int32_t top_sh = (iy > 0) ? top_saved_h_vec[static_cast<size_t>(cur_ix)] : 0;
+                    const int32_t ext_top = (iy > 0 && o_top > 0) ? std::min({top_sh, th, o_top}) : 0;
+                    const int32_t ext_left = (cur_ix > 0 && o_left > 0) ? std::min({left_saved_w, tw, o_left}) : 0;
+                    const int32_t copy_h = th - o_bot;
+                    const int32_t copy_w = tw - o_right;
 
-                const int32_t save_bot_h = (iy + 1 < ny && o_bot > 0) ? std::min(th, o_bot) : 0;
-                const int32_t save_right_w = (ix + 1 < nx && o_right > 0) ? std::min(tw, o_right) : 0;
-                if (save_bot_h > 0 || save_right_w > 0) {
-                    gpu_enc_kernels::launch_video_enc_save_tile_strips_f32(
+                    gpu_enc_kernels::launch_video_enc_feather_place_tile_f32(
                         d_tile_out,
-                        (save_bot_h > 0) ? top_strip_ptr(ix) : nullptr,
-                        (save_right_w > 0) ? d_left_strip : nullptr,
-                        c_keep, m_t, th, tw, save_bot_h, save_right_w, stream);
+                        (ext_top > 0) ? top_strip_ptr(cur_ix) : nullptr,
+                        (ext_left > 0) ? d_left_strip : nullptr,
+                        d_canvas_f32,
+                        apply_latent_norm ? d_latents_mean : nullptr,
+                        apply_latent_norm ? d_latents_inv_std : nullptr,
+                        d_nonfinite_flag,
+                        c_keep, m_t, th, tw, top_sh, left_saved_w,
+                        ext_top, ext_left, copy_h, copy_w, lh, lw, ty0, tx0, stream);
+
+                    const int32_t save_bot_h = (iy + 1 < ny && o_bot > 0) ? std::min(th, o_bot) : 0;
+                    const int32_t save_right_w = (cur_ix + 1 < nx && o_right > 0) ? std::min(tw, o_right) : 0;
+                    if (save_bot_h > 0 || save_right_w > 0) {
+                        gpu_enc_kernels::launch_video_enc_save_tile_strips_f32(
+                            d_tile_out,
+                            (save_bot_h > 0) ? top_strip_ptr(cur_ix) : nullptr,
+                            (save_right_w > 0) ? d_left_strip : nullptr,
+                            c_keep, m_t, th, tw, save_bot_h, save_right_w, stream);
+                    }
+                    top_saved_h_vec[static_cast<size_t>(cur_ix)] = save_bot_h;
+                    left_saved_w = save_right_w;
                 }
-                top_saved_h_vec[static_cast<size_t>(ix)] = save_bot_h;
-                left_saved_w = save_right_w;
+                ix += b_cur;
             }
         }
 
@@ -1253,6 +1479,387 @@ struct VideoVaeEncoderGpu::Impl {
             if (nonfinite) {
                 out_host_ncthw.clear();
                 return fail(err, "Non-finite value detected in GPU tiled video encoder input or output");
+            }
+        }
+        return true;
+    }
+
+    // Direct uint8 GPU clip encoder: center-crop + FP64-coord bilinear resize directly into
+    // batched NDHWC tile buffers in d_act_a, followed by batched causal 3D encode + GPU feathering.
+    bool adaptive_encode_clip_u8_gpu(
+        const uint8_t* d_src_u8,
+        int32_t cur_src_t,
+        int32_t src_h,
+        int32_t src_w,
+        int32_t crop_x0,
+        int32_t crop_y0,
+        int32_t crop_w,
+        int32_t crop_h,
+        int32_t cur_target_frames,
+        int32_t local_t_start,
+        int32_t in_t,
+        int32_t dst_h,
+        int32_t dst_w,
+        bool apply_imagenet_norm,
+        bool use_tiling,
+        bool apply_latent_norm,
+        bool defer_nonfinite_check,
+        std::vector<float>& out_host_ncthw,
+        int32_t& out_c,
+        int32_t& out_t,
+        int32_t& out_h,
+        int32_t& out_w,
+        hipStream_t stream,
+        std::string* err)
+    {
+        const int32_t ratio = schema.spatial_downsample_factor;
+        if (!defer_nonfinite_check) {
+            hipError_t st = hipMemsetAsync(d_nonfinite_flag, 0, sizeof(uint32_t), stream);
+            if (st != hipSuccess) {
+                return fail(err, std::string("hipMemsetAsync nonfinite_flag failed: ") + hipGetErrorString(st));
+            }
+        }
+
+        if (!use_tiling || (dst_h <= schema.tile_size && dst_w <= schema.tile_size)) {
+            gpu_enc_kernels::launch_video_enc_u8_bilinear_crop_to_ndhwc(
+                d_src_u8, d_act_a, comp_dtype,
+                cur_src_t, src_h, src_w,
+                crop_x0, crop_y0, crop_w, crop_h,
+                cur_target_frames, dst_h, dst_w,
+                local_t_start, in_t,
+                0, 0, nullptr, nullptr,
+                /*batch_tiles=*/1, dst_h, dst_w,
+                conv_in.effective_in_ch(), apply_imagenet_norm, stream);
+            float* d_out = nullptr;
+            int32_t mc = 0, mt = 0, mh = 0, mw = 0;
+            if (!run_tile_forward_cached_gpu(
+                    /*batch_tiles=*/1, in_t, dst_h, dst_w,
+                    /*from_ndhwc_in_act_a=*/true, apply_imagenet_norm, /*check_in_nonfinite=*/false,
+                    d_out, mc, mt, mh, mw, stream, err)) {
+                return false;
+            }
+            const int32_t keep_c = apply_latent_norm ? schema.z_channels : mc;
+            const int64_t l_thw = static_cast<int64_t>(mt) * mh * mw;
+            const size_t out_numel = static_cast<size_t>(keep_c) * static_cast<size_t>(l_thw);
+            float* d_final = d_out;
+            if (apply_latent_norm) {
+                if (out_numel * sizeof(float) <= canvas_f32_bytes) {
+                    d_final = d_canvas_f32;
+                }
+                gpu_enc_kernels::launch_video_enc_latent_norm_isfinite_f32(
+                    d_out, d_latents_mean, d_latents_inv_std, d_final, d_nonfinite_flag,
+                    schema.z_channels, l_thw, stream);
+            } else {
+                gpu_enc_kernels::launch_video_enc_check_isfinite_f32(
+                    d_out, static_cast<int64_t>(out_numel), d_nonfinite_flag, stream);
+            }
+            out_c = keep_c;
+            out_t = mt;
+            out_h = mh;
+            out_w = mw;
+            out_host_ncthw.resize(out_numel);
+            if (!staged_d2h_copy(out_host_ncthw.data(), d_final, out_numel * sizeof(float),
+                                 pinned_staging, kPinnedStagingBytes, stream, err)) {
+                return false;
+            }
+            if (!defer_nonfinite_check) {
+                bool nonfinite = false;
+                if (!read_nonfinite_flag(stream, nonfinite, err)) return false;
+                if (nonfinite) {
+                    out_host_ncthw.clear();
+                    return fail(err, "Non-finite value detected in GPU u8 video encoder output");
+                }
+            }
+            return true;
+        }
+
+        const auto grid = plan_spatial_tile_grid(dst_h, dst_w, schema.tile_size, schema.tile_overlap_min, ratio);
+        const auto& ys = grid.y_axis.starts;
+        const auto& yl = grid.y_axis.lens;
+        const auto& yo = grid.y_axis.overlaps;
+        const auto& xs = grid.x_axis.starts;
+        const auto& xl = grid.x_axis.lens;
+        const auto& xo = grid.x_axis.overlaps;
+        const int32_t ny = static_cast<int32_t>(ys.size());
+        const int32_t nx = static_cast<int32_t>(xs.size());
+        const int32_t lh = grid.latent_h;
+        const int32_t lw = grid.latent_w;
+
+        const int32_t est_mt = (in_t <= 1) ? 1 : ((in_t - 1) / schema.temporal_downsample_factor + 1);
+        const int32_t est_c_keep = apply_latent_norm ? schema.z_channels : (2 * schema.z_channels);
+        const size_t est_canvas_bytes = static_cast<size_t>(est_c_keep) * static_cast<size_t>(est_mt) *
+                                        static_cast<size_t>(lh) * static_cast<size_t>(lw) * sizeof(float);
+
+        int32_t max_o_y = 0;
+        for (int32_t ov : yo) max_o_y = std::max(max_o_y, ov / ratio);
+        int32_t max_o_x = 0;
+        for (int32_t ov : xo) max_o_x = std::max(max_o_x, ov / ratio);
+        int32_t max_tw = 0;
+        for (int32_t w_px : xl) max_tw = std::max(max_tw, w_px / ratio);
+        int32_t max_th = 0;
+        for (int32_t h_px : yl) max_th = std::max(max_th, h_px / ratio);
+
+        const size_t top_slot_bytes = align_up_256(
+            static_cast<size_t>(est_c_keep) * static_cast<size_t>(est_mt) *
+            static_cast<size_t>(std::max(1, max_o_y)) * static_cast<size_t>(std::max(1, max_tw)) * sizeof(float));
+        const size_t left_slot_bytes = align_up_256(
+            static_cast<size_t>(est_c_keep) * static_cast<size_t>(est_mt) *
+            static_cast<size_t>(std::max(1, max_th)) * static_cast<size_t>(std::max(1, max_o_x)) * sizeof(float));
+        const size_t need_strip_bytes = static_cast<size_t>(nx) * top_slot_bytes + left_slot_bytes;
+        const bool can_gpu_stitch = (est_canvas_bytes <= canvas_f32_bytes) && (need_strip_bytes <= strip_scratch_bytes);
+
+        if (!can_gpu_stitch) {
+            // Host-stitch fallback for canvases exceeding 36 MiB latent scratch.
+            std::vector<float> host_canvas;
+            int32_t m_ch = 0;
+            int32_t m_t = 0;
+            std::vector<std::vector<float>> row_strips(static_cast<size_t>(ny));
+            std::vector<int32_t> row_h(static_cast<size_t>(ny), 0);
+
+            for (int32_t iy = 0; iy < ny; ++iy) {
+                const int32_t sub_h = yl[static_cast<size_t>(iy)];
+                std::vector<float> row_buf;
+                int32_t cur_rh = 0;
+                for (int32_t ix = 0; ix < nx; ++ix) {
+                    const int32_t sub_w = xl[static_cast<size_t>(ix)];
+                    gpu_enc_kernels::launch_video_enc_u8_bilinear_crop_to_ndhwc(
+                        d_src_u8, d_act_a, comp_dtype,
+                        cur_src_t, src_h, src_w,
+                        crop_x0, crop_y0, crop_w, crop_h,
+                        cur_target_frames, dst_h, dst_w,
+                        local_t_start, in_t,
+                        ys[static_cast<size_t>(iy)], xs[static_cast<size_t>(ix)], nullptr, nullptr,
+                        /*batch_tiles=*/1, sub_h, sub_w,
+                        conv_in.effective_in_ch(), apply_imagenet_norm, stream);
+                    float* d_tile_out = nullptr;
+                    int32_t tc = 0, tt = 0, th = 0, tw = 0;
+                    if (!run_tile_forward_cached_gpu(
+                            /*batch_tiles=*/1, in_t, sub_h, sub_w,
+                            /*from_ndhwc_in_act_a=*/true, apply_imagenet_norm, /*check_in_nonfinite=*/false,
+                            d_tile_out, tc, tt, th, tw, stream, err)) {
+                        return false;
+                    }
+                    m_ch = tc;
+                    m_t = tt;
+                    cur_rh = th;
+                    const size_t tile_numel = static_cast<size_t>(tc) * static_cast<size_t>(tt) *
+                                              static_cast<size_t>(th) * static_cast<size_t>(tw);
+                    std::vector<float> tile_f32(tile_numel);
+                    if (!staged_d2h_copy(tile_f32.data(), d_tile_out, tile_numel * sizeof(float),
+                                         pinned_staging, kPinnedStagingBytes, stream, err)) {
+                        return false;
+                    }
+                    if (row_buf.empty()) {
+                        row_buf.assign(static_cast<size_t>(m_ch) * static_cast<size_t>(m_t) *
+                                           static_cast<size_t>(cur_rh) * static_cast<size_t>(lw),
+                                       0.0f);
+                    }
+                    const int32_t tx0 = xs[static_cast<size_t>(ix)] / ratio;
+                    const int32_t o_left = (ix > 0) ? (xo[static_cast<size_t>(ix - 1)] / ratio) : 0;
+                    const int32_t o_right = (ix + 1 < nx) ? (xo[static_cast<size_t>(ix)] / ratio) : 0;
+                    const int32_t copy_w = tw - o_right;
+                    std::vector<float> wp, wc;
+                    if (ix > 0 && o_left > 0) compute_linear_feather_ramp(std::min(o_left, tw), wp, wc);
+                    for (int32_t c = 0; c < m_ch; ++c) {
+                        for (int32_t t = 0; t < m_t; ++t) {
+                            const size_t tile_plane = (static_cast<size_t>(c) * m_t + t) * th * tw;
+                            const size_t row_plane = (static_cast<size_t>(c) * m_t + t) * cur_rh * lw;
+                            for (int32_t r = 0; r < th; ++r) {
+                                float* dst_r = row_buf.data() + row_plane + static_cast<size_t>(r) * lw + tx0;
+                                const float* src_r = tile_f32.data() + tile_plane + static_cast<size_t>(r) * tw;
+                                const int32_t ext = static_cast<int32_t>(wp.size());
+                                for (int32_t x = 0; x < ext && x < copy_w; ++x) {
+                                    dst_r[x] = dst_r[x] * wp[static_cast<size_t>(x)] + src_r[x] * wc[static_cast<size_t>(x)];
+                                }
+                                if (copy_w > ext) {
+                                    std::memcpy(dst_r + ext, src_r + ext, static_cast<size_t>(copy_w - ext) * sizeof(float));
+                                }
+                            }
+                        }
+                    }
+                }
+                row_strips[static_cast<size_t>(iy)] = std::move(row_buf);
+                row_h[static_cast<size_t>(iy)] = cur_rh;
+            }
+
+            host_canvas.assign(static_cast<size_t>(m_ch) * static_cast<size_t>(m_t) *
+                                   static_cast<size_t>(lh) * static_cast<size_t>(lw),
+                               0.0f);
+            for (int32_t iy = 0; iy < ny; ++iy) {
+                const int32_t ty0 = ys[static_cast<size_t>(iy)] / ratio;
+                const int32_t o_top = (iy > 0) ? (yo[static_cast<size_t>(iy - 1)] / ratio) : 0;
+                const int32_t o_bot = (iy + 1 < ny) ? (yo[static_cast<size_t>(iy)] / ratio) : 0;
+                const int32_t cur_rh = row_h[static_cast<size_t>(iy)];
+                const int32_t copy_h = cur_rh - o_bot;
+                std::vector<float> wp, wc;
+                if (iy > 0 && o_top > 0) compute_linear_feather_ramp(std::min(o_top, cur_rh), wp, wc);
+                const int32_t ext = static_cast<int32_t>(wp.size());
+                for (int32_t c = 0; c < m_ch; ++c) {
+                    for (int32_t t = 0; t < m_t; ++t) {
+                        const size_t strip_plane = (static_cast<size_t>(c) * m_t + t) * cur_rh * lw;
+                        const size_t dst_plane = (static_cast<size_t>(c) * m_t + t) * lh * lw;
+                        for (int32_t r = 0; r < copy_h; ++r) {
+                            float* dst_r = host_canvas.data() + dst_plane + static_cast<size_t>(ty0 + r) * lw;
+                            const float* src_r = row_strips[static_cast<size_t>(iy)].data() + strip_plane + static_cast<size_t>(r) * lw;
+                            if (r < ext) {
+                                const float w_p = wp[static_cast<size_t>(r)];
+                                const float w_c = wc[static_cast<size_t>(r)];
+                                for (int32_t x = 0; x < lw; ++x) {
+                                    dst_r[x] = dst_r[x] * w_p + src_r[x] * w_c;
+                                }
+                            } else {
+                                std::memcpy(dst_r, src_r, static_cast<size_t>(lw) * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+
+            const int32_t c_keep = apply_latent_norm ? schema.z_channels : m_ch;
+            out_c = c_keep;
+            out_t = m_t;
+            out_h = lh;
+            out_w = lw;
+            const size_t lthw = static_cast<size_t>(m_t) * static_cast<size_t>(lh) * static_cast<size_t>(lw);
+            out_host_ncthw.resize(static_cast<size_t>(c_keep) * lthw);
+            for (int32_t c = 0; c < c_keep; ++c) {
+                const float mean = (apply_latent_norm && static_cast<size_t>(c) < schema.latents_mean.size())
+                    ? schema.latents_mean[static_cast<size_t>(c)] : 0.0f;
+                const float inv_std = (apply_latent_norm && static_cast<size_t>(c) < schema.latents_std.size() && schema.latents_std[static_cast<size_t>(c)] != 0.0f)
+                    ? (1.0f / schema.latents_std[static_cast<size_t>(c)]) : 1.0f;
+                const float* src = host_canvas.data() + static_cast<size_t>(c) * lthw;
+                float* dst = out_host_ncthw.data() + static_cast<size_t>(c) * lthw;
+                for (size_t i = 0; i < lthw; ++i) {
+                    const float v = apply_latent_norm ? ((src[i] - mean) * inv_std) : src[i];
+                    if (!std::isfinite(v)) {
+                        out_host_ncthw.clear();
+                        return fail(err, "Non-finite value in GPU u8 video encoder output");
+                    }
+                    dst[i] = v;
+                }
+            }
+            return true;
+        }
+
+        auto top_strip_ptr = [&](int32_t ix) -> float* {
+            return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_strip_scratch) + static_cast<size_t>(ix) * top_slot_bytes);
+        };
+        float* d_left_strip = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_strip_scratch) + static_cast<size_t>(nx) * top_slot_bytes);
+
+        std::vector<int32_t> top_saved_h_vec(static_cast<size_t>(nx), 0);
+        int32_t m_ch = 0;
+        int32_t m_t = 0;
+        std::array<int32_t, static_cast<size_t>(2 * kMaxTileBatch)> host_coords{};
+
+        for (int32_t iy = 0; iy < ny; ++iy) {
+            const int32_t ty0_px = ys[static_cast<size_t>(iy)];
+            const int32_t ty0 = ty0_px / ratio;
+            const int32_t o_top = (iy > 0) ? (yo[static_cast<size_t>(iy - 1)] / ratio) : 0;
+            const int32_t o_bot = (iy + 1 < ny) ? (yo[static_cast<size_t>(iy)] / ratio) : 0;
+            const int32_t sub_h = yl[static_cast<size_t>(iy)];
+            int32_t left_saved_w = 0;
+            for (int32_t ix = 0; ix < nx;) {
+                const int32_t sub_w = xl[static_cast<size_t>(ix)];
+                const int32_t max_b = compute_max_tile_batch(in_t, sub_h, sub_w, /*has_f32_input=*/false);
+                int32_t b_cur = 1;
+                while (b_cur < max_b && (ix + b_cur) < nx && xl[static_cast<size_t>(ix + b_cur)] == sub_w) {
+                    ++b_cur;
+                }
+                if (b_cur > 1) {
+                    for (int32_t b = 0; b < b_cur; ++b) {
+                        host_coords[static_cast<size_t>(b)] = ty0_px;
+                        host_coords[static_cast<size_t>(kMaxTileBatch + b)] = xs[static_cast<size_t>(ix + b)];
+                    }
+                    if (!tile_h2d_ring.h2d_async(
+                            d_tile_y0_list, host_coords.data(),
+                            static_cast<size_t>(2 * kMaxTileBatch) * sizeof(int32_t), stream)) {
+                        return fail(err, "Failed to upload batched tile coordinates in u8 encoder");
+                    }
+                }
+                gpu_enc_kernels::launch_video_enc_u8_bilinear_crop_to_ndhwc(
+                    d_src_u8, d_act_a, comp_dtype,
+                    cur_src_t, src_h, src_w,
+                    crop_x0, crop_y0, crop_w, crop_h,
+                    cur_target_frames, dst_h, dst_w,
+                    local_t_start, in_t,
+                    ty0_px, xs[static_cast<size_t>(ix)],
+                    (b_cur > 1) ? d_tile_y0_list : nullptr,
+                    (b_cur > 1) ? d_tile_x0_list : nullptr,
+                    b_cur, sub_h, sub_w,
+                    conv_in.effective_in_ch(), apply_imagenet_norm, stream);
+
+                float* d_tile_out_batch = nullptr;
+                int32_t tc = 0, tt = 0, th = 0, tw = 0;
+                if (!run_tile_forward_cached_gpu(
+                        b_cur, in_t, sub_h, sub_w,
+                        /*from_ndhwc_in_act_a=*/true, apply_imagenet_norm, /*check_in_nonfinite=*/false,
+                        d_tile_out_batch, tc, tt, th, tw, stream, err)) {
+                    return false;
+                }
+                m_ch = tc;
+                m_t = tt;
+                const int32_t c_keep = apply_latent_norm ? schema.z_channels : m_ch;
+                const size_t tile_out_numel = static_cast<size_t>(tc) * static_cast<size_t>(tt) *
+                                              static_cast<size_t>(th) * static_cast<size_t>(tw);
+
+                for (int32_t b = 0; b < b_cur; ++b) {
+                    const int32_t cur_ix = ix + b;
+                    const float* d_tile_out = d_tile_out_batch + static_cast<size_t>(b) * tile_out_numel;
+                    const int32_t tx0 = xs[static_cast<size_t>(cur_ix)] / ratio;
+                    const int32_t o_left = (cur_ix > 0) ? (xo[static_cast<size_t>(cur_ix - 1)] / ratio) : 0;
+                    const int32_t o_right = (cur_ix + 1 < nx) ? (xo[static_cast<size_t>(cur_ix)] / ratio) : 0;
+
+                    const int32_t top_sh = (iy > 0) ? top_saved_h_vec[static_cast<size_t>(cur_ix)] : 0;
+                    const int32_t ext_top = (iy > 0 && o_top > 0) ? std::min({top_sh, th, o_top}) : 0;
+                    const int32_t ext_left = (cur_ix > 0 && o_left > 0) ? std::min({left_saved_w, tw, o_left}) : 0;
+                    const int32_t copy_h = th - o_bot;
+                    const int32_t copy_w = tw - o_right;
+
+                    gpu_enc_kernels::launch_video_enc_feather_place_tile_f32(
+                        d_tile_out,
+                        (ext_top > 0) ? top_strip_ptr(cur_ix) : nullptr,
+                        (ext_left > 0) ? d_left_strip : nullptr,
+                        d_canvas_f32,
+                        apply_latent_norm ? d_latents_mean : nullptr,
+                        apply_latent_norm ? d_latents_inv_std : nullptr,
+                        d_nonfinite_flag,
+                        c_keep, m_t, th, tw, top_sh, left_saved_w,
+                        ext_top, ext_left, copy_h, copy_w, lh, lw, ty0, tx0, stream);
+
+                    const int32_t save_bot_h = (iy + 1 < ny && o_bot > 0) ? std::min(th, o_bot) : 0;
+                    const int32_t save_right_w = (cur_ix + 1 < nx && o_right > 0) ? std::min(tw, o_right) : 0;
+                    if (save_bot_h > 0 || save_right_w > 0) {
+                        gpu_enc_kernels::launch_video_enc_save_tile_strips_f32(
+                            d_tile_out,
+                            (save_bot_h > 0) ? top_strip_ptr(cur_ix) : nullptr,
+                            (save_right_w > 0) ? d_left_strip : nullptr,
+                            c_keep, m_t, th, tw, save_bot_h, save_right_w, stream);
+                    }
+                    top_saved_h_vec[static_cast<size_t>(cur_ix)] = save_bot_h;
+                    left_saved_w = save_right_w;
+                }
+                ix += b_cur;
+            }
+        }
+
+        const int32_t c_keep = apply_latent_norm ? schema.z_channels : m_ch;
+        out_c = c_keep;
+        out_t = m_t;
+        out_h = lh;
+        out_w = lw;
+        const size_t out_numel = static_cast<size_t>(out_c) * static_cast<size_t>(out_t) *
+                                 static_cast<size_t>(lh) * static_cast<size_t>(lw);
+        out_host_ncthw.resize(out_numel);
+        if (!staged_d2h_copy(out_host_ncthw.data(), d_canvas_f32, out_numel * sizeof(float),
+                             pinned_staging, kPinnedStagingBytes, stream, err)) {
+            return false;
+        }
+        if (!defer_nonfinite_check) {
+            bool nonfinite = false;
+            if (!read_nonfinite_flag(stream, nonfinite, err)) return false;
+            if (nonfinite) {
+                out_host_ncthw.clear();
+                return fail(err, "Non-finite value detected in GPU u8 tiled video encoder output");
             }
         }
         return true;
@@ -1687,52 +2294,18 @@ bool VideoVaeEncoderGpu::plan_memory_budget(
         return fail(err, "Invalid tile dimensions in VideoVaeEncoderGpu::plan_memory_budget");
     }
 
-    const size_t eb = dtype_bytes(impl_->comp_dtype);
-    int32_t cur_t = max_clip_t;
-    int32_t cur_h = max_tile_h;
-    int32_t cur_w = max_tile_w;
-    int32_t cur_c = impl_->schema.in_channels;
-
-    const int32_t cur_c_pad = std::max(cur_c, impl_->conv_in.effective_in_ch());
-    size_t max_act_bytes = static_cast<size_t>(cur_t) * cur_h * cur_w * cur_c_pad * eb;
-    const size_t in_f32_bytes = static_cast<size_t>(cur_t) * cur_h * cur_w * cur_c * sizeof(float);
-    int32_t max_t_seen = cur_t;
-
-    auto step_conv = [&](const HostCausalConv3D& cl) -> bool {
-        int32_t nt = 0, nh = 0, nw = 0;
-        if (!causal_conv3d_out_dims(cl, cur_t, cur_h, cur_w, nt, nh, nw)) return false;
-        cur_t = nt;
-        cur_h = nh;
-        cur_w = nw;
-        cur_c = cl.out_ch;
-        max_t_seen = std::max(max_t_seen, cur_t);
-        max_act_bytes = std::max(max_act_bytes, static_cast<size_t>(cur_t) * cur_h * cur_w * cur_c * eb);
-        return true;
-    };
-
-    if (!step_conv(impl_->conv_in)) return fail(err, "plan_memory_budget conv_in shape error");
-    for (const auto& dl : impl_->levels) {
-        for (const auto& rb : dl.blocks) {
-            if (rb.is_shortcut_only) {
-                if (rb.has_nin_shortcut && !step_conv(rb.nin_shortcut)) return false;
-                continue;
-            }
-            if (!step_conv(rb.conv1)) return false;
-            if (!step_conv(rb.conv2)) return false;
-        }
-        if (dl.has_downsample && !step_conv(dl.downsample)) return false;
+    size_t act_a_b = 0;
+    size_t act_b_b = 0;
+    size_t act_c_b = 0;
+    size_t gn_scratch_b = 0;
+    size_t gn_stats_b = 0;
+    int32_t max_btg = 0;
+    if (!impl_->compute_stage_layout(
+            max_clip_t, max_tile_h, max_tile_w,
+            act_a_b, act_b_b, act_c_b, gn_scratch_b, gn_stats_b, max_btg)) {
+        return fail(err, "plan_memory_budget shape error");
     }
-    if (!step_conv(impl_->conv_out)) return false;
-    if (impl_->schema.has_quant_conv && !step_conv(impl_->quant_conv)) return false;
-
-    const size_t out_f32_bytes = static_cast<size_t>(cur_t) * cur_h * cur_w * cur_c * sizeof(float);
-    const size_t act_a_b = align_up_256(max_act_bytes);
-    const size_t act_b_b = align_up_256(std::max({max_act_bytes, in_f32_bytes, out_f32_bytes, impl_->max_raw_weight_tensor_bytes}));
-    const size_t act_c_b = align_up_256(max_act_bytes);
-
-    const size_t max_tg = static_cast<size_t>(max_t_seen) * static_cast<size_t>(Impl::kGroupNormGroups);
-    const size_t gn_scratch_b = align_up_256(2ULL * max_tg * static_cast<size_t>(gpu_enc_kernels::kMaxGnSpatialChunks) * sizeof(float));
-    const size_t gn_stats_b = align_up_256(max_tg * sizeof(float));
+    (void)max_btg;
 
     std::vector<size_t> reqs = {
         impl_->weight_bytes,
@@ -1781,15 +2354,27 @@ bool VideoVaeEncoderGpu::stage_to_vmm(
 {
     if (!is_loaded()) return fail(err, "VideoVaeEncoderGpu::stage_to_vmm called before load()");
     // Reuse resident staged weights if already mapped in the same VmmPool with sufficient capacity.
-    if (impl_->staged && pool.has_active_stage() && pool.stage_base() == impl_->staged_pool_base &&
-        pool.sub_used() >= impl_->staged_sub_used &&
-        max_clip_t <= impl_->staged_max_t && max_tile_h <= impl_->staged_max_h && max_tile_w <= impl_->staged_max_w) {
+    if (impl_->can_reuse_stage(pool, max_clip_t, max_tile_h, max_tile_w)) {
         return true;
     }
     VideoVaeEncoderMemoryBudget budget{};
     if (!plan_memory_budget(max_clip_t, max_tile_h, max_tile_w, budget, err)) {
         return false;
     }
+    size_t layout_act_a_b = 0;
+    size_t layout_act_b_b = 0;
+    size_t layout_act_c_b = 0;
+    size_t gn_scratch_b = 0;
+    size_t gn_stats_b = 0;
+    int32_t max_btg = 0;
+    if (!impl_->compute_stage_layout(
+            max_clip_t, max_tile_h, max_tile_w,
+            layout_act_a_b, layout_act_b_b, layout_act_c_b, gn_scratch_b, gn_stats_b, max_btg)) {
+        return fail(err, "compute_stage_layout failed in VideoVaeEncoderGpu::stage_to_vmm");
+    }
+    (void)layout_act_a_b;
+    (void)layout_act_b_b;
+    (void)layout_act_c_b;
 
     impl_->release_gpu();
     if (!pool.initialized()) {
@@ -1819,12 +2404,13 @@ bool VideoVaeEncoderGpu::stage_to_vmm(
     impl_->d_col = pool.sub_alloc(kL3MaxColBytes, 256);
     impl_->d_acc_f32 = static_cast<float*>(pool.sub_alloc(kL3MaxAccBytes, 256));
 
-    const size_t max_tg = static_cast<size_t>(max_clip_t) * static_cast<size_t>(Impl::kGroupNormGroups);
-    const size_t gn_scratch_b = align_up_256(2ULL * max_tg * static_cast<size_t>(gpu_enc_kernels::kMaxGnSpatialChunks) * sizeof(float));
-    const size_t gn_stats_b = align_up_256(max_tg * sizeof(float));
     impl_->d_gn_scratch = static_cast<float*>(pool.sub_alloc(gn_scratch_b, 256));
     impl_->d_gn_mean = static_cast<float*>(pool.sub_alloc(gn_stats_b, 256));
     impl_->d_gn_rstd = static_cast<float*>(pool.sub_alloc(gn_stats_b, 256));
+    impl_->act_a_bytes = budget.activation_a_bytes;
+    impl_->act_b_bytes = budget.activation_b_bytes;
+    impl_->act_c_bytes = budget.activation_c_bytes;
+    impl_->gn_max_btg = max_btg;
     void* blas_ws = pool.sub_alloc(kBlasLtWorkspaceBytes, 256);
 
     if (!weight_region || !impl_->d_act_a || !impl_->d_act_b || !impl_->d_act_c ||
@@ -1909,6 +2495,9 @@ bool VideoVaeEncoderGpu::stage_to_vmm(
         impl_->d_nonfinite_flag = static_cast<uint32_t*>(carve_aux(sizeof(uint32_t)));
         impl_->d_latents_mean = static_cast<float*>(carve_aux(zc * sizeof(float)));
         impl_->d_latents_inv_std = static_cast<float*>(carve_aux(zc * sizeof(float)));
+        int32_t* d_coords = static_cast<int32_t*>(carve_aux(static_cast<size_t>(2 * Impl::kMaxTileBatch) * sizeof(int32_t)));
+        impl_->d_tile_y0_list = d_coords;
+        impl_->d_tile_x0_list = d_coords ? (d_coords + Impl::kMaxTileBatch) : nullptr;
         impl_->d_strip_scratch = reinterpret_cast<float*>(aux_cur);
         impl_->strip_scratch_bytes = aux_rem;
 
@@ -1921,6 +2510,7 @@ bool VideoVaeEncoderGpu::stage_to_vmm(
             }
         }
         if (!impl_->d_nonfinite_flag || !impl_->d_latents_mean || !impl_->d_latents_inv_std ||
+            !impl_->d_tile_y0_list || !impl_->d_tile_x0_list ||
             !staged_h2d_copy(impl_->d_latents_mean, mean_v.data(), zc * sizeof(float), impl_->pinned_staging, kPinnedStagingBytes, stream, err) ||
             !staged_h2d_copy(impl_->d_latents_inv_std, inv_std.data(), zc * sizeof(float), impl_->pinned_staging, kPinnedStagingBytes, stream, err)) {
             impl_->release_gpu();
@@ -1975,9 +2565,7 @@ bool VideoVaeEncoderGpu::encode_fcn3d_direct_f32_vmm(
 
     const int32_t need_tile_h = use_spatial_tiling ? std::min(height, impl_->schema.tile_size) : height;
     const int32_t need_tile_w = use_spatial_tiling ? std::min(width, impl_->schema.tile_size) : width;
-    if (!impl_->staged || !pool.has_active_stage() || pool.stage_base() != impl_->staged_pool_base ||
-        pool.sub_used() < impl_->staged_sub_used ||
-        num_frames > impl_->staged_max_t || need_tile_h > impl_->staged_max_h || need_tile_w > impl_->staged_max_w) {
+    if (!impl_->can_reuse_stage(pool, num_frames, need_tile_h, need_tile_w)) {
         if (!stage_to_vmm(pool, num_frames, need_tile_h, need_tile_w, stream, err)) {
             return false;
         }
@@ -2030,9 +2618,7 @@ bool VideoVaeEncoderGpu::encode_video_f32_vmm(
 
     const int32_t need_tile_h = std::min(height, impl_->schema.tile_size);
     const int32_t need_tile_w = std::min(width, impl_->schema.tile_size);
-    if (!impl_->staged || !pool.has_active_stage() || pool.stage_base() != impl_->staged_pool_base ||
-        pool.sub_used() < impl_->staged_sub_used ||
-        clip_len > impl_->staged_max_t || need_tile_h > impl_->staged_max_h || need_tile_w > impl_->staged_max_w) {
+    if (!impl_->can_reuse_stage(pool, clip_len, need_tile_h, need_tile_w)) {
         if (!stage_to_vmm(pool, clip_len, need_tile_h, need_tile_w, stream, err)) {
             return false;
         }
@@ -2097,6 +2683,218 @@ bool VideoVaeEncoderGpu::encode_video_f32_vmm(
     const size_t lhw = static_cast<size_t>(mh) * static_cast<size_t>(mw);
     out_latent_ncthw.resize(static_cast<size_t>(out_c) * static_cast<size_t>(kept_t) * lhw);
 
+    for (int32_t c = 0; c < out_c; ++c) {
+        float* dst_c = out_latent_ncthw.data() + static_cast<size_t>(c) * static_cast<size_t>(kept_t) * lhw;
+        int32_t t_cursor = 0;
+        for (int32_t ci = 0; ci < num_chunks && t_cursor < kept_t; ++ci) {
+            const int32_t c_mt = chunk_mt[static_cast<size_t>(ci)];
+            const int32_t copy_t = std::min(c_mt, kept_t - t_cursor);
+            const float* src_c = chunk_latents[static_cast<size_t>(ci)].data() + static_cast<size_t>(c) * static_cast<size_t>(c_mt) * lhw;
+            std::memcpy(
+                dst_c + static_cast<size_t>(t_cursor) * lhw,
+                src_c,
+                static_cast<size_t>(copy_t) * lhw * sizeof(float));
+            t_cursor += copy_t;
+        }
+    }
+    return true;
+}
+
+bool VideoVaeEncoderGpu::encode_control_video_u8_vmm(
+    VmmPool& pool,
+    const uint8_t* src_thwc_u8,
+    int32_t src_t,
+    int32_t src_h,
+    int32_t src_w,
+    int32_t target_frames,
+    int32_t dst_h,
+    int32_t dst_w,
+    int32_t crop_ref_w,
+    int32_t crop_ref_h,
+    std::vector<float>& out_latent_ncthw,
+    int32_t& out_c,
+    int32_t& out_t,
+    int32_t& out_h,
+    int32_t& out_w,
+    hipStream_t stream,
+    std::string* err)
+{
+    out_latent_ncthw.clear();
+    out_c = 0;
+    out_t = 0;
+    out_h = 0;
+    out_w = 0;
+    if (!is_loaded()) return fail(err, "VideoVaeEncoderGpu is not loaded");
+    const int32_t ratio = impl_->schema.spatial_downsample_factor;
+    if (!src_thwc_u8 || src_t <= 0 || src_h <= 0 || src_w <= 0 || target_frames <= 0 ||
+        dst_h < ratio || dst_w < ratio || (dst_h % ratio) != 0 || (dst_w % ratio) != 0) {
+        return fail(err, "Invalid dimensions for VideoVaeEncoderGpu::encode_control_video_u8_vmm");
+    }
+
+    // Canonical center-crop box matching h3_controlnet_prep.cpp (ComfyUI common_upscale center).
+    const int32_t ref_w = (crop_ref_w > 0) ? crop_ref_w : dst_w;
+    const int32_t ref_h = (crop_ref_h > 0) ? crop_ref_h : dst_h;
+    const double old_aspect = static_cast<double>(src_w) / static_cast<double>(src_h);
+    const double new_aspect = static_cast<double>(ref_w) / static_cast<double>(ref_h);
+    int32_t crop_x0 = 0;
+    int32_t crop_y0 = 0;
+    if (old_aspect > new_aspect) {
+        crop_x0 = round_half_to_even(
+            (static_cast<double>(src_w) - static_cast<double>(src_w) * (new_aspect / old_aspect)) / 2.0);
+    } else if (old_aspect < new_aspect) {
+        crop_y0 = round_half_to_even(
+            (static_cast<double>(src_h) - static_cast<double>(src_h) * (old_aspect / new_aspect)) / 2.0);
+    }
+    crop_x0 = std::clamp<int32_t>(crop_x0, 0, (src_w - 1) / 2);
+    crop_y0 = std::clamp<int32_t>(crop_y0, 0, (src_h - 1) / 2);
+    const int32_t crop_w = src_w - 2 * crop_x0;
+    const int32_t crop_h = src_h - 2 * crop_y0;
+
+    const bool single_frame = (target_frames == 1);
+    const int32_t clip_len = single_frame ? 1 : impl_->schema.clip_length;
+    const int32_t tok_drop = single_frame ? 0 : impl_->schema.token_drop;
+    const int32_t need_tile_h = std::min(dst_h, impl_->schema.tile_size);
+    const int32_t need_tile_w = std::min(dst_w, impl_->schema.tile_size);
+
+    // Reuse already-staged encoder weights & workspace if resident with sufficient capacity.
+    if (!impl_->can_reuse_stage(pool, clip_len, need_tile_h, need_tile_w)) {
+        if (!stage_to_vmm(pool, clip_len, need_tile_h, need_tile_w, stream, err)) {
+            return false;
+        }
+    }
+
+    const int32_t usable_src_t = std::min(src_t, target_frames);
+    const size_t frame_u8_bytes = static_cast<size_t>(src_h) * static_cast<size_t>(src_w) * 3ULL;
+    const size_t full_u8_bytes = static_cast<size_t>(usable_src_t) * frame_u8_bytes;
+    constexpr size_t kFullVideoU8CapBytes = 256ULL * 1024ULL * 1024ULL;
+    const bool stage_full_video = (full_u8_bytes <= kFullVideoU8CapBytes);
+    const size_t alloc_u8_bytes = stage_full_video
+        ? full_u8_bytes
+        : static_cast<size_t>(std::min(clip_len, usable_src_t)) * frame_u8_bytes;
+
+    struct ScopedDeviceU8 {
+        uint8_t* ptr = nullptr;
+        ~ScopedDeviceU8() {
+            if (ptr != nullptr) (void)hipFree(ptr);
+        }
+    } src_dev_u8;
+
+    {
+        hipError_t st = hipMalloc(reinterpret_cast<void**>(&src_dev_u8.ptr), std::max<size_t>(256ULL, alloc_u8_bytes));
+        if (st != hipSuccess || !src_dev_u8.ptr) {
+            return fail(err, std::string("hipMalloc uint8 control video staging failed: ") + hipGetErrorString(st));
+        }
+    }
+
+    if (stage_full_video) {
+        if (!staged_h2d_copy(
+                src_dev_u8.ptr, src_thwc_u8, full_u8_bytes,
+                impl_->pinned_staging, kPinnedStagingBytes, stream, err)) {
+            return false;
+        }
+    }
+
+    if (single_frame) {
+        if (!stage_full_video) {
+            if (!staged_h2d_copy(
+                    src_dev_u8.ptr, src_thwc_u8, frame_u8_bytes,
+                    impl_->pinned_staging, kPinnedStagingBytes, stream, err)) {
+                return false;
+            }
+        }
+        return impl_->adaptive_encode_clip_u8_gpu(
+            src_dev_u8.ptr, /*cur_src_t=*/1, src_h, src_w,
+            crop_x0, crop_y0, crop_w, crop_h,
+            /*cur_target_frames=*/1, /*local_t_start=*/0, /*in_t=*/1,
+            dst_h, dst_w,
+            /*apply_imagenet_norm=*/true,
+            /*use_tiling=*/true,
+            /*apply_latent_norm=*/true,
+            /*defer_nonfinite_check=*/false,
+            out_latent_ncthw, out_c, out_t, out_h, out_w, stream, err);
+    }
+
+    const auto chunk_plan = plan_temporal_clip_chunks(
+        target_frames, clip_len, tok_drop, impl_->schema.temporal_downsample_factor);
+    const int32_t num_chunks = chunk_plan.num_chunks;
+    std::vector<std::vector<float>> chunk_latents(static_cast<size_t>(num_chunks));
+    std::vector<int32_t> chunk_mt(static_cast<size_t>(num_chunks), 0);
+    int32_t mh = 0;
+    int32_t mw = 0;
+    int32_t total_mt = 0;
+
+    {
+        hipError_t st = hipMemsetAsync(impl_->d_nonfinite_flag, 0, sizeof(uint32_t), stream);
+        if (st != hipSuccess) {
+            return fail(err, std::string("hipMemsetAsync nonfinite_flag failed: ") + hipGetErrorString(st));
+        }
+    }
+
+    int32_t prev_uploaded_f0 = -1;
+    int32_t prev_uploaded_len = 0;
+    for (int32_t ci = 0; ci < num_chunks; ++ci) {
+        const int32_t f_start = chunk_plan.chunk_start_frame[static_cast<size_t>(ci)];
+        int32_t cur_src_t = usable_src_t;
+        int32_t local_t_start = f_start;
+        if (!stage_full_video) {
+            const int32_t f0 = std::min(f_start, usable_src_t - 1);
+            const int32_t f1 = std::min(f_start + clip_len - 1, usable_src_t - 1);
+            const int32_t chunk_src_frames = f1 - f0 + 1;
+            if (f0 != prev_uploaded_f0 || chunk_src_frames != prev_uploaded_len) {
+                if (!staged_h2d_copy(
+                        src_dev_u8.ptr,
+                        src_thwc_u8 + static_cast<size_t>(f0) * frame_u8_bytes,
+                        static_cast<size_t>(chunk_src_frames) * frame_u8_bytes,
+                        impl_->pinned_staging, kPinnedStagingBytes, stream, err)) {
+                    return false;
+                }
+                prev_uploaded_f0 = f0;
+                prev_uploaded_len = chunk_src_frames;
+            }
+            cur_src_t = chunk_src_frames;
+            local_t_start = 0;
+        }
+
+        int32_t c_lc = 0, c_mt = 0, c_mh = 0, c_mw = 0;
+        if (!impl_->adaptive_encode_clip_u8_gpu(
+                src_dev_u8.ptr, cur_src_t, src_h, src_w,
+                crop_x0, crop_y0, crop_w, crop_h,
+                cur_src_t, local_t_start, clip_len,
+                dst_h, dst_w,
+                /*apply_imagenet_norm=*/true,
+                /*use_tiling=*/true,
+                /*apply_latent_norm=*/true,
+                /*defer_nonfinite_check=*/true,
+                chunk_latents[static_cast<size_t>(ci)], c_lc, c_mt, c_mh, c_mw, stream, err)) {
+            return false;
+        }
+        (void)c_lc;
+        mh = c_mh;
+        mw = c_mw;
+        chunk_mt[static_cast<size_t>(ci)] = c_mt;
+        total_mt += c_mt;
+    }
+
+    {
+        bool nonfinite = false;
+        if (!impl_->read_nonfinite_flag(stream, nonfinite, err)) return false;
+        if (nonfinite) {
+            out_latent_ncthw.clear();
+            return fail(err, "Non-finite value detected in GPU u8 video encoder output");
+        }
+    }
+
+    const int32_t kept_t = total_mt - ((tok_drop > 0) ? tok_drop : 0);
+    if (kept_t <= 0) {
+        return fail(err, "Temporal token count <= 0 after token_drop");
+    }
+
+    out_c = impl_->schema.z_channels;
+    out_t = kept_t;
+    out_h = mh;
+    out_w = mw;
+    const size_t lhw = static_cast<size_t>(mh) * static_cast<size_t>(mw);
+    out_latent_ncthw.resize(static_cast<size_t>(out_c) * static_cast<size_t>(kept_t) * lhw);
     for (int32_t c = 0; c < out_c; ++c) {
         float* dst_c = out_latent_ncthw.data() + static_cast<size_t>(c) * static_cast<size_t>(kept_t) * lhw;
         int32_t t_cursor = 0;

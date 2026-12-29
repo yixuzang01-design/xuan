@@ -53,9 +53,11 @@ bool verify_kernel_symbol_table() {
     sym_acc ^= reinterpret_cast<uintptr_t>(&r9700::video_vae::gpu_enc_kernels::launch_video_enc_temporal_groupnorm_silu_ndhwc);
     sym_acc ^= reinterpret_cast<uintptr_t>(&r9700::video_vae::gpu_enc_kernels::launch_video_enc_causal_im2col3d_ndhwc_tile);
     sym_acc ^= reinterpret_cast<uintptr_t>(&r9700::video_vae::gpu_enc_kernels::launch_video_enc_f32_bias_residual_to_ndhwc);
+    sym_acc ^= reinterpret_cast<uintptr_t>(&r9700::video_vae::gpu_enc_kernels::launch_video_enc_u8_bilinear_crop_to_ndhwc);
+    sym_acc ^= reinterpret_cast<uintptr_t>(&r9700::video_vae::gpu_enc_kernels::launch_video_enc_temporal_groupnorm_silu_2pass_ndhwc);
 
     CHECK(sym_acc != 0);
-    std::printf("[PASS] Linked 21 GPU encoder kernel launchers cleanly (acc=0x%zx)\n", static_cast<size_t>(sym_acc));
+    std::printf("[PASS] Linked 23 GPU encoder kernel launchers cleanly (acc=0x%zx)\n", static_cast<size_t>(sym_acc));
     return true;
 }
 
