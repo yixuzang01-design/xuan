@@ -262,7 +262,7 @@ bool run_oracle_test(hipStream_t stream) {
     std::printf("  [Oracle Dense vs FP32 Softmax]  cos_sim=%.6f (gate >0.999), relL2=%.6f (gate <0.020), MAE=%.6f, PSNR=%.2f dB, NaN=%zu\n",
                 md.cos_sim, md.rel_l2, md.mae, md.psnr, md.nan_inf);
 
-    // Spark (20%) check
+    // Spark (20%) check (Smooth-V ON default vs Smooth-V OFF A/B)
     HIP_CHECK(hipMemsetAsync(d_out, 0, e_spk.nbytes(), stream));
     r9700::kernels::launch_attn_spark_wmma(desc, d_out, d_ws, S, H, D, scale, 0.2f, 0, 0, true, stream);
     HIP_CHECK(hipStreamSynchronize(stream));
@@ -275,6 +275,25 @@ bool run_oracle_test(hipStream_t stream) {
                 ms.cos_sim, ms.rel_l2, ms.mae, ms.psnr, ms.nan_inf);
     std::printf("  [Oracle Spark20%% vs FP32 Dense] cos_sim=%.6f, relL2=%.6f, PSNR=%.2f dB\n",
                 ms_vs_dense.cos_sim, ms_vs_dense.rel_l2, ms_vs_dense.psnr);
+
+    // Smooth-V OFF A/B check (Dense & Spark)
+    r9700::kernels::SparkExecOpts opts_no_sv{};
+    opts_no_sv.smooth_v = false;
+    HIP_CHECK(hipMemsetAsync(d_out, 0, e_den.nbytes(), stream));
+    r9700::kernels::launch_attn_dense_wmma(desc, d_out, d_ws, S, H, D, scale, stream, 0, &opts_no_sv);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipMemcpy(h_out.data(), d_out, e_den.nbytes(), hipMemcpyDeviceToHost));
+    Metrics md_nosv = compute_metrics(
+        h_out.data(), static_cast<const __hip_bfloat16*>(e_den.host_ptr), elems);
+    HIP_CHECK(hipMemsetAsync(d_out, 0, e_spk.nbytes(), stream));
+    r9700::kernels::launch_attn_spark_wmma(desc, d_out, d_ws, S, H, D, scale, 0.2f, 0, 0, true, stream, 0, &opts_no_sv);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipMemcpy(h_out.data(), d_out, e_spk.nbytes(), hipMemcpyDeviceToHost));
+    Metrics ms_nosv = compute_metrics(
+        h_out.data(), static_cast<const __hip_bfloat16*>(e_spk.host_ptr), elems);
+    std::printf("  [Oracle Smooth-V OFF A/B]       Dense: cos=%.6f relL2=%.6f PSNR=%.2f dB | Spark20%%: cos=%.6f relL2=%.6f PSNR=%.2f dB\n",
+                md_nosv.cos_sim, md_nosv.rel_l2, md_nosv.psnr,
+                ms_nosv.cos_sim, ms_nosv.rel_l2, ms_nosv.psnr);
 
     HIP_CHECK(hipFree(d_q));
     HIP_CHECK(hipFree(d_k));
