@@ -74,8 +74,16 @@ public:
 
     bool begin_capture(hipStream_t stream);
     bool end_capture_and_instantiate(hipStream_t stream);
+    // v0.5.0 StepMegaGraph ChildGraph primitives
+    bool end_capture_graph_only(hipStream_t stream);
+    bool create_empty_graph();
+    bool add_child_graph(const GraphRunner& child, hipGraphNode_t* out_node = nullptr,
+                         const hipGraphNode_t* deps = nullptr, size_t num_deps = 0);
+    bool instantiate_from_graph();
     bool launch(hipStream_t stream) const;
     bool valid() const;
+    bool has_graph() const noexcept { return graph_ != nullptr; }
+    hipGraph_t graph_handle() const noexcept { return graph_; }
     void reset();
 
 private:

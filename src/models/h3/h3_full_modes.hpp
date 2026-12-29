@@ -586,10 +586,16 @@ struct H3FullModeSpec {
     bool reuse_kv = false; // Experimental approximate KV reuse (off by default; forced false when cfg > 1.0f)
     bool lock_audio = false;
 
-    // Wave 3 opt-in acceleration (all default OFF -> 100% lossless v0.4.0 Euler + linear Spark)
-    std::string solver = "euler"; // "euler" or "abm32"
+    // Wave 3 + v0.5.0 opt-in acceleration (all default OFF -> 100% lossless Track A)
+    std::string solver = "euler"; // "euler", "abm32", or "unipc"
     float abm32_gamma = 1.0f;
     float pass2_abm32_gamma = 1.0f;
+    bool pass2_curvature_grid = false;
+    float tvd_beta = 0.0f;
+    bool cfg_cache = false;
+    bool dc_fbcache = false;
+    std::string lora_compat = "exact";
+    bool mux_rgb24 = false;
     bool cube_sparse = false;
     bool sink_decouple = false;
     bool outlier_protect = false;

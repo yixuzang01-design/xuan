@@ -77,4 +77,23 @@ int execute_full_h3_parity_render(
     std::string* err = nullptr,
     ParityWarmContext* warm_ctx = nullptr);
 
+// v0.5.0 --stage-a-batch <manifest.jsonl>: resident Qwen3-VL + AssetVisionCache batch pre-encoder
+// writing compact .cond.safetensors artifacts (excluding 1088p CN until director approval).
+struct StageABatchSummary {
+    int32_t total_items = 0;
+    int32_t succeeded_items = 0;
+    int32_t failed_items = 0;
+    int32_t vision_cache_hits = 0;
+    double total_elapsed_ms = 0.0;
+    std::vector<std::string> cond_paths;
+    std::vector<std::string> errors;
+};
+
+int execute_stage_a_batch_manifest(
+    const std::string& manifest_jsonl_path,
+    const ParityCliRequest& base_req,
+    StageABatchSummary* out_summary = nullptr,
+    std::string* err = nullptr,
+    ParityWarmContext* warm_ctx = nullptr);
+
 }  // namespace r9700::app

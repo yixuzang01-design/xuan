@@ -280,7 +280,12 @@ std::string serialize_release_manifest_json(const ReleaseManifest& m) {
         << "\",\n  \"build_version\": \"" << json_escape_manifest(m.build_version)
         << "\",\n  \"run_id\": \"" << json_escape_manifest(m.run_id)
         << "\",\n  \"output_mp4_path\": \"" << json_escape_manifest(m.output_mp4_path)
-        << "\",\n  \"passed\": " << (m.gate.passed ? "true" : "false")
+        << "\",\n  \"solver\": \"" << json_escape_manifest(m.solver)
+        << "\",\n  \"lora_compat\": \"" << json_escape_manifest(m.lora_compat)
+        << "\",\n  \"pixel_format\": \"" << json_escape_manifest(m.pixel_format)
+        << "\",\n  \"pass2_controlnet\": " << (m.pass2_controlnet ? "true" : "false")
+        << ",\n  \"long_take_windowed\": " << (m.long_take_windowed ? "true" : "false")
+        << ",\n  \"passed\": " << (m.gate.passed ? "true" : "false")
         << ",\n  \"zero_int4_verified\": " << (m.gate.zero_int4_verified ? "true" : "false")
         << ",\n  \"total_pf_delta\": " << m.gate.total_pf_delta
         << ",\n  \"max_vmm_post_free_mib\": " << m.gate.max_vmm_post_free_mib

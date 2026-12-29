@@ -105,6 +105,7 @@ struct VaeMuxInvokeContext {
     const float* audio_latent = nullptr;
     size_t audio_numel = 0;
     std::string out_path;
+    bool mux_rgb24 = false; // v0.5.0: false -> GPU BT.709 left-chroma yuv420p; true -> RGB24 frame-audit path
 };
 
 struct TwoPassStageMetric {
@@ -215,6 +216,52 @@ bool run_cpu_euler_dit_pass(
     const models::h3::DualPassVelocityCallback& velocity_fn,
     DitPassResult& out_res,
     std::string* err = nullptr);
+
+// v0.5.0 Long-Take (>362f -> 600f+) Stage B2 MultiDiffusion-in-Time sliding window plan:
+// W = 57 latent frames (~192f), O = 15 latent frames (~51f), Raised-Cosine partition-of-unity velocity blend.
+struct TemporalSlidingWindow {
+    int32_t t_start = 0; // inclusive latent frame
+    int32_t t_end = 0;   // exclusive latent frame
+    int32_t valid_len() const noexcept { return t_end - t_start; }
+    std::vector<float> weights; // [valid_len] Raised-Cosine window weights
+};
+
+inline constexpr int32_t kLongTakeB2MaxGlobalLatentT = 107; // 362f -> T_lat = 107; >107 triggers sliding window
+inline constexpr int32_t kLongTakeB2WindowLatentT = 57;     // 192f golden RoPE domain
+inline constexpr int32_t kLongTakeB2OverlapLatentT = 15;    // 51f overlap
+inline constexpr int32_t kLongTakeStageCWindowT = 64;
+inline constexpr int32_t kLongTakeStageCHaloT = 12;
+
+std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
+    int32_t total_latent_t,
+    int32_t window_t = kLongTakeB2WindowLatentT,
+    int32_t overlap_t = kLongTakeB2OverlapLatentT);
+
+// Fuse per-window velocity predictions [1, C, W_m, H, W] into global [1, C, T, H, W] via
+// partition-of-unity Raised-Cosine weights: v_bar[:, t] = sum_m w_m(t) v_m[:, t] / sum_m w_m(t).
+bool blend_multidiffusion_velocities(
+    const std::vector<TemporalSlidingWindow>& windows,
+    const std::vector<const float*>& window_velocities,
+    float* out_global_velocity,
+    int32_t C,
+    int32_t total_latent_t,
+    int32_t H,
+    int32_t W,
+    std::string* err = nullptr);
+
+// Cross-shot latent low-frequency mean/std soft color alignment (beta=0.25) to prevent color temperature jumps.
+void apply_cross_shot_latent_color_anchor(
+    float* target_latent_ncthw,
+    const float* anchor_latent_ncthw,
+    int32_t C,
+    int32_t target_t,
+    int32_t anchor_t,
+    int32_t H,
+    int32_t W,
+    float beta = 0.25f);
+
+// Compute >362f attention entropy compensation tau = 1 + 0.07 * ln(S / S_362) (returns 1.0 when S <= S_362).
+float compute_long_take_attn_temp(int32_t seq_len, int32_t ref_seq_362) noexcept;
 
 // Controlled disk deduplication cache for VAE-encoded reference / ControlNet media latents.
 // Stored under r9700::default_cache_dir("latent_media") and bounded by 8 GiB LRU.

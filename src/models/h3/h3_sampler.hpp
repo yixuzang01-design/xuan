@@ -193,6 +193,107 @@ void abm32_step_host(
     const StepAbmCoeffs& coeffs,
     const float* mask_t = nullptr);
 
+// v0.5.0 overload supporting DC-FBCache update_history=false without shifting history ring.
+void abm32_step_host_ex(
+    float* x,
+    const float* v_curr,
+    float* v_prev1,
+    float* v_prev2,
+    size_t numel,
+    const StepAbmCoeffs& coeffs,
+    const float* mask_t,
+    bool update_history);
+
+// ========================[ v0.5.0 Dual-Clock UniPC-bh2+ & Pass-2 Curvature Grid ]========================
+enum class H3SolverKind : uint8_t {
+    Euler = 0,
+    Abm32 = 1,
+    UniPcBh2 = 2,
+};
+
+// Pass-2 curvature-optimal base-clock grids (v0.5.0 advisory §3.1):
+// - denoise=0.50, steps=3 -> [0.5000, 0.1321, 0.0367, 0.0] (Track A+ master)
+// - denoise=0.50, steps=2 -> [0.5000, 0.0740, 0.0] (Draft preview)
+// - Generalized analytic curvature-optimal warp for other denoise/steps values.
+std::vector<double> build_pass2_curvature_grid(
+    int32_t steps,
+    float denoise = 0.50f,
+    const std::vector<float>& knot_pin_b_values = {},
+    std::vector<bool>* out_is_pinned = nullptr);
+
+// Per-step Dual-Clock UniPC-bh2+ coefficients (shift-invariant semi-log SNR step delta_lambda_v == delta_lambda_a).
+// Update rule on unmasked pixels: x^{(n+1)} = x^{(n)} + c0 * v^{(n)} + c1 * v^{(n-1)} + c2 * v^{(n-2)}
+// with optional A-stable UniC-2 interior correction and regularized final-step midpoint closure.
+struct StepUniPcCoeffs {
+    float c0 = 0.0f;
+    float c1 = 0.0f;
+    float c2 = 0.0f;
+    float dt_euler = 0.0f;
+    float delta_lambda = 0.0f;
+    bool reset_history = false;
+    bool is_final_closure = false;
+    int32_t order = 1; // 1 = Euler/startup, 2 = UniPC-bh2+
+};
+
+struct H3UniPcScheduleConfig {
+    int32_t steps = 14;
+    float denoise = 1.0f;
+    float shift_v = 12.0f;
+    float shift_a = 3.0f;
+    float gamma = 1.0f;
+    bool lock_audio = false;
+    bool use_pass2_curvature_grid = false;
+    std::vector<float> knot_pin_b_values;
+    int32_t max_order = 2; // 2 = UniPC-bh2+ (A-stable interior UniC-2 + regularized final closure)
+    float tvd_beta = 0.0f; // 0.0 = off (100% lossless); >0 = 24-ch isotropic voxel soft TVD gate
+};
+
+struct H3UniPcStepPlan {
+    int32_t step = 0;
+    double b = 0.0;
+    double b_next = 0.0;
+    float sigma_v = 0.0f;
+    float sigma_v_next = 0.0f;
+    float sigma_a = 0.0f;
+    float sigma_a_next = 0.0f;
+    bool is_pinned_knot = false;
+    StepUniPcCoeffs video{};
+    StepUniPcCoeffs audio{};
+};
+
+struct H3UniPcSchedule {
+    std::vector<double> base_clock_b;
+    std::vector<float> sigmas_v;
+    std::vector<float> sigmas_a;
+    std::vector<H3UniPcStepPlan> steps;
+};
+
+bool build_unipc_schedule(
+    const H3UniPcScheduleConfig& cfg,
+    H3UniPcSchedule& out_sched,
+    std::string* err = nullptr);
+
+// True-node reintegration when DC-FBCache skips a step (update_history=false): recomputes exact
+// quadrature coefficients from the last actually evaluated true-velocity base-clock nodes.
+StepUniPcCoeffs reintegrate_unipc_true_nodes(
+    double b_curr,
+    double b_next,
+    double b_prev_true,
+    double b_prev2_true,
+    float shift,
+    int32_t avail_history,
+    bool is_final_step);
+
+void unipc_step_host(
+    float* x,
+    const float* v_curr,
+    float* v_prev1,
+    float* v_prev2,
+    size_t numel,
+    const StepUniPcCoeffs& coeffs,
+    const float* mask_t = nullptr,
+    bool update_history = true);
+
 // Collect sorted unique timesteps across all steps and build per-step (idx_v, idx_a, idx_vcond, idx_acond).
 H3TimestepSchedule collect_unique_timesteps(
     const std::vector<float>& sigmas_v,

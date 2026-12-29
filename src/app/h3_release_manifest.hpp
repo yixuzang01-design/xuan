@@ -73,6 +73,12 @@ struct ReleaseManifest {
     std::string build_version = kH3CliVersion;
     std::string run_id;
     std::string output_mp4_path;
+    // v0.5.0 audit metadata fields
+    std::string solver = "euler";
+    std::string lora_compat = "exact";
+    std::string pixel_format = "yuv420p";
+    bool pass2_controlnet = false;
+    bool long_take_windowed = false;
     std::vector<StageGateMetrics> stages;
     FrameQaReport frame_qa;
     AudioQaReport audio_qa;

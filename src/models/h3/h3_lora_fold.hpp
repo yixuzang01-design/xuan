@@ -24,6 +24,24 @@ using H3LoRASpec = H3LoraSpec;
 // Default maximum rank routed to exact runtime BF16 low-rank bypass (non-Turbo LoRAs).
 inline constexpr int32_t kDefaultBypassMaxRank = 32;
 
+// v0.5.0 Opt-In LoRA calibration mode for ComfyUI BF16 in-place RNE dead-zone parity (§3.1).
+// Default Exact preserves 1.000x unbiased low-rank bypass.
+enum class H3LoraCompatMode : uint8_t {
+    Exact = 0,     // Default: 1.000x unbiased exact FP32/BF16 bypass
+    ComfyHalf = 1, // R <= 32 bypass LoRAs scaled by 0.500x (ComfyUI 50L empirical effective gain)
+    ComfyMmse = 2, // Streaming per-layer MMSE alpha_l* = clamp(<delta_rne, Delta>/||delta_rne||^2, 0.80, 1.35)
+};
+
+const char* to_string(H3LoraCompatMode mode) noexcept;
+bool parse_h3_lora_compat_mode(std::string_view text, H3LoraCompatMode& out_mode, std::string* err = nullptr);
+
+// Compute per-matrix streaming MMSE effective gain matching ComfyUI sequential BF16 RNE addition
+// (never uses closed-form tanh(pi*eta) heuristic).
+float compute_bf16_rne_mmse_gain_host(
+    const float* base_w_f32,
+    const float* delta_f32,
+    size_t numel) noexcept;
+
 // Per-block runtime BF16 low-rank bypass weight views (non-owning; backed by H3Model::lora_bypass_arena_).
 struct H3BlockLoraBypass {
     kernels::LoraBypassView qkv;
@@ -169,6 +187,19 @@ public:
         StaticArena& bypass_arena,
         std::vector<H3BlockLoraBypass>& out_blocks,
         hipStream_t stream,
+        std::string* err = nullptr,
+        std::span<const std::string> extra_known_prefixes = {},
+        int32_t convrot_group = 256);
+
+    // v0.5.0 overload supporting --lora-compat {exact, comfy-half, comfy-mmse}.
+    static bool build_block_bypass_tables_compat(
+        std::span<const H3LoRASpec> bypass_loras,
+        const H3Config& cfg,
+        StaticArena& bypass_arena,
+        std::vector<H3BlockLoraBypass>& out_blocks,
+        hipStream_t stream,
+        H3LoraCompatMode compat_mode,
+        const SafetensorsMmap* base_model_st_opt = nullptr,
         std::string* err = nullptr,
         std::span<const std::string> extra_known_prefixes = {},
         int32_t convrot_group = 256);

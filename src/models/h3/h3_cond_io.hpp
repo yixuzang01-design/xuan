@@ -258,6 +258,8 @@ struct H3TwoPassLatentMetadata {
     std::vector<H3TwoPassPackedAudioMeta> mm_audio_metas;
     std::vector<H3TwoPassOrderedItem> mm_ordered_items;
     std::string mm_canonical_tag_prefix;
+    // v0.5.0 separated .cond + .b1.latent reference path (empty for legacy self-contained .latent)
+    std::string cond_ref_path;
 };
 
 struct H3TwoPassLatentBundle {
@@ -327,6 +329,29 @@ public:
     static bool probe_twopass_latent_bundle_meta(
         const std::string& path,
         H3TwoPassLatentMetadata& out_meta,
+        std::string* err = nullptr);
+
+    // v0.5.0 Separated .cond.safetensors (shared per shot, 24-32 MiB) +
+    // .b1.latent.safetensors (incremental per seed, ~8.1 MiB, 5x-8.9x smaller).
+    static bool save_cond_artifact(
+        const std::string& cond_path,
+        const H3TwoPassLatentBundle& bundle,
+        std::string* err = nullptr);
+
+    static bool load_cond_artifact(
+        const std::string& cond_path,
+        H3TwoPassLatentBundle& out_bundle,
+        std::string* err = nullptr);
+
+    static bool save_b1_latent_delta(
+        const std::string& b1_path,
+        const std::string& cond_ref_path,
+        const H3TwoPassLatentBundle& bundle,
+        std::string* err = nullptr);
+
+    static bool load_b1_latent_delta(
+        const std::string& b1_path,
+        H3TwoPassLatentBundle& out_bundle,
         std::string* err = nullptr);
 };
 
