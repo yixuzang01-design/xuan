@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -20,109 +19,209 @@ inline float clamp01_host(float x) noexcept {
     return x;
 }
 
-inline float resolve_sigma(int32_t radius_px, float sigma) noexcept {
+inline float effective_gaussian_sigma(int32_t radius_px, float sigma) noexcept {
     if (sigma > 0.0f && std::isfinite(sigma)) {
         return sigma;
     }
-    if (radius_px > 0) {
-        return 0.5f * static_cast<float>(radius_px);
-    }
-    return 1.0f;
+    const float auto_sigma = static_cast<float>(radius_px) / 3.0f;
+    return (auto_sigma > 1e-3f) ? auto_sigma : 1e-3f;
 }
 
 #if defined(__HIPCC__)
 
-constexpr int32_t kBlock1D = 256;
-constexpr int32_t kMaxGrid1D = 65535;
-constexpr int32_t kBlock2DX = 32;
-constexpr int32_t kBlock2DY = 8;
-constexpr int32_t kMaxGrid2D = 65535;
-
-__device__ __forceinline__ float clamp01_dev(float x) noexcept {
-    return (x > 0.0f) ? fminf(x, 1.0f) : 0.0f;
+__device__ __forceinline__ float clamp01_dev(float x) {
+    if (!(x > 0.0f)) {
+        return 0.0f;
+    }
+    if (x >= 1.0f) {
+        return 1.0f;
+    }
+    return x;
 }
 
-// Mode 0: direct 1:1 mask indexing (mask_numel >= numel)
-// Mode 1: scalar broadcast (mask_numel == 1)
-// Mode 2: 32-bit modulo broadcast (numel <= INT32_MAX)
-// Mode 3: 64-bit modulo broadcast (general)
-template <int Mode>
-__global__ __launch_bounds__(kBlock1D, 4)
-void tensor_lerp_mask_bf16_kernel(
+__device__ __forceinline__ void lds_barrier() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
+constexpr int32_t kBlendThreads = 256;
+constexpr int32_t kMaxSharedGaussianRadius = 512;
+
+// -----------------------------------------------------------------------------
+// Masked linear interpolation kernels (BF16 & FP32)
+// -----------------------------------------------------------------------------
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_bf16_same_kernel(
     const __hip_bfloat16* a,
     const __hip_bfloat16* b,
-    const float* __restrict__ mask_f32,
+    const float* mask_f32,
     __hip_bfloat16* out,
-    int64_t numel,
-    int64_t mask_numel)
+    int64_t numel)
 {
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
-    const float scalar_m = (Mode == 1) ? clamp01_dev(mask_f32[0]) : 0.0f;
-    const uint32_t mask_u32 = (Mode == 2) ? static_cast<uint32_t>(mask_numel) : 1u;
-
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-                     static_cast<int64_t>(threadIdx.x);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel;
          i += stride) {
-        float m = scalar_m;
-        if constexpr (Mode == 0) {
-            m = clamp01_dev(mask_f32[i]);
-        } else if constexpr (Mode == 2) {
-            const uint32_t mi = static_cast<uint32_t>(i) % mask_u32;
-            m = clamp01_dev(mask_f32[mi]);
-        } else if constexpr (Mode == 3) {
-            m = clamp01_dev(mask_f32[i % mask_numel]);
-        }
+        const float m = clamp01_dev(mask_f32[i]);
         const float av = __bfloat162float(a[i]);
         const float bv = __bfloat162float(b[i]);
         out[i] = __float2bfloat16(m * av + (1.0f - m) * bv);
     }
 }
 
-template <int Mode>
-__global__ __launch_bounds__(kBlock1D, 4)
-void tensor_lerp_mask_fp32_kernel(
-    const float* a,
-    const float* b,
-    const float* __restrict__ mask_f32,
-    float* out,
-    int64_t numel,
-    int64_t mask_numel)
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_bf16_scalar_kernel(
+    const __hip_bfloat16* a,
+    const __hip_bfloat16* b,
+    const float* mask_f32,
+    __hip_bfloat16* out,
+    int64_t numel)
 {
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
-    const float scalar_m = (Mode == 1) ? clamp01_dev(mask_f32[0]) : 0.0f;
-    const uint32_t mask_u32 = (Mode == 2) ? static_cast<uint32_t>(mask_numel) : 1u;
-
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-                     static_cast<int64_t>(threadIdx.x);
+    const float m = clamp01_dev(mask_f32[0]);
+    const float inv_m = 1.0f - m;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel;
          i += stride) {
-        float m = scalar_m;
-        if constexpr (Mode == 0) {
-            m = clamp01_dev(mask_f32[i]);
-        } else if constexpr (Mode == 2) {
-            const uint32_t mi = static_cast<uint32_t>(i) % mask_u32;
-            m = clamp01_dev(mask_f32[mi]);
-        } else if constexpr (Mode == 3) {
-            m = clamp01_dev(mask_f32[i % mask_numel]);
+        const float av = __bfloat162float(a[i]);
+        const float bv = __bfloat162float(b[i]);
+        out[i] = __float2bfloat16(m * av + inv_m * bv);
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_bf16_divisible_kernel(
+    const __hip_bfloat16* a,
+    const __hip_bfloat16* b,
+    const float* mask_f32,
+    __hip_bfloat16* out,
+    int64_t mask_numel,
+    int64_t repeat)
+{
+    const int64_t x_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t x_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (int64_t r = static_cast<int64_t>(blockIdx.y); r < repeat; r += gridDim.y) {
+        const int64_t base = r * mask_numel;
+        for (int64_t m_idx = x_start; m_idx < mask_numel; m_idx += x_stride) {
+            const float m = clamp01_dev(mask_f32[m_idx]);
+            const int64_t idx = base + m_idx;
+            const float av = __bfloat162float(a[idx]);
+            const float bv = __bfloat162float(b[idx]);
+            out[idx] = __float2bfloat16(m * av + (1.0f - m) * bv);
         }
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_bf16_general_u32_kernel(
+    const __hip_bfloat16* a,
+    const __hip_bfloat16* b,
+    const float* mask_f32,
+    __hip_bfloat16* out,
+    uint32_t numel,
+    uint32_t mask_numel)
+{
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += stride) {
+        const float m = clamp01_dev(mask_f32[i % mask_numel]);
+        const float av = __bfloat162float(a[i]);
+        const float bv = __bfloat162float(b[i]);
+        out[i] = __float2bfloat16(m * av + (1.0f - m) * bv);
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_fp32_same_kernel(
+    const float* a,
+    const float* b,
+    const float* mask_f32,
+    float* out,
+    int64_t numel)
+{
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < numel;
+         i += stride) {
+        const float m = clamp01_dev(mask_f32[i]);
         out[i] = m * a[i] + (1.0f - m) * b[i];
     }
 }
 
-__global__ __launch_bounds__(kBlock1D, 4)
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_fp32_scalar_kernel(
+    const float* a,
+    const float* b,
+    const float* mask_f32,
+    float* out,
+    int64_t numel)
+{
+    const float m = clamp01_dev(mask_f32[0]);
+    const float inv_m = 1.0f - m;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < numel;
+         i += stride) {
+        out[i] = m * a[i] + inv_m * b[i];
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_fp32_divisible_kernel(
+    const float* a,
+    const float* b,
+    const float* mask_f32,
+    float* out,
+    int64_t mask_numel,
+    int64_t repeat)
+{
+    const int64_t x_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t x_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (int64_t r = static_cast<int64_t>(blockIdx.y); r < repeat; r += gridDim.y) {
+        const int64_t base = r * mask_numel;
+        for (int64_t m_idx = x_start; m_idx < mask_numel; m_idx += x_stride) {
+            const float m = clamp01_dev(mask_f32[m_idx]);
+            const int64_t idx = base + m_idx;
+            out[idx] = m * a[idx] + (1.0f - m) * b[idx];
+        }
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void tensor_lerp_mask_fp32_general_u32_kernel(
+    const float* a,
+    const float* b,
+    const float* mask_f32,
+    float* out,
+    uint32_t numel,
+    uint32_t mask_numel)
+{
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < numel; i += stride) {
+        const float m = clamp01_dev(mask_f32[i % mask_numel]);
+        out[i] = m * a[i] + (1.0f - m) * b[i];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Temporal axis cross-fade kernel on contiguous [C, T, spatial_elems]
+// -----------------------------------------------------------------------------
+
+__global__ __launch_bounds__(kBlendThreads, 4)
 void tensor_temporal_blend_fp32_kernel(
     const float* prev,
     const float* next,
-    const float* __restrict__ weights_t,
+    const float* weights_t,
     float* out,
     int32_t channels,
     int32_t t_len,
     int64_t spatial_elems)
 {
-    const int64_t s_start = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-                            static_cast<int64_t>(threadIdx.x);
-    const int64_t s_stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+    const int64_t s_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t s_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
     const int64_t t_len64 = static_cast<int64_t>(t_len);
 
     for (int32_t c = static_cast<int32_t>(blockIdx.z); c < channels; c += static_cast<int32_t>(gridDim.z)) {
@@ -130,116 +229,190 @@ void tensor_temporal_blend_fp32_kernel(
         for (int32_t t = static_cast<int32_t>(blockIdx.y); t < t_len; t += static_cast<int32_t>(gridDim.y)) {
             const float w = weights_t[t];
             const float inv_w = 1.0f - w;
-            const int64_t slice_off = (c_base + static_cast<int64_t>(t)) * spatial_elems;
+            const int64_t row_base = (c_base + static_cast<int64_t>(t)) * spatial_elems;
             for (int64_t s = s_start; s < spatial_elems; s += s_stride) {
-                const int64_t idx = slice_off + s;
+                const int64_t idx = row_base + s;
                 out[idx] = inv_w * prev[idx] + w * next[idx];
             }
         }
     }
 }
 
-__global__ __launch_bounds__(kBlock1D, 4)
-void copy_clamp01_fp32_kernel(
+// -----------------------------------------------------------------------------
+// Separable 2D Gaussian feathering kernels (copy/clamp + H pass + V pass)
+// -----------------------------------------------------------------------------
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void gaussian_copy_clamp_kernel(
     const float* src,
     float* dst,
     int64_t numel)
 {
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
-                     static_cast<int64_t>(threadIdx.x);
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < numel;
          i += stride) {
         dst[i] = clamp01_dev(src[i]);
     }
 }
 
-__global__ __launch_bounds__(kBlock2DX * kBlock2DY, 4)
-void gaussian_feather_horiz_fp32_kernel(
-    const float* __restrict__ src_hw,
-    float* __restrict__ scratch_hw,
+__global__ __launch_bounds__(kBlendThreads, 2)
+void gaussian_feather_h_fp32_kernel(
+    const float* src,
+    float* scratch,
     int32_t height,
     int32_t width,
     int32_t radius_px,
-    float inv_2sigma2)
+    float inv_two_sigma2)
 {
+    __shared__ float s_w[kMaxSharedGaussianRadius + 1];
+    __shared__ float s_inv_sum;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.y * blockDim.x + threadIdx.x);
+    const int32_t nthreads = static_cast<int32_t>(blockDim.x * blockDim.y);
+    const bool use_shared = (radius_px <= kMaxSharedGaussianRadius);
+
+    if (use_shared) {
+        for (int32_t d = tid; d <= radius_px; d += nthreads) {
+            const float df = static_cast<float>(d);
+            s_w[d] = expf(-(df * df) * inv_two_sigma2);
+        }
+        lds_barrier();
+        if (tid == 0) {
+            float tail = 0.0f;
+            for (int32_t d = 1; d <= radius_px; ++d) {
+                tail += s_w[d];
+            }
+            s_inv_sum = 1.0f / (s_w[0] + 2.0f * tail);
+        }
+        lds_barrier();
+    }
+
     const int32_t x_start = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     const int32_t y_start = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
     const int32_t x_stride = static_cast<int32_t>(gridDim.x * blockDim.x);
     const int32_t y_stride = static_cast<int32_t>(gridDim.y * blockDim.y);
-    const int32_t max_x = width - 1;
+    const int32_t last_x = width - 1;
 
     for (int32_t y = y_start; y < height; y += y_stride) {
         const int64_t row_off = static_cast<int64_t>(y) * static_cast<int64_t>(width);
+        const float* src_row = src + row_off;
+        float* dst_row = scratch + row_off;
         for (int32_t x = x_start; x < width; x += x_stride) {
-            float sum = clamp01_dev(src_hw[row_off + x]);
-            float wsum = 1.0f;
-            for (int32_t d = 1; d <= radius_px; ++d) {
-                const float df = static_cast<float>(d);
-                const float w = expf(-(df * df) * inv_2sigma2);
-                const int32_t xl = (x - d > 0) ? (x - d) : 0;
-                const int32_t xr = (x + d < max_x) ? (x + d) : max_x;
-                const float vl = clamp01_dev(src_hw[row_off + xl]);
-                const float vr = clamp01_dev(src_hw[row_off + xr]);
-                sum += w * (vl + vr);
-                wsum += 2.0f * w;
+            if (use_shared) {
+                float acc = s_w[0] * clamp01_dev(src_row[x]);
+                for (int32_t d = 1; d <= radius_px; ++d) {
+                    const int32_t xl = (x > d) ? (x - d) : 0;
+                    const int32_t xr = (x + d < width) ? (x + d) : last_x;
+                    acc += s_w[d] * (clamp01_dev(src_row[xl]) + clamp01_dev(src_row[xr]));
+                }
+                dst_row[x] = acc * s_inv_sum;
+            } else {
+                float acc = clamp01_dev(src_row[x]);
+                float tail = 0.0f;
+                for (int32_t d = 1; d <= radius_px; ++d) {
+                    const float df = static_cast<float>(d);
+                    const float w = expf(-(df * df) * inv_two_sigma2);
+                    const int32_t xl = (x > d) ? (x - d) : 0;
+                    const int32_t xr = (x + d < width) ? (x + d) : last_x;
+                    acc += w * (clamp01_dev(src_row[xl]) + clamp01_dev(src_row[xr]));
+                    tail += w;
+                }
+                dst_row[x] = acc / (1.0f + 2.0f * tail);
             }
-            scratch_hw[row_off + x] = sum / wsum;
         }
     }
 }
 
-__global__ __launch_bounds__(kBlock2DX * kBlock2DY, 4)
-void gaussian_feather_vert_fp32_kernel(
-    const float* src_hw,
-    const float* __restrict__ scratch_hw,
-    float* dst_hw,
+__global__ __launch_bounds__(kBlendThreads, 2)
+void gaussian_feather_v_fp32_kernel(
+    const float* src,
+    const float* scratch,
+    float* dst,
     int32_t height,
     int32_t width,
     int32_t radius_px,
-    float inv_2sigma2,
+    float inv_two_sigma2,
     int32_t preserve_zero_guard)
 {
+    __shared__ float s_w[kMaxSharedGaussianRadius + 1];
+    __shared__ float s_inv_sum;
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.y * blockDim.x + threadIdx.x);
+    const int32_t nthreads = static_cast<int32_t>(blockDim.x * blockDim.y);
+    const bool use_shared = (radius_px <= kMaxSharedGaussianRadius);
+
+    if (use_shared) {
+        for (int32_t d = tid; d <= radius_px; d += nthreads) {
+            const float df = static_cast<float>(d);
+            s_w[d] = expf(-(df * df) * inv_two_sigma2);
+        }
+        lds_barrier();
+        if (tid == 0) {
+            float tail = 0.0f;
+            for (int32_t d = 1; d <= radius_px; ++d) {
+                tail += s_w[d];
+            }
+            s_inv_sum = 1.0f / (s_w[0] + 2.0f * tail);
+        }
+        lds_barrier();
+    }
+
     const int32_t x_start = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     const int32_t y_start = static_cast<int32_t>(blockIdx.y * blockDim.y + threadIdx.y);
     const int32_t x_stride = static_cast<int32_t>(gridDim.x * blockDim.x);
     const int32_t y_stride = static_cast<int32_t>(gridDim.y * blockDim.y);
-    const int32_t max_y = height - 1;
-    const int64_t width64 = static_cast<int64_t>(width);
+    const int32_t last_y = height - 1;
+    const int64_t w64 = static_cast<int64_t>(width);
 
     for (int32_t y = y_start; y < height; y += y_stride) {
-        const int64_t row_off = static_cast<int64_t>(y) * width64;
+        const int64_t row_off = static_cast<int64_t>(y) * w64;
         for (int32_t x = x_start; x < width; x += x_stride) {
             const int64_t idx = row_off + static_cast<int64_t>(x);
-            if (preserve_zero_guard != 0 && !(src_hw[idx] > 0.0f)) {
-                dst_hw[idx] = 0.0f;
+            if (preserve_zero_guard != 0 && src[idx] <= 0.0f) {
+                dst[idx] = 0.0f;
                 continue;
             }
-            float sum = scratch_hw[idx];
-            float wsum = 1.0f;
-            for (int32_t d = 1; d <= radius_px; ++d) {
-                const float df = static_cast<float>(d);
-                const float w = expf(-(df * df) * inv_2sigma2);
-                const int32_t yu = (y - d > 0) ? (y - d) : 0;
-                const int32_t yd = (y + d < max_y) ? (y + d) : max_y;
-                const float vu = scratch_hw[static_cast<int64_t>(yu) * width64 + x];
-                const float vd = scratch_hw[static_cast<int64_t>(yd) * width64 + x];
-                sum += w * (vu + vd);
-                wsum += 2.0f * w;
+            if (use_shared) {
+                float acc = s_w[0] * scratch[idx];
+                for (int32_t d = 1; d <= radius_px; ++d) {
+                    const int32_t yu = (y > d) ? (y - d) : 0;
+                    const int32_t yd = (y + d < height) ? (y + d) : last_y;
+                    acc += s_w[d] * (scratch[static_cast<int64_t>(yu) * w64 + x] +
+                                     scratch[static_cast<int64_t>(yd) * w64 + x]);
+                }
+                dst[idx] = clamp01_dev(acc * s_inv_sum);
+            } else {
+                float acc = scratch[idx];
+                float tail = 0.0f;
+                for (int32_t d = 1; d <= radius_px; ++d) {
+                    const float df = static_cast<float>(d);
+                    const float w = expf(-(df * df) * inv_two_sigma2);
+                    const int32_t yu = (y > d) ? (y - d) : 0;
+                    const int32_t yd = (y + d < height) ? (y + d) : last_y;
+                    acc += w * (scratch[static_cast<int64_t>(yu) * w64 + x] +
+                                scratch[static_cast<int64_t>(yd) * w64 + x]);
+                    tail += w;
+                }
+                dst[idx] = clamp01_dev(acc / (1.0f + 2.0f * tail));
             }
-            dst_hw[idx] = clamp01_dev(sum / wsum);
         }
     }
 }
 
-inline uint32_t calc_grid_1d(int64_t numel) noexcept {
-    const int64_t blocks = (numel + kBlock1D - 1) / kBlock1D;
-    return static_cast<uint32_t>(std::min<int64_t>(blocks, kMaxGrid1D));
+inline uint32_t bounded_blocks_1d(int64_t n, int32_t threads) noexcept {
+    const int64_t b = (n + threads - 1) / threads;
+    constexpr int64_t kMaxBlocks = 65535LL;
+    return static_cast<uint32_t>(b < kMaxBlocks ? b : kMaxBlocks);
 }
 
 #endif // defined(__HIPCC__)
 
 } // namespace
+
+// =============================================================================
+// GPU Launchers
+// =============================================================================
 
 #if defined(__HIPCC__)
 
@@ -255,27 +428,65 @@ void launch_tensor_lerp_mask_bf16(
     if (numel <= 0 || mask_numel <= 0 || !a || !b || !mask_f32 || !out) {
         return;
     }
-    const uint32_t grid_x = calc_grid_1d(numel);
-    if (mask_numel >= numel) {
+    if (mask_numel == numel) {
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_bf16_kernel<0>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
-    } else if (mask_numel == 1) {
+            tensor_lerp_mask_bf16_same_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out, numel);
+        return;
+    }
+    if (mask_numel == 1) {
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_bf16_kernel<1>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
-    } else if (numel <= INT32_MAX) {
+            tensor_lerp_mask_bf16_scalar_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out, numel);
+        return;
+    }
+    if ((numel % mask_numel) == 0) {
+        const int64_t repeat = numel / mask_numel;
+        const uint32_t bx = bounded_blocks_1d(mask_numel, kBlendThreads);
+        const uint32_t by = static_cast<uint32_t>(repeat < 65535LL ? repeat : 65535LL);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_bf16_kernel<2>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
-    } else {
+            tensor_lerp_mask_bf16_divisible_kernel,
+            dim3(bx, by, 1), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out, mask_numel, repeat);
+        return;
+    }
+    if (numel <= 0xFFFFFFFFLL && mask_numel <= 0xFFFFFFFFLL) {
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_bf16_kernel<3>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
+            tensor_lerp_mask_bf16_general_u32_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out,
+            static_cast<uint32_t>(numel), static_cast<uint32_t>(mask_numel));
+        return;
+    }
+    // Chunked fallback for >4B elements with non-dividing mask_numel.
+    int64_t offset = 0;
+    while (offset < numel) {
+        const int64_t chunk = std::min<int64_t>(numel - offset, 0x40000000LL);
+        const int64_t full = (chunk / mask_numel) * mask_numel;
+        if (full > 0 && (offset % mask_numel) == 0) {
+            const int64_t repeat = full / mask_numel;
+            const uint32_t bx = bounded_blocks_1d(mask_numel, kBlendThreads);
+            const uint32_t by = static_cast<uint32_t>(repeat < 65535LL ? repeat : 65535LL);
+            hipLaunchKernelGGL(
+                tensor_lerp_mask_bf16_divisible_kernel,
+                dim3(bx, by, 1), dim3(kBlendThreads), 0, stream,
+                a + offset, b + offset, mask_f32, out + offset, mask_numel, repeat);
+            offset += full;
+        } else {
+            const int64_t m_off = offset % mask_numel;
+            const int64_t step = std::min<int64_t>(numel - offset, mask_numel - m_off);
+            const uint32_t blocks = bounded_blocks_1d(step, kBlendThreads);
+            hipLaunchKernelGGL(
+                tensor_lerp_mask_bf16_same_kernel,
+                dim3(blocks), dim3(kBlendThreads), 0, stream,
+                a + offset, b + offset, mask_f32 + m_off, out + offset, step);
+            offset += step;
+        }
     }
 }
 
@@ -291,27 +502,64 @@ void launch_tensor_lerp_mask_fp32(
     if (numel <= 0 || mask_numel <= 0 || !a || !b || !mask_f32 || !out) {
         return;
     }
-    const uint32_t grid_x = calc_grid_1d(numel);
-    if (mask_numel >= numel) {
+    if (mask_numel == numel) {
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_fp32_kernel<0>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
-    } else if (mask_numel == 1) {
+            tensor_lerp_mask_fp32_same_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out, numel);
+        return;
+    }
+    if (mask_numel == 1) {
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_fp32_kernel<1>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
-    } else if (numel <= INT32_MAX) {
+            tensor_lerp_mask_fp32_scalar_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out, numel);
+        return;
+    }
+    if ((numel % mask_numel) == 0) {
+        const int64_t repeat = numel / mask_numel;
+        const uint32_t bx = bounded_blocks_1d(mask_numel, kBlendThreads);
+        const uint32_t by = static_cast<uint32_t>(repeat < 65535LL ? repeat : 65535LL);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_fp32_kernel<2>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
-    } else {
+            tensor_lerp_mask_fp32_divisible_kernel,
+            dim3(bx, by, 1), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out, mask_numel, repeat);
+        return;
+    }
+    if (numel <= 0xFFFFFFFFLL && mask_numel <= 0xFFFFFFFFLL) {
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            (tensor_lerp_mask_fp32_kernel<3>),
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
-            a, b, mask_f32, out, numel, mask_numel);
+            tensor_lerp_mask_fp32_general_u32_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
+            a, b, mask_f32, out,
+            static_cast<uint32_t>(numel), static_cast<uint32_t>(mask_numel));
+        return;
+    }
+    int64_t offset = 0;
+    while (offset < numel) {
+        const int64_t chunk = std::min<int64_t>(numel - offset, 0x40000000LL);
+        const int64_t full = (chunk / mask_numel) * mask_numel;
+        if (full > 0 && (offset % mask_numel) == 0) {
+            const int64_t repeat = full / mask_numel;
+            const uint32_t bx = bounded_blocks_1d(mask_numel, kBlendThreads);
+            const uint32_t by = static_cast<uint32_t>(repeat < 65535LL ? repeat : 65535LL);
+            hipLaunchKernelGGL(
+                tensor_lerp_mask_fp32_divisible_kernel,
+                dim3(bx, by, 1), dim3(kBlendThreads), 0, stream,
+                a + offset, b + offset, mask_f32, out + offset, mask_numel, repeat);
+            offset += full;
+        } else {
+            const int64_t m_off = offset % mask_numel;
+            const int64_t step = std::min<int64_t>(numel - offset, mask_numel - m_off);
+            const uint32_t blocks = bounded_blocks_1d(step, kBlendThreads);
+            hipLaunchKernelGGL(
+                tensor_lerp_mask_fp32_same_kernel,
+                dim3(blocks), dim3(kBlendThreads), 0, stream,
+                a + offset, b + offset, mask_f32 + m_off, out + offset, step);
+            offset += step;
+        }
     }
 }
 
@@ -329,12 +577,12 @@ void launch_tensor_temporal_blend_fp32(
         !prev || !next || !weights_t || !out) {
         return;
     }
-    const uint32_t grid_x = calc_grid_1d(spatial_elems);
-    const uint32_t grid_y = static_cast<uint32_t>(std::min<int32_t>(t_len, kMaxGrid2D));
-    const uint32_t grid_z = static_cast<uint32_t>(std::min<int32_t>(channels, kMaxGrid2D));
+    const uint32_t bx = bounded_blocks_1d(spatial_elems, kBlendThreads);
+    const uint32_t by = static_cast<uint32_t>(t_len < 65535 ? t_len : 65535);
+    const uint32_t bz = static_cast<uint32_t>(channels < 65535 ? channels : 65535);
     hipLaunchKernelGGL(
         tensor_temporal_blend_fp32_kernel,
-        dim3(grid_x, grid_y, grid_z), dim3(kBlock1D), 0, stream,
+        dim3(bx, by, bz), dim3(kBlendThreads), 0, stream,
         prev, next, weights_t, out, channels, t_len, spatial_elems);
 }
 
@@ -354,37 +602,41 @@ void launch_gaussian_feather_2d_fp32(
     }
     const int64_t numel = static_cast<int64_t>(height) * static_cast<int64_t>(width);
     if (radius_px <= 0) {
-        const uint32_t grid_x = calc_grid_1d(numel);
+        const uint32_t blocks = bounded_blocks_1d(numel, kBlendThreads);
         hipLaunchKernelGGL(
-            copy_clamp01_fp32_kernel,
-            dim3(grid_x), dim3(kBlock1D), 0, stream,
+            gaussian_copy_clamp_kernel,
+            dim3(blocks), dim3(kBlendThreads), 0, stream,
             src_hw, dst_hw, numel);
         return;
     }
     if (!scratch_hw) {
         return;
     }
-    const float eff_sigma = resolve_sigma(radius_px, sigma);
-    const float inv_2sigma2 = 1.0f / (2.0f * eff_sigma * eff_sigma);
-    const uint32_t grid_x = static_cast<uint32_t>(std::min<int32_t>(
-        (width + kBlock2DX - 1) / kBlock2DX, kMaxGrid2D));
-    const uint32_t grid_y = static_cast<uint32_t>(std::min<int32_t>(
-        (height + kBlock2DY - 1) / kBlock2DY, kMaxGrid2D));
-    const dim3 grid(grid_x, grid_y, 1);
-    const dim3 block(kBlock2DX, kBlock2DY, 1);
+    const float eff_sigma = effective_gaussian_sigma(radius_px, sigma);
+    const float inv_two_sigma2 = 1.0f / (2.0f * eff_sigma * eff_sigma);
+
+    constexpr uint32_t kTileX = 32;
+    constexpr uint32_t kTileY = 8;
+    const uint32_t gx = bounded_blocks_1d(width, static_cast<int32_t>(kTileX));
+    const uint32_t gy = bounded_blocks_1d(height, static_cast<int32_t>(kTileY));
 
     hipLaunchKernelGGL(
-        gaussian_feather_horiz_fp32_kernel,
-        grid, block, 0, stream,
-        src_hw, scratch_hw, height, width, radius_px, inv_2sigma2);
+        gaussian_feather_h_fp32_kernel,
+        dim3(gx, gy, 1), dim3(kTileX, kTileY, 1), 0, stream,
+        src_hw, scratch_hw, height, width, radius_px, inv_two_sigma2);
+
     hipLaunchKernelGGL(
-        gaussian_feather_vert_fp32_kernel,
-        grid, block, 0, stream,
-        src_hw, scratch_hw, dst_hw, height, width, radius_px, inv_2sigma2,
+        gaussian_feather_v_fp32_kernel,
+        dim3(gx, gy, 1), dim3(kTileX, kTileY, 1), 0, stream,
+        src_hw, scratch_hw, dst_hw, height, width, radius_px, inv_two_sigma2,
         preserve_zero_guard ? 1 : 0);
 }
 
 #endif // defined(__HIPCC__)
+
+// =============================================================================
+// Pure CPU Reference Implementations
+// =============================================================================
 
 void tensor_lerp_mask_fp32_cpu(
     const float* a,
@@ -397,22 +649,24 @@ void tensor_lerp_mask_fp32_cpu(
     if (numel <= 0 || mask_numel <= 0 || !a || !b || !mask_f32 || !out) {
         return;
     }
-    if (mask_numel >= numel) {
+    if (mask_numel == numel) {
         for (int64_t i = 0; i < numel; ++i) {
             const float m = clamp01_host(mask_f32[i]);
             out[i] = m * a[i] + (1.0f - m) * b[i];
         }
-    } else if (mask_numel == 1) {
+        return;
+    }
+    if (mask_numel == 1) {
         const float m = clamp01_host(mask_f32[0]);
         const float inv_m = 1.0f - m;
         for (int64_t i = 0; i < numel; ++i) {
             out[i] = m * a[i] + inv_m * b[i];
         }
-    } else {
-        for (int64_t i = 0; i < numel; ++i) {
-            const float m = clamp01_host(mask_f32[i % mask_numel]);
-            out[i] = m * a[i] + (1.0f - m) * b[i];
-        }
+        return;
+    }
+    for (int64_t i = 0; i < numel; ++i) {
+        const float m = clamp01_host(mask_f32[i % mask_numel]);
+        out[i] = m * a[i] + (1.0f - m) * b[i];
     }
 }
 
@@ -435,9 +689,9 @@ void tensor_temporal_blend_fp32_cpu(
         for (int32_t t = 0; t < t_len; ++t) {
             const float w = weights_t[t];
             const float inv_w = 1.0f - w;
-            const int64_t slice_off = (c_base + static_cast<int64_t>(t)) * spatial_elems;
+            const int64_t row_base = (c_base + static_cast<int64_t>(t)) * spatial_elems;
             for (int64_t s = 0; s < spatial_elems; ++s) {
-                const int64_t idx = slice_off + s;
+                const int64_t idx = row_base + s;
                 out[idx] = inv_w * prev[idx] + w * next[idx];
             }
         }
@@ -456,8 +710,8 @@ void gaussian_feather_2d_fp32_cpu(
     if (height <= 0 || width <= 0 || !src_hw || !dst_hw) {
         return;
     }
-    const int64_t width64 = static_cast<int64_t>(width);
-    const int64_t numel = static_cast<int64_t>(height) * width64;
+    const int64_t w64 = static_cast<int64_t>(width);
+    const int64_t numel = static_cast<int64_t>(height) * w64;
     if (radius_px <= 0) {
         for (int64_t i = 0; i < numel; ++i) {
             dst_hw[i] = clamp01_host(src_hw[i]);
@@ -465,55 +719,59 @@ void gaussian_feather_2d_fp32_cpu(
         return;
     }
 
-    const float eff_sigma = resolve_sigma(radius_px, sigma);
-    const float inv_2sigma2 = 1.0f / (2.0f * eff_sigma * eff_sigma);
-    const int32_t max_x = width - 1;
-    const int32_t max_y = height - 1;
+    const float eff_sigma = effective_gaussian_sigma(radius_px, sigma);
+    const float inv_two_sigma2 = 1.0f / (2.0f * eff_sigma * eff_sigma);
+
+    std::vector<float> weights(static_cast<size_t>(radius_px) + 1U, 0.0f);
+    weights[0] = 1.0f;
+    float tail_sum = 0.0f;
+    for (int32_t d = 1; d <= radius_px; ++d) {
+        const float df = static_cast<float>(d);
+        const float w = std::exp(-(df * df) * inv_two_sigma2);
+        weights[static_cast<size_t>(d)] = w;
+        tail_sum += w;
+    }
+    const float inv_sum = 1.0f / (weights[0] + 2.0f * tail_sum);
 
     std::vector<float> scratch(static_cast<size_t>(numel), 0.0f);
+    const int32_t last_x = width - 1;
+    const int32_t last_y = height - 1;
 
     // Horizontal pass
     for (int32_t y = 0; y < height; ++y) {
-        const int64_t row_off = static_cast<int64_t>(y) * width64;
+        const int64_t row_off = static_cast<int64_t>(y) * w64;
+        const float* src_row = src_hw + row_off;
+        float* dst_row = scratch.data() + row_off;
         for (int32_t x = 0; x < width; ++x) {
-            float sum = clamp01_host(src_hw[row_off + x]);
-            float wsum = 1.0f;
+            float acc = weights[0] * clamp01_host(src_row[x]);
             for (int32_t d = 1; d <= radius_px; ++d) {
-                const float df = static_cast<float>(d);
-                const float w = std::exp(-(df * df) * inv_2sigma2);
-                const int32_t xl = (x - d > 0) ? (x - d) : 0;
-                const int32_t xr = (x + d < max_x) ? (x + d) : max_x;
-                const float vl = clamp01_host(src_hw[row_off + xl]);
-                const float vr = clamp01_host(src_hw[row_off + xr]);
-                sum += w * (vl + vr);
-                wsum += 2.0f * w;
+                const int32_t xl = (x > d) ? (x - d) : 0;
+                const int32_t xr = (x + d < width) ? (x + d) : last_x;
+                acc += weights[static_cast<size_t>(d)] *
+                       (clamp01_host(src_row[xl]) + clamp01_host(src_row[xr]));
             }
-            scratch[static_cast<size_t>(row_off + x)] = sum / wsum;
+            dst_row[x] = acc * inv_sum;
         }
     }
 
     // Vertical pass
     for (int32_t y = 0; y < height; ++y) {
-        const int64_t row_off = static_cast<int64_t>(y) * width64;
+        const int64_t row_off = static_cast<int64_t>(y) * w64;
         for (int32_t x = 0; x < width; ++x) {
             const int64_t idx = row_off + static_cast<int64_t>(x);
-            if (preserve_zero_guard && !(src_hw[idx] > 0.0f)) {
+            if (preserve_zero_guard && src_hw[idx] <= 0.0f) {
                 dst_hw[idx] = 0.0f;
                 continue;
             }
-            float sum = scratch[static_cast<size_t>(idx)];
-            float wsum = 1.0f;
+            float acc = weights[0] * scratch[static_cast<size_t>(idx)];
             for (int32_t d = 1; d <= radius_px; ++d) {
-                const float df = static_cast<float>(d);
-                const float w = std::exp(-(df * df) * inv_2sigma2);
-                const int32_t yu = (y - d > 0) ? (y - d) : 0;
-                const int32_t yd = (y + d < max_y) ? (y + d) : max_y;
-                const float vu = scratch[static_cast<size_t>(static_cast<int64_t>(yu) * width64 + x)];
-                const float vd = scratch[static_cast<size_t>(static_cast<int64_t>(yd) * width64 + x)];
-                sum += w * (vu + vd);
-                wsum += 2.0f * w;
+                const int32_t yu = (y > d) ? (y - d) : 0;
+                const int32_t yd = (y + d < height) ? (y + d) : last_y;
+                acc += weights[static_cast<size_t>(d)] *
+                       (scratch[static_cast<size_t>(static_cast<int64_t>(yu) * w64 + x)] +
+                        scratch[static_cast<size_t>(static_cast<int64_t>(yd) * w64 + x)]);
             }
-            dst_hw[idx] = clamp01_host(sum / wsum);
+            dst_hw[idx] = clamp01_host(acc * inv_sum);
         }
     }
 }

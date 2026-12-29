@@ -1,322 +1,447 @@
 #include "kernels/tensor_blend.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <iostream>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
-#include <string>
 #include <vector>
 
 namespace {
 
 int g_failures = 0;
 
-void check_true(bool cond, const std::string& msg) {
-    if (!cond) {
-        std::cerr << "[FAIL] " << msg << "\n";
-        ++g_failures;
-    }
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__,     \
+                         (msg));                                               \
+            ++g_failures;                                                      \
+        }                                                                      \
+    } while (0)
+
+#define CHECK_NEAR(actual, expected, tol, msg)                                 \
+    do {                                                                       \
+        const float _a = (actual);                                             \
+        const float _e = (expected);                                           \
+        if (!(std::fabs(_a - _e) <= (tol))) {                                  \
+            std::fprintf(stderr,                                               \
+                         "[FAIL] %s:%d: %s (actual=%.8g expected=%.8g tol=%.3g)\n", \
+                         __FILE__, __LINE__, (msg), _a, _e, (tol));            \
+            ++g_failures;                                                      \
+        }                                                                      \
+    } while (0)
+
+float clamp01_ref(float x) {
+    if (!(x > 0.0f)) return 0.0f;
+    if (x >= 1.0f) return 1.0f;
+    return x;
 }
 
-void check_near(float got, float expected, float tol, const std::string& msg) {
-    if (!std::isfinite(got) || std::fabs(got - expected) > tol) {
-        std::cerr << "[FAIL] " << msg << " got=" << got << " expected=" << expected
-                  << " tol=" << tol << "\n";
-        ++g_failures;
+// Independent naive 2D (non-separable) Gaussian reference for verifying separability.
+std::vector<float> naive_gaussian_2d_ref(
+    const std::vector<float>& src,
+    int32_t H,
+    int32_t W,
+    int32_t radius,
+    float sigma,
+    bool preserve_zero_guard)
+{
+    std::vector<float> dst(static_cast<size_t>(H) * static_cast<size_t>(W), 0.0f);
+    if (radius <= 0) {
+        for (size_t i = 0; i < src.size(); ++i) dst[i] = clamp01_ref(src[i]);
+        return dst;
     }
+    const float eff_sigma = (sigma > 0.0f)
+        ? sigma
+        : std::fmax(static_cast<float>(radius) / 3.0f, 1e-3f);
+    const double inv_2s2 = 1.0 / (2.0 * static_cast<double>(eff_sigma) * static_cast<double>(eff_sigma));
+
+    std::vector<double> w1d(static_cast<size_t>(2 * radius + 1), 0.0);
+    double sum1d = 0.0;
+    for (int32_t d = -radius; d <= radius; ++d) {
+        const double w = std::exp(-static_cast<double>(d * d) * inv_2s2);
+        w1d[static_cast<size_t>(d + radius)] = w;
+        sum1d += w;
+    }
+    const double inv_sum2d = 1.0 / (sum1d * sum1d);
+
+    for (int32_t y = 0; y < H; ++y) {
+        for (int32_t x = 0; x < W; ++x) {
+            const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+            if (preserve_zero_guard && src[idx] <= 0.0f) {
+                dst[idx] = 0.0f;
+                continue;
+            }
+            double acc = 0.0;
+            for (int32_t dy = -radius; dy <= radius; ++dy) {
+                const int32_t yy = std::min(std::max(y + dy, 0), H - 1);
+                const double wy = w1d[static_cast<size_t>(dy + radius)];
+                for (int32_t dx = -radius; dx <= radius; ++dx) {
+                    const int32_t xx = std::min(std::max(x + dx, 0), W - 1);
+                    const double wx = w1d[static_cast<size_t>(dx + radius)];
+                    const float sv = clamp01_ref(
+                        src[static_cast<size_t>(yy) * static_cast<size_t>(W) + static_cast<size_t>(xx)]);
+                    acc += (wy * wx) * static_cast<double>(sv);
+                }
+            }
+            dst[idx] = clamp01_ref(static_cast<float>(acc * inv_sum2d));
+        }
+    }
+    return dst;
 }
 
-void test_lerp_mask_basic_and_clamp() {
-    const std::vector<float> a = {10.0f, -4.0f, 3.0f, 8.0f, 5.0f, 2.0f, 7.0f};
-    const std::vector<float> b = {-2.0f,  6.0f, 9.0f, 0.0f, 1.0f, 4.0f, -3.0f};
-    const float qnan = std::numeric_limits<float>::quiet_NaN();
-    const std::vector<float> mask = {0.0f, 1.0f, 0.25f, -0.5f, 1.75f, 0.5f, qnan};
+void test_lerp_mask_same_and_clamp() {
+    const std::vector<float> a = {10.0f, -4.0f, 3.5f, 8.0f, 1.0f, 2.0f, 5.0f, 7.0f};
+    const std::vector<float> b = {2.0f,   6.0f, 1.5f, 0.0f, 9.0f, 4.0f, 1.0f, 3.0f};
+    const std::vector<float> mask = {
+        0.0f, 1.0f, 0.5f, 0.25f, -0.5f, 1.75f, -0.0f, std::numeric_limits<float>::quiet_NaN()
+    };
     std::vector<float> out(a.size(), -999.0f);
-
     r9700::kernels::tensor_lerp_mask_fp32_cpu(
         a.data(), b.data(), mask.data(), out.data(),
         static_cast<int64_t>(a.size()), static_cast<int64_t>(mask.size()));
 
-    check_near(out[0], -2.0f, 1e-6f, "lerp m=0 -> b");
-    check_near(out[1], -4.0f, 1e-6f, "lerp m=1 -> a");
-    check_near(out[2], 0.25f * 3.0f + 0.75f * 9.0f, 1e-6f, "lerp m=0.25");
-    check_near(out[3], 0.0f, 1e-6f, "lerp m=-0.5 clamped to 0 -> b");
-    check_near(out[4], 5.0f, 1e-6f, "lerp m=1.75 clamped to 1 -> a");
-    check_near(out[5], 3.0f, 1e-6f, "lerp m=0.5");
-    check_near(out[6], -3.0f, 1e-6f, "lerp m=NaN clamped to 0 -> b");
-}
-
-void test_lerp_mask_broadcast_and_inplace() {
-    // Scalar broadcast (mask_numel == 1)
-    const std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
-    const std::vector<float> b = {11.0f, 12.0f, 13.0f, 14.0f, 15.0f};
-    const float m_scalar = 0.2f;
-    std::vector<float> out(a.size(), 0.0f);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(
-        a.data(), b.data(), &m_scalar, out.data(),
-        static_cast<int64_t>(a.size()), 1);
     for (size_t i = 0; i < a.size(); ++i) {
-        check_near(out[i], 0.2f * a[i] + 0.8f * b[i], 1e-6f,
-                   "lerp scalar broadcast idx=" + std::to_string(i));
+        const float m = clamp01_ref(mask[i]);
+        const float expected = m * a[i] + (1.0f - m) * b[i];
+        CHECK_NEAR(out[i], expected, 1e-6f, "lerp same-shape mismatch");
     }
-
-    // Dividing broadcast: numel=24, mask_numel=6
-    constexpr int64_t kN = 24;
-    constexpr int64_t kM = 6;
-    std::vector<float> a2(kN), b2(kN), out2(kN, 0.0f);
-    const std::vector<float> mask2 = {-1.0f, 0.0f, 0.25f, 0.5f, 1.0f, 2.5f};
-    for (int64_t i = 0; i < kN; ++i) {
-        a2[static_cast<size_t>(i)] = static_cast<float>(i) * 1.5f;
-        b2[static_cast<size_t>(i)] = -static_cast<float>(i) * 0.5f + 3.0f;
-    }
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(
-        a2.data(), b2.data(), mask2.data(), out2.data(), kN, kM);
-    for (int64_t i = 0; i < kN; ++i) {
-        const float mc = std::clamp(mask2[static_cast<size_t>(i % kM)], 0.0f, 1.0f);
-        const float exp_v = mc * a2[static_cast<size_t>(i)] + (1.0f - mc) * b2[static_cast<size_t>(i)];
-        check_near(out2[static_cast<size_t>(i)], exp_v, 1e-6f,
-                   "lerp dividing broadcast idx=" + std::to_string(i));
-    }
-
-    // Non-dividing broadcast: numel=10, mask_numel=3
-    std::vector<float> out3(10, 0.0f);
-    const std::vector<float> mask3 = {0.1f, 0.6f, 0.9f};
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(
-        a2.data(), b2.data(), mask3.data(), out3.data(), 10, 3);
-    for (int64_t i = 0; i < 10; ++i) {
-        const float mc = mask3[static_cast<size_t>(i % 3)];
-        const float exp_v = mc * a2[static_cast<size_t>(i)] + (1.0f - mc) * b2[static_cast<size_t>(i)];
-        check_near(out3[static_cast<size_t>(i)], exp_v, 1e-6f,
-                   "lerp non-dividing broadcast idx=" + std::to_string(i));
-    }
-
-    // In-place aliasing (out == a)
-    std::vector<float> inplace = a2;
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(
-        inplace.data(), b2.data(), mask2.data(), inplace.data(), kN, kM);
-    for (int64_t i = 0; i < kN; ++i) {
-        check_near(inplace[static_cast<size_t>(i)], out2[static_cast<size_t>(i)], 1e-6f,
-                   "lerp inplace idx=" + std::to_string(i));
-    }
+    // Explicit clamp checks
+    CHECK_NEAR(out[4], b[4], 1e-6f, "negative mask must clamp to 0");
+    CHECK_NEAR(out[5], a[5], 1e-6f, "mask>1 must clamp to 1");
+    CHECK_NEAR(out[7], b[7], 1e-6f, "NaN mask must clamp to 0");
 }
 
-void test_lerp_mask_zero_and_null_safety() {
-    std::vector<float> sentinel = {42.0f, -7.0f};
-    const std::vector<float> dummy = {1.0f, 2.0f};
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 0, 2);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), -3, 2);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 2, 0);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(nullptr, dummy.data(), dummy.data(), sentinel.data(), 2, 2);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), nullptr, dummy.data(), sentinel.data(), 2, 2);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), nullptr, sentinel.data(), 2, 2);
-    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), nullptr, 2, 2);
-    check_true(sentinel[0] == 42.0f && sentinel[1] == -7.0f, "lerp zero/null safety preserves sentinel");
-}
-
-void test_temporal_blend() {
-    constexpr int32_t C = 4;
-    constexpr int32_t T = 5;
-    constexpr int64_t S = 7;
-    const size_t total = static_cast<size_t>(C) * static_cast<size_t>(T) * static_cast<size_t>(S);
-    std::vector<float> prev(total), next(total), out(total, -123.0f);
-    const std::vector<float> weights = {0.0f, 0.25f, 0.5f, 0.8f, 1.0f};
-
-    for (int32_t c = 0; c < C; ++c) {
-        for (int32_t t = 0; t < T; ++t) {
-            for (int64_t s = 0; s < S; ++s) {
-                const size_t idx = static_cast<size_t>((static_cast<int64_t>(c) * T + t) * S + s);
-                prev[idx] = 100.0f * c + 10.0f * t + static_cast<float>(s);
-                next[idx] = -50.0f * c + 3.0f * t - 2.0f * static_cast<float>(s) + 1.0f;
-            }
+void test_lerp_mask_broadcast() {
+    // 1. Scalar broadcast (mask_numel == 1)
+    {
+        constexpr int64_t N = 19;
+        std::vector<float> a(N), b(N), out(N, 0.0f);
+        for (int64_t i = 0; i < N; ++i) {
+            a[static_cast<size_t>(i)] = static_cast<float>(i) * 0.5f - 3.0f;
+            b[static_cast<size_t>(i)] = static_cast<float>(N - i) * 0.25f;
+        }
+        const float m = 0.3f;
+        r9700::kernels::tensor_lerp_mask_fp32_cpu(a.data(), b.data(), &m, out.data(), N, 1);
+        for (int64_t i = 0; i < N; ++i) {
+            const float exp = m * a[static_cast<size_t>(i)] + (1.0f - m) * b[static_cast<size_t>(i)];
+            CHECK_NEAR(out[static_cast<size_t>(i)], exp, 1e-6f, "scalar broadcast lerp mismatch");
         }
     }
+
+    // 2. Divisible broadcast: [C=4, spatial=17] with mask_numel=17
+    {
+        constexpr int64_t C = 4;
+        constexpr int64_t S = 17;
+        constexpr int64_t N = C * S;
+        std::vector<float> a(N), b(N), mask(S), out(N, 0.0f);
+        for (int64_t i = 0; i < N; ++i) {
+            a[static_cast<size_t>(i)] = std::sin(static_cast<float>(i) * 0.37f);
+            b[static_cast<size_t>(i)] = std::cos(static_cast<float>(i) * 0.21f);
+        }
+        for (int64_t s = 0; s < S; ++s) {
+            // Include out-of-range values to test broadcast clamping
+            mask[static_cast<size_t>(s)] = -0.2f + 1.4f * static_cast<float>(s) / static_cast<float>(S - 1);
+        }
+        r9700::kernels::tensor_lerp_mask_fp32_cpu(a.data(), b.data(), mask.data(), out.data(), N, S);
+        for (int64_t c = 0; c < C; ++c) {
+            for (int64_t s = 0; s < S; ++s) {
+                const size_t idx = static_cast<size_t>(c * S + s);
+                const float m = clamp01_ref(mask[static_cast<size_t>(s)]);
+                const float exp = m * a[idx] + (1.0f - m) * b[idx];
+                CHECK_NEAR(out[idx], exp, 1e-6f, "divisible broadcast lerp mismatch");
+            }
+        }
+
+        // Verify in-place out == a matches out-of-place
+        std::vector<float> a_inplace = a;
+        r9700::kernels::tensor_lerp_mask_fp32_cpu(
+            a_inplace.data(), b.data(), mask.data(), a_inplace.data(), N, S);
+        for (int64_t i = 0; i < N; ++i) {
+            CHECK_NEAR(a_inplace[static_cast<size_t>(i)], out[static_cast<size_t>(i)], 0.0f,
+                       "in-place lerp mismatch");
+        }
+    }
+
+    // 3. Non-dividing wraparound (numel % mask_numel != 0)
+    {
+        constexpr int64_t N = 23;
+        constexpr int64_t M = 5;
+        std::vector<float> a(N, 2.0f), b(N, -2.0f), out(N, 0.0f);
+        const std::vector<float> mask = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+        r9700::kernels::tensor_lerp_mask_fp32_cpu(a.data(), b.data(), mask.data(), out.data(), N, M);
+        for (int64_t i = 0; i < N; ++i) {
+            const float m = mask[static_cast<size_t>(i % M)];
+            const float exp = m * 2.0f + (1.0f - m) * (-2.0f);
+            CHECK_NEAR(out[static_cast<size_t>(i)], exp, 1e-6f, "modulo broadcast lerp mismatch");
+        }
+    }
+}
+
+void test_temporal_blend_cosine() {
+    constexpr int32_t C = 4;
+    constexpr int32_t T = 9;
+    constexpr int64_t S = 37;
+    const size_t total = static_cast<size_t>(C) * static_cast<size_t>(T) * static_cast<size_t>(S);
+
+    std::vector<float> prev(total), next(total), out(total, -123.0f);
+    for (size_t i = 0; i < total; ++i) {
+        prev[i] = static_cast<float>((i * 13) % 97) * 0.05f - 2.0f;
+        next[i] = static_cast<float>((i * 29) % 89) * 0.07f + 1.0f;
+    }
+
+    // Cosine ramp with exact endpoints w[0]=0, w[T-1]=1
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<float> weights_t(static_cast<size_t>(T), 0.0f);
+    for (int32_t t = 0; t < T; ++t) {
+        const double frac = static_cast<double>(t) / static_cast<double>(T - 1);
+        weights_t[static_cast<size_t>(t)] = static_cast<float>(0.5 * (1.0 - std::cos(kPi * frac)));
+    }
+    weights_t[0] = 0.0f;
+    weights_t[static_cast<size_t>(T - 1)] = 1.0f;
 
     r9700::kernels::tensor_temporal_blend_fp32_cpu(
-        prev.data(), next.data(), weights.data(), out.data(), C, T, S);
+        prev.data(), next.data(), weights_t.data(), out.data(), C, T, S);
 
     for (int32_t c = 0; c < C; ++c) {
         for (int32_t t = 0; t < T; ++t) {
-            const float w = weights[static_cast<size_t>(t)];
+            const float w = weights_t[static_cast<size_t>(t)];
             for (int64_t s = 0; s < S; ++s) {
                 const size_t idx = static_cast<size_t>((static_cast<int64_t>(c) * T + t) * S + s);
-                const float expected = (1.0f - w) * prev[idx] + w * next[idx];
-                check_near(out[idx], expected, 1e-5f,
-                           "temporal blend c=" + std::to_string(c) +
-                           " t=" + std::to_string(t) + " s=" + std::to_string(s));
-            }
-        }
-    }
-
-    // Boundary zero/null safety
-    std::vector<float> sentinel = {9.0f, -4.0f};
-    r9700::kernels::tensor_temporal_blend_fp32_cpu(prev.data(), next.data(), weights.data(), sentinel.data(), 0, T, S);
-    r9700::kernels::tensor_temporal_blend_fp32_cpu(prev.data(), next.data(), weights.data(), sentinel.data(), C, 0, S);
-    r9700::kernels::tensor_temporal_blend_fp32_cpu(prev.data(), next.data(), weights.data(), sentinel.data(), C, T, 0);
-    r9700::kernels::tensor_temporal_blend_fp32_cpu(prev.data(), next.data(), weights.data(), sentinel.data(), -1, T, S);
-    r9700::kernels::tensor_temporal_blend_fp32_cpu(nullptr, next.data(), weights.data(), sentinel.data(), C, T, S);
-    r9700::kernels::tensor_temporal_blend_fp32_cpu(prev.data(), next.data(), nullptr, sentinel.data(), C, T, S);
-    check_true(sentinel[0] == 9.0f && sentinel[1] == -4.0f, "temporal blend zero/null safety");
-}
-
-void test_gaussian_feather_radius0_and_constants() {
-    const std::vector<float> src = {-0.5f, 0.0f, 0.25f, 0.75f, 1.0f, 1.8f};
-    std::vector<float> dst(src.size(), -1.0f);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src.data(), dst.data(), 2, 3, 0, 2.0f, false);
-    const std::vector<float> expected = {0.0f, 0.0f, 0.25f, 0.75f, 1.0f, 1.0f};
-    for (size_t i = 0; i < src.size(); ++i) {
-        check_near(dst[i], expected[i], 0.0f, "gaussian radius=0 clamp idx=" + std::to_string(i));
-    }
-    // Negative radius treated as radius=0
-    std::fill(dst.begin(), dst.end(), -1.0f);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src.data(), dst.data(), 2, 3, -4, 2.0f, true);
-    for (size_t i = 0; i < src.size(); ++i) {
-        check_near(dst[i], expected[i], 0.0f, "gaussian radius<0 clamp idx=" + std::to_string(i));
-    }
-
-    // Constant field invariance
-    constexpr int32_t H = 8, W = 11;
-    const std::vector<float> const_in(static_cast<size_t>(H * W), 0.37f);
-    std::vector<float> const_out(static_cast<size_t>(H * W), 0.0f);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(const_in.data(), const_out.data(), H, W, 3, 1.5f, false);
-    for (size_t i = 0; i < const_out.size(); ++i) {
-        check_near(const_out[i], 0.37f, 1e-6f, "gaussian constant field idx=" + std::to_string(i));
-    }
-}
-
-void test_gaussian_feather_matches_naive_2d() {
-    constexpr int32_t H = 9;
-    constexpr int32_t W = 13;
-    constexpr int32_t R = 3;
-    constexpr float kSigma = 1.4f;
-    std::vector<float> src(static_cast<size_t>(H * W), 0.0f);
-    for (int32_t y = 0; y < H; ++y) {
-        for (int32_t x = 0; x < W; ++x) {
-            const float v = std::sin(0.7f * y + 0.3f * x) * 0.6f + 0.5f;
-            src[static_cast<size_t>(y * W + x)] = v; // intentionally includes values outside [0, 1]
-        }
-    }
-
-    std::vector<float> got(static_cast<size_t>(H * W), 0.0f);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src.data(), got.data(), H, W, R, kSigma, false);
-
-    // Direct non-separable 2D Gaussian convolution oracle
-    const float inv_2s2 = 1.0f / (2.0f * kSigma * kSigma);
-    for (int32_t y = 0; y < H; ++y) {
-        for (int32_t x = 0; x < W; ++x) {
-            double sum = 0.0;
-            double wsum = 0.0;
-            for (int32_t dy = -R; dy <= R; ++dy) {
-                const int32_t sy = std::clamp(y + dy, 0, H - 1);
-                for (int32_t dx = -R; dx <= R; ++dx) {
-                    const int32_t sx = std::clamp(x + dx, 0, W - 1);
-                    const double w = std::exp(-static_cast<double>(dx * dx + dy * dy) * inv_2s2);
-                    const double val = std::clamp(src[static_cast<size_t>(sy * W + sx)], 0.0f, 1.0f);
-                    sum += w * val;
-                    wsum += w;
+                const float exp = (1.0f - w) * prev[idx] + w * next[idx];
+                CHECK_NEAR(out[idx], exp, 1e-6f, "temporal cosine blend mismatch");
+                if (t == 0) {
+                    CHECK_NEAR(out[idx], prev[idx], 1e-6f, "temporal t=0 must match prev");
+                }
+                if (t == T - 1) {
+                    CHECK_NEAR(out[idx], next[idx], 1e-6f, "temporal t=T-1 must match next");
                 }
             }
-            const float expected = std::clamp(static_cast<float>(sum / wsum), 0.0f, 1.0f);
-            check_near(got[static_cast<size_t>(y * W + x)], expected, 1e-5f,
-                       "gaussian vs 2D oracle y=" + std::to_string(y) + " x=" + std::to_string(x));
+        }
+    }
+    // Midpoint t=4 has w=0.5
+    CHECK_NEAR(weights_t[4], 0.5f, 1e-6f, "cosine midpoint weight must be 0.5");
+}
+
+void test_gaussian_feather_radius0() {
+    constexpr int32_t H = 8;
+    constexpr int32_t W = 10;
+    std::vector<float> src(static_cast<size_t>(H * W));
+    for (int32_t i = 0; i < H * W; ++i) {
+        src[static_cast<size_t>(i)] = -0.3f + 1.6f * static_cast<float>(i) / static_cast<float>(H * W - 1);
+    }
+    src[0] = -0.0f;
+    src[1] = 0.0f;
+    src[2] = std::numeric_limits<float>::quiet_NaN();
+
+    for (bool guard : {false, true}) {
+        for (int32_t radius : {0, -5}) {
+            std::vector<float> dst(src.size(), -7.0f);
+            r9700::kernels::gaussian_feather_2d_fp32_cpu(
+                src.data(), dst.data(), H, W, radius, 0.0f, guard);
+            for (size_t i = 0; i < src.size(); ++i) {
+                const float exp = clamp01_ref(src[i]);
+                CHECK_NEAR(dst[i], exp, 0.0f, "radius<=0 must copy clamped to [0,1]");
+                if (src[i] <= 0.0f) {
+                    CHECK(dst[i] == 0.0f && !std::signbit(dst[i]), "radius<=0 zero must be +0.0f");
+                }
+            }
         }
     }
 }
 
-void test_gaussian_feather_preserve_zero_guard() {
-    constexpr int32_t H = 11;
-    constexpr int32_t W = 11;
-    constexpr int32_t R = 2;
-    constexpr float kSigma = 1.2f;
+void test_gaussian_feather_radii_and_zero_guard() {
+    constexpr int32_t H = 48;
+    constexpr int32_t W = 64;
     std::vector<float> src(static_cast<size_t>(H * W), 0.0f);
-
-    // Solid 5x5 square of 1.0f in center, with one 0.0f hole at (5,5) and a negative value at (2,5)
-    for (int32_t y = 3; y <= 7; ++y) {
-        for (int32_t x = 3; x <= 7; ++x) {
+    // Symmetric centered active rectangle [14..33] x [18..45]
+    for (int32_t y = 14; y < 34; ++y) {
+        for (int32_t x = 18; x < 46; ++x) {
             src[static_cast<size_t>(y * W + x)] = 1.0f;
         }
     }
-    src[static_cast<size_t>(5 * W + 5)] = 0.0f;   // interior zero hole
-    src[static_cast<size_t>(2 * W + 5)] = -0.25f; // negative zero-guarded border pixel
+    // Carve a symmetric zero/negative hole in the center [22..25] x [30..33]
+    for (int32_t y = 22; y < 26; ++y) {
+        for (int32_t x = 30; x < 34; ++x) {
+            src[static_cast<size_t>(y * W + x)] = (x == 30) ? -0.25f : 0.0f;
+        }
+    }
+    // Put a -0.0f pixel right on the outer boundary of the active rectangle
+    src[static_cast<size_t>(13 * W + 32)] = -0.0f;
 
-    std::vector<float> unguarded(static_cast<size_t>(H * W), -1.0f);
-    std::vector<float> guarded(static_cast<size_t>(H * W), -1.0f);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src.data(), unguarded.data(), H, W, R, kSigma, false);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src.data(), guarded.data(), H, W, R, kSigma, true);
-
-    // Unguarded hole & border bleed must be strictly > 0
-    check_true(unguarded[static_cast<size_t>(5 * W + 5)] > 0.1f, "unguarded interior zero hole bleeds > 0");
-    check_true(unguarded[static_cast<size_t>(2 * W + 5)] > 0.01f, "unguarded negative border bleeds > 0");
-
-    // Guarded: EVERY pixel with src <= 0.0f MUST be strictly 0.0f
-    for (int32_t y = 0; y < H; ++y) {
-        for (int32_t x = 0; x < W; ++x) {
-            const size_t idx = static_cast<size_t>(y * W + x);
-            if (src[idx] <= 0.0f) {
-                check_true(guarded[idx] == 0.0f,
-                           "preserve_zero_guard strict 0.0f at y=" + std::to_string(y) +
-                           " x=" + std::to_string(x));
-            } else {
-                check_near(guarded[idx], unguarded[idx], 0.0f,
-                           "preserve_zero_guard matches unguarded on positive src y=" +
-                           std::to_string(y) + " x=" + std::to_string(x));
-                check_true(guarded[idx] > 0.0f && guarded[idx] <= 1.0f,
-                           "guarded positive pixel stays in (0, 1]");
+    // 1. Constant mask preservation check for radius=4 and radius=16
+    for (int32_t radius : {4, 16}) {
+        for (float val : {0.0f, 0.37f, 1.0f}) {
+            std::vector<float> flat(static_cast<size_t>(H * W), val);
+            std::vector<float> out(flat.size(), -1.0f);
+            r9700::kernels::gaussian_feather_2d_fp32_cpu(
+                flat.data(), out.data(), H, W, radius, 0.0f, false);
+            for (size_t i = 0; i < out.size(); ++i) {
+                CHECK_NEAR(out[i], val, 1e-5f, "constant mask must remain constant");
             }
         }
     }
 
-    // In-place aliasing with preserve_zero_guard
-    std::vector<float> inplace = src;
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(inplace.data(), inplace.data(), H, W, R, kSigma, true);
-    for (size_t i = 0; i < guarded.size(); ++i) {
-        check_near(inplace[i], guarded[i], 0.0f, "gaussian inplace matches out-of-place idx=" + std::to_string(i));
+    // 2. Compare radius=4 and radius=16 (with auto sigma and explicit sigma) against naive 2D ref
+    std::vector<float> out_r4_noguard, out_r16_noguard;
+    for (int32_t radius : {4, 16}) {
+        const float sigma = (radius == 4) ? 1.5f : 0.0f; // test both explicit and auto sigma
+        for (bool guard : {false, true}) {
+            std::vector<float> dst(src.size(), -1.0f);
+            r9700::kernels::gaussian_feather_2d_fp32_cpu(
+                src.data(), dst.data(), H, W, radius, sigma, guard);
+            const std::vector<float> ref = naive_gaussian_2d_ref(src, H, W, radius, sigma, guard);
+
+            float max_diff = 0.0f;
+            int32_t leaked_zeros = 0;
+            int32_t positive_outside = 0;
+            int32_t softened_inside = 0;
+
+            for (int32_t y = 0; y < H; ++y) {
+                for (int32_t x = 0; x < W; ++x) {
+                    const size_t idx = static_cast<size_t>(y * W + x);
+                    CHECK(dst[idx] >= 0.0f && dst[idx] <= 1.0f, "feathered output out of [0,1]");
+                    const float d = std::fabs(dst[idx] - ref[idx]);
+                    if (d > max_diff) max_diff = d;
+
+                    if (src[idx] <= 0.0f) {
+                        if (guard) {
+                            if (!(dst[idx] == 0.0f && !std::signbit(dst[idx]))) {
+                                ++leaked_zeros;
+                            }
+                        } else if (dst[idx] > 1e-6f) {
+                            ++positive_outside;
+                        }
+                    } else {
+                        if (dst[idx] > 0.0f && dst[idx] < 0.99f) {
+                            ++softened_inside;
+                        }
+                    }
+                }
+            }
+
+            CHECK(max_diff <= 1e-5f, "separable gaussian differs from naive 2D reference");
+            if (guard) {
+                CHECK(leaked_zeros == 0, "preserve_zero_guard failed: src<=0 leaked non-zero");
+                CHECK(softened_inside > 0, "preserve_zero_guard must still soften interior boundary");
+            } else {
+                CHECK(positive_outside > 0, "unguarded feathering must bleed into adjacent zeros");
+            }
+
+            // In-place (src == dst) must match out-of-place bit-for-bit
+            std::vector<float> inplace = src;
+            r9700::kernels::gaussian_feather_2d_fp32_cpu(
+                inplace.data(), inplace.data(), H, W, radius, sigma, guard);
+            for (size_t i = 0; i < dst.size(); ++i) {
+                CHECK(inplace[i] == dst[i], "in-place gaussian feather mismatch");
+            }
+
+            if (!guard && radius == 4) out_r4_noguard = dst;
+            if (!guard && radius == 16) out_r16_noguard = dst;
+        }
+    }
+
+    // 3. Wider radius=16 must spread further into exterior than radius=4
+    const size_t far_idx = static_cast<size_t>(24 * W + 10); // 8 px outside left edge x=18
+    CHECK(out_r16_noguard[far_idx] > out_r4_noguard[far_idx] + 1e-3f,
+          "radius=16 should feather further than radius=4");
+
+    // 4. Exact 2D symmetry check on a clean symmetric mask
+    {
+        std::vector<float> sym(static_cast<size_t>(H * W), 0.0f);
+        for (int32_t y = 16; y < 32; ++y) {
+            for (int32_t x = 20; x < 44; ++x) {
+                sym[static_cast<size_t>(y * W + x)] = 1.0f;
+            }
+        }
+        std::vector<float> dst(sym.size(), 0.0f);
+        r9700::kernels::gaussian_feather_2d_fp32_cpu(
+            sym.data(), dst.data(), H, W, 16, 4.0f, true);
+        for (int32_t y = 0; y < H; ++y) {
+            for (int32_t x = 0; x < W; ++x) {
+                const float v = dst[static_cast<size_t>(y * W + x)];
+                const float vx = dst[static_cast<size_t>(y * W + (W - 1 - x))];
+                const float vy = dst[static_cast<size_t>((H - 1 - y) * W + x)];
+                CHECK_NEAR(v, vx, 1e-6f, "horizontal symmetry violated");
+                CHECK_NEAR(v, vy, 1e-6f, "vertical symmetry violated");
+            }
+        }
     }
 }
 
-void test_gaussian_feather_edge_cases() {
-    // sigma <= 0 fallback & radius > dim
-    const std::vector<float> src1 = {0.0f, 1.0f, 0.0f};
-    std::vector<float> dst1(3, -1.0f);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src1.data(), dst1.data(), 1, 3, 5, 0.0f, false);
-    for (size_t i = 0; i < 3; ++i) {
-        check_true(std::isfinite(dst1[i]) && dst1[i] >= 0.0f && dst1[i] <= 1.0f,
-                   "gaussian 1x3 sigma=0 finite in [0,1]");
+void test_boundary_and_edge_cases() {
+    // Sentinel buffer must remain untouched on invalid/zero-size calls
+    constexpr float kSentinel = 42.5f;
+    std::vector<float> sentinel(8, kSentinel);
+    const std::vector<float> dummy(8, 1.0f);
+
+    // Lerp invalid inputs
+    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 0, 1);
+    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), -4, 1);
+    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 4, 0);
+    r9700::kernels::tensor_lerp_mask_fp32_cpu(nullptr, dummy.data(), dummy.data(), sentinel.data(), 4, 1);
+    r9700::kernels::tensor_lerp_mask_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), nullptr, 4, 1);
+
+    // Temporal blend invalid inputs
+    r9700::kernels::tensor_temporal_blend_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 0, 2, 2);
+    r9700::kernels::tensor_temporal_blend_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 2, 0, 2);
+    r9700::kernels::tensor_temporal_blend_fp32_cpu(dummy.data(), dummy.data(), dummy.data(), sentinel.data(), 2, 2, 0);
+    r9700::kernels::tensor_temporal_blend_fp32_cpu(nullptr, dummy.data(), dummy.data(), sentinel.data(), 1, 1, 1);
+
+    // Gaussian feather invalid inputs
+    r9700::kernels::gaussian_feather_2d_fp32_cpu(dummy.data(), sentinel.data(), 0, 4, 4, 1.0f, true);
+    r9700::kernels::gaussian_feather_2d_fp32_cpu(dummy.data(), sentinel.data(), 4, 0, 4, 1.0f, true);
+    r9700::kernels::gaussian_feather_2d_fp32_cpu(nullptr, sentinel.data(), 2, 2, 4, 1.0f, true);
+    r9700::kernels::gaussian_feather_2d_fp32_cpu(dummy.data(), nullptr, 2, 2, 4, 1.0f, true);
+
+    for (float v : sentinel) {
+        CHECK(v == kSentinel, "invalid call modified output sentinel");
     }
-    check_near(dst1[0], dst1[2], 1e-6f, "gaussian 1x3 symmetry");
 
-    // 1x1 shape
-    const float one = 0.6f;
-    float out_one = -1.0f;
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(&one, &out_one, 1, 1, 4, 1.5f, true);
-    check_near(out_one, 0.6f, 1e-6f, "gaussian 1x1 invariance");
+    // 1x1 mask with large radius (radius > max(H, W))
+    {
+        const float src1 = 0.6f;
+        float dst1 = -1.0f;
+        r9700::kernels::gaussian_feather_2d_fp32_cpu(&src1, &dst1, 1, 1, 16, 4.0f, true);
+        CHECK_NEAR(dst1, 0.6f, 1e-5f, "1x1 positive mask must preserve value");
 
-    // Zero / negative dimensions & null safety
-    std::vector<float> sentinel = {3.14f, -2.71f};
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src1.data(), sentinel.data(), 0, 3, 2, 1.0f, false);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src1.data(), sentinel.data(), 3, 0, 2, 1.0f, false);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src1.data(), sentinel.data(), -2, 3, 2, 1.0f, false);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(nullptr, sentinel.data(), 1, 3, 2, 1.0f, false);
-    r9700::kernels::gaussian_feather_2d_fp32_cpu(src1.data(), nullptr, 1, 3, 2, 1.0f, false);
-    check_true(sentinel[0] == 3.14f && sentinel[1] == -2.71f, "gaussian zero/null safety");
+        const float src0 = 0.0f;
+        r9700::kernels::gaussian_feather_2d_fp32_cpu(&src0, &dst1, 1, 1, 16, 4.0f, true);
+        CHECK(dst1 == 0.0f && !std::signbit(dst1), "1x1 zero mask must stay +0.0f");
+    }
+
+    // Thin 1x7 and 7x1 strips with radius=16 > length (heavy edge clamping)
+    {
+        const std::vector<float> strip = {0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+        std::vector<float> dst_h(7, -1.0f), dst_v(7, -1.0f);
+        r9700::kernels::gaussian_feather_2d_fp32_cpu(strip.data(), dst_h.data(), 1, 7, 16, 3.0f, true);
+        r9700::kernels::gaussian_feather_2d_fp32_cpu(strip.data(), dst_v.data(), 7, 1, 16, 3.0f, true);
+        const std::vector<float> ref_h = naive_gaussian_2d_ref(strip, 1, 7, 16, 3.0f, true);
+        for (size_t i = 0; i < 7; ++i) {
+            CHECK_NEAR(dst_h[i], ref_h[i], 1e-5f, "1x7 strip feather mismatch");
+            CHECK_NEAR(dst_h[i], dst_v[i], 1e-6f, "1x7 vs 7x1 transpose mismatch");
+            if (strip[i] <= 0.0f) {
+                CHECK(dst_h[i] == 0.0f, "strip zero guard violated");
+            }
+        }
+    }
 }
 
 } // namespace
 
 int main() {
-    test_lerp_mask_basic_and_clamp();
-    test_lerp_mask_broadcast_and_inplace();
-    test_lerp_mask_zero_and_null_safety();
-    test_temporal_blend();
-    test_gaussian_feather_radius0_and_constants();
-    test_gaussian_feather_matches_naive_2d();
-    test_gaussian_feather_preserve_zero_guard();
-    test_gaussian_feather_edge_cases();
+    test_lerp_mask_same_and_clamp();
+    test_lerp_mask_broadcast();
+    test_temporal_blend_cosine();
+    test_gaussian_feather_radius0();
+    test_gaussian_feather_radii_and_zero_guard();
+    test_boundary_and_edge_cases();
 
-    if (g_failures != 0) {
-        std::cerr << "[TEST_TENSOR_BLEND_CPU] FAILED with " << g_failures << " failure(s)\n";
-        return 1;
+    if (g_failures == 0) {
+        std::printf("[PASS] test_tensor_blend_cpu: all 6 test suites passed (0 failures)\n");
+        return 0;
     }
-    std::cout << "[TEST_TENSOR_BLEND_CPU] ALL PASS\n";
-    return 0;
+    std::fprintf(stderr, "[FAIL] test_tensor_blend_cpu: %d failure(s)\n", g_failures);
+    return 1;
 }
