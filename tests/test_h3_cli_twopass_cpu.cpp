@@ -740,6 +740,247 @@ bool test_10_stage2_control_latent_and_pass2_controlnet(const std::filesystem::p
     return true;
 }
 
+// [11] v0.5 Long-Take MultiDiffusion-in-Time windows, velocity blend, color anchor, attn temp, B2 lock_audio & v0.5 passthrough
+bool test_11_long_take_multidiffusion_and_b2_lock_audio(const std::filesystem::path& dir) {
+    // 1. build_long_take_b2_windows: <= 107 (362f) must not slide; 142 (481f) and 182 (617f) must slide cleanly.
+    {
+        const auto w107 = build_long_take_b2_windows(107);
+        CHECK_TRUE(w107.size() == 1, "T_lat=107 (362f) must remain single global window");
+        CHECK_TRUE(w107[0].t_start == 0 && w107[0].t_end == 107 && w107[0].weights.size() == 107u,
+                   "T_lat=107 single window bounds");
+        for (float w : w107[0].weights) {
+            CHECK_TRUE(std::fabs(w - 1.0f) < 1e-6f, "T_lat=107 all-1 weights");
+        }
+
+        const auto w57 = build_long_take_b2_windows(57);
+        CHECK_TRUE(w57.size() == 1 && w57[0].t_start == 0 && w57[0].t_end == 57, "T_lat=57 single window");
+
+        for (int32_t total_t : {142, 182}) {
+            const auto wins = build_long_take_b2_windows(total_t, 57, 15);
+            CHECK_TRUE(wins.size() >= 3, "142/182 latent frames must produce multiple sliding windows");
+            CHECK_TRUE(wins.front().t_start == 0 && wins.back().t_end == total_t, "full [0, T) coverage");
+            std::vector<double> wsum(static_cast<size_t>(total_t), 0.0);
+            for (size_t m = 0; m < wins.size(); ++m) {
+                const auto& w = wins[m];
+                CHECK_TRUE(w.valid_len() > 0 && w.valid_len() <= 57, "window valid_len in (0, 57]");
+                CHECK_TRUE(static_cast<int32_t>(w.weights.size()) == w.valid_len(), "weights size == valid_len");
+                if (m > 0) {
+                    CHECK_TRUE(w.t_start - wins[m - 1].t_start == 42, "window stride == 57 - 15 = 42");
+                    CHECK_TRUE(wins[m - 1].t_end - w.t_start == 15, "adjacent overlap == 15");
+                }
+                for (int32_t lt = 0; lt < w.valid_len(); ++lt) {
+                    const float wt = w.weights[static_cast<size_t>(lt)];
+                    CHECK_TRUE(std::isfinite(wt) && wt > 0.0f && wt <= 1.0f + 1e-6f, "strictly positive bounded weight");
+                    wsum[static_cast<size_t>(w.t_start + lt)] += static_cast<double>(wt);
+                }
+            }
+            for (int32_t t = 0; t < total_t; ++t) {
+                CHECK_TRUE(std::fabs(wsum[static_cast<size_t>(t)] - 1.0) < 1e-5,
+                           "Raised-Cosine partition of unity sum_m w_m(t) == 1.0");
+            }
+            CHECK_TRUE(std::fabs(wins.front().weights.front() - 1.0f) < 1e-6f, "left boundary weight == 1");
+            CHECK_TRUE(std::fabs(wins.back().weights.back() - 1.0f) < 1e-6f, "right boundary weight == 1");
+        }
+    }
+
+    // 2. blend_multidiffusion_velocities: constant field zero-error + linear/step field smooth blending.
+    {
+        constexpr int32_t C = 4, T = 142, H = 2, W = 3;
+        const auto wins = build_long_take_b2_windows(T, 57, 15);
+        const size_t hw = static_cast<size_t>(H * W);
+        std::vector<std::vector<float>> const_bufs(wins.size());
+        std::vector<const float*> const_ptrs(wins.size(), nullptr);
+        for (size_t m = 0; m < wins.size(); ++m) {
+            const int32_t len = wins[m].valid_len();
+            const_bufs[m].resize(static_cast<size_t>(C) * static_cast<size_t>(len) * hw);
+            for (int32_t c = 0; c < C; ++c) {
+                const float val = -1.25f + 0.75f * static_cast<float>(c);
+                for (int32_t lt = 0; lt < len; ++lt) {
+                    for (size_t p = 0; p < hw; ++p) {
+                        const_bufs[m][(static_cast<size_t>(c) * static_cast<size_t>(len) + static_cast<size_t>(lt)) * hw + p] = val;
+                    }
+                }
+            }
+            const_ptrs[m] = const_bufs[m].data();
+        }
+        std::vector<float> out_const(static_cast<size_t>(C) * static_cast<size_t>(T) * hw, 0.0f);
+        std::string err;
+        CHECK_TRUE(blend_multidiffusion_velocities(wins, const_ptrs, out_const.data(), C, T, H, W, &err), err);
+        for (int32_t c = 0; c < C; ++c) {
+            const float expected = -1.25f + 0.75f * static_cast<float>(c);
+            for (int32_t t = 0; t < T; ++t) {
+                for (size_t p = 0; p < hw; ++p) {
+                    const float got = out_const[(static_cast<size_t>(c) * static_cast<size_t>(T) + static_cast<size_t>(t)) * hw + p];
+                    CHECK_TRUE(std::fabs(got - expected) < 1e-6f, "constant velocity field zero blend error");
+                }
+            }
+        }
+
+        // Linear field exact reconstruction + per-window offset smooth transition across overlap [42, 57).
+        std::vector<std::vector<float>> lin_bufs(wins.size());
+        std::vector<const float*> lin_ptrs(wins.size(), nullptr);
+        for (size_t m = 0; m < wins.size(); ++m) {
+            const int32_t len = wins[m].valid_len();
+            lin_bufs[m].resize(static_cast<size_t>(C) * static_cast<size_t>(len) * hw);
+            for (int32_t c = 0; c < C; ++c) {
+                for (int32_t lt = 0; lt < len; ++lt) {
+                    const int32_t gt = wins[m].t_start + lt;
+                    for (size_t p = 0; p < hw; ++p) {
+                        const float v = 0.05f * static_cast<float>(gt) + 0.1f * static_cast<float>(c) + 0.01f * static_cast<float>(p);
+                        lin_bufs[m][(static_cast<size_t>(c) * static_cast<size_t>(len) + static_cast<size_t>(lt)) * hw + p] = v;
+                    }
+                }
+            }
+            lin_ptrs[m] = lin_bufs[m].data();
+        }
+        std::vector<float> out_lin(static_cast<size_t>(C) * static_cast<size_t>(T) * hw, 0.0f);
+        CHECK_TRUE(blend_multidiffusion_velocities(wins, lin_ptrs, out_lin.data(), C, T, H, W, &err), err);
+        for (int32_t c = 0; c < C; ++c) {
+            for (int32_t t = 0; t < T; ++t) {
+                for (size_t p = 0; p < hw; ++p) {
+                    const float expected = 0.05f * static_cast<float>(t) + 0.1f * static_cast<float>(c) + 0.01f * static_cast<float>(p);
+                    const float got = out_lin[(static_cast<size_t>(c) * static_cast<size_t>(T) + static_cast<size_t>(t)) * hw + p];
+                    CHECK_TRUE(std::fabs(got - expected) < 1e-5f, "linear velocity field exact blend");
+                }
+            }
+        }
+
+        // Window-specific step values (v_m = float(m)) must transition strictly monotonically across overlap [42, 57).
+        std::vector<std::vector<float>> step_bufs(wins.size());
+        std::vector<const float*> step_ptrs(wins.size(), nullptr);
+        for (size_t m = 0; m < wins.size(); ++m) {
+            const int32_t len = wins[m].valid_len();
+            step_bufs[m].assign(static_cast<size_t>(C) * static_cast<size_t>(len) * hw, static_cast<float>(m));
+            step_ptrs[m] = step_bufs[m].data();
+        }
+        std::vector<float> out_step(static_cast<size_t>(C) * static_cast<size_t>(T) * hw, 0.0f);
+        CHECK_TRUE(blend_multidiffusion_velocities(wins, step_ptrs, out_step.data(), C, T, H, W, &err), err);
+        CHECK_TRUE(std::fabs(out_step[41 * hw] - 0.0f) < 1e-6f, "pre-overlap equals window 0");
+        CHECK_TRUE(std::fabs(out_step[57 * hw] - 1.0f) < 1e-6f, "post-overlap equals window 1");
+        for (int32_t t = 42; t < 57; ++t) {
+            const float prev = out_step[static_cast<size_t>(t - 1) * hw];
+            const float curr = out_step[static_cast<size_t>(t) * hw];
+            CHECK_TRUE(curr > prev && curr < 1.0f, "monotonic Raised-Cosine blend inside overlap");
+        }
+    }
+
+    // 3. apply_cross_shot_latent_color_anchor
+    {
+        constexpr int32_t C = 3, T_tgt = 4, T_anc = 2, H = 2, W = 2;
+        const size_t n_tgt = static_cast<size_t>(T_tgt * H * W);
+        const size_t n_anc = static_cast<size_t>(T_anc * H * W);
+        std::vector<float> anchor(static_cast<size_t>(C) * n_anc, 0.0f);
+        std::vector<float> target(static_cast<size_t>(C) * n_tgt, 0.0f);
+        for (int32_t c = 0; c < C; ++c) {
+            const float mean_a = 1.0f + static_cast<float>(c);
+            const float std_a = 2.0f + 0.5f * static_cast<float>(c);
+            for (size_t i = 0; i < n_anc; ++i) {
+                const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+                anchor[static_cast<size_t>(c) * n_anc + i] = mean_a + sign * std_a;
+            }
+            const float mean_t = -2.0f - static_cast<float>(c);
+            const float std_t = (c == 2) ? 0.0f : (0.5f + 0.25f * static_cast<float>(c));
+            for (size_t i = 0; i < n_tgt; ++i) {
+                const float sign = (i % 2 == 0) ? 1.0f : -1.0f;
+                target[static_cast<size_t>(c) * n_tgt + i] = mean_t + sign * std_t;
+            }
+        }
+        const std::vector<float> orig_target = target;
+        apply_cross_shot_latent_color_anchor(target.data(), anchor.data(), C, T_tgt, T_anc, H, W, 0.0f);
+        CHECK_TRUE(target == orig_target, "beta=0 leaves target unchanged");
+
+        apply_cross_shot_latent_color_anchor(target.data(), anchor.data(), C, T_tgt, T_anc, H, W, 0.25f);
+        for (int32_t c = 0; c < C; ++c) {
+            const double mean_a = 1.0 + static_cast<double>(c);
+            const double std_a = 2.0 + 0.5 * static_cast<double>(c);
+            const double mean_t = -2.0 - static_cast<double>(c);
+            const double std_t = (c == 2) ? 0.0 : (0.5 + 0.25 * static_cast<double>(c));
+            const double exp_mean = 0.75 * mean_t + 0.25 * mean_a;
+            const double exp_std = (c == 2) ? 0.0 : (0.75 * std_t + 0.25 * std_a);
+            double s = 0.0;
+            for (size_t i = 0; i < n_tgt; ++i) {
+                const float v = target[static_cast<size_t>(c) * n_tgt + i];
+                CHECK_TRUE(std::isfinite(v), "color anchor output finite");
+                s += static_cast<double>(v);
+            }
+            const double got_mean = s / static_cast<double>(n_tgt);
+            double var = 0.0;
+            for (size_t i = 0; i < n_tgt; ++i) {
+                const double d = static_cast<double>(target[static_cast<size_t>(c) * n_tgt + i]) - got_mean;
+                var += d * d;
+            }
+            const double got_std = std::sqrt(var / static_cast<double>(n_tgt));
+            CHECK_TRUE(std::fabs(got_mean - exp_mean) < 1e-5, "color anchor soft mean shift beta=0.25");
+            CHECK_TRUE(std::fabs(got_std - exp_std) < 1e-5, "color anchor soft std shift beta=0.25");
+        }
+    }
+
+    // 4. compute_long_take_attn_temp
+    {
+        CHECK_TRUE(std::fabs(compute_long_take_attn_temp(100000, 100000) - 1.0f) < 1e-7f, "S == S_362 -> 1.0");
+        CHECK_TRUE(std::fabs(compute_long_take_attn_temp(50000, 100000) - 1.0f) < 1e-7f, "S < S_362 -> 1.0");
+        CHECK_TRUE(std::fabs(compute_long_take_attn_temp(200000, 0) - 1.0f) < 1e-7f, "ref_seq <= 0 -> 1.0");
+        const float got = compute_long_take_attn_temp(200000, 100000);
+        const float expected = static_cast<float>(1.0 + 0.07 * std::log(2.0));
+        CHECK_TRUE(std::fabs(got - expected) < 1e-6f, "S > S_362 -> 1 + 0.07 * ln(S / S_362)");
+    }
+
+    // 5. B2 lock_audio=true skips redundant audio_guides + v0.5 schedule_cfg & mux_rgb24 passthrough
+    {
+        const std::string out_mp4 = (dir / "long_take_v05_passthrough.mp4").string();
+        std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--steps", "4", "--twopass",
+            "--pass2-lora", "h3_1088p_4step_turbo_bf16.safetensors:1.0",
+            "--pass2-steps", "3", "--pass2-denoise", "0.50",
+            "--prompt", "long take steady camera across neon canyon",
+            "--out", out_mp4
+        };
+        ParityCliRequest req{};
+        std::string err;
+        CHECK_TRUE(parse_parity_cli_args(args, req, &err), err);
+        FullModeExecutionPlan plan{};
+        CHECK_TRUE(build_full_mode_execution_plan(req, plan, &err), err);
+        plan.request.solver = "unipc";
+        plan.request.pass2_curvature_grid = true;
+        plan.request.tvd_beta = 0.12f;
+        plan.request.cfg_cache = true;
+        plan.request.dc_fbcache = true;
+        plan.request.mux_rgb24 = true;
+
+        MockBackendState st{};
+        TwoPassExecutionResult res{};
+        CHECK_TRUE(execute_parity_pipeline_plan(plan, make_mock_hooks(st), res, &err), err);
+        CHECK_TRUE(res.completed && res.is_twopass && st.dit_calls.size() == 2, "two-pass completed with B1+B2");
+
+        const auto& b1 = st.dit_calls[0];
+        const auto& b2 = st.dit_calls[1];
+        CHECK_TRUE(b1.schedule_cfg.use_unipc && !b1.schedule_cfg.use_abm32, "B1 use_unipc=true");
+        CHECK_TRUE(!b1.schedule_cfg.use_pass2_curvature_grid, "B1 use_pass2_curvature_grid=false");
+        CHECK_TRUE(std::fabs(b1.schedule_cfg.tvd_beta - 0.12f) < 1e-6f, "B1 tvd_beta passthrough");
+        CHECK_TRUE(b1.schedule_cfg.cfg_cache, "B1 cfg_cache passthrough");
+        CHECK_TRUE(b1.schedule_cfg.dc_fbcache, "B1 dc_fbcache allowed");
+
+        CHECK_TRUE(b2.schedule_cfg.use_unipc && !b2.schedule_cfg.use_abm32, "B2 use_unipc=true");
+        CHECK_TRUE(b2.schedule_cfg.use_pass2_curvature_grid, "B2 use_pass2_curvature_grid passthrough");
+        CHECK_TRUE(std::fabs(b2.schedule_cfg.tvd_beta - 0.12f) < 1e-6f, "B2 tvd_beta passthrough");
+        CHECK_TRUE(b2.schedule_cfg.cfg_cache, "B2 cfg_cache passthrough");
+        CHECK_TRUE(!b2.schedule_cfg.dc_fbcache, "B2 dc_fbcache hard-locked OFF");
+
+        CHECK_TRUE(b2.schedule_cfg.lock_audio, "B2 lock_audio=true");
+        CHECK_TRUE(b2.reinject_engine == nullptr || !b2.reinject_engine->has_audio_guides(),
+                   "B2 lock_audio must not bind redundant audio_guides");
+        CHECK_TRUE(b2.audio_init != nullptr && res.b2_audio_bit_exact_locked, "B2 audio still bit-exact locked");
+        CHECK_TRUE(std::memcmp(res.b1_audio_latent.data(), res.b2_audio_latent.data(),
+                               res.b1_audio_latent.size() * sizeof(float)) == 0,
+                   "B2 audio_latent bit-exact equals B1 audio_latent without audio_guides");
+        CHECK_TRUE(st.last_mux.mux_rgb24, "Stage D VaeMuxInvokeContext.mux_rgb24 passthrough");
+    }
+
+    std::cout << "[PASS 11] v0.5 Long-Take MultiDiffusion windows/blend, color anchor, attn temp, B2 lock_audio & flag passthrough PASSED!\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -757,7 +998,8 @@ int main() {
               test_7_multilora_cfg_and_rejections(scratch) &&
               test_8_self_contained_latent_bundle_and_from_latent(scratch) &&
               test_9_latent_media_cache_hit_and_lru(scratch) &&
-              test_10_stage2_control_latent_and_pass2_controlnet(scratch);
+              test_10_stage2_control_latent_and_pass2_controlnet(scratch) &&
+              test_11_long_take_multidiffusion_and_b2_lock_audio(scratch);
 
     std::filesystem::remove_all(scratch, ec);
     if (!ok) return 1;
