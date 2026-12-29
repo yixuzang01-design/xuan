@@ -346,19 +346,18 @@ void fused_convrot_quant_tiled_multirow_kernel(
     const int32_t wave_id     = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane        = static_cast<int32_t>(threadIdx.x & 31);
 
-    const int32_t tid_k    = static_cast<int32_t>(threadIdx.x) / kVecsPerKTile;
-    const int32_t rem      = static_cast<int32_t>(threadIdx.x) & (kVecsPerKTile - 1);
-    const int32_t r_log    = rem >> 2;
-    const int32_t c16      = rem & 3;
-    const int32_t m_in_out = m_in_base + r_log;
-
     // Full-padding CTA fast path: coalesced 16B zero-fill without touching LDS or out_scale_f32.
     if (row_base >= S) {
+        const int32_t pad_tid_k    = static_cast<int32_t>(threadIdx.x) / kVecsPerKTile;
+        const int32_t pad_rem      = static_cast<int32_t>(threadIdx.x) & (kVecsPerKTile - 1);
+        const int32_t pad_r_log    = pad_rem >> 2;
+        const int32_t pad_c16      = pad_rem & 3;
+        const int32_t pad_m_in_out = m_in_base + pad_r_log;
         const ulong2 z16{0ULL, 0ULL};
-        for (int32_t k_blk = tid_k; k_blk < num_k_tiles; k_blk += kTilesPerStep) {
+        for (int32_t k_blk = pad_tid_k; k_blk < num_k_tiles; k_blk += kTilesPerStep) {
             const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
             *reinterpret_cast<ulong2*>(
-                out_q_i8 + tile_base + (static_cast<int64_t>(m_in_out) << 6) + (c16 << 4)) = z16;
+                out_q_i8 + tile_base + (static_cast<int64_t>(pad_m_in_out) << 6) + (pad_c16 << 4)) = z16;
         }
         return;
     }
@@ -381,22 +380,27 @@ void fused_convrot_quant_tiled_multirow_kernel(
         (wave_col0 + (MAX_ITERS - 2) * 2048 + 256 <= K) &&
         (wave_col0 + (MAX_ITERS - 1) * 2048 >= K);
 
-    // Hoist row-invariant norm_w (and for ROWS_PER_CTA==4, uniform-segment scale/shift)
-    // as packed BF16x8 (uint4) out of the r=0..ROWS_PER_CTA-1 loop; keeps 0 ULP bit-exactness
-    // with 0 VGPR spills across all MAX_ITERS instantiations.
-    constexpr bool kHoistMod = (MODE == 2) && (ROWS_PER_CTA == 4);
+    // Hoist row-invariant norm_w (and for ROWS_PER_CTA==4, uniform-segment scale; shift only for MAX_ITERS<=2
+    // so MAX_ITERS==3 stays <= 110 VGPR for 12 waves/SIMD on gfx1201) as packed BF16x8 (uint4) out of the
+    // r=0..ROWS_PER_CTA-1 loop; keeps 0 ULP bit-exactness with 0 VGPR spills across all MAX_ITERS instantiations.
+    constexpr bool kHoistMod   = (MODE == 2) && (ROWS_PER_CTA == 4);
+    constexpr bool kHoistShift = kHoistMod && (MAX_ITERS <= 2);
     int32_t mod_rows[ROWS_PER_CTA];
     bool hoist_mod = false;
     uint4 pw_cache[(MODE == 2) ? MAX_ITERS : 1];
     uint4 psc_cache[kHoistMod ? MAX_ITERS : 1];
-    uint4 psh_cache[kHoistMod ? MAX_ITERS : 1];
+    uint4 psh_cache[kHoistShift ? MAX_ITERS : 1];
     if constexpr (MODE == 2) {
         bool uniform_mod = true;
         #pragma unroll
         for (int r = 0; r < ROWS_PER_CTA; ++r) {
             const int32_t row = row_base + r;
-            mod_rows[r] = (row < S) ? find_segment_mod_row(segments_dev, n_segments, row + row_offset) : -1;
-            if (r > 0 && row < S && mod_rows[r] != mod_rows[0]) {
+            int32_t mr = (row < S) ? find_segment_mod_row(segments_dev, n_segments, row + row_offset) : -1;
+#if defined(__gfx1201__) || defined(__gfx1200__)
+            mr = __builtin_amdgcn_readfirstlane(mr);
+#endif
+            mod_rows[r] = mr;
+            if (r > 0 && row < S && mr != mod_rows[0]) {
                 uniform_mod = false;
             }
         }
@@ -413,14 +417,16 @@ void fused_convrot_quant_tiled_multirow_kernel(
             if constexpr (kHoistMod) {
                 if (hoist_mod) {
                     const __hip_bfloat16* sc_base = scale_table + hoist_mod_base;
-                    const __hip_bfloat16* sh_base = shift_table + hoist_mod_base;
                     #pragma unroll
                     for (int it = 0; it < MAX_ITERS; ++it) {
                         psc_cache[it] = *reinterpret_cast<const uint4*>(sc_base + lane_col0 + it * 2048);
                     }
-                    #pragma unroll
-                    for (int it = 0; it < MAX_ITERS; ++it) {
-                        psh_cache[it] = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                    if constexpr (kHoistShift) {
+                        const __hip_bfloat16* sh_base = shift_table + hoist_mod_base;
+                        #pragma unroll
+                        for (int it = 0; it < MAX_ITERS; ++it) {
+                            psh_cache[it] = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                        }
                     }
                 }
             }
@@ -433,14 +439,16 @@ void fused_convrot_quant_tiled_multirow_kernel(
                 if constexpr (kHoistMod) {
                     if (hoist_mod) {
                         const __hip_bfloat16* sc_base = scale_table + hoist_mod_base;
-                        const __hip_bfloat16* sh_base = shift_table + hoist_mod_base;
                         #pragma unroll
                         for (int it = 0; it < MAX_ITERS - 1; ++it) {
                             psc_cache[it] = *reinterpret_cast<const uint4*>(sc_base + lane_col0 + it * 2048);
                         }
-                        #pragma unroll
-                        for (int it = 0; it < MAX_ITERS - 1; ++it) {
-                            psh_cache[it] = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                        if constexpr (kHoistShift) {
+                            const __hip_bfloat16* sh_base = shift_table + hoist_mod_base;
+                            #pragma unroll
+                            for (int it = 0; it < MAX_ITERS - 1; ++it) {
+                                psh_cache[it] = *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                            }
                         }
                     }
                 }
@@ -454,7 +462,9 @@ void fused_convrot_quant_tiled_multirow_kernel(
                     if constexpr (kHoistMod) {
                         if (hoist_mod) {
                             psc_cache[it] = *reinterpret_cast<const uint4*>(scale_table + hoist_mod_base + col);
-                            psh_cache[it] = *reinterpret_cast<const uint4*>(shift_table + hoist_mod_base + col);
+                            if constexpr (kHoistShift) {
+                                psh_cache[it] = *reinterpret_cast<const uint4*>(shift_table + hoist_mod_base + col);
+                            }
                         }
                     }
                 }
@@ -622,15 +632,31 @@ void fused_convrot_quant_tiled_multirow_kernel(
             if constexpr (kHoistMod) {
                 if (hoist_mod) {
                     if (wave_all_full) {
+                        const __hip_bfloat16* sh_base = shift_table + mod_base;
                         #pragma unroll
                         for (int it = 0; it < MAX_ITERS; ++it) {
-                            apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh_cache[it], r);
+                            const uint4 psh = [&]() __attribute__((always_inline)) {
+                                if constexpr (kHoistShift) {
+                                    return psh_cache[it];
+                                } else {
+                                    return *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                                }
+                            }();
+                            apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh, r);
                         }
                     } else if (wave_m1_full) {
                         if constexpr (MAX_ITERS >= 2) {
+                            const __hip_bfloat16* sh_base = shift_table + mod_base;
                             #pragma unroll
                             for (int it = 0; it < MAX_ITERS - 1; ++it) {
-                                apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh_cache[it], r);
+                                const uint4 psh = [&]() __attribute__((always_inline)) {
+                                    if constexpr (kHoistShift) {
+                                        return psh_cache[it];
+                                    } else {
+                                        return *reinterpret_cast<const uint4*>(sh_base + lane_col0 + it * 2048);
+                                    }
+                                }();
+                                apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh, r);
                             }
                         }
                     } else {
@@ -638,7 +664,14 @@ void fused_convrot_quant_tiled_multirow_kernel(
                         for (int it = 0; it < MAX_ITERS; ++it) {
                             const int32_t col = lane_col0 + it * 2048;
                             if (col < K) {
-                                apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh_cache[it], r);
+                                const uint4 psh = [&]() __attribute__((always_inline)) {
+                                    if constexpr (kHoistShift) {
+                                        return psh_cache[it];
+                                    } else {
+                                        return *reinterpret_cast<const uint4*>(shift_table + mod_base + col);
+                                    }
+                                }();
+                                apply_rmsnorm_mod_u4(regs[it], rstd, pw_cache[it], psc_cache[it], psh, r);
                             }
                         }
                     }
@@ -741,6 +774,17 @@ void fused_convrot_quant_tiled_multirow_kernel(
             }
         }
     }
+
+    // Derive flush indices after the r-loop so they do not occupy VGPRs across the hot quantization loop.
+    int32_t flush_tid = static_cast<int32_t>(threadIdx.x);
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("" : "+v"(flush_tid));
+#endif
+    const int32_t tid_k    = flush_tid / kVecsPerKTile;
+    const int32_t rem      = flush_tid & (kVecsPerKTile - 1);
+    const int32_t r_log    = rem >> 2;
+    const int32_t c16      = rem & 3;
+    const int32_t m_in_out = m_in_base + r_log;
 
     // Flush Pass 0 (already staged directly in sh.tile) via 100% coalesced 16B global_store_b128.
     lds_barrier_gfx12();
