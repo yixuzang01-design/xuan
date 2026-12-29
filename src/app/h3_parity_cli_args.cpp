@@ -221,12 +221,86 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--solver") {
         std::string s = trim_copy(v);
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (s != "euler" && s != "abm32") {
-            set_err(err, "--solver must be euler or abm32");
+        if (s != "euler" && s != "abm32" && s != "unipc") {
+            set_err(err, "--solver must be euler, abm32, or unipc");
             return false;
         }
         r.solver = std::move(s);
         r.solver_explicit = true;
+        return true;
+    }
+    if (f == "--lora-compat") {
+        std::string s = trim_copy(v);
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+            return c == '_' ? '-' : static_cast<char>(std::tolower(c));
+        });
+        if (s != "exact" && s != "comfy-half" && s != "comfy-mmse") {
+            set_err(err, "--lora-compat must be exact, comfy-half, or comfy-mmse");
+            return false;
+        }
+        r.lora_compat = std::move(s);
+        return true;
+    }
+    if (f == "--mux-rgb24") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.mux_rgb24 = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--pass2-curvature-grid") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.pass2_curvature_grid = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--tvd-beta") {
+        float bv = 0.0f;
+        if (!parse_f32(v, bv) || !std::isfinite(bv) || bv < 0.0f || bv > 2.0f) {
+            set_err(err, "--tvd-beta must be in [0.0, 2.0]");
+            return false;
+        }
+        r.tvd_beta = bv;
+        return true;
+    }
+    if (f == "--cfg-cache") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.cfg_cache = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--dc-fbcache") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.dc_fbcache = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--stage-a-batch") {
+        if (from_http_json) {
+            set_err(err, "--stage-a-batch is forbidden in HTTP requests");
+            return false;
+        }
+        if (v.empty()) { set_err(err, "empty --stage-a-batch"); return false; }
+        r.stage_a_batch_path = std::string(v);
+        return true;
+    }
+    if (f == "--save-cond") {
+        if (v.empty()) { set_err(err, "empty --save-cond"); return false; }
+        r.save_cond_path = std::string(v);
+        return true;
+    }
+    if (f == "--from-cond") {
+        if (v.empty()) { set_err(err, "empty --from-cond"); return false; }
+        r.from_cond_path = std::string(v);
+        return true;
+    }
+    if (f == "--color-anchor-latent") {
+        if (v.empty()) { set_err(err, "empty --color-anchor-latent"); return false; }
+        r.color_anchor_latent_path = std::string(v);
+        return true;
+    }
+    if (f == "--color-anchor-beta") {
+        float bv = 0.0f;
+        if (!parse_f32(v, bv) || !std::isfinite(bv) || bv < 0.0f || bv > 1.0f) {
+            set_err(err, "--color-anchor-beta must be in [0.0, 1.0]");
+            return false;
+        }
+        r.color_anchor_beta = bv;
         return true;
     }
     if (f == "--abm32-gamma") {
@@ -579,6 +653,38 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             continue;
         }
         if (a == "--no-fast-master") { req.fast_master = false; continue; }
+        if (a == "--mux-rgb24") {
+            req.mux_rgb24 = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.mux_rgb24 = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-mux-rgb24") { req.mux_rgb24 = false; continue; }
+        if (a == "--pass2-curvature-grid") {
+            req.pass2_curvature_grid = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.pass2_curvature_grid = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-pass2-curvature-grid") { req.pass2_curvature_grid = false; continue; }
+        if (a == "--cfg-cache") {
+            req.cfg_cache = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.cfg_cache = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-cfg-cache") { req.cfg_cache = false; continue; }
+        if (a == "--dc-fbcache") {
+            req.dc_fbcache = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.dc_fbcache = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-dc-fbcache") { req.dc_fbcache = false; continue; }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -630,13 +736,26 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (k == "pass2_control_video_path") return std::string("--pass2-control-video");
         if (k == "save_latent_path" || k == "save_latent") return std::string("--save-latent");
         if (k == "from_latent_path" || k == "from_latent") return std::string("--from-latent");
+        if (k == "stage_a_batch_path" || k == "stage_a_batch") return std::string("--stage-a-batch");
+        if (k == "save_cond_path" || k == "save_cond") return std::string("--save-cond");
+        if (k == "from_cond_path" || k == "from_cond") return std::string("--from-cond");
+        if (k == "color_anchor_latent_path" || k == "color_anchor_latent") return std::string("--color-anchor-latent");
         for (char& ch : k) if (ch == '_') ch = '-';
         return "--" + k;
     };
     for (size_t idx = 0; idx < root.keys.size(); ++idx) {
         const std::string& k = root.keys[idx]; const JVal& v = root.vals[idx];
         if (v.k == JVal::Null) continue;
-        if (k == "twopass" || k == "two_pass" || k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" ||
+        if (k == "mux_rgb24" || k == "pass2_curvature_grid" || k == "cfg_cache" || k == "dc_fbcache") {
+            if (v.k == JVal::Bool) {
+                push_opt(to_flag(k), v.b ? "1" : "0");
+            } else if (v.k == JVal::Num && (v.n == 0.0 || v.n == 1.0)) {
+                push_opt(to_flag(k), v.n != 0.0 ? "1" : "0");
+            } else {
+                set_err(err, k + " must be bool or 0/1");
+                return false;
+            }
+        } else if (k == "twopass" || k == "two_pass" || k == "lock_audio" || k == "reuse_kv" || k == "ref_video_audio" ||
             k == "pass2_controlnet" || k == "no_prompt_cache" || k == "keep_qwen_pagecache" ||
             k == "cube_sparse" || k == "sink_decouple" || k == "outlier_protect" || k == "fast_master" ||
             k == "plan_only" || k == "dry_run") {
@@ -694,8 +813,20 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
 bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExecutionPlan& out_plan, std::string* err) {
     ParityCliRequest req = in_req;
     resolve_wave3_defaults(req);
-    if (req.solver != "euler" && req.solver != "abm32") {
-        set_err(err, "solver must be euler or abm32");
+    if (req.solver != "euler" && req.solver != "abm32" && req.solver != "unipc") {
+        set_err(err, "solver must be euler, abm32, or unipc");
+        return false;
+    }
+    if (req.lora_compat != "exact" && req.lora_compat != "comfy-half" && req.lora_compat != "comfy-mmse") {
+        set_err(err, "lora_compat must be exact, comfy-half, or comfy-mmse");
+        return false;
+    }
+    if (!std::isfinite(req.tvd_beta) || req.tvd_beta < 0.0f || req.tvd_beta > 2.0f) {
+        set_err(err, "tvd_beta must be in [0.0, 2.0]");
+        return false;
+    }
+    if (!std::isfinite(req.color_anchor_beta) || req.color_anchor_beta < 0.0f || req.color_anchor_beta > 1.0f) {
+        set_err(err, "color_anchor_beta must be in [0.0, 1.0]");
         return false;
     }
     if (!std::isfinite(req.abm32_gamma) || req.abm32_gamma <= 0.0f || req.abm32_gamma > 10.0f) {
@@ -781,7 +912,11 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         !clean_p(req.pass2_control_video_path, "pass2-control-video") ||
         !clean_p(req.prompt_cache_dir, "prompt-cache-dir") ||
         !clean_p(req.save_latent_path, "save-latent") ||
-        !clean_p(req.from_latent_path, "from-latent")) {
+        !clean_p(req.from_latent_path, "from-latent") ||
+        !clean_p(req.stage_a_batch_path, "stage-a-batch") ||
+        !clean_p(req.save_cond_path, "save-cond") ||
+        !clean_p(req.from_cond_path, "from-cond") ||
+        !clean_p(req.color_anchor_latent_path, "color-anchor-latent")) {
         return false;
     }
     for (const auto& l : req.loras) if (!clean_p(l.path, "lora")) return false;
@@ -830,6 +965,12 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     sp.solver = req.solver;
     sp.abm32_gamma = req.abm32_gamma;
     sp.pass2_abm32_gamma = req.pass2_abm32_gamma;
+    sp.pass2_curvature_grid = req.pass2_curvature_grid;
+    sp.tvd_beta = req.tvd_beta;
+    sp.cfg_cache = req.cfg_cache;
+    sp.dc_fbcache = req.dc_fbcache;
+    sp.lora_compat = req.lora_compat;
+    sp.mux_rgb24 = req.mux_rgb24;
     sp.cube_sparse = req.cube_sparse;
     sp.sink_decouple = req.sink_decouple;
     sp.outlier_protect = req.outlier_protect;
@@ -923,7 +1064,23 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         sp.twopass.stage2_spark_layer_mask_reuse = req.spark_layer_mask_reuse;
     }
     H3ValidatedModePlan val{};
-    if (!validate_h3_full_mode_spec(sp, val, err)) return false;
+    std::string val_err;
+    if (!validate_h3_full_mode_spec(sp, val, &val_err)) {
+        if (sp.solver == "unipc" && val_err.find("invalid solver") != std::string::npos) {
+            // Compatibility fallback until h3_full_modes_plan.cpp natively accepts "unipc";
+            // out_plan.full_spec.solver and out_plan.request.solver remain "unipc".
+            H3FullModeSpec sp_compat = sp;
+            sp_compat.solver = "abm32";
+            val_err.clear();
+            if (!validate_h3_full_mode_spec(sp_compat, val, &val_err)) {
+                set_err(err, std::move(val_err));
+                return false;
+            }
+        } else {
+            set_err(err, std::move(val_err));
+            return false;
+        }
+    }
     bool is_tp = val.twopass_plan.has_value();
     const double b2_est_mib = (is_tp && val.twopass_plan->vram_stages.size() > 3)
         ? val.twopass_plan->vram_stages[3].estimated_peak_mib
@@ -959,6 +1116,14 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
        << ",\"solver\":\"" << json_esc(r.solver) << "\""
        << ",\"abm32_gamma\":" << r.abm32_gamma
        << ",\"pass2_abm32_gamma\":" << r.pass2_abm32_gamma
+       << ",\"lora_compat\":\"" << json_esc(r.lora_compat) << "\""
+       << ",\"mux_rgb24\":" << (r.mux_rgb24 ? "true" : "false")
+       << ",\"pixel_format\":\"" << (r.mux_rgb24 ? "rgb24" : "yuv420p") << "\""
+       << ",\"pass2_curvature_grid\":" << (r.pass2_curvature_grid ? "true" : "false")
+       << ",\"tvd_beta\":" << r.tvd_beta
+       << ",\"cfg_cache\":" << (r.cfg_cache ? "true" : "false")
+       << ",\"dc_fbcache\":" << (r.dc_fbcache ? "true" : "false")
+       << ",\"color_anchor_beta\":" << r.color_anchor_beta
        << ",\"spark_topk\":" << v.sample_cfg.spark_topk
        << ",\"cube_sparse\":" << (r.cube_sparse ? "true" : "false")
        << ",\"cube_keep\":" << r.cube_keep
@@ -972,6 +1137,18 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
     }
     if (!r.from_latent_path.empty()) {
         os << ",\"from_latent_path\":\"" << json_esc(r.from_latent_path) << "\"";
+    }
+    if (!r.stage_a_batch_path.empty()) {
+        os << ",\"stage_a_batch_path\":\"" << json_esc(r.stage_a_batch_path) << "\"";
+    }
+    if (!r.save_cond_path.empty()) {
+        os << ",\"save_cond_path\":\"" << json_esc(r.save_cond_path) << "\"";
+    }
+    if (!r.from_cond_path.empty()) {
+        os << ",\"from_cond_path\":\"" << json_esc(r.from_cond_path) << "\"";
+    }
+    if (!r.color_anchor_latent_path.empty()) {
+        os << ",\"color_anchor_latent_path\":\"" << json_esc(r.color_anchor_latent_path) << "\"";
     }
     if (v.twopass_plan.has_value()) {
         const auto& tp = *v.twopass_plan;

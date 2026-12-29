@@ -1,9 +1,13 @@
 #include "app/h3_server_parity_api.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <sstream>
 #include <utility>
 
@@ -95,6 +99,15 @@ std::string serialize_plan_response_json(const FullModeExecutionPlan& plan) {
        << ",\"steps\":" << v.sample_cfg.steps << ",\"denoise\":" << fmt_f64(v.sample_cfg.denoise)
        << ",\"shift_v\":" << fmt_f64(v.sample_cfg.shift_v) << ",\"shift_a\":" << fmt_f64(v.sample_cfg.shift_a)
        << ",\"lock_audio\":" << bstr(v.sample_cfg.lock_audio)
+       << ",\"solver\":\"" << esc(plan.request.solver)
+       << "\",\"lora_compat\":\"" << esc(plan.request.lora_compat)
+       << "\",\"mux_rgb24\":" << bstr(plan.request.mux_rgb24)
+       << ",\"pixel_format\":\"" << (plan.request.mux_rgb24 ? "rgb24" : "yuv420p")
+       << "\",\"pass2_curvature_grid\":" << bstr(plan.request.pass2_curvature_grid)
+       << ",\"tvd_beta\":" << fmt_f64(plan.request.tvd_beta)
+       << ",\"cfg_cache\":" << bstr(plan.request.cfg_cache)
+       << ",\"dc_fbcache\":" << bstr(plan.request.dc_fbcache)
+       << ",\"long_take_windowed\":" << bstr(v.temporal.frame_count > 362)
        << ",\"cfg\":{\"scale\":" << fmt_f64(v.cfg_plan.cfg_scale) << ",\"enabled\":" << bstr(v.cfg_plan.enabled)
        << ",\"branches\":" << v.cfg_plan.num_branches << ",\"negative_prompt\":\"" << esc(v.cfg_plan.negative_prompt)
        << "\"},\"loras_count\":" << v.loras.size() << ",\"loras\":";
@@ -176,11 +189,223 @@ std::string serialize_job_record_json(const ServerParityJobRecord& rec, const Ti
     const auto& m = rec.release_manifest;
     os << "],\"release_manifest\":{\"schema_version\":\"" << esc(m.schema_version)
        << "\",\"build_version\":\"" << esc(m.build_version) << "\",\"run_id\":\"" << esc(m.run_id)
-       << "\",\"output_mp4_path\":\"" << esc(m.output_mp4_path) << "\",\"stages_count\":" << m.stages.size()
+       << "\",\"output_mp4_path\":\"" << esc(m.output_mp4_path)
+       << "\",\"solver\":\"" << esc(m.solver)
+       << "\",\"lora_compat\":\"" << esc(m.lora_compat)
+       << "\",\"pixel_format\":\"" << esc(m.pixel_format)
+       << "\",\"pass2_controlnet\":" << bstr(m.pass2_controlnet)
+       << ",\"long_take_windowed\":" << bstr(m.long_take_windowed)
+       << ",\"stages_count\":" << m.stages.size()
        << ",\"gate\":{\"passed\":" << bstr(m.gate.passed) << ",\"stages_complete\":" << bstr(m.gate.stages_complete)
        << ",\"zero_int4_verified\":" << bstr(m.gate.zero_int4_verified)
        << ",\"max_vmm_post_free_mib\":" << m.gate.max_vmm_post_free_mib << "}}}";
     return os.str();
+}
+
+struct WaveJsonField {
+    enum class Kind { Null, Bool, Num, Str, Other } kind = Kind::Null;
+    bool b = false;
+    double n = 0.0;
+    uint64_t u = 0;
+    bool is_uint = false;
+    std::string s;
+};
+
+bool parse_flat_json_object(
+    std::string_view src,
+    std::unordered_map<std::string, WaveJsonField>& out,
+    std::string* err) {
+    out.clear();
+    size_t p = 0;
+    auto ws = [&]() {
+        while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+    };
+    auto parse_str = [&](std::string& dst) -> bool {
+        ws();
+        if (p >= src.size() || src[p] != '"') return false;
+        ++p;
+        dst.clear();
+        while (p < src.size()) {
+            char c = src[p++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= src.size()) return false;
+                char e = src[p++];
+                switch (e) {
+                    case '"': dst.push_back('"'); break;
+                    case '\\': dst.push_back('\\'); break;
+                    case '/': dst.push_back('/'); break;
+                    case 'b': dst.push_back('\b'); break;
+                    case 'f': dst.push_back('\f'); break;
+                    case 'n': dst.push_back('\n'); break;
+                    case 'r': dst.push_back('\r'); break;
+                    case 't': dst.push_back('\t'); break;
+                    case 'u':
+                        if (p + 4 > src.size()) return false;
+                        p += 4;
+                        dst.push_back('?');
+                        break;
+                    default: return false;
+                }
+            } else if (static_cast<unsigned char>(c) < 0x20) {
+                return false;
+            } else {
+                dst.push_back(c);
+            }
+        }
+        return false;
+    };
+    std::function<bool(WaveJsonField&)> parse_val;
+    parse_val = [&](WaveJsonField& val) -> bool {
+        ws();
+        if (p >= src.size()) return false;
+        const char c = src[p];
+        if (c == '"') {
+            val.kind = WaveJsonField::Kind::Str;
+            return parse_str(val.s);
+        }
+        if (c == 't' && src.substr(p, 4) == "true") {
+            p += 4; val.kind = WaveJsonField::Kind::Bool; val.b = true; return true;
+        }
+        if (c == 'f' && src.substr(p, 5) == "false") {
+            p += 5; val.kind = WaveJsonField::Kind::Bool; val.b = false; return true;
+        }
+        if (c == 'n' && src.substr(p, 4) == "null") {
+            p += 4; val.kind = WaveJsonField::Kind::Null; return true;
+        }
+        if (c == '{') {
+            ++p; ws();
+            val.kind = WaveJsonField::Kind::Other;
+            if (p < src.size() && src[p] == '}') { ++p; return true; }
+            while (true) {
+                std::string k; WaveJsonField nested;
+                if (!parse_str(k)) return false;
+                ws(); if (p >= src.size() || src[p] != ':') return false; ++p;
+                if (!parse_val(nested)) return false;
+                ws();
+                if (p < src.size() && src[p] == ',') { ++p; continue; }
+                if (p < src.size() && src[p] == '}') { ++p; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++p; ws();
+            val.kind = WaveJsonField::Kind::Other;
+            if (p < src.size() && src[p] == ']') { ++p; return true; }
+            while (true) {
+                WaveJsonField elem;
+                if (!parse_val(elem)) return false;
+                ws();
+                if (p < src.size() && src[p] == ',') { ++p; continue; }
+                if (p < src.size() && src[p] == ']') { ++p; return true; }
+                return false;
+            }
+        }
+        if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
+            const size_t start = p;
+            if (src[p] == '-') ++p;
+            if (p >= src.size() || !std::isdigit(static_cast<unsigned char>(src[p]))) return false;
+            while (p < src.size() && std::isdigit(static_cast<unsigned char>(src[p]))) ++p;
+            bool is_float = false;
+            if (p < src.size() && src[p] == '.') {
+                is_float = true; ++p;
+                if (p >= src.size() || !std::isdigit(static_cast<unsigned char>(src[p]))) return false;
+                while (p < src.size() && std::isdigit(static_cast<unsigned char>(src[p]))) ++p;
+            }
+            if (p < src.size() && (src[p] == 'e' || src[p] == 'E')) {
+                is_float = true; ++p;
+                if (p < src.size() && (src[p] == '+' || src[p] == '-')) ++p;
+                if (p >= src.size() || !std::isdigit(static_cast<unsigned char>(src[p]))) return false;
+                while (p < src.size() && std::isdigit(static_cast<unsigned char>(src[p]))) ++p;
+            }
+            const std::string num_s(src.substr(start, p - start));
+            char* ep = nullptr;
+            val.n = std::strtod(num_s.c_str(), &ep);
+            if (ep == num_s.c_str() || *ep != '\0' || !std::isfinite(val.n)) return false;
+            val.kind = WaveJsonField::Kind::Num;
+            if (!is_float && num_s[0] != '-') {
+                char* uep = nullptr;
+                unsigned long long uv = std::strtoull(num_s.c_str(), &uep, 10);
+                if (uep && *uep == '\0') {
+                    val.u = static_cast<uint64_t>(uv);
+                    val.is_uint = true;
+                }
+            } else if (val.n >= 0.0) {
+                val.u = static_cast<uint64_t>(val.n);
+                val.is_uint = true;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    ws();
+    if (p >= src.size() || src[p] != '{') {
+        if (err) *err = "expected JSON object";
+        return false;
+    }
+    ++p;
+    ws();
+    if (p < src.size() && src[p] == '}') {
+        ++p; ws();
+        if (p != src.size()) { if (err) *err = "trailing characters after JSON object"; return false; }
+        return true;
+    }
+    while (true) {
+        std::string key;
+        WaveJsonField val;
+        if (!parse_str(key)) { if (err) *err = "invalid JSON key"; return false; }
+        ws();
+        if (p >= src.size() || src[p] != ':') { if (err) *err = "expected ':' after key"; return false; }
+        ++p;
+        if (!parse_val(val)) { if (err) *err = "invalid JSON value for key: " + key; return false; }
+        out[std::move(key)] = std::move(val);
+        ws();
+        if (p < src.size() && src[p] == ',') { ++p; continue; }
+        if (p < src.size() && src[p] == '}') {
+            ++p; ws();
+            if (p != src.size()) { if (err) *err = "trailing characters after JSON object"; return false; }
+            return true;
+        }
+        if (err) *err = "expected ',' or '}' in JSON object";
+        return false;
+    }
+}
+
+std::string serialize_wave_pool_status_fields(const H3ServerParityApi::WavePoolWatermarkStatus& st, size_t active_cond_files, size_t total_shots) {
+    std::ostringstream os;
+    os << "\"static_cache_bytes\":" << st.static_cache_bytes
+       << ",\"dynamic_pool_bytes\":" << st.dynamic_pool_bytes
+       << ",\"total_pool_bytes\":" << (st.static_cache_bytes + st.dynamic_pool_bytes)
+       << ",\"dynamic_high_water_bytes\":" << st.dynamic_high_water_bytes
+       << ",\"hard_cap_bytes\":" << st.hard_cap_bytes
+       << ",\"max_pending_shots\":60"
+       << ",\"pending_shots\":" << st.pending_shots
+       << ",\"approved_shots\":" << st.approved_shots
+       << ",\"rejected_shots\":" << st.rejected_shots
+       << ",\"total_shots\":" << total_shots
+       << ",\"active_cond_files\":" << active_cond_files
+       << ",\"backpressure_active\":" << bstr(st.backpressure_active);
+    return os.str();
+}
+
+bool try_unlink_regular_file(const std::string& p) {
+    if (p.empty()) return false;
+    std::error_code ec;
+    const fs::path fp(p);
+    if (!fs::exists(fp, ec) || ec) return false;
+    if (fs::is_symlink(fp, ec) || !fs::is_regular_file(fp, ec) || ec) return false;
+    const bool removed = fs::remove(fp, ec);
+    return !ec && removed;
+}
+
+uint64_t regular_file_size_or_zero(const std::string& p) {
+    if (p.empty()) return 0;
+    std::error_code ec;
+    const fs::path fp(p);
+    if (!fs::is_regular_file(fp, ec) || ec) return 0;
+    const auto sz = fs::file_size(fp, ec);
+    return ec ? 0ULL : static_cast<uint64_t>(sz);
 }
 
 }  // namespace
@@ -483,6 +708,40 @@ bool H3ServerParityApi::validate_and_confine_http_paths(
     for (const auto& l : req.pass2_loras) {
         if (!check_lora(l.path, "pass2_lora")) return false;
     }
+    auto check_opt_artifact = [&](std::string& p, const char* label, bool must_be_out_dir) -> bool {
+        if (p.empty()) return true;
+        if (has_dotdot_or_nul(p)) {
+            return fail(std::string(label) + " rejected: path traversal ('..') or NUL is forbidden");
+        }
+        ec.clear();
+        const fs::path raw_p(p);
+        if (fs::is_symlink(raw_p, ec)) {
+            return fail(std::string(label) + " rejected: symlinks are forbidden");
+        }
+        if (!cfg_.out_dir.empty()) {
+            ec.clear();
+            const fs::path base_out = fs::weakly_canonical(fs::path(cfg_.out_dir), ec);
+            if (ec || base_out.empty()) return fail("failed to canonicalize server out_dir");
+            const fs::path joined = raw_p.is_absolute() ? raw_p : (base_out / raw_p);
+            if (has_symlink_component_from(base_out, joined)) {
+                return fail(std::string(label) + " rejected: symlinks are forbidden");
+            }
+            ec.clear();
+            const fs::path canon_p = fs::weakly_canonical(joined, ec);
+            const bool in_out = !ec && is_path_strictly_inside(canon_p, base_out);
+            const bool in_in = !must_be_out_dir && !base_in.empty() && !ec && is_path_strictly_inside(canon_p, base_in);
+            if (!in_out && !in_in) {
+                return fail(std::string(label) + " rejected: path outside configured server directories");
+            }
+            p = canon_p.string();
+        }
+        return true;
+    };
+    if (!check_opt_artifact(req.save_cond_path, "save_cond_path", true) ||
+        !check_opt_artifact(req.from_cond_path, "from_cond_path", false) ||
+        !check_opt_artifact(req.color_anchor_latent_path, "color_anchor_latent_path", false)) {
+        return false;
+    }
     return true;
 }
 
@@ -504,6 +763,12 @@ ReleaseManifest H3ServerParityApi::build_release_manifest_summary(
     ReleaseManifest m;
     m.run_id = job_id;
     m.output_mp4_path = plan.request.out_path;
+    m.solver = plan.request.solver;
+    m.lora_compat = plan.request.lora_compat;
+    m.pixel_format = plan.request.mux_rgb24 ? "rgb24" : "yuv420p";
+    m.pass2_controlnet = plan.request.pass2_controlnet ||
+                         (plan.full_spec.controlnet.enabled && plan.full_spec.controlnet.pass2_enabled);
+    m.long_take_windowed = (plan.validated.temporal.frame_count > 362) || (plan.request.frames > 362);
     uint64_t max_pf = 0;
     double total_ms = 0.0;
     bool all_ok = bridge_res.pipeline_result.completed && !bridge_res.pipeline_result.stage_metrics.empty();
@@ -597,18 +862,415 @@ ServerHttpResponse H3ServerParityApi::handle_get_job(std::string_view job_id) co
     return ServerHttpResponse{200, "application/json", rec.job_json};
 }
 
+H3ServerParityApi::WavePoolWatermarkStatus H3ServerParityApi::wave_pool_status() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    WavePoolWatermarkStatus st{};
+    st.static_cache_bytes = static_cache_bytes_;
+    uint64_t dyn_bytes = 0;
+    for (const auto& kv : cond_ref_counts_) {
+        if (kv.second > 0) {
+            const auto bit = cond_file_bytes_.find(kv.first);
+            if (bit != cond_file_bytes_.end()) dyn_bytes += bit->second;
+        }
+    }
+    for (const auto& kv : wave_shots_) {
+        const auto& rec = kv.second;
+        if (rec.wave_state == "wave_a_pending" || rec.wave_state == "wave_b1_preview") {
+            ++st.pending_shots;
+        } else if (rec.wave_state == "approved") {
+            ++st.approved_shots;
+        } else if (rec.wave_state == "rejected") {
+            ++st.rejected_shots;
+        }
+        if (rec.wave_state != "rejected" && rec.wave_state != "completed") {
+            dyn_bytes += rec.b1_bytes;
+            if (rec.cond_path.empty()) dyn_bytes += rec.cond_bytes;
+        }
+    }
+    st.dynamic_pool_bytes = dyn_bytes;
+    constexpr size_t kMaxPendingShots = 60;
+    st.backpressure_active =
+        (st.dynamic_pool_bytes >= st.dynamic_high_water_bytes) ||
+        (st.static_cache_bytes + st.dynamic_pool_bytes >= st.hard_cap_bytes) ||
+        (st.pending_shots >= kMaxPendingShots);
+    return st;
+}
+
+ServerHttpResponse H3ServerParityApi::handle_get_wave_status() const {
+    const WavePoolWatermarkStatus st = wave_pool_status();
+    size_t active_cond_files = 0;
+    size_t total_shots = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        total_shots = wave_shots_.size();
+        for (const auto& kv : cond_ref_counts_) {
+            if (kv.second > 0) ++active_cond_files;
+        }
+    }
+    std::ostringstream os;
+    os << "{\"ok\":true,\"schema_version\":\"h3.server.waves.v1\","
+       << serialize_wave_pool_status_fields(st, active_cond_files, total_shots) << "}";
+    return ServerHttpResponse{200, "application/json", os.str()};
+}
+
+ServerHttpResponse H3ServerParityApi::handle_post_wave_submit(std::string_view json_body) {
+    std::unordered_map<std::string, WaveJsonField> fields;
+    std::string parse_err;
+    if (!parse_flat_json_object(json_body, fields, &parse_err)) {
+        return make_error_response(400, "invalid_request_json", parse_err);
+    }
+    auto get_str = [&](const char* k, std::string& dst) -> bool {
+        const auto it = fields.find(k);
+        if (it == fields.end() || it->second.kind == WaveJsonField::Kind::Null) return true;
+        if (it->second.kind != WaveJsonField::Kind::Str) return false;
+        dst = it->second.s;
+        return true;
+    };
+    auto get_u64 = [&](const char* k, uint64_t& dst, bool* present = nullptr) -> bool {
+        const auto it = fields.find(k);
+        if (it == fields.end() || it->second.kind == WaveJsonField::Kind::Null) return true;
+        if (it->second.kind != WaveJsonField::Kind::Num || !it->second.is_uint) return false;
+        dst = it->second.u;
+        if (present) *present = true;
+        return true;
+    };
+
+    WaveShotRecord rec{};
+    std::string explicit_job_id;
+    if (!get_str("shot_id", rec.shot_id) || !get_str("job_id", explicit_job_id) ||
+        !get_str("wave_state", rec.wave_state) || !get_str("cond_path", rec.cond_path) ||
+        !get_str("b1_latent_path", rec.b1_latent_path) || !get_str("preview_mp4_path", rec.preview_mp4_path) ||
+        !get_str("final_mp4_path", rec.final_mp4_path)) {
+        return make_error_response(400, "invalid_request_json", "wave string field must be string");
+    }
+    if (rec.shot_id.empty()) rec.shot_id = std::move(explicit_job_id);
+    if (fields.find("wave_state") == fields.end()) {
+        rec.wave_state = (!rec.b1_latent_path.empty() || !rec.preview_mp4_path.empty())
+            ? "wave_b1_preview"
+            : "wave_a_pending";
+    }
+    if (rec.wave_state != "wave_a_pending" && rec.wave_state != "wave_b1_preview" &&
+        rec.wave_state != "approved" && rec.wave_state != "rejected" && rec.wave_state != "completed") {
+        return make_error_response(400, "invalid_wave_state", "unsupported wave_state: " + rec.wave_state);
+    }
+
+    bool has_cond_bytes = false, has_b1_bytes = false, has_static_bytes = false;
+    uint64_t req_static_bytes = 0;
+    if (!get_u64("cond_bytes", rec.cond_bytes, &has_cond_bytes) ||
+        !get_u64("b1_bytes", rec.b1_bytes, &has_b1_bytes) ||
+        !get_u64("static_cache_bytes", req_static_bytes, &has_static_bytes)) {
+        return make_error_response(400, "invalid_request_json", "wave byte fields must be non-negative integers");
+    }
+
+    auto check_wave_path = [&](const std::string& p, const char* label) -> std::string {
+        if (p.empty()) return {};
+        if (has_dotdot_or_nul(p)) return std::string(label) + " rejected: path traversal ('..') or NUL is forbidden";
+        std::error_code ec;
+        if (fs::is_symlink(fs::path(p), ec)) return std::string(label) + " rejected: symlinks are forbidden";
+        return {};
+    };
+    for (const auto& pair : std::vector<std::pair<const std::string*, const char*>>{
+             {&rec.cond_path, "cond_path"},
+             {&rec.b1_latent_path, "b1_latent_path"},
+             {&rec.preview_mp4_path, "preview_mp4_path"},
+             {&rec.final_mp4_path, "final_mp4_path"}}) {
+        const std::string perr = check_wave_path(*pair.first, pair.second);
+        if (!perr.empty()) return make_error_response(400, "invalid_request_path", perr);
+    }
+
+    if (!has_cond_bytes && !rec.cond_path.empty()) {
+        rec.cond_bytes = regular_file_size_or_zero(rec.cond_path);
+    }
+    if (!has_b1_bytes) {
+        rec.b1_bytes = regular_file_size_or_zero(rec.b1_latent_path) + regular_file_size_or_zero(rec.preview_mp4_path);
+    }
+
+    WavePoolWatermarkStatus post_st{};
+    size_t active_cond_files = 0;
+    size_t total_shots = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (rec.shot_id.empty()) {
+            rec.shot_id = "h3_wave_" + std::to_string(next_job_seq_++);
+        }
+        if (wave_shots_.find(rec.shot_id) != wave_shots_.end()) {
+            return make_error_response(409, "duplicate_shot_id", "shot_id already registered: " + rec.shot_id);
+        }
+
+        const uint64_t eff_static = has_static_bytes ? req_static_bytes : static_cache_bytes_;
+        uint64_t cur_dyn = 0;
+        size_t cur_pending = 0;
+        size_t cur_approved = 0;
+        size_t cur_rejected = 0;
+        for (const auto& kv : cond_ref_counts_) {
+            if (kv.second > 0) {
+                const auto bit = cond_file_bytes_.find(kv.first);
+                if (bit != cond_file_bytes_.end()) cur_dyn += bit->second;
+            }
+        }
+        for (const auto& kv : wave_shots_) {
+            const auto& ex = kv.second;
+            if (ex.wave_state == "wave_a_pending" || ex.wave_state == "wave_b1_preview") ++cur_pending;
+            else if (ex.wave_state == "approved") ++cur_approved;
+            else if (ex.wave_state == "rejected") ++cur_rejected;
+            if (ex.wave_state != "rejected" && ex.wave_state != "completed") {
+                cur_dyn += ex.b1_bytes;
+                if (ex.cond_path.empty()) cur_dyn += ex.cond_bytes;
+            }
+        }
+
+        const bool is_pending = (rec.wave_state == "wave_a_pending" || rec.wave_state == "wave_b1_preview");
+        const bool is_active = (rec.wave_state != "rejected" && rec.wave_state != "completed");
+        uint64_t added_cond = 0;
+        if (is_active) {
+            if (!rec.cond_path.empty()) {
+                const auto rit = cond_ref_counts_.find(rec.cond_path);
+                const bool already_ref = (rit != cond_ref_counts_.end() && rit->second > 0);
+                if (!already_ref) {
+                    added_cond = rec.cond_bytes;
+                } else {
+                    const auto bit = cond_file_bytes_.find(rec.cond_path);
+                    if ((bit == cond_file_bytes_.end() || bit->second == 0) && rec.cond_bytes > 0) {
+                        added_cond = rec.cond_bytes;
+                    }
+                }
+            } else {
+                added_cond = rec.cond_bytes;
+            }
+        }
+        const uint64_t added_b1 = is_active ? rec.b1_bytes : 0ULL;
+        const uint64_t proj_dyn = cur_dyn + added_cond + added_b1;
+        const uint64_t proj_total = eff_static + proj_dyn;
+        const size_t proj_pending = cur_pending + (is_pending ? 1 : 0);
+
+        WavePoolWatermarkStatus limits{};
+        constexpr size_t kMaxPendingShots = 60;
+        std::string bp_reason;
+        if (proj_pending > kMaxPendingShots) {
+            bp_reason = "pending shots limit exceeded (max 60)";
+        } else if (proj_total >= limits.hard_cap_bytes) {
+            bp_reason = "wave pool hard cap exceeded (<8.0 GiB required)";
+        } else if (proj_dyn > limits.dynamic_high_water_bytes) {
+            bp_reason = "wave dynamic pool high watermark exceeded (5.2 GiB backpressure)";
+        }
+        if (!bp_reason.empty()) {
+            WavePoolWatermarkStatus cur_st{};
+            cur_st.static_cache_bytes = eff_static;
+            cur_st.dynamic_pool_bytes = cur_dyn;
+            cur_st.pending_shots = cur_pending;
+            cur_st.approved_shots = cur_approved;
+            cur_st.rejected_shots = cur_rejected;
+            cur_st.backpressure_active = true;
+            for (const auto& kv : cond_ref_counts_) if (kv.second > 0) ++active_cond_files;
+            std::ostringstream os;
+            os << "{\"ok\":false,\"status\":429,\"error\":{\"code\":\"wave_pool_backpressure\",\"message\":\""
+               << esc(bp_reason) << "\"},\"pool\":{" 
+               << serialize_wave_pool_status_fields(cur_st, active_cond_files, wave_shots_.size()) << "}}";
+            return ServerHttpResponse{429, "application/json", os.str()};
+        }
+
+        if (has_static_bytes) static_cache_bytes_ = req_static_bytes;
+        if (!rec.cond_path.empty() && is_active) {
+            int32_t& rc = cond_ref_counts_[rec.cond_path];
+            ++rc;
+            if (rec.cond_bytes > 0 && cond_file_bytes_[rec.cond_path] == 0) {
+                cond_file_bytes_[rec.cond_path] = rec.cond_bytes;
+            }
+            rec.cond_ref_count = rc;
+        }
+        const std::string sid = rec.shot_id;
+        wave_shots_[sid] = rec;
+
+        post_st.static_cache_bytes = static_cache_bytes_;
+        post_st.dynamic_pool_bytes = proj_dyn;
+        post_st.pending_shots = proj_pending;
+        post_st.approved_shots = cur_approved + (rec.wave_state == "approved" ? 1 : 0);
+        post_st.rejected_shots = cur_rejected + (rec.wave_state == "rejected" ? 1 : 0);
+        post_st.backpressure_active =
+            (post_st.dynamic_pool_bytes >= post_st.dynamic_high_water_bytes) ||
+            (post_st.static_cache_bytes + post_st.dynamic_pool_bytes >= post_st.hard_cap_bytes) ||
+            (post_st.pending_shots >= kMaxPendingShots);
+        total_shots = wave_shots_.size();
+        for (const auto& kv : cond_ref_counts_) if (kv.second > 0) ++active_cond_files;
+    }
+
+    std::ostringstream os;
+    os << "{\"ok\":true,\"job_id\":\"" << esc(rec.shot_id)
+       << "\",\"shot_id\":\"" << esc(rec.shot_id)
+       << "\",\"wave_state\":\"" << esc(rec.wave_state)
+       << "\",\"cond_path\":\"" << esc(rec.cond_path)
+       << "\",\"b1_latent_path\":\"" << esc(rec.b1_latent_path)
+       << "\",\"preview_mp4_path\":\"" << esc(rec.preview_mp4_path)
+       << "\",\"cond_bytes\":" << rec.cond_bytes
+       << ",\"b1_bytes\":" << rec.b1_bytes
+       << ",\"cond_ref_count\":" << rec.cond_ref_count
+       << ",\"pool\":{" << serialize_wave_pool_status_fields(post_st, active_cond_files, total_shots) << "}}";
+    return ServerHttpResponse{200, "application/json", os.str()};
+}
+
+ServerHttpResponse H3ServerParityApi::handle_post_job_approve(
+    std::string_view job_id, std::string_view json_body) {
+    std::string final_mp4;
+    if (!json_body.empty()) {
+        std::unordered_map<std::string, WaveJsonField> fields;
+        std::string parse_err;
+        if (!parse_flat_json_object(json_body, fields, &parse_err)) {
+            return make_error_response(400, "invalid_request_json", parse_err);
+        }
+        const auto it = fields.find("final_mp4_path");
+        if (it != fields.end() && it->second.kind != WaveJsonField::Kind::Null) {
+            if (it->second.kind != WaveJsonField::Kind::Str) {
+                return make_error_response(400, "invalid_request_json", "final_mp4_path must be string");
+            }
+            if (has_dotdot_or_nul(it->second.s)) {
+                return make_error_response(400, "invalid_request_path", "final_mp4_path traversal forbidden");
+            }
+            final_mp4 = it->second.s;
+        }
+    }
+
+    WaveShotRecord snap{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wave_shots_.find(std::string(job_id));
+        if (it == wave_shots_.end()) {
+            return make_error_response(404, "shot_not_found", "Unknown wave job_id: " + std::string(job_id));
+        }
+        if (it->second.wave_state == "rejected") {
+            return make_error_response(409, "shot_already_rejected", "Cannot approve rejected shot: " + std::string(job_id));
+        }
+        it->second.wave_state = "approved";
+        if (!final_mp4.empty()) it->second.final_mp4_path = final_mp4;
+        if (!it->second.cond_path.empty()) {
+            const auto rit = cond_ref_counts_.find(it->second.cond_path);
+            it->second.cond_ref_count = (rit != cond_ref_counts_.end()) ? rit->second : 0;
+        }
+        snap = it->second;
+    }
+    const WavePoolWatermarkStatus st = wave_pool_status();
+    size_t active_cond_files = 0, total_shots = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        total_shots = wave_shots_.size();
+        for (const auto& kv : cond_ref_counts_) if (kv.second > 0) ++active_cond_files;
+    }
+    std::ostringstream os;
+    os << "{\"ok\":true,\"job_id\":\"" << esc(snap.shot_id)
+       << "\",\"shot_id\":\"" << esc(snap.shot_id)
+       << "\",\"wave_state\":\"approved\",\"ready_for_wave_c_b2_d\":true"
+       << ",\"cond_path\":\"" << esc(snap.cond_path)
+       << "\",\"b1_latent_path\":\"" << esc(snap.b1_latent_path)
+       << "\",\"final_mp4_path\":\"" << esc(snap.final_mp4_path)
+       << "\",\"cond_ref_count\":" << snap.cond_ref_count
+       << ",\"pool\":{" << serialize_wave_pool_status_fields(st, active_cond_files, total_shots) << "}}";
+    return ServerHttpResponse{200, "application/json", os.str()};
+}
+
+ServerHttpResponse H3ServerParityApi::handle_post_job_reject(
+    std::string_view job_id, std::string_view json_body) {
+    if (!json_body.empty()) {
+        std::unordered_map<std::string, WaveJsonField> fields;
+        std::string parse_err;
+        if (!parse_flat_json_object(json_body, fields, &parse_err)) {
+            return make_error_response(400, "invalid_request_json", parse_err);
+        }
+    }
+
+    WaveShotRecord snap{};
+    bool unlinked_b1 = false;
+    bool unlinked_preview = false;
+    bool unlinked_cond = false;
+    int32_t remaining_cond_refs = 0;
+    uint64_t freed_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wave_shots_.find(std::string(job_id));
+        if (it == wave_shots_.end()) {
+            return make_error_response(404, "shot_not_found", "Unknown wave job_id: " + std::string(job_id));
+        }
+        auto& rec = it->second;
+        if (rec.wave_state != "rejected") {
+            rec.wave_state = "rejected";
+            unlinked_b1 = try_unlink_regular_file(rec.b1_latent_path);
+            unlinked_preview = try_unlink_regular_file(rec.preview_mp4_path);
+            freed_bytes += rec.b1_bytes;
+            rec.b1_bytes = 0;
+            if (!rec.cond_path.empty()) {
+                auto rit = cond_ref_counts_.find(rec.cond_path);
+                if (rit != cond_ref_counts_.end()) {
+                    if (rit->second > 0) --rit->second;
+                    remaining_cond_refs = rit->second;
+                    if (rit->second <= 0) {
+                        unlinked_cond = try_unlink_regular_file(rec.cond_path);
+                        auto bit = cond_file_bytes_.find(rec.cond_path);
+                        if (bit != cond_file_bytes_.end()) {
+                            freed_bytes += bit->second;
+                            cond_file_bytes_.erase(bit);
+                        }
+                        cond_ref_counts_.erase(rit);
+                        remaining_cond_refs = 0;
+                    }
+                }
+                for (auto& kv : wave_shots_) {
+                    if (kv.second.cond_path == rec.cond_path) {
+                        kv.second.cond_ref_count = remaining_cond_refs;
+                    }
+                }
+            } else if (rec.cond_bytes > 0) {
+                freed_bytes += rec.cond_bytes;
+            }
+            rec.cond_bytes = 0;
+        } else if (!rec.cond_path.empty()) {
+            const auto rit = cond_ref_counts_.find(rec.cond_path);
+            remaining_cond_refs = (rit != cond_ref_counts_.end()) ? rit->second : 0;
+        }
+        snap = rec;
+    }
+    const WavePoolWatermarkStatus st = wave_pool_status();
+    size_t active_cond_files = 0, total_shots = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        total_shots = wave_shots_.size();
+        for (const auto& kv : cond_ref_counts_) if (kv.second > 0) ++active_cond_files;
+    }
+    std::ostringstream os;
+    os << "{\"ok\":true,\"job_id\":\"" << esc(snap.shot_id)
+       << "\",\"shot_id\":\"" << esc(snap.shot_id)
+       << "\",\"wave_state\":\"rejected\",\"unlinked_b1\":" << bstr(unlinked_b1)
+       << ",\"unlinked_preview\":" << bstr(unlinked_preview)
+       << ",\"unlinked_cond\":" << bstr(unlinked_cond)
+       << ",\"remaining_cond_ref_count\":" << remaining_cond_refs
+       << ",\"freed_bytes\":" << freed_bytes
+       << ",\"pool\":{" << serialize_wave_pool_status_fields(st, active_cond_files, total_shots) << "}}";
+    return ServerHttpResponse{200, "application/json", os.str()};
+}
+
 ServerHttpResponse H3ServerParityApi::handle_request(const ServerHttpRequest& req) {
     return handle(req.method, req.path, req.body);
 }
 
 ServerHttpResponse H3ServerParityApi::handle(std::string_view method, std::string_view path, std::string_view body) {
     const std::string clean = strip_query_and_slash(path);
-    if (method == "GET" && clean == "/v1/h3/capabilities") return handle_get_capabilities();
-    if (method == "POST" && clean == "/v1/h3/plan") return handle_post_plan(body);
+    if (method == "GET" && (clean == "/v1/h3/capabilities" || clean == "/v1/capabilities")) return handle_get_capabilities();
+    if (method == "POST" && (clean == "/v1/h3/plan" || clean == "/v1/plan")) return handle_post_plan(body);
     if (method == "POST" && clean == "/v1/h3/render") return handle_post_render(body);
-    constexpr std::string_view kJobsPrefix = "/v1/h3/jobs/";
-    if (method == "GET" && clean.starts_with(kJobsPrefix) && clean.size() > kJobsPrefix.size()) {
-        return handle_get_job(std::string_view(clean).substr(kJobsPrefix.size()));
+    if (method == "POST" && (clean == "/v1/waves/submit" || clean == "/v1/h3/waves/submit")) return handle_post_wave_submit(body);
+    if (method == "GET" && (clean == "/v1/waves/status" || clean == "/v1/h3/waves/status")) return handle_get_wave_status();
+    for (std::string_view pfx : {"/v1/jobs/", "/v1/h3/jobs/"}) {
+        if (clean.starts_with(pfx) && clean.size() > pfx.size()) {
+            const std::string_view tail = std::string_view(clean).substr(pfx.size());
+            constexpr std::string_view kApproveSfx = "/approve";
+            constexpr std::string_view kRejectSfx = "/reject";
+            if (method == "POST" && tail.ends_with(kApproveSfx) && tail.size() > kApproveSfx.size()) {
+                return handle_post_job_approve(tail.substr(0, tail.size() - kApproveSfx.size()), body);
+            }
+            if (method == "POST" && tail.ends_with(kRejectSfx) && tail.size() > kRejectSfx.size()) {
+                return handle_post_job_reject(tail.substr(0, tail.size() - kRejectSfx.size()), body);
+            }
+            if (method == "GET" && pfx == "/v1/h3/jobs/") {
+                return handle_get_job(tail);
+            }
+        }
     }
     return make_error_response(404, "not_found", "Unknown route: " + std::string(method) + " " + clean);
 }
