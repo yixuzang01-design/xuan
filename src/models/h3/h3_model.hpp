@@ -80,6 +80,10 @@ struct H3OracleStepInputs {
     int32_t idx_a = 0;
     int32_t idx_vcond = -1;
     int32_t idx_acond = -1;
+
+    // Optional PDD multi-head blend weights for H3-Image (6-step PDD final_layer.video_out)
+    const float* pdd_block_weights = nullptr;
+    int32_t pdd_num_weights = 0;
 };
 
 struct H3OracleStepOutputs {
@@ -141,6 +145,12 @@ public:
     void attach_controlnet(H3ControlNetGpu* ctrl) noexcept;
     void detach_controlnet() noexcept;
     H3ControlNetGpu* attached_controlnet() const noexcept { return ctrl_; }
+
+    // Update active 1-head PDD video_out slot in-place (preserving fixed device pointers for HIP graphs).
+    bool update_pdd_video_head(
+        const float* block_weights,
+        int32_t num_weights,
+        std::string* err = nullptr);
 
     // Execute one Dual-Clock DiT forward step predicting (-out) velocities on host buffers.
     bool run_step(

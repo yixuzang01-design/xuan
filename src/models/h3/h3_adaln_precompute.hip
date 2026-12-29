@@ -44,7 +44,8 @@ void pruned_adaln_linear_bf16_kernel(
     __hip_bfloat16* __restrict__ out_raw_bf16,
     int32_t M_all,
     int32_t in_dim,
-    int32_t out_features)
+    int32_t out_features,
+    int32_t apply_silu)
 {
     __shared__ float s_t_silu[kPrunedTileM][kPrunedMaxInDim];
 
@@ -58,7 +59,8 @@ void pruned_adaln_linear_bf16_kernel(
         const int32_t m = m_base + r;
         float val = 0.0f;
         if (m < M_all) {
-            val = silu_f32(static_cast<float>(t_emb_dev[static_cast<size_t>(m) * in_dim + k]));
+            const float raw = static_cast<float>(t_emb_dev[static_cast<size_t>(m) * in_dim + k]);
+            val = (apply_silu != 0) ? silu_f32(raw) : raw;
         }
         s_t_silu[r][k] = val;
     }
@@ -118,7 +120,8 @@ hipError_t launch_pruned_adaln_linear_bf16(
     int32_t M_all,
     int32_t in_dim,
     int32_t out_features,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool apply_silu)
 {
     if (M_all <= 0 || in_dim <= 0 || in_dim > kPrunedMaxInDim || out_features <= 0) {
         return hipErrorInvalidValue;
@@ -139,7 +142,8 @@ hipError_t launch_pruned_adaln_linear_bf16(
         out_raw_bf16,
         M_all,
         in_dim,
-        out_features);
+        out_features,
+        apply_silu ? 1 : 0);
     return hipGetLastError();
 }
 

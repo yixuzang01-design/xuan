@@ -87,6 +87,38 @@ void time_sinusoid_f32_kernel(
 }
 
 __global__ __launch_bounds__(256)
+void adaln_curve_interp_f32_kernel(
+    const float* __restrict__ t_f32,
+    const float* __restrict__ table_f32,
+    __hip_bfloat16* __restrict__ out_bf16,
+    float* __restrict__ out_f32_opt,
+    int32_t M,
+    int32_t table_rows,
+    int32_t embed_dim)
+{
+    const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(embed_dim);
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (idx >= total) return;
+    const int32_t m = static_cast<int32_t>(idx / embed_dim);
+    const int32_t c = static_cast<int32_t>(idx - static_cast<int64_t>(m) * embed_dim);
+    const float t_clamped = fminf(fmaxf(t_f32[m], 0.0f), 1.0f);
+    const float pos = t_clamped * static_cast<float>(table_rows - 1);
+    int32_t i0 = static_cast<int32_t>(floorf(pos));
+    if (i0 < 0) i0 = 0;
+    if (i0 > table_rows - 2) i0 = table_rows - 2;
+    const float frac = pos - static_cast<float>(i0);
+    const float v0 = table_f32[static_cast<int64_t>(i0) * embed_dim + c];
+    const float v1 = table_f32[static_cast<int64_t>(i0 + 1) * embed_dim + c];
+    const float val = fmaf(frac, v1 - v0, v0);
+    if (out_f32_opt != nullptr) {
+        out_f32_opt[idx] = val;
+    }
+    if (out_bf16 != nullptr) {
+        out_bf16[idx] = __float2bfloat16(val);
+    }
+}
+
+__global__ __launch_bounds__(256)
 void silu_inplace_f32_kernel(float* __restrict__ x, int64_t n) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
     if (idx < n) {
@@ -3348,6 +3380,23 @@ void launch_time_sinusoid_f32(
     const int32_t half = freq_dim >> 1;
     const uint32_t blocks = static_cast<uint32_t>((M * half + 255) / 256);
     time_sinusoid_f32_kernel<<<blocks, 256, 0, stream>>>(t_f32, out_emb_f32, M, freq_dim);
+}
+
+void launch_adaln_curve_interp_f32(
+    const float* t_f32,
+    const float* adaln_t_table_f32,
+    __hip_bfloat16* out_bf16,
+    float* out_f32_opt,
+    int32_t M,
+    int32_t table_rows,
+    int32_t embed_dim,
+    hipStream_t stream)
+{
+    if (M <= 0 || table_rows < 2 || embed_dim <= 0 || !t_f32 || !adaln_t_table_f32) return;
+    const int64_t total = static_cast<int64_t>(M) * static_cast<int64_t>(embed_dim);
+    const uint32_t blocks = static_cast<uint32_t>((total + 255) / 256);
+    adaln_curve_interp_f32_kernel<<<blocks, 256, 0, stream>>>(
+        t_f32, adaln_t_table_f32, out_bf16, out_f32_opt, M, table_rows, embed_dim);
 }
 
 void launch_silu_inplace_f32(float* x, int64_t n, hipStream_t stream) {

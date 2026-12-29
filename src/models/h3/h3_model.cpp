@@ -310,6 +310,18 @@ void H3Model::detach_controlnet() noexcept {
     ctrl_ = nullptr;
 }
 
+bool H3Model::update_pdd_video_head(
+    const float* block_weights,
+    int32_t num_weights,
+    std::string* err)
+{
+    if (!weights_loaded_) {
+        if (err) *err = "H3Model::update_pdd_video_head called before weights loaded";
+        return false;
+    }
+    return non_block_.update_pdd_video_head(block_weights, num_weights, stream_, &io_stage_, err);
+}
+
 void H3Model::release_session() noexcept {
     if (stream_ != nullptr) {
         (void)hipStreamSynchronize(stream_);
@@ -3046,7 +3058,8 @@ bool H3Model::run_single_step_oracle(
     d_video_in_ = static_cast<float*>(act_arena_.alloc(vid_numel * sizeof(float), 256));
     d_audio_in_ = static_cast<float*>(act_arena_.alloc(std::max<size_t>(aud_numel, 1) * sizeof(float), 256));
     d_video_rows_out_ = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(vid_tokens) * dims.video_patch_dim * sizeof(float), 256));
-    d_audio_rows_out_ = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(std::max<int32_t>(aud_tokens, 1)) * dims.audio_patch_dim * sizeof(float), 256));
+    d_audio_rows_out_ = static_cast<float*>(act_arena_.alloc(
+        static_cast<size_t>(std::max<int32_t>(aud_tokens, 1)) * std::max<int32_t>(dims.audio_patch_dim, 1) * sizeof(float), 256));
     d_video_out_ = static_cast<float*>(act_arena_.alloc(vid_numel * sizeof(float), 256));
     d_audio_out_ = static_cast<float*>(act_arena_.alloc(std::max<size_t>(aud_numel, 1) * sizeof(float), 256));
 
@@ -3168,6 +3181,11 @@ bool H3Model::run_single_step_oracle(
     (void)hipMemcpy(out.h_final.data(), d_h_work_, out.h_final.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost);
 
     // 4. FinalLayer + unpatchify/unpack (-out)
+    if (in.pdd_block_weights != nullptr && in.pdd_num_weights > 0) {
+        if (!update_pdd_video_head(in.pdd_block_weights, in.pdd_num_weights, err)) {
+            return false;
+        }
+    }
     const ModSegment final_vid_seg{video_seg_desc_.start, video_seg_desc_.stop, in.idx_v};
     const ModSegment final_aud_seg{audio_seg_desc_.start, audio_seg_desc_.stop, in.idx_a};
     if (!non_block_.forward_final_layer(

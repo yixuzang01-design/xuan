@@ -1,6 +1,8 @@
 #pragma once
 
+#include "app/h3_multi_decode.hpp"
 #include "app/h3_parity_cli_args.hpp"
+#include "app/h3_stage_manager.hpp"
 #include "app/h3_tier1_parity_bridge.hpp"
 #include "r9700/vmm_pool.hpp"
 
@@ -57,6 +59,8 @@ public:
     uint64_t resident_dit_vram_bytes() const noexcept;
     bool prompt_cache_enabled() const noexcept;
     const std::string& prompt_cache_dir() const noexcept;
+    std::string stage_status_json() const;
+    std::string active_dit_model_path() const;
 
     struct Impl;
     Impl* impl() noexcept { return impl_.get(); }
@@ -95,5 +99,12 @@ int execute_stage_a_batch_manifest(
     StageABatchSummary* out_summary = nullptr,
     std::string* err = nullptr,
     ParityWarmContext* warm_ctx = nullptr);
+
+// v0.5.1 Route B multi-segment .latent v2 unified streaming GPU decode
+// (VideoVAE Causal Temporal Tiling <= 17 latents/chunk + AudioVAE + StreamingMp4Muxer).
+int execute_multi_segment_decode_gpu(
+    const MultiDecodeRequest& req,
+    MultiDecodeResult* out_result = nullptr,
+    std::string* err = nullptr);
 
 }  // namespace r9700::app

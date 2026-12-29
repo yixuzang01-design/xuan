@@ -1,4 +1,5 @@
 #include "app/h3_twopass_orchestrator.hpp"
+#include "models/h3/h3_latent_relay.hpp"
 #include "codecs/video_vae/ref_media_io.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/safetensors_writer.hpp"
@@ -790,12 +791,15 @@ bool execute_parity_pipeline_plan(
 
         if (!plan.request.save_latent_path.empty()) {
             const std::string save_path = resolve_save_latent_output_path(plan.request);
-            H3TwoPassLatentBundle bundle{};
-            pack_twopass_latent_bundle(plan, out_result.stage_a, out_result.b1_video_latent, out_result.b1_audio_latent, bundle);
-            if (!H3CondIO::save_twopass_latent_bundle(save_path, bundle, err)) {
-                return false;
+            const bool is_v2_latent = (save_path.size() >= 7 && save_path.compare(save_path.size() - 7, 7, ".latent") == 0);
+            if (!is_v2_latent) {
+                H3TwoPassLatentBundle bundle{};
+                pack_twopass_latent_bundle(plan, out_result.stage_a, out_result.b1_video_latent, out_result.b1_audio_latent, bundle);
+                if (!H3CondIO::save_twopass_latent_bundle(save_path, bundle, err)) {
+                    return false;
+                }
+                out_result.saved_latent_path = save_path;
             }
-            out_result.saved_latent_path = save_path;
         }
     }
 
@@ -893,8 +897,77 @@ bool execute_parity_pipeline_plan(
         final_h = tp.stage2_height;
     }
 
-    // Stage D: Video VAE + Audio VAE + Streaming FFmpeg H.264+AAC MP4 Mux
-    {
+    // Route B .latent v2 container persistence on the final generated latent (B1 single-pass or B2 two-pass).
+    if (!plan.request.save_latent_path.empty()) {
+        const std::string save_path = resolve_save_latent_output_path(plan.request);
+        const bool is_v2_latent = (save_path.size() >= 7 && save_path.compare(save_path.size() - 7, 7, ".latent") == 0);
+        if (is_v2_latent) {
+            const std::array<int32_t, 4> v_sh{
+                static_cast<int32_t>(final_v_shape[1]),
+                static_cast<int32_t>(final_v_shape[2]),
+                static_cast<int32_t>(final_v_shape[3]),
+                static_cast<int32_t>(final_v_shape[4]),
+            };
+            const std::array<int32_t, 3> a_sh{
+                static_cast<int32_t>(val.audio_latent_shape[1]),
+                static_cast<int32_t>(val.audio_latent_shape[2]),
+                static_cast<int32_t>(val.audio_latent_shape[3]),
+            };
+            models::h3::H3LatentV2Metadata lmeta{};
+            lmeta.fps = 24;
+            lmeta.aud_hz = 40;
+            lmeta.pixel_frames = val.temporal.frame_count;
+            lmeta.seed = plan.is_twopass ? val.twopass_plan->stage2_seed : plan.request.seed;
+            lmeta.stage = plan.is_twopass ? "pass2" : "base";
+            lmeta.prompt_hash = out_result.stage_a.prompt_cache_key;
+            lmeta.rope_mode = models::h3::LatentRopeMode::SEGMENT_LOCAL;
+            if (!plan.request.extend_spec.empty()) {
+                models::h3::ExtendSliceSpec es{};
+                if (models::h3::parse_extend_slice_spec(plan.request.extend_spec, es, nullptr)) {
+                    lmeta.overlap_k_lat = es.aligned_k_lat;
+                    lmeta.sigma_floor = models::h3::AntiBurnConfig{}.sigma_prefix;
+                    models::h3::H3LatentSegmentInfo pinfo{};
+                    if (models::h3::probe_latent_segment(es.path, pinfo, nullptr)) {
+                        lmeta.segment_index = pinfo.header.segment_index + 1u;
+                        if (pinfo.header.aud_t > 0 && a_sh[2] > 0) {
+                            // Compute exact VideoVAE causal overlap_aud_lat when frames follow 17k+5,
+                            // else fall back to 4x causal formula.
+                            const int32_t delta_vt = v_sh[1] - es.aligned_k_lat;
+                            if (delta_vt > 0 && delta_vt % 5 == 0 && ((val.temporal.frame_count - 5) % 17 == 0)) {
+                                const int32_t delta_px = (delta_vt / 5) * 17;
+                                const int32_t delta_aud = static_cast<int32_t>(std::llrint(
+                                    static_cast<double>(delta_px) * static_cast<double>(lmeta.aud_hz) /
+                                    static_cast<double>(lmeta.fps)));
+                                lmeta.overlap_aud_lat = std::clamp<int32_t>(a_sh[2] - delta_aud, 0, a_sh[2] - 1);
+                            } else {
+                                lmeta.overlap_aud_lat = models::h3::relay_audio_latents_for_video_span(
+                                    es.aligned_k_lat, lmeta.fps, lmeta.aud_hz);
+                            }
+                        }
+                    }
+                    lmeta.parent_sha256 = models::h3::compute_file_sha256_streaming(es.path, nullptr);
+                }
+            }
+            if (!models::h3::write_latent_container_v2(
+                    save_path,
+                    final_video->data(), v_sh,
+                    (a_numel > 0 && final_audio && !final_audio->empty()) ? final_audio->data() : nullptr, a_sh,
+                    lmeta,
+                    models::h3::LatentPayloadDType::BF16,
+                    models::h3::LatentPayloadDType::F32,
+                    err)) {
+                return false;
+            }
+            out_result.saved_latent_path = save_path;
+            std::fprintf(stderr, "[ROUTE-B] Saved .latent v2: %s (vid=[%d,%d,%d,%d] aud=[%d,%d,%d] seg=%u ov_v=%d ov_a=%d)\n",
+                         save_path.c_str(), v_sh[0], v_sh[1], v_sh[2], v_sh[3],
+                         a_sh[0], a_sh[1], a_sh[2], lmeta.segment_index,
+                         lmeta.overlap_k_lat, lmeta.overlap_aud_lat);
+        }
+    }
+
+    // Stage D: Video VAE + Audio VAE + Streaming FFmpeg H.264+AAC MP4 Mux (skipped when --decode off)
+    if (plan.request.decode_enabled) {
         StageVmmScopeGuard vmm_guard{4, hooks, out_result};
         const auto t0 = std::chrono::steady_clock::now();
         VaeMuxInvokeContext d_ctx{final_w, final_h, val.temporal.frame_count, plan.is_twopass || val.sample_cfg.lock_audio,

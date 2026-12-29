@@ -1,5 +1,6 @@
 #include "app/h3_parity_cli_args.hpp"
 #include "models/h3/h3_cond_io.hpp"
+#include "models/h3/h3_latent_relay.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -202,7 +203,7 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--neg-text-len") return parse_i32(v, r.neg_text_len);
     if (f == "--denoise") return parse_f32(v, r.denoise);
     if (f == "--pass2-denoise") return parse_f32(v, r.pass2_denoise);
-    if (f == "--cfg") return parse_f32(v, r.cfg);
+    if (f == "--cfg") { r.cfg_explicit = true; return parse_f32(v, r.cfg); }
     if (f == "--pass2-cfg") return parse_f32(v, r.pass2_cfg);
     if (f == "--shift-v") return parse_f32(v, r.shift_v);
     if (f == "--shift-a") return parse_f32(v, r.shift_a);
@@ -293,6 +294,67 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
         if (v.empty()) { set_err(err, "empty --color-anchor-latent"); return false; }
         r.color_anchor_latent_path = std::string(v);
         return true;
+    }
+    if (f == "--extend") {
+        if (v.empty()) { set_err(err, "--extend requires <seg.latent[:K_lat][:at=idx][:tail|:head]>"); return false; }
+        ExtendSliceSpec parsed{};
+        if (!parse_extend_slice_spec(v, parsed, err)) return false;
+        if (parsed.was_auto_aligned && !parsed.warning_msg.empty()) {
+            std::fprintf(stderr, "[WARN] %s\n", parsed.warning_msg.c_str());
+        }
+        r.extend_spec = std::string(v);
+        return true;
+    }
+    if (f == "--decode") {
+        std::string dv = trim_copy(v);
+        std::transform(dv.begin(), dv.end(), dv.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (dv == "on" || dv == "1" || dv == "true") { r.decode_enabled = true; return true; }
+        if (dv == "off" || dv == "0" || dv == "false") { r.decode_enabled = false; return true; }
+        set_err(err, "--decode must be on or off");
+        return false;
+    }
+    if (f == "--canvas") {
+        if (v.empty()) { set_err(err, "--canvas requires a non-empty image path"); return false; }
+        r.canvas_path = std::string(v);
+        return true;
+    }
+    if (f == "--mask") {
+        std::string ms = trim_copy(v);
+        if (ms.empty()) { set_err(err, "--mask requires <path[:feather=px]>"); return false; }
+        int32_t feather = r.mask_feather_px;
+        const size_t colon = ms.rfind(':');
+        if (colon != std::string::npos && colon > 1 && colon + 1 < ms.size()) {
+            std::string_view suffix = std::string_view(ms).substr(colon + 1);
+            if (suffix.rfind("feather=", 0) == 0) {
+                suffix.remove_prefix(8);
+            }
+            int32_t parsed_f = -1;
+            if (parse_i32(suffix, parsed_f)) {
+                if (parsed_f < 0 || parsed_f > 256) {
+                    set_err(err, "--mask feather radius must be in [0, 256]");
+                    return false;
+                }
+                feather = parsed_f;
+                ms.resize(colon);
+            }
+        }
+        if (ms.empty()) { set_err(err, "--mask path is empty"); return false; }
+        r.mask_path = std::move(ms);
+        r.mask_feather_px = feather;
+        return true;
+    }
+    if (f == "--mask-feather") {
+        int32_t fv = 0;
+        if (!parse_i32(v, fv) || fv < 0 || fv > 256) {
+            set_err(err, "--mask-feather must be in [0, 256]");
+            return false;
+        }
+        r.mask_feather_px = fv;
+        return true;
+    }
+    if (f == "--dynamic-shift") {
+        r.dynamic_shift = (v == "1" || v == "true");
+        return v == "0" || v == "1" || v == "false" || v == "true";
     }
     if (f == "--color-anchor-beta") {
         float bv = 0.0f;
@@ -685,6 +747,14 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             continue;
         }
         if (a == "--no-dc-fbcache") { req.dc_fbcache = false; continue; }
+        if (a == "--dynamic-shift") {
+            req.dynamic_shift = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.dynamic_shift = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-dynamic-shift") { req.dynamic_shift = false; continue; }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -740,13 +810,19 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (k == "save_cond_path" || k == "save_cond") return std::string("--save-cond");
         if (k == "from_cond_path" || k == "from_cond") return std::string("--from-cond");
         if (k == "color_anchor_latent_path" || k == "color_anchor_latent") return std::string("--color-anchor-latent");
+        if (k == "extend_spec" || k == "extend") return std::string("--extend");
+        if (k == "decode_enabled" || k == "decode") return std::string("--decode");
+        if (k == "canvas_path" || k == "canvas") return std::string("--canvas");
+        if (k == "mask_path" || k == "mask") return std::string("--mask");
+        if (k == "mask_feather_px" || k == "mask_feather") return std::string("--mask-feather");
+        if (k == "dynamic_shift") return std::string("--dynamic-shift");
         for (char& ch : k) if (ch == '_') ch = '-';
         return "--" + k;
     };
     for (size_t idx = 0; idx < root.keys.size(); ++idx) {
         const std::string& k = root.keys[idx]; const JVal& v = root.vals[idx];
         if (v.k == JVal::Null) continue;
-        if (k == "mux_rgb24" || k == "pass2_curvature_grid" || k == "cfg_cache" || k == "dc_fbcache") {
+        if (k == "mux_rgb24" || k == "pass2_curvature_grid" || k == "cfg_cache" || k == "dc_fbcache" || k == "dynamic_shift") {
             if (v.k == JVal::Bool) {
                 push_opt(to_flag(k), v.b ? "1" : "0");
             } else if (v.k == JVal::Num && (v.n == 0.0 || v.n == 1.0)) {
@@ -799,9 +875,13 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
                     push_opt("--guide", std::to_string(static_cast<int32_t>(el.get("frame_idx")->n)) + ":" + el.get("path")->s + ":" + std::to_string(st));
                 } else { set_err(err, "bad guide entry"); return false; }
             }
-        } else if (k == "ref_images" || k == "ref_videos" || k == "ref_audios") {
+        } else if (k == "decode" || k == "decode_enabled") {
+            if (v.k == JVal::Bool) push_opt("--decode", v.b ? "on" : "off");
+            else if (v.k == JVal::Str) push_opt("--decode", v.s);
+            else { set_err(err, k + " must be bool or on/off string"); return false; }
+        } else if (k == "ref_images" || k == "refs" || k == "ref_videos" || k == "ref_audios") {
             if (v.k != JVal::Arr) { set_err(err, k + " must be array"); return false; }
-            std::string rf = k == "ref_images" ? "--ref-image" : (k == "ref_videos" ? "--ref-video" : "--ref-audio");
+            std::string rf = (k == "ref_images" || k == "refs") ? "--ref-image" : (k == "ref_videos" ? "--ref-video" : "--ref-audio");
             for (const auto& el : v.a) { if (el.k != JVal::Str) return false; push_opt(rf, el.s); }
         } else {
             set_err(err, "unsupported JSON field: " + k); return false;
@@ -892,6 +972,34 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     bool has_guides = !req.first_frame_path.empty() || !req.last_frame_path.empty() || !req.guides.empty();
     bool has_refs = !req.ref_images.empty() || !req.ref_videos.empty() || !req.ref_audios.empty();
     if (!req.mode_explicit) req.mode = has_guides ? H3GenerationMode::FL2VA : (has_refs ? H3GenerationMode::Ref2VA : H3GenerationMode::T2VA);
+    if (req.mode == H3GenerationMode::H3Image) {
+        if (!req.width_explicit && !req.height_explicit) { req.width = 1920; req.height = 1088; }
+        if (!req.steps_explicit) { req.steps = 6; }
+        if (!req.dense_steps_explicit) { req.dense_steps = req.steps; }
+        req.frames = 1;
+        if (req.ref_images.size() > 3) {
+            set_err(err, "H3-Image supports at most 3 --ref images (got " + std::to_string(req.ref_images.size()) + ")");
+            return false;
+        }
+        if (req.canvas_path.empty() != req.mask_path.empty()) {
+            set_err(err, "H3-Image masked inpainting requires both --canvas and --mask");
+            return false;
+        }
+        if (!std::isfinite(req.denoise) || req.denoise <= 0.0f || req.denoise > 1.0f) {
+            set_err(err, "H3-Image --denoise must be in (0.0, 1.0]");
+            return false;
+        }
+    }
+    if (!req.extend_spec.empty()) {
+        if (req.mode == H3GenerationMode::H3Image) {
+            set_err(err, "--extend is only supported for video generation modes");
+            return false;
+        }
+        ExtendSliceSpec ext_check{};
+        if (!parse_extend_slice_spec(req.extend_spec, ext_check, err)) {
+            return false;
+        }
+    }
     if (req.mode != H3GenerationMode::H3Image && !is_strict_h3_video_frame_count(req.frames)) {
         set_err(err, "video frames must satisfy 17k + 5 >= 5 (got " + std::to_string(req.frames) + ")"); return false;
     }
@@ -1090,7 +1198,7 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         {H3PipelineStageId::StageB1_Pass1DiT, "B1", "StageB1_Pass1DiT", !from_latent, 22900.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageC_LatentUpscale3D, "C", "StageC_LatentUpscale3D", is_tp, 23900.0, kParityVmmPostFreeGateMiB},
         {H3PipelineStageId::StageB2_Pass2DiT, "B2", "StageB2_Pass2DiT", is_tp, b2_est_mib, kParityVmmPostFreeGateMiB},
-        {H3PipelineStageId::StageD_DecodeMux, "D", "StageD_DecodeMux", true, 7400.0, kParityVmmPostFreeGateMiB},
+        {H3PipelineStageId::StageD_DecodeMux, "D", "StageD_DecodeMux", req.decode_enabled, 7400.0, kParityVmmPostFreeGateMiB},
     }, is_tp};
     return true;
 }
@@ -1149,6 +1257,19 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
     }
     if (!r.color_anchor_latent_path.empty()) {
         os << ",\"color_anchor_latent_path\":\"" << json_esc(r.color_anchor_latent_path) << "\"";
+    }
+    if (!r.extend_spec.empty()) {
+        os << ",\"extend_spec\":\"" << json_esc(r.extend_spec) << "\"";
+    }
+    os << ",\"decode_enabled\":" << (r.decode_enabled ? "true" : "false");
+    if (!r.canvas_path.empty()) {
+        os << ",\"canvas_path\":\"" << json_esc(r.canvas_path) << "\"";
+    }
+    if (!r.mask_path.empty()) {
+        os << ",\"mask_path\":\"" << json_esc(r.mask_path) << "\",\"mask_feather_px\":" << r.mask_feather_px;
+    }
+    if (r.dynamic_shift) {
+        os << ",\"dynamic_shift\":true";
     }
     if (v.twopass_plan.has_value()) {
         const auto& tp = *v.twopass_plan;

@@ -93,7 +93,8 @@ private:
     H3AdalnPrecomputeStats stats_{};
 };
 
-// Pruned AdaLN small-dim projection kernel: out[m, n] = silu(t_emb[m, :]) @ W[n, :]^T + bias[n]
+// Pruned AdaLN small-dim projection kernel:
+//   out[m, n] = (apply_silu ? silu(t_emb[m, :]) : t_emb[m, :]) @ W[n, :]^T + bias[n]
 // Supports W/bias in BF16, F16, or F32 (DType enum from r9700/types.hpp).
 hipError_t launch_pruned_adaln_linear_bf16(
     const __hip_bfloat16* t_emb_dev, // [M_all, in_dim]
@@ -105,6 +106,7 @@ hipError_t launch_pruned_adaln_linear_bf16(
     int32_t M_all,
     int32_t in_dim,
     int32_t out_features,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool apply_silu = true);
 
 } // namespace r9700::models::h3

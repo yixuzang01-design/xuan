@@ -5,6 +5,8 @@
 #include "app/h3_release_manifest.hpp"
 #include "codecs/audio_vae/audio_vae.hpp"
 #include "codecs/audio_vae/audio_vae_encoder_gpu.hpp"
+#include "codecs/image_vae/h3_image_vae.hpp"
+#include "codecs/qwen3vl/h3_ref_image_packer.hpp"
 #include "codecs/qwen3vl/qwen3vl_encoder.hpp"
 #include "codecs/qwen3vl/qwen3vl_prompt_cache.hpp"
 #include "codecs/upscaler_3d/upscaler_3d.hpp"
@@ -12,9 +14,12 @@
 #include "codecs/video_vae/ref_media_io.hpp"
 #include "codecs/video_vae/video_vae_encoder_gpu.hpp"
 #include "codecs/video_vae/video_vae_gpu.hpp"
+#include "kernels/tensor_blend.hpp"
 #include "models/h3/h3_cond_assembler.hpp"
 #include "models/h3/h3_controlnet_gpu.hpp"
 #include "models/h3/h3_controlnet_prep.hpp"
+#include "models/h3/h3_image_pipeline.hpp"
+#include "models/h3/h3_latent_relay.hpp"
 #include "models/h3/h3_model.hpp"
 #include "r9700/paths.hpp"
 #include "r9700/pinned_copy.hpp"
@@ -49,6 +54,7 @@ struct ResolvedParityPaths {
     std::string video_vae_enc_path;
     std::string video_vae_dec_path;
     std::string audio_vae_path;
+    std::string image_vae_path;
 };
 
 std::string resolve_tokenizer_dir(const ParityCliRequest& req, const std::string& models_dir) {
@@ -101,6 +107,8 @@ ResolvedParityPaths resolve_live_paths(const ParityCliRequest& req) {
                                                 : "vae/minimax_h3_video_vae_fp16.safetensors")).string();
     p.audio_vae_path = !req.audio_vae_path.empty()
         ? req.audio_vae_path : (base / "vae/minimax_h3_audio_vae_fp32.safetensors").string();
+    p.image_vae_path = !req.image_vae_path.empty()
+        ? req.image_vae_path : (base / "vae/minimax_h3_image_vae_fp16.safetensors").string();
     return p;
 }
 
@@ -232,6 +240,7 @@ struct ParityWarmContext::Impl {
     std::unique_ptr<codecs::qwen3vl::Qwen3VLPromptCache> prompt_cache;
     std::unique_ptr<H3Model> resident_dit;
     uint64_t resident_dit_bytes = 0;
+    H3StageManager stage_manager{};
 
     codecs::qwen3vl::Qwen3VLPromptCache* ensure_prompt_cache(const std::string& dir) {
         if (opts.no_prompt_cache || dir.empty()) return nullptr;
@@ -264,6 +273,29 @@ ParityWarmContext::ParityWarmContext(Options opts) : impl_(std::make_unique<Impl
             impl_->resolved_cache_dir = r9700::default_cache_dir("prompt_cache").string();
         }
     }
+    StageResidencyPolicy sp{};
+    sp.allow_dit_image_residency = impl_->opts.resident_dit;
+    sp.allow_dit_video_residency = impl_->opts.resident_dit;
+    sp.max_post_free_leak_mib = kParityVmmPostFreeGateMiB;
+    StageTeardownHooks sh{};
+    sh.sync_device = [](std::string* err) {
+        (void)sync_persistent_streams();
+        if (hipDeviceSynchronize() != hipSuccess) {
+            if (err) *err = "hipDeviceSynchronize failed in H3StageManager teardown";
+            return false;
+        }
+        return true;
+    };
+    sh.release_vmm_blocks = [impl = impl_.get()]() {
+        impl->release_dit();
+        gpu_backend_vmm_pool().release_stage();
+        (void)hipDeviceGraphMemTrim(0);
+    };
+    sh.query_vram_used_bytes = []() { return gpu_backend_read_vram_bytes(); };
+    sh.query_vram_baseline_bytes = []() { return gpu_backend_vram_base_bytes(); };
+    sh.query_pf_count = []() { return gpu_backend_read_pf_count(); };
+    impl_->stage_manager.set_policy(sp);
+    impl_->stage_manager.set_hooks(std::move(sh));
 }
 
 ParityWarmContext::~ParityWarmContext() {
@@ -283,7 +315,12 @@ bool ParityWarmContext::prewarm_tokenizer(std::string* err) {
 }
 
 void ParityWarmContext::release_gpu_residency() noexcept {
-    if (impl_) impl_->release_dit();
+    if (!impl_) return;
+    if (impl_->stage_manager.current_stage() != ActiveStage::IDLE) {
+        (void)impl_->stage_manager.release_to_idle(nullptr, nullptr);
+    } else {
+        impl_->release_dit();
+    }
 }
 
 bool ParityWarmContext::resident_dit_enabled() const noexcept {
@@ -305,6 +342,16 @@ bool ParityWarmContext::prompt_cache_enabled() const noexcept {
 const std::string& ParityWarmContext::prompt_cache_dir() const noexcept {
     static const std::string kEmpty;
     return impl_ ? impl_->resolved_cache_dir : kEmpty;
+}
+
+std::string ParityWarmContext::stage_status_json() const {
+    if (!impl_) return "{}";
+    return impl_->stage_manager.status_json();
+}
+
+std::string ParityWarmContext::active_dit_model_path() const {
+    if (!impl_ || !impl_->resident_dit || !impl_->resident_dit->weights_loaded()) return {};
+    return impl_->resident_dit->loaded_model_path();
 }
 
 namespace {
@@ -423,6 +470,9 @@ bool encode_qwen_prompts_gpu(
             io_cond.neg_text_dim = neg_cached.hidden_size;
             io_cond.neg_text_token_tags = neg_ep->token_tags;
             io_cond.neg_text_embed_bf16 = std::move(neg_cached.text_embeds_bf16);
+        }
+        if (warm_ctx && !pos_key.empty()) {
+            warm_ctx->impl()->stage_manager.record_cond_cache_access(pos_key);
         }
         if (telem) telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
         return true;
@@ -951,13 +1001,61 @@ bool encode_controlnet_latent_for_canvas(
     return true;
 }
 
+struct RouteBExtendPrefix {
+    bool active = false;
+    ExtendSliceSpec spec{};
+    H3LatentSegmentInfo info{};
+    std::vector<float> vid_prefix;
+    std::array<int32_t, 4> vid_shape{0, 0, 0, 0}; // [C, K_lat, H_lat, W_lat]
+    std::vector<float> aud_prefix;
+    std::array<int32_t, 3> aud_shape{0, 0, 0};    // [C_a, stereo, K_aud]
+    AntiBurnConfig anti_burn{};
+};
+
+std::vector<float> downsample_video_prefix_2x_f32(
+    const float* src,
+    int32_t c,
+    int32_t t,
+    int32_t src_h,
+    int32_t src_w,
+    int32_t dst_h,
+    int32_t dst_w)
+{
+    std::vector<float> dst(static_cast<size_t>(c) * t * dst_h * dst_w, 0.0f);
+    for (int32_t ch = 0; ch < c; ++ch) {
+        for (int32_t ti = 0; ti < t; ++ti) {
+            const float* s_plane = src + (static_cast<size_t>(ch) * t + ti) * static_cast<size_t>(src_h) * src_w;
+            float* d_plane = dst.data() + (static_cast<size_t>(ch) * t + ti) * static_cast<size_t>(dst_h) * dst_w;
+            for (int32_t y = 0; y < dst_h; ++y) {
+                const int32_t y0 = std::min(src_h - 1, (y * src_h) / dst_h);
+                const int32_t y1 = std::min(src_h, std::max(y0 + 1, ((y + 1) * src_h) / dst_h));
+                for (int32_t x = 0; x < dst_w; ++x) {
+                    const int32_t x0 = std::min(src_w - 1, (x * src_w) / dst_w);
+                    const int32_t x1 = std::min(src_w, std::max(x0 + 1, ((x + 1) * src_w) / dst_w));
+                    double sum = 0.0;
+                    int cnt = 0;
+                    for (int32_t sy = y0; sy < y1; ++sy) {
+                        for (int32_t sx = x0; sx < x1; ++sx) {
+                            sum += static_cast<double>(s_plane[static_cast<size_t>(sy) * src_w + sx]);
+                            ++cnt;
+                        }
+                    }
+                    d_plane[static_cast<size_t>(y) * dst_w + x] = cnt > 0 ? static_cast<float>(sum / cnt) : 0.0f;
+                }
+            }
+        }
+    }
+    return dst;
+}
+
 TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
     Tier1BridgeResult* trace_sink,
     std::shared_ptr<LiveParityTelemetry> telem,
     std::shared_ptr<SharedDitResidency> dit_residency = nullptr,
     ParityWarmContext* warm_ctx = nullptr,
     VideoEncodeFn control_video_encode_fn = nullptr,
-    VideoControlEncodeU8Fn control_video_encode_u8_fn = nullptr) {
+    VideoControlEncodeU8Fn control_video_encode_u8_fn = nullptr,
+    std::shared_ptr<RouteBExtendPrefix> extend_ctx = nullptr) {
     TwoPassBackendHooks hooks{};
     hooks.max_allowed_post_free_delta_mib = kParityVmmPostFreeGateMiB;
     if (!dit_residency) {
@@ -1394,7 +1492,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.run_dit_pass = [trace_sink, telem, dit_residency](
+    hooks.run_dit_pass = [trace_sink, telem, dit_residency, warm_ctx, extend_ctx](
         const FullModeExecutionPlan& plan, const DitPassInvokeContext& ctx, DitPassResult& out_res, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -1655,6 +1753,13 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                      lo.cube_sparse ? 1 : 0, lo.sink_decouple ? 1 : 0,
                      lo.outlier_layer_protect ? 1 : 0);
 
+        if (warm_ctx && warm_ctx->impl()) {
+            StageTransitionRecord trec{};
+            if (!warm_ctx->impl()->stage_manager.transition_to(ActiveStage::DIT_VIDEO, paths.dit_path, &trec, err)) {
+                dit_residency->release_all();
+                return false;
+            }
+        }
         H3Model* model_ptr = &dit_residency->ensure_model();
         if (model_ptr->weights_loaded() && model_ptr->loaded_model_path() != paths.dit_path) {
             dit_residency->release_all();
@@ -2107,6 +2212,172 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (ok) {
                 out_res.video_latent = std::move(video_x);
             }
+        } else if (extend_ctx && extend_ctx->active && extend_ctx->vid_shape[1] > 0 && extend_ctx->vid_shape[1] < vt) {
+            // Route B Three-in-One Anti-Burn continuation loop:
+            // (1) PrefixStream soft noise anchor (sigma_pre in [0.035, 0.050])
+            // (2) Segment-local temporal RoPE [0, vt) (already built into cond_pkg)
+            // (3) Cosine-squared overlap blend performed downstream in stitch/decode
+            const int32_t vc = static_cast<int32_t>(ctx.video_shape[1]);
+            const int32_t k_vid = extend_ctx->vid_shape[1];
+            const int32_t ac = (at > 0) ? static_cast<int32_t>(ctx.audio_shape[1]) : 0;
+            const int32_t as = (at > 0) ? static_cast<int32_t>(ctx.audio_shape[2]) : 0;
+            const int32_t k_aud = (at > 0 && extend_ctx->aud_shape[2] > 0)
+                ? std::min(at, extend_ctx->aud_shape[2])
+                : 0;
+            const bool need_ds = (lh != extend_ctx->vid_shape[2] || lw != extend_ctx->vid_shape[3]);
+            std::vector<float> ds_vid_prefix;
+            const float* vid_anc_ptr = extend_ctx->vid_prefix.data();
+            if (need_ds) {
+                ds_vid_prefix = downsample_video_prefix_2x_f32(
+                    extend_ctx->vid_prefix.data(), vc, k_vid,
+                    extend_ctx->vid_shape[2], extend_ctx->vid_shape[3], lh, lw);
+                vid_anc_ptr = ds_vid_prefix.data();
+            }
+            const size_t vid_pre_elems = static_cast<size_t>(vc) * k_vid * lh * lw;
+            const size_t aud_pre_elems = (k_aud > 0) ? (static_cast<size_t>(ac) * as * k_aud) : 0ULL;
+            std::vector<float> v_eps_pre, a_eps_pre;
+            generate_deterministic_prefix_noise(
+                ctx.seed, extend_ctx->anti_burn.prefix_noise_seed_offset, vid_pre_elems, v_eps_pre);
+            if (aud_pre_elems > 0) {
+                generate_deterministic_prefix_noise(
+                    ctx.seed, extend_ctx->anti_burn.prefix_noise_seed_offset + 1009LL, aud_pre_elems, a_eps_pre);
+            }
+
+            H3DualPassScheduleTable ext_sched{};
+            if (!H3DualPassScheduler::build_schedule(run_cfg, ext_sched, err)) {
+                dit_residency->release_all();
+                return false;
+            }
+            std::vector<float> video_x(ctx.video_numel, 0.0f);
+            std::vector<float> audio_x(ctx.audio_numel, 0.0f);
+            const bool partial_denoise = (run_cfg.denoise < 0.9999f);
+            if (partial_denoise && ctx.video_init != nullptr) {
+                const double sv0 = static_cast<double>(ext_sched.sigmas_v.front());
+                const double omv = 1.0 - sv0;
+                for (size_t i = 0; i < ctx.video_numel; ++i) {
+                    video_x[i] = static_cast<float>(sv0 * v_noise[i] + omv * ctx.video_init[i]);
+                }
+            } else {
+                std::memcpy(video_x.data(), v_noise.data(), ctx.video_numel * sizeof(float));
+            }
+            if (ctx.audio_numel > 0) {
+                if (run_cfg.lock_audio && ctx.audio_init != nullptr) {
+                    std::memcpy(audio_x.data(), ctx.audio_init, ctx.audio_numel * sizeof(float));
+                } else if (partial_denoise && ctx.audio_init != nullptr) {
+                    const double sa0 = static_cast<double>(ext_sched.sigmas_a.front());
+                    const double oma = 1.0 - sa0;
+                    for (size_t i = 0; i < ctx.audio_numel; ++i) {
+                        audio_x[i] = static_cast<float>(sa0 * a_noise[i] + oma * ctx.audio_init[i]);
+                    }
+                } else {
+                    std::memcpy(audio_x.data(), a_noise.data(), ctx.audio_numel * sizeof(float));
+                }
+            }
+
+            ok = apply_prefix_soft_anchor_step(
+                video_x.data(), vid_anc_ptr, v_eps_pre.data(),
+                vc, vt, k_vid, lh * lw, ext_sched.sigmas_v.front(), extend_ctx->anti_burn, err);
+            if (ok && !run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0) {
+                ok = apply_prefix_soft_anchor_step(
+                    audio_x.data(), extend_ctx->aud_prefix.data(), a_eps_pre.data(),
+                    ac * as, at, k_aud, 1, ext_sched.sigmas_a.front(), extend_ctx->anti_burn, err);
+            }
+            std::fprintf(stderr,
+                         "[ROUTE-B-EXTEND] Stage=%s K_lat=%d/%d K_aud=%d/%d sigma_pre=%.3f steps=%d (local RoPE [0,%d))\n",
+                         ctx.stage_code.c_str(), k_vid, vt, k_aud, at,
+                         extend_ctx->anti_burn.sigma_prefix, run_cfg.steps, vt);
+
+            std::vector<float> vv_cond(ctx.video_numel, 0.0f), vv_uncond;
+            std::vector<float> va_cond(ctx.audio_numel, 0.0f), va_uncond;
+            const bool need_hist = (run_cfg.use_unipc || run_cfg.use_abm32);
+            std::vector<float> v_h1(need_hist ? ctx.video_numel : 0, 0.0f);
+            std::vector<float> v_h2(need_hist ? ctx.video_numel : 0, 0.0f);
+            std::vector<float> a_h1((need_hist && !run_cfg.lock_audio) ? ctx.audio_numel : 0, 0.0f);
+            std::vector<float> a_h2((need_hist && !run_cfg.lock_audio) ? ctx.audio_numel : 0, 0.0f);
+
+            for (const auto& sp : ext_sched.steps) {
+                if (!ok) break;
+                if (sp.step < 0 || sp.step >= static_cast<int32_t>(t_sched.step_maps.size())) {
+                    if (err) *err = "Route B extend step index out of range";
+                    ok = false;
+                    break;
+                }
+                H3StepContext sctx{};
+                sctx.step = sp.step;
+                sctx.total_steps = run_cfg.steps;
+                sctx.use_spark = sp.use_spark;
+                sctx.spark_topk = (sp.step < static_cast<int32_t>(run_cfg.spark_topk_per_step.size()))
+                    ? run_cfg.spark_topk_per_step[static_cast<size_t>(sp.step)]
+                    : run_cfg.spark_topk;
+                sctx.lock_audio = run_cfg.lock_audio;
+                sctx.reuse_kv = false;
+                sctx.tmap = t_sched.step_maps[static_cast<size_t>(sp.step)];
+
+                float* ax_ptr = ctx.audio_numel > 0 ? audio_x.data() : nullptr;
+                float* vac_ptr = (!run_cfg.lock_audio && ctx.audio_numel > 0) ? va_cond.data() : nullptr;
+                if (!model.run_step_branch(sctx, false, video_x.data(), ax_ptr, vv_cond.data(), vac_ptr, err)) {
+                    ok = false;
+                    break;
+                }
+                ++out_res.cond_evals;
+                ++out_res.model_evals;
+                if (sp.need_uncond_pass) {
+                    vv_uncond.resize(ctx.video_numel);
+                    if (vac_ptr) va_uncond.resize(ctx.audio_numel);
+                    if (!model.run_step_branch(sctx, true, video_x.data(), ax_ptr,
+                                               vv_uncond.data(), vac_ptr ? va_uncond.data() : nullptr, err)) {
+                        ok = false;
+                        break;
+                    }
+                    ++out_res.uncond_evals;
+                    ++out_res.model_evals;
+                    const float cfg_s = run_cfg.cfg_scale;
+                    for (size_t i = 0; i < ctx.video_numel; ++i) {
+                        vv_cond[i] = vv_uncond[i] + cfg_s * (vv_cond[i] - vv_uncond[i]);
+                    }
+                    if (vac_ptr) {
+                        for (size_t i = 0; i < ctx.audio_numel; ++i) {
+                            va_cond[i] = va_uncond[i] + cfg_s * (va_cond[i] - va_uncond[i]);
+                        }
+                    }
+                }
+                if (run_cfg.use_unipc) {
+                    const auto& ucv = ext_sched.unipc_sched.steps[static_cast<size_t>(sp.step)].video;
+                    if (ucv.reset_history && sp.step > 0) { std::fill(v_h1.begin(), v_h1.end(), 0.0f); std::fill(v_h2.begin(), v_h2.end(), 0.0f); }
+                    unipc_step_host(video_x.data(), vv_cond.data(), v_h1.data(), v_h2.data(), ctx.video_numel, ucv, nullptr, true);
+                    if (vac_ptr) {
+                        const auto& uca = ext_sched.unipc_sched.steps[static_cast<size_t>(sp.step)].audio;
+                        if (uca.reset_history && sp.step > 0) { std::fill(a_h1.begin(), a_h1.end(), 0.0f); std::fill(a_h2.begin(), a_h2.end(), 0.0f); }
+                        unipc_step_host(audio_x.data(), va_cond.data(), a_h1.data(), a_h2.data(), ctx.audio_numel, uca, nullptr, true);
+                    }
+                } else if (run_cfg.use_abm32) {
+                    const auto& acv = ext_sched.abm32_sched.steps[static_cast<size_t>(sp.step)].video;
+                    if (acv.reset_history && sp.step > 0) { std::fill(v_h1.begin(), v_h1.end(), 0.0f); std::fill(v_h2.begin(), v_h2.end(), 0.0f); }
+                    abm32_step_host(video_x.data(), vv_cond.data(), v_h1.data(), v_h2.data(), ctx.video_numel, acv, nullptr);
+                    if (vac_ptr) {
+                        const auto& aca = ext_sched.abm32_sched.steps[static_cast<size_t>(sp.step)].audio;
+                        if (aca.reset_history && sp.step > 0) { std::fill(a_h1.begin(), a_h1.end(), 0.0f); std::fill(a_h2.begin(), a_h2.end(), 0.0f); }
+                        abm32_step_host(audio_x.data(), va_cond.data(), a_h1.data(), a_h2.data(), ctx.audio_numel, aca, nullptr);
+                    }
+                } else {
+                    euler_step_av(video_x.data(), vv_cond.data(), ctx.video_numel,
+                                  sp.sigma_v, sp.sigma_v_next,
+                                  ax_ptr, vac_ptr, ctx.audio_numel,
+                                  sp.sigma_a, sp.sigma_a_next, run_cfg.lock_audio);
+                }
+                ok = apply_prefix_soft_anchor_step(
+                    video_x.data(), vid_anc_ptr, v_eps_pre.data(),
+                    vc, vt, k_vid, lh * lw, sp.sigma_v_next, extend_ctx->anti_burn, err);
+                if (ok && !run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0) {
+                    ok = apply_prefix_soft_anchor_step(
+                        audio_x.data(), extend_ctx->aud_prefix.data(), a_eps_pre.data(),
+                        ac * as, at, k_aud, 1, sp.sigma_a_next, extend_ctx->anti_burn, err);
+                }
+            }
+            if (ok) {
+                out_res.video_latent = std::move(video_x);
+                out_res.audio_latent = std::move(audio_x);
+            }
         } else {
             ok = model.sample_mode_runtime(
                 run_cfg, t_sched, v_noise.data(), ctx.video_init, out_res.video_latent.data(),
@@ -2369,6 +2640,626 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
     return hooks;
 }
 
+int execute_h3_image_gpu_render(
+    const FullModeExecutionPlan& in_plan,
+    Tier1BridgeResult* out_result,
+    std::string* err,
+    ParityWarmContext* warm_ctx)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto t_total0 = Clock::now();
+    if (!gpu_backend_ensure_baseline(err)) return 1;
+    const int64_t pf_before_all = gpu_backend_read_pf_count();
+
+    FullModeExecutionPlan plan = in_plan;
+    const auto paths = resolve_live_paths(plan.request);
+    const auto& req = plan.request;
+    const int32_t target_w = plan.validated.aligned_width;
+    const int32_t target_h = plan.validated.aligned_height;
+
+    // 1) Pre-flight: header-only H3-Image DiT probe (full unpruned AdaLN & zero INT4) + Image VAE probe
+    H3ImageCheckpointProbe img_probe{};
+    if (!probe_h3_image_checkpoint(paths.dit_path, img_probe, err)) {
+        return 1;
+    }
+    image_vae::H3ImageVAE img_vae;
+    if (!img_vae.load_and_probe(paths.image_vae_path, err)) {
+        return 1;
+    }
+    const int32_t sc = std::max<int32_t>(1, img_vae.config().patch_size);
+    const int32_t lat_c = std::max<int32_t>(1, img_vae.config().z_channels > 0 ? img_vae.config().z_channels : img_vae.config().embed_dim);
+    if ((target_h % sc) != 0 || (target_w % sc) != 0) {
+        if (err) {
+            *err = "H3-Image target dimensions must be divisible by probed Image VAE spatial compression (" +
+                   std::to_string(sc) + ")";
+        }
+        return 1;
+    }
+    const int32_t lat_h = target_h / sc;
+    const int32_t lat_w = target_w / sc;
+    const size_t video_numel = static_cast<size_t>(lat_c) * static_cast<size_t>(lat_h) * static_cast<size_t>(lat_w);
+    const bool use_cfg = (req.cfg > 1.0f);
+    const bool has_mask_inpaint = !req.canvas_path.empty() && !req.mask_path.empty();
+    if (req.ref_images.size() > static_cast<size_t>(H3ImageRequest::kMaxRefImages)) {
+        if (err) *err = "H3-Image supports at most 3 --ref images";
+        return 1;
+    }
+
+    auto telem = std::make_shared<LiveParityTelemetry>();
+    auto dit_residency = std::make_shared<SharedDitResidency>();
+    dit_residency->warm_ctx = warm_ctx;
+    struct ImgCleanupGuard {
+        std::shared_ptr<SharedDitResidency> res;
+        ~ImgCleanupGuard() {
+            if (res && !res->persist_across_jobs()) {
+                res->release_all();
+            }
+        }
+    } cleanup_guard{dit_residency};
+
+    hipStream_t s = gpu_backend_compute_stream();
+    if (s == nullptr) {
+        if (err) *err = "Persistent compute stream is null in execute_h3_image_gpu_render";
+        return 1;
+    }
+    VmmPool& pool = gpu_backend_vmm_pool();
+
+    // ================= Stage A: Qwen3-VL Text/Vision + Image VAE Ref/Canvas Encode =================
+    const auto t_a0 = Clock::now();
+    const int64_t pf_a0 = gpu_backend_read_pf_count();
+
+    codecs::qwen3vl::QwenBPETokenizer local_tok;
+    const codecs::qwen3vl::QwenBPETokenizer* tok_ptr = nullptr;
+    if (warm_ctx && warm_ctx->impl()) {
+        auto* wimpl = warm_ctx->impl();
+        if (!wimpl->tokenizer.is_loaded() || wimpl->resolved_tokenizer_dir != paths.tokenizer_dir) {
+            if (!wimpl->tokenizer.load(paths.tokenizer_dir, true, err)) return 1;
+            wimpl->resolved_tokenizer_dir = paths.tokenizer_dir;
+        }
+        tok_ptr = &wimpl->tokenizer;
+    } else {
+        if (!local_tok.load(paths.tokenizer_dir, true, err)) return 1;
+        tok_ptr = &local_tok;
+    }
+    const auto& tok = *tok_ptr;
+
+    std::vector<video_vae::LoadedRgbImage> loaded_refs(req.ref_images.size());
+    std::vector<video_vae::LoadedRgbImage> qwen_resized_refs(req.ref_images.size());
+    std::vector<codecs::qwen3vl::H3RefConditionInput> ref_items;
+    ref_items.reserve(req.ref_images.size());
+    for (size_t i = 0; i < req.ref_images.size(); ++i) {
+        if (!video_vae::load_image_rgb_f32_ffmpeg(req.ref_images[i], loaded_refs[i], err)) return 1;
+        // Qwen3-VL 32B uses patch_size=16 * merge_size=2 = 32px grid; cap equiv area at 1024x1024.
+        const auto [qh, qw] = codecs::qwen3vl::compute_qwen_aligned_dims(
+            loaded_refs[i].height, loaded_refs[i].width, 1024, 32);
+        if (qh == loaded_refs[i].height && qw == loaded_refs[i].width) {
+            qwen_resized_refs[i] = loaded_refs[i];
+        } else {
+            if (!video_vae::resize_rgb_hwc_lanczos_f32(loaded_refs[i], qw, qh, qwen_resized_refs[i], err)) return 1;
+        }
+        codecs::qwen3vl::H3RefConditionInput rci{};
+        rci.kind = codecs::qwen3vl::H3RefKind::Image;
+        rci.rgb_hwc = qwen_resized_refs[i].rgb_hwc.data();
+        rci.num_frames = 1;
+        rci.height = qwen_resized_refs[i].height;
+        rci.width = qwen_resized_refs[i].width;
+        rci.channels = 3;
+        ref_items.push_back(rci);
+    }
+
+    const auto pos_ep = tok.encode_h3(req.prompt, ref_items);
+    codecs::qwen3vl::H3EncodedPrompt neg_ep{};
+    if (use_cfg) {
+        neg_ep = tok.encode_h3(req.negative_prompt, {});
+    }
+    StageACondArtifacts io_cond{};
+    if (!encode_qwen_prompts_gpu(
+            req, paths.qwen_path, pos_ep, use_cfg ? &neg_ep : nullptr, io_cond, telem.get(), warm_ctx, err)) {
+        return 1;
+    }
+
+    // Encode --ref and/or --canvas via H3ImageVAE GPU tiled encoder
+    std::vector<std::vector<float>> ref_latents;
+    std::vector<std::pair<int32_t, int32_t>> ref_lat_shapes;
+    std::vector<float> z_canvas_clean;
+    std::vector<uint8_t> canvas_rgb24_u8;
+    std::vector<float> m_px;
+
+    auto hwc01_to_chw_neg1_1 = [](const float* hwc, int32_t h, int32_t w) {
+        const size_t hw = static_cast<size_t>(h) * static_cast<size_t>(w);
+        std::vector<float> chw(3ULL * hw);
+        for (size_t i = 0; i < hw; ++i) {
+            chw[i] = hwc[i * 3ULL + 0] * 2.0f - 1.0f;
+            chw[hw + i] = hwc[i * 3ULL + 1] * 2.0f - 1.0f;
+            chw[2ULL * hw + i] = hwc[i * 3ULL + 2] * 2.0f - 1.0f;
+        }
+        return chw;
+    };
+
+    if (!loaded_refs.empty() || !req.canvas_path.empty()) {
+        if (warm_ctx && warm_ctx->dit_currently_resident()) {
+            size_t free_b = 0, total_b = 0;
+            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
+                warm_ctx->release_gpu_residency();
+            }
+        }
+        bool enc_ok = img_vae.stage_encoder_to_vmm(pool, 256, 256, s, err);
+        if (enc_ok) {
+            for (size_t i = 0; i < loaded_refs.size(); ++i) {
+                const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
+                    loaded_refs[i].height, loaded_refs[i].width, 32, std::min(1024, std::max(target_h, target_w)));
+                video_vae::LoadedRgbImage rsz{};
+                if (vh == loaded_refs[i].height && vw == loaded_refs[i].width) {
+                    rsz = loaded_refs[i];
+                } else if (!video_vae::resize_rgb_hwc_lanczos_f32(loaded_refs[i], vw, vh, rsz, err)) {
+                    enc_ok = false;
+                    break;
+                }
+                const std::vector<float> chw = hwc01_to_chw_neg1_1(rsz.rgb_hwc.data(), vh, vw);
+                std::vector<float> rlat;
+                if (!img_vae.encode_gpu(chw.data(), vh, vw, rlat, false, false, nullptr, true, s, err)) {
+                    enc_ok = false;
+                    break;
+                }
+                ref_lat_shapes.emplace_back(vh / sc, vw / sc);
+                ref_latents.push_back(std::move(rlat));
+            }
+        }
+        if (enc_ok && !req.canvas_path.empty()) {
+            video_vae::LoadedRgbImage canvas_raw{}, canvas_fit{};
+            if (!video_vae::load_image_rgb_f32_ffmpeg(req.canvas_path, canvas_raw, err)) {
+                enc_ok = false;
+            } else {
+                if (canvas_raw.width == target_w && canvas_raw.height == target_h) {
+                    canvas_fit = std::move(canvas_raw);
+                } else if (!video_vae::resize_rgb_hwc_lanczos_f32(canvas_raw, target_w, target_h, canvas_fit, err)) {
+                    enc_ok = false;
+                }
+            }
+            if (enc_ok) {
+                const size_t rgb_elems = static_cast<size_t>(target_h) * static_cast<size_t>(target_w) * 3ULL;
+                canvas_rgb24_u8.resize(rgb_elems);
+                for (size_t i = 0; i < rgb_elems; ++i) {
+                    const float v = std::clamp(canvas_fit.rgb_hwc[i], 0.0f, 1.0f);
+                    canvas_rgb24_u8[i] = static_cast<uint8_t>(std::lround(v * 255.0f));
+                }
+                const std::vector<float> chw = hwc01_to_chw_neg1_1(canvas_fit.rgb_hwc.data(), target_h, target_w);
+                enc_ok = img_vae.encode_gpu(chw.data(), target_h, target_w, z_canvas_clean, false, false, nullptr, true, s, err);
+            }
+        }
+        (void)sync_persistent_streams();
+        telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
+        img_vae.release_encoder_gpu(&pool);
+        if (!enc_ok) return 1;
+    }
+
+    if (has_mask_inpaint) {
+        video_vae::LoadedRgbImage mask_raw{}, mask_fit{};
+        if (!video_vae::load_image_rgb_f32_ffmpeg(req.mask_path, mask_raw, err)) return 1;
+        if (mask_raw.width == target_w && mask_raw.height == target_h) {
+            mask_fit = std::move(mask_raw);
+        } else if (!video_vae::resize_rgb_hwc_bilinear_f32(mask_raw, target_w, target_h, mask_fit, err)) {
+            return 1;
+        }
+        const size_t hw = static_cast<size_t>(target_h) * static_cast<size_t>(target_w);
+        std::vector<float> m_raw(hw, 0.0f);
+        for (size_t i = 0; i < hw; ++i) {
+            const float lum = 0.299f * mask_fit.rgb_hwc[i * 3ULL + 0] +
+                              0.587f * mask_fit.rgb_hwc[i * 3ULL + 1] +
+                              0.114f * mask_fit.rgb_hwc[i * 3ULL + 2];
+            if (lum <= (1.0f / 255.0f)) m_raw[i] = 0.0f;
+            else if (lum >= (254.0f / 255.0f)) m_raw[i] = 1.0f;
+            else m_raw[i] = lum;
+        }
+        m_px.resize(hw, 0.0f);
+        kernels::gaussian_feather_2d_fp32_cpu(
+            m_raw.data(), m_px.data(), target_h, target_w,
+            std::max<int32_t>(0, req.mask_feather_px), 0.0f, /*preserve_zero_guard=*/true);
+    }
+
+    const uint64_t delta_a = gpu_backend_release_and_measure_delta_mib("A_image");
+    telem->add_pf_delta(0, pf_a0, gpu_backend_read_pf_count());
+    const double ms_a = std::chrono::duration<double, std::milli>(Clock::now() - t_a0).count();
+
+    // ================= Stage B: H3-Image 6-Step PDD DiT =================
+    const auto t_b0 = Clock::now();
+    const int64_t pf_b0 = gpu_backend_read_pf_count();
+
+    H3PddScheduleConfig pdd_cfg{};
+    pdd_cfg.mode = H3ScheduleMode::PDD_IMAGE_6STEP;
+    pdd_cfg.steps = (req.steps > 0) ? req.steps : kH3ImageDefaultPddSteps;
+    pdd_cfg.denoise = req.denoise;
+    pdd_cfg.enable_dynamic_shift = req.dynamic_shift;
+    pdd_cfg.checkpoint_pdd_sigmas = img_probe.pdd_sigmas;
+
+    std::vector<float> pdd_sigmas;
+    std::vector<PddHeadBlendWeights> head_spans;
+    if (!build_h3_pdd_schedule(pdd_cfg, lat_h, lat_w, pdd_sigmas, head_spans, err)) return 1;
+    const int32_t steps_exec = static_cast<int32_t>(head_spans.size());
+
+    H3ImageRefLayout cond_layout{}, uncond_layout{};
+    if (!build_h3_image_ref_layout(io_cond.text_tokens, lat_h, lat_w, ref_lat_shapes, cond_layout, err)) return 1;
+    if (use_cfg) {
+        if (io_cond.neg_text_embed_bf16.empty()) {
+            if (err) *err = "H3-Image CFG > 1 requested without negative text embeddings";
+            return 1;
+        }
+        if (!build_h3_image_ref_layout(io_cond.neg_text_tokens, lat_h, lat_w, {}, uncond_layout, err)) return 1;
+    }
+
+    auto fill_image_cond_pkg = [&](const H3ImageRefLayout& lay,
+                                   int32_t tlen, int32_t tdim,
+                                   const uint16_t* temb, const int32_t* ttags,
+                                   bool include_refs,
+                                   H3CondPackage& pkg) {
+        pkg.reset();
+        pkg.text_embeds = reinterpret_cast<const __hip_bfloat16*>(temb);
+        pkg.text_len = tlen;
+        pkg.text_dim = tdim;
+        pkg.text_token_tags = ttags;
+        pkg.video_shape = {1, lat_c, 1, lat_h, lat_w};
+        pkg.video_numel = video_numel;
+        pkg.audio_shape = {1, 32, 2, 0};
+        pkg.audio_numel = 0;
+        pkg.position_ids = lay.position_ids.empty() ? nullptr : &lay.position_ids[0][0];
+        pkg.seq_len = lay.total_tokens;
+        pkg.sigmas = pdd_sigmas;
+        pkg.meta.steps = steps_exec;
+        pkg.meta.denoise = req.denoise;
+        pkg.meta.dense_steps = steps_exec;
+        pkg.meta.lock_audio = true;
+        pkg.meta.orig_t = 1;
+        pkg.meta.orig_h = lat_h;
+        pkg.meta.orig_w = lat_w;
+        pkg.meta.stage = "h3_image";
+        if (include_refs) {
+            pkg.cond_videos.reserve(ref_latents.size());
+            for (size_t i = 0; i < ref_latents.size(); ++i) {
+                H3CondVideoView v{};
+                v.key = "cond_video_" + std::to_string(i);
+                v.shape = {1, lat_c, 1, ref_lat_shapes[i].first, ref_lat_shapes[i].second};
+                v.data = ref_latents[i].data();
+                v.numel = ref_latents[i].size();
+                pkg.cond_videos.push_back(std::move(v));
+            }
+            pkg.meta.num_cond_videos = static_cast<int32_t>(ref_latents.size());
+        }
+        pkg.segments.reserve(lay.segments.size());
+        for (const auto& sg : lay.segments) {
+            pkg.segments.push_back(H3SegmentDesc{sg.start, sg.stop, static_cast<int32_t>(sg.kind), sg.sub_index});
+        }
+    };
+
+    H3CondPackage cond_pkg{}, uncond_pkg{};
+    fill_image_cond_pkg(cond_layout, io_cond.text_tokens, io_cond.text_dim,
+                        io_cond.text_embed_bf16.data(),
+                        io_cond.text_token_tags.empty() ? nullptr : io_cond.text_token_tags.data(),
+                        true, cond_pkg);
+    if (use_cfg) {
+        fill_image_cond_pkg(uncond_layout, io_cond.neg_text_tokens, io_cond.neg_text_dim,
+                            io_cond.neg_text_embed_bf16.data(),
+                            io_cond.neg_text_token_tags.empty() ? nullptr : io_cond.neg_text_token_tags.data(),
+                            false, uncond_pkg);
+    }
+
+    // Build H3TimestepSchedule from exact PDD sigmas (with 0.999f visual condition anchor when refs present)
+    H3TimestepSchedule t_sched{};
+    t_sched.sigmas_v = pdd_sigmas;
+    t_sched.sigmas_a.assign(pdd_sigmas.size(), 0.0f);
+    const bool has_vcond = !ref_latents.empty();
+    std::vector<float> all_t;
+    all_t.reserve(static_cast<size_t>(steps_exec) * 2ULL);
+    for (int32_t i = 0; i < steps_exec; ++i) {
+        const float tv = 1.0f - pdd_sigmas[static_cast<size_t>(i)];
+        all_t.push_back(tv);
+        if (has_vcond) all_t.push_back(std::max(tv, kH3ImageRefCondTimestep));
+    }
+    std::sort(all_t.begin(), all_t.end());
+    for (float v : all_t) {
+        if (t_sched.unique_t.empty() || std::fabs(t_sched.unique_t.back() - v) > 1e-6f) {
+            t_sched.unique_t.push_back(v);
+        }
+    }
+    auto find_t_idx = [&](float target_t) -> int32_t {
+        for (size_t k = 0; k < t_sched.unique_t.size(); ++k) {
+            if (std::fabs(t_sched.unique_t[k] - target_t) <= 1e-5f) return static_cast<int32_t>(k);
+        }
+        return 0;
+    };
+    t_sched.step_maps.resize(static_cast<size_t>(steps_exec));
+    for (int32_t i = 0; i < steps_exec; ++i) {
+        auto& sm = t_sched.step_maps[static_cast<size_t>(i)];
+        sm.step = i;
+        sm.sigma_v = pdd_sigmas[static_cast<size_t>(i)];
+        sm.sigma_v_next = pdd_sigmas[static_cast<size_t>(i + 1)];
+        sm.t_v = 1.0f - sm.sigma_v;
+        sm.t_vcond = has_vcond ? std::max(sm.t_v, kH3ImageRefCondTimestep) : kH3ImageRefCondTimestep;
+        sm.idx_v = find_t_idx(sm.t_v);
+        sm.idx_vcond = has_vcond ? find_t_idx(sm.t_vcond) : -1;
+        sm.idx_a = -1;
+        sm.idx_acond = -1;
+    }
+
+    bool dit_resident_hit = false;
+    if (warm_ctx && warm_ctx->impl()) {
+        StageTransitionRecord trec{};
+        if (!warm_ctx->impl()->stage_manager.transition_to(ActiveStage::DIT_IMAGE, paths.dit_path, &trec, err)) {
+            return 1;
+        }
+        dit_resident_hit = trec.resident_hit;
+    }
+
+    H3Model* model_ptr = &dit_residency->ensure_model();
+    if (model_ptr->weights_loaded() && model_ptr->loaded_model_path() != paths.dit_path) {
+        dit_residency->release_all();
+        model_ptr = &dit_residency->ensure_model();
+    }
+    H3Model& model = *model_ptr;
+    if (!model.weights_loaded()) {
+        if (!model.load_persistent_weights(paths.dit_path, {}, err)) {
+            dit_residency->release_all();
+            return 1;
+        }
+    } else {
+        dit_resident_hit = true;
+        if (!model.reconfigure_loras({}, err)) {
+            dit_residency->release_all();
+            return 1;
+        }
+    }
+
+    H3ModelLoadOptions lo{};
+    lo.model_path = paths.dit_path;
+    lo.lock_audio = true;
+    lo.enable_step_megagraph = true;
+    if (!model.init_session(lo, cond_pkg, t_sched, err)) {
+        dit_residency->release_all();
+        return 1;
+    }
+    if (use_cfg && !model.init_uncond_branch(uncond_pkg, err)) {
+        dit_residency->release_all();
+        return 1;
+    }
+
+    std::vector<float> eps_0, dummy_a_noise, z_lat;
+    if (!prepare_av_noise_f32(req.seed, video_numel, 0, true, eps_0, dummy_a_noise, err)) {
+        dit_residency->release_all();
+        return 1;
+    }
+    H3LatentMaskInpainter inpainter;
+    if (has_mask_inpaint) {
+        if (!inpainter.initialize(
+                m_px.data(), target_h, target_w, lat_c, lat_h, lat_w,
+                /*latent_soft_dilate_cells=*/1, z_canvas_clean.data(), eps_0.data(), err) ||
+            !inpainter.build_initial_latent(pdd_sigmas[0], z_lat, err)) {
+            dit_residency->release_all();
+            return 1;
+        }
+    } else if (!z_canvas_clean.empty()) {
+        z_lat.resize(video_numel);
+        const float s0 = pdd_sigmas[0];
+        const float oms0 = 1.0f - s0;
+        for (size_t i = 0; i < video_numel; ++i) {
+            z_lat[i] = oms0 * z_canvas_clean[i] + s0 * eps_0[i];
+        }
+    } else {
+        z_lat = eps_0;
+    }
+
+    std::fprintf(stderr,
+                 "[H3-IMAGE-DiT] %dx%d (lat=%dx%d C=%d) S=%d refs=%zu mask=%d steps=%d cfg=%.2f dynamic_shift=%d resident_hit=%d\n",
+                 target_w, target_h, lat_w, lat_h, lat_c, cond_pkg.seq_len,
+                 ref_latents.size(), has_mask_inpaint ? 1 : 0, steps_exec,
+                 req.cfg, req.dynamic_shift ? 1 : 0, dit_resident_hit ? 1 : 0);
+
+    std::vector<float> v_cond(video_numel, 0.0f), v_uncond;
+    bool dit_ok = true;
+    for (int32_t i = 0; i < steps_exec; ++i) {
+        if (img_probe.pdd_steps > 1) {
+            const auto& bw = head_spans[static_cast<size_t>(i)].block_weights;
+            if (!model.update_pdd_video_head(bw.data(), static_cast<int32_t>(bw.size()), err)) {
+                dit_ok = false;
+                break;
+            }
+        }
+        H3StepContext sctx{};
+        sctx.step = i;
+        sctx.total_steps = steps_exec;
+        sctx.use_spark = false;
+        sctx.spark_topk = 1.0f;
+        sctx.lock_audio = true;
+        sctx.reuse_kv = false;
+        sctx.tmap = t_sched.step_maps[static_cast<size_t>(i)];
+        if (!model.run_step_branch(sctx, false, z_lat.data(), nullptr, v_cond.data(), nullptr, err)) {
+            dit_ok = false;
+            break;
+        }
+        if (use_cfg) {
+            v_uncond.resize(video_numel);
+            if (!model.run_step_branch(sctx, true, z_lat.data(), nullptr, v_uncond.data(), nullptr, err)) {
+                dit_ok = false;
+                break;
+            }
+            const float cfg_s = req.cfg;
+            for (size_t j = 0; j < video_numel; ++j) {
+                v_cond[j] = v_uncond[j] + cfg_s * (v_cond[j] - v_uncond[j]);
+            }
+        }
+        const float dt = pdd_sigmas[static_cast<size_t>(i + 1)] - pdd_sigmas[static_cast<size_t>(i)];
+        for (size_t j = 0; j < video_numel; ++j) {
+            z_lat[j] += dt * v_cond[j];
+        }
+        if (has_mask_inpaint) {
+            if (!inpainter.step(z_lat.data(), pdd_sigmas[static_cast<size_t>(i + 1)], z_lat.data(), err)) {
+                dit_ok = false;
+                break;
+            }
+        }
+    }
+    telem->record_peak(1, false);
+    if (dit_ok && dit_residency->persist_across_jobs()) {
+        model.release_session();
+        (void)sync_persistent_streams();
+        (void)hipDeviceSynchronize();
+        (void)hipDeviceGraphMemTrim(0);
+        const uint64_t used_now = gpu_backend_read_vram_bytes();
+        const uint64_t base_now = gpu_backend_vram_base_bytes();
+        const uint64_t actual_above_base = (used_now > base_now) ? (used_now - base_now) : 0ULL;
+        const uint64_t w_bytes = static_cast<uint64_t>(model.weight_arena_bytes());
+        const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(w_bytes, actual_above_base), w_bytes + (256ULL << 20));
+        dit_residency->sync_retained_to_backend(retained);
+    } else {
+        dit_residency->release_all();
+        (void)sync_persistent_streams();
+    }
+    const uint64_t delta_b = gpu_backend_release_and_measure_delta_mib("B_image");
+    telem->add_pf_delta(1, pf_b0, gpu_backend_read_pf_count());
+    const double ms_b = std::chrono::duration<double, std::milli>(Clock::now() - t_b0).count();
+    if (!dit_ok) return 1;
+
+    // Optional .latent v2 persistence for H3-Image
+    if (!req.save_latent_path.empty()) {
+        H3LatentV2Metadata lmeta{};
+        lmeta.fps = 24;
+        lmeta.aud_hz = 40;
+        lmeta.pixel_frames = 1;
+        lmeta.seed = req.seed;
+        lmeta.stage = "h3_image";
+        lmeta.prompt_hash = io_cond.prompt_cache_key;
+        if (!write_latent_container_v2(
+                req.save_latent_path, z_lat.data(), {lat_c, 1, lat_h, lat_w},
+                nullptr, {32, 2, 0}, lmeta, LatentPayloadDType::BF16, LatentPayloadDType::F32, err)) {
+            return 1;
+        }
+    }
+
+    // ================= Stage D: H3ImageVAE Decode + Exact Mask Lock + PNG Write =================
+    const auto t_d0 = Clock::now();
+    const int64_t pf_d0 = gpu_backend_read_pf_count();
+    uint64_t delta_d = 0;
+    double ms_d = 0.0;
+    FrameQaReport frame_qa{};
+    frame_qa.passed = true;
+    if (req.decode_enabled) {
+        if (dit_residency->persist_across_jobs() && gpu_backend_retained_vram_bytes() > 0) {
+            size_t free_b = 0, total_b = 0;
+            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
+                dit_residency->release_all();
+            }
+        }
+        std::vector<uint8_t> out_rgb24;
+        bool dec_ok = img_vae.stage_to_vmm(pool, target_h, target_w, s, err) &&
+                      img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
+                      sync_persistent_streams();
+        telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
+        img_vae.release_gpu(&pool);
+        delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+        telem->add_pf_delta(3, pf_d0, gpu_backend_read_pf_count());
+        if (!dec_ok) return 1;
+
+        if (has_mask_inpaint) {
+            std::vector<uint8_t> composited;
+            H3MaskCompositeMetrics mmetrics{};
+            if (!image_vae::composite_masked_rgb24_exact(
+                    out_rgb24.data(), canvas_rgb24_u8.data(), m_px.data(),
+                    target_h, target_w, composited, &mmetrics)) {
+                if (err) *err = "composite_masked_rgb24_exact failed";
+                return 1;
+            }
+            std::fprintf(stderr,
+                         "[H3-IMAGE-MASK] protected=%lld active=%lld feather=%lld protected_mae=%.6f protected_max_abs=%d\n",
+                         static_cast<long long>(mmetrics.protected_pixels),
+                         static_cast<long long>(mmetrics.active_pixels),
+                         static_cast<long long>(mmetrics.feather_pixels),
+                         mmetrics.protected_mae,
+                         mmetrics.protected_max_abs_diff);
+            if (mmetrics.protected_mae != 0.0 || mmetrics.protected_max_abs_diff != 0) {
+                if (err) *err = "Bit-exact mask protection violated (protected_mae != 0.0)";
+                return 1;
+            }
+            out_rgb24 = std::move(composited);
+        }
+
+        std::error_code ec;
+        if (fs::path(req.out_path).has_parent_path()) {
+            fs::create_directories(fs::path(req.out_path).parent_path(), ec);
+        }
+        if (!video_vae::write_rgb24_png_ffmpeg(out_rgb24.data(), target_w, target_h, req.out_path, err)) {
+            return 1;
+        }
+        frame_qa = inspect_frame_rgb_u8(out_rgb24.data(), static_cast<uint32_t>(target_w), static_cast<uint32_t>(target_h));
+        ms_d = std::chrono::duration<double, std::milli>(Clock::now() - t_d0).count();
+    }
+
+    const int64_t pf_after_all = gpu_backend_read_pf_count();
+    const uint64_t total_pf_delta = (pf_after_all > pf_before_all)
+        ? static_cast<uint64_t>(pf_after_all - pf_before_all) : 0ULL;
+    const double total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_total0).count();
+    std::fprintf(stderr,
+                 "[H3-IMAGE-METRICS] A=%.2fms B=%.2fms D=%.2fms total=%.2fms | raw_peak_vram_mib: A=%llu B=%llu D=%llu card_peak=%llu | vmm_post_free=%llu/%llu/%llu MiB PF_DELTA=%llu\n",
+                 ms_a, ms_b, ms_d, total_ms,
+                 static_cast<unsigned long long>(telem->peak_vram_mib[0]),
+                 static_cast<unsigned long long>(telem->peak_vram_mib[1]),
+                 static_cast<unsigned long long>(telem->peak_vram_mib[3]),
+                 static_cast<unsigned long long>(telem->total_card_peak_mib),
+                 static_cast<unsigned long long>(delta_a),
+                 static_cast<unsigned long long>(delta_b),
+                 static_cast<unsigned long long>(delta_d),
+                 static_cast<unsigned long long>(total_pf_delta));
+
+    if (out_result) {
+        out_result->decode_invoked = req.decode_enabled;
+        out_result->pipeline_result.completed = true;
+        out_result->pipeline_result.muxed_output_path = req.out_path;
+        out_result->pipeline_result.saved_latent_path = req.save_latent_path;
+        out_result->pipeline_result.max_post_free_delta_mib = std::max({delta_a, delta_b, delta_d});
+        out_result->pipeline_result.stage_metrics = {
+            TwoPassStageMetric{H3PipelineStageId::StageA_EncodeCond, "A", "Stage A Qwen3-VL", true, true, delta_a, ms_a, 0},
+            TwoPassStageMetric{H3PipelineStageId::StageB1_Pass1DiT, "B1", "Stage B H3-Image PDD DiT", true, true, delta_b, ms_b, steps_exec},
+            TwoPassStageMetric{H3PipelineStageId::StageC_LatentUpscale3D, "C", "Stage C Skipped", false, true, 0ULL, 0.0, 0},
+            TwoPassStageMetric{H3PipelineStageId::StageB2_Pass2DiT, "B2", "Stage B2 Skipped", false, true, 0ULL, 0.0, 0},
+            TwoPassStageMetric{H3PipelineStageId::StageD_DecodeMux, "D", "Stage D H3-Image VAE PNG", req.decode_enabled, true, delta_d, ms_d, 0},
+        };
+    }
+
+    ReleaseManifest mf{};
+    mf.run_id = "h3_image_" + std::to_string(req.seed);
+    mf.output_mp4_path = req.out_path;
+    mf.solver = "pdd_euler";
+    mf.lora_compat = "exact";
+    mf.pixel_format = "rgb24_png";
+    mf.frame_qa = frame_qa;
+    mf.audio_qa.passed = true;
+    StageGateMetrics ga{}; ga.stage_id = "stage_a_qwen3vl"; ga.stage_name = "Stage A Qwen3-VL"; ga.precision_tag = "int8_convrot_bf16";
+    ga.enabled = true; ga.executed = true; ga.succeeded = true; ga.vmm_released = true;
+    ga.elapsed_ms = std::max(1e-3, ms_a); ga.peak_vram_mib = std::max<uint64_t>(1ULL, telem->peak_vram_mib[0]);
+    ga.vram_limit_mib = kStageABudgetLimitMiB; ga.vmm_post_free_mib = delta_a; ga.pf_delta = telem->pf_delta[0];
+    StageGateMetrics gb{}; gb.stage_id = "stage_b_dit"; gb.stage_name = "Stage B H3-Image 6-Step PDD DiT"; gb.precision_tag = "int8_convrot_bf16";
+    gb.enabled = true; gb.executed = true; gb.succeeded = true; gb.vmm_released = true;
+    gb.elapsed_ms = std::max(1e-3, ms_b); gb.max_elapsed_ms = 3600000.0; gb.peak_vram_mib = std::max<uint64_t>(1ULL, telem->peak_vram_mib[1]);
+    gb.vram_limit_mib = kStageBBudgetLimitMiB; gb.vmm_post_free_mib = delta_b; gb.pf_delta = telem->pf_delta[1];
+    StageGateMetrics gc{}; gc.stage_id = "stage_c_upscaler3d"; gc.stage_name = "Stage C Skipped"; gc.precision_tag = "bf16";
+    gc.enabled = false; gc.executed = false; gc.succeeded = true; gc.vmm_released = true;
+    StageGateMetrics gd{}; gd.stage_id = "stage_d_vae_mux"; gd.stage_name = "Stage D H3-Image VAE PNG"; gd.precision_tag = "fp16_image_vae";
+    gd.enabled = req.decode_enabled; gd.executed = req.decode_enabled; gd.succeeded = true; gd.vmm_released = true;
+    gd.elapsed_ms = req.decode_enabled ? std::max(1e-3, ms_d) : 0.0;
+    gd.peak_vram_mib = req.decode_enabled ? std::max<uint64_t>(1ULL, telem->peak_vram_mib[3]) : 0ULL;
+    gd.vram_limit_mib = kStageDBudgetLimitMiB; gd.vmm_post_free_mib = delta_d; gd.pf_delta = telem->pf_delta[3];
+    mf.stages = {ga, gb, gc, gd};
+    const bool gate_ok = finalize_release_manifest(mf);
+    const std::string manifest_path = req.out_path + ".manifest.json";
+    if (!write_release_manifest_atomic(manifest_path, mf, err)) return 1;
+    if (total_pf_delta > 0 || mf.gate.total_pf_delta > 0) {
+        if (err) *err = "GPU page fault detected during H3-Image render";
+        return 1;
+    }
+    if (!gate_ok) {
+        if (err) *err = "H3-Image release manifest gate failed: " + (mf.gate.reasons.empty() ? std::string("unknown") : mf.gate.reasons.front());
+        return 1;
+    }
+    return kExitOk;
+}
+
 }  // namespace
 
 TwoPassBackendHooks make_gpu_parity_backend_hooks(Tier1BridgeResult* trace_sink) {
@@ -2381,6 +3272,41 @@ int execute_full_h3_parity_render(
     std::string* err,
     ParityWarmContext* warm_ctx) {
     std::lock_guard<std::mutex> serial_gpu_lock(shared_gpu_serial_mutex());
+    if (in_plan.request.mode == H3GenerationMode::H3Image) {
+        return execute_h3_image_gpu_render(in_plan, out_result, err, warm_ctx);
+    }
+
+    // Route B pre-flight compatibility check BEFORE touching GPU or loading any models (Exit Code 2 on mismatch)
+    auto extend_ctx = std::make_shared<RouteBExtendPrefix>();
+    if (!in_plan.request.extend_spec.empty()) {
+        if (!parse_extend_slice_spec(in_plan.request.extend_spec, extend_ctx->spec, err)) {
+            return kLatentCompatMismatchExitCode;
+        }
+        if (extend_ctx->spec.was_auto_aligned && !extend_ctx->spec.warning_msg.empty()) {
+            std::fprintf(stderr, "[WARNING] [ROUTE-B] %s\n", extend_ctx->spec.warning_msg.c_str());
+        }
+        if (!probe_latent_segment(extend_ctx->spec.path, extend_ctx->info, err)) {
+            return kLatentCompatMismatchExitCode;
+        }
+        const auto& final_vsh = (in_plan.is_twopass && in_plan.validated.twopass_plan.has_value())
+            ? in_plan.validated.twopass_plan->stage2_video_latent_shape
+            : in_plan.validated.video_latent_shape;
+        const int32_t target_vc = static_cast<int32_t>(final_vsh[1]);
+        const int32_t target_lh = static_cast<int32_t>(final_vsh[3]);
+        const int32_t target_lw = static_cast<int32_t>(final_vsh[4]);
+        if (!validate_extend_compatibility(extend_ctx->info, target_vc, target_lh, target_lw, 32, 24, err)) {
+            return kLatentCompatMismatchExitCode;
+        }
+        if (!read_latent_slice_streaming(
+                extend_ctx->spec.path, extend_ctx->spec,
+                extend_ctx->vid_prefix, extend_ctx->vid_shape,
+                extend_ctx->aud_prefix, extend_ctx->aud_shape,
+                extend_ctx->info, err)) {
+            return kLatentCompatMismatchExitCode;
+        }
+        extend_ctx->active = true;
+    }
+
     if (!gpu_backend_ensure_baseline(err)) return 1;
 
     FullModeExecutionPlan plan = in_plan;
@@ -2527,7 +3453,7 @@ int execute_full_h3_parity_render(
     }
 
     bcfg.external_hook_overrides = make_gpu_parity_backend_hooks_impl(
-        &res, telem, dit_residency, warm_ctx, run_video_encode, run_control_video_encode_u8);
+        &res, telem, dit_residency, warm_ctx, run_video_encode, run_control_video_encode_u8, extend_ctx);
 
     auto run_audio_encode = [&](const float* wave_2xn, int32_t samples,
                                 std::vector<float>& out_lat, int32_t& oc, int32_t& os, int32_t& ot,
@@ -2749,19 +3675,20 @@ int execute_full_h3_parity_render(
     gc.vmm_post_free_mib = sm[2].post_free_delta_mib;
     gc.pf_delta = telem->pf_delta[2];
 
+    const bool decode_on = plan.request.decode_enabled;
     StageGateMetrics gd{};
     gd.stage_id = "stage_d_vae_mux";
     gd.stage_name = sm[4].stage_name;
     gd.precision_tag = telem->video_vae_dec_is_int8 ? "int8_convrot_fp32_audio" : "fp16_video_fp32_audio";
-    gd.enabled = true;
+    gd.enabled = decode_on;
     gd.executed = sm[4].executed;
-    gd.succeeded = sm[4].executed;
-    gd.vmm_released = sm[4].vmm_released;
-    gd.elapsed_ms = std::max(1e-3, sm[4].elapsed_ms);
+    gd.succeeded = !decode_on || sm[4].executed;
+    gd.vmm_released = !decode_on || sm[4].vmm_released;
+    gd.elapsed_ms = decode_on ? std::max(1e-3, sm[4].elapsed_ms) : 0.0;
     gd.max_elapsed_ms = 1200000.0;
-    gd.peak_vram_mib = std::max<uint64_t>(1ULL, telem->peak_vram_mib[3]);
+    gd.peak_vram_mib = decode_on ? std::max<uint64_t>(1ULL, telem->peak_vram_mib[3]) : 0ULL;
     gd.vram_limit_mib = kStageDBudgetLimitMiB;
-    gd.vmm_post_free_mib = sm[4].post_free_delta_mib;
+    gd.vmm_post_free_mib = decode_on ? sm[4].post_free_delta_mib : 0ULL;
     gd.pf_delta = telem->pf_delta[3];
 
     std::fprintf(stderr,
@@ -3729,6 +4656,207 @@ int execute_stage_a_batch_manifest(
         return finish_summary(1);
     }
     return finish_summary(kExitOk);
+}
+
+int execute_multi_segment_decode_gpu(
+    const MultiDecodeRequest& req,
+    MultiDecodeResult* out_result,
+    std::string* err)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    MultiDecodeResult local_res{};
+    MultiDecodeResult& res = out_result ? *out_result : local_res;
+    res = MultiDecodeResult{};
+
+    // 1) Pre-flight streaming pread probe, CRC32C, compatibility & cosine-squared stitch BEFORE GPU/model load
+    std::vector<float> stitched_vid, stitched_aud;
+    std::array<int32_t, 4> vid_shape{0, 0, 0, 0};
+    std::array<int32_t, 3> aud_shape{0, 0, 0};
+    uint32_t fps = 24, aud_hz = 40;
+    int stitch_rc = 0;
+    std::string stitch_err;
+    if (!stitch_latent_segments_pread(
+            req.segment_paths, req.verify_crc32c,
+            stitched_vid, vid_shape, stitched_aud, aud_shape,
+            fps, aud_hz, &stitch_rc, &stitch_err)) {
+        res.exit_code = (stitch_rc != 0) ? stitch_rc : kLatentCompatMismatchExitCode;
+        res.error = stitch_err;
+        if (err) *err = stitch_err;
+        return res.exit_code;
+    }
+    if (req.fps_override > 0) fps = req.fps_override;
+    if (req.output_mp4_path.empty()) {
+        res.exit_code = 1;
+        res.error = "execute_multi_segment_decode_gpu: empty output_mp4_path";
+        if (err) *err = res.error;
+        return 1;
+    }
+
+    std::lock_guard<std::mutex> serial_gpu_lock(shared_gpu_serial_mutex());
+    if (!gpu_backend_ensure_baseline(err)) {
+        res.exit_code = 1;
+        if (err) res.error = *err;
+        return 1;
+    }
+    hipStream_t s = gpu_backend_compute_stream();
+    if (s == nullptr) {
+        res.exit_code = 1;
+        res.error = "Persistent compute stream is null in execute_multi_segment_decode_gpu";
+        if (err) *err = res.error;
+        return 1;
+    }
+    const int64_t pf0 = gpu_backend_read_pf_count();
+    VmmPool& pool = gpu_backend_vmm_pool();
+    uint64_t peak_vram_mib = 0;
+    auto track_peak = [&]() {
+        const uint64_t used_mib = gpu_backend_read_vram_bytes() >> 20;
+        const uint64_t mapped_mib = pool.stage_mapped_bytes() >> 20;
+        peak_vram_mib = std::max({peak_vram_mib, used_mib, mapped_mib});
+    };
+
+    const fs::path base(req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir);
+    const std::string video_vae_path = !req.video_vae_path.empty()
+        ? req.video_vae_path
+        : (base / (req.video_vae_mode == "int8" ? "vae/minimax_h3_video_vae_int8_convrot.safetensors"
+                                                : "vae/minimax_h3_video_vae_fp16.safetensors")).string();
+    const std::string audio_vae_path = !req.audio_vae_path.empty()
+        ? req.audio_vae_path
+        : (base / "vae/minimax_h3_audio_vae_fp32.safetensors").string();
+
+    // 2) AudioVAE decode (if stitched audio present)
+    audio_vae::MiniMaxAudioVAE avae;
+    if (!avae.probe_safetensors(audio_vae_path, err)) {
+        res.exit_code = 1;
+        if (err) res.error = *err;
+        return 1;
+    }
+    const int32_t ach = aud_shape[1];
+    const int32_t at = aud_shape[2];
+    const bool has_audio = (!stitched_aud.empty() && at > 0 && ach > 0);
+    const int32_t ns = has_audio ? (at * avae.schema().hop_length) : 0;
+    std::vector<float> pcm(static_cast<size_t>(std::max<int32_t>(2, ach)) * std::max<int32_t>(1, ns), 0.0f);
+    if (has_audio) {
+        const size_t aw = avae.required_weight_bytes();
+        const size_t aws = avae.required_workspace_bytes(1, ach, at);
+        const size_t ain = stitched_aud.size() * sizeof(float);
+        const size_t aout = static_cast<size_t>(ach) * static_cast<size_t>(ns) * sizeof(float);
+        bool aok = pool.allocate_stage(aw + aws + ain + aout + (16ULL << 20), err) != nullptr;
+        void* daw = aok ? pool.sub_alloc(aw + 4096, 256) : nullptr;
+        void* daws = aok ? pool.sub_alloc(aws + 4096, 256) : nullptr;
+        auto* dain = aok ? static_cast<float*>(pool.sub_alloc(ain, 256)) : nullptr;
+        auto* daout = aok ? static_cast<float*>(pool.sub_alloc(aout, 256)) : nullptr;
+        aok = aok && daw && daws && dain && daout &&
+              avae.upload_weights(daw, aw + 4096, s, err) &&
+              pinned_h2d_once(dain, stitched_aud.data(), ain, s) &&
+              avae.decode_gpu(dain, daout, 1, ach, at, daws, aws + 4096, s, err) &&
+              pinned_d2h_once(pcm.data(), daout, aout, s) &&
+              sync_persistent_streams();
+        track_peak();
+        avae.release_device();
+        pool.release_stage();
+        if (!aok) {
+            res.exit_code = 1;
+            if (err) res.error = *err;
+            return 1;
+        }
+    }
+
+    // 3) VideoVAE Causal Temporal Tiling decode (chunk <= 7 latents, VRAM strictly < 15.0 GiB)
+    video_vae::VideoVAE vae;
+    if (!vae.load_and_probe(video_vae_path, err)) {
+        res.exit_code = 1;
+        if (err) res.error = *err;
+        return 1;
+    }
+    const int32_t vz_c = vid_shape[0];
+    const int32_t vz_t = vid_shape[1];
+    const int32_t vz_h = vid_shape[2];
+    const int32_t vz_w = vid_shape[3];
+    const int32_t expected_frames = video_vae::compute_decoded_frame_count(
+        vz_t, vae.config().patch_size_t, vae.config().clip_length, vae.config().token_drop, 0);
+    const int32_t expected_oh = vz_h * vae.config().patch_size;
+    const int32_t expected_ow = vz_w * vae.config().patch_size;
+    const double vid_sec = static_cast<double>(expected_frames) / static_cast<double>(fps);
+    const double aud_sec = has_audio ? (static_cast<double>(at) / static_cast<double>(aud_hz)) : vid_sec;
+    const double drift_ms = (aud_sec - vid_sec) * 1000.0;
+
+    std::error_code ec;
+    if (fs::path(req.output_mp4_path).has_parent_path()) {
+        fs::create_directories(fs::path(req.output_mp4_path).parent_path(), ec);
+    }
+    video_vae::StreamingMp4Muxer muxer;
+    if (!muxer.open(
+            expected_frames, expected_oh, expected_ow, static_cast<int32_t>(fps),
+            has_audio ? pcm.data() : nullptr,
+            has_audio ? ach : 0,
+            has_audio ? std::max<int32_t>(1, ns) : 0,
+            avae.schema().sample_rate,
+            req.output_mp4_path,
+            20,
+            gpu_backend_dma_stream_0(),
+            nullptr,
+            err,
+            video_vae::MuxPixelFormat::Yuv420pBt709)) {
+        res.exit_code = 1;
+        if (err) res.error = *err;
+        return 1;
+    }
+
+    const int32_t max_chunk_t = std::clamp(req.temporal_chunk_latents, 2, 7);
+    video_vae::VideoVaeGpuSession sess;
+    int32_t nf = 0, oh = 0, ow = 0;
+    bool vok = video_vae::stage_video_vae_decoder_gpu(
+                   vae, pool, sess, max_chunk_t, vae.config().tile_size, vae.config().tile_size, s, err) &&
+               video_vae::decode_video_vae_latents_u8_stream_gpu(
+                   sess, stitched_vid.data(), 1, vz_c, vz_t, vz_h, vz_w,
+                   expected_frames, muxer, nf, oh, ow, s, err) &&
+               sync_persistent_streams() &&
+               muxer.wait_all_d2h(err);
+    track_peak();
+    video_vae::release_video_vae_decoder_gpu(sess);
+    pool.release_stage();
+    const uint64_t post_free_mib = gpu_backend_release_and_measure_delta_mib("MULTI_DECODE");
+    const int64_t pf1 = gpu_backend_read_pf_count();
+    const int64_t pf_delta = (pf1 > pf0) ? (pf1 - pf0) : 0;
+
+    if (!vok) {
+        muxer.abort();
+        res.exit_code = 1;
+        if (err) res.error = *err;
+        return 1;
+    }
+    if (!muxer.finish(err)) {
+        res.exit_code = 1;
+        if (err) res.error = *err;
+        return 1;
+    }
+    if (pf_delta != 0) {
+        res.exit_code = 1;
+        res.error = "GPU page fault during multi-segment decode: PF_DELTA=" + std::to_string(pf_delta);
+        if (err) *err = res.error;
+        return 1;
+    }
+
+    res.exit_code = 0;
+    res.total_vid_latents = vz_t;
+    res.total_aud_latents = at;
+    res.total_pixel_frames = nf > 0 ? nf : expected_frames;
+    res.av_drift_ms = drift_ms;
+    res.peak_vram_mib = peak_vram_mib;
+    res.vmm_post_free_mib = post_free_mib;
+    res.elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    res.segments_merged = static_cast<int32_t>(req.segment_paths.size());
+    res.chunks_decoded = (vz_t + max_chunk_t - 1) / max_chunk_t;
+
+    std::fprintf(stderr,
+                 "[MULTI-DECODE] segs=%d vid=[%d,%d,%d,%d] aud=[%d,%d,%d] frames=%d av_drift=%.3fms chunk_t=%d peak_vram=%llu MiB vmm_post_free=%llu MiB PF_DELTA=%lld elapsed=%.2fms -> %s\n",
+                 res.segments_merged, vz_c, vz_t, vz_h, vz_w, aud_shape[0], ach, at,
+                 res.total_pixel_frames, res.av_drift_ms, max_chunk_t,
+                 static_cast<unsigned long long>(res.peak_vram_mib),
+                 static_cast<unsigned long long>(res.vmm_post_free_mib),
+                 static_cast<long long>(pf_delta), res.elapsed_ms, req.output_mp4_path.c_str());
+    return 0;
 }
 
 }  // namespace r9700::app

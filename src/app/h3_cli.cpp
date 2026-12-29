@@ -1,4 +1,5 @@
 #include "app/h3_cli.hpp"
+#include "app/h3_multi_decode.hpp"
 #include "app/h3_parity_cli_args.hpp"
 #include "app/h3_tier1_parity_bridge.hpp"
 
@@ -477,6 +478,86 @@ int run_h3_cli(int argc, const char* const* argv) {
     if (first == "--version" || first == "-V" || first == "version") {
         std::cout << kH3CliVersion << "\n";
         return kExitOk;
+    }
+    if (first == "decode") {
+        MultiDecodeRequest dreq{};
+        dreq.models_dir = default_models_dir();
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i] ? argv[i] : "";
+            if (a == "--help" || a == "-h") {
+                std::cout << "Usage: h3_cli decode <seg1.latent> [seg2.latent ...] -o <out.mp4> "
+                          << "[--fps N] [--temporal-chunk-latents N] [--video-vae-mode fp16|int8] "
+                          << "[--models-dir DIR] [--video-vae PATH] [--audio-vae PATH] [--no-crc32c]\n";
+                return kExitOk;
+            } else if (a == "-o" || a == "--out") {
+                if (i + 1 >= argc || !argv[i + 1] || !argv[i + 1][0]) {
+                    std::cerr << "Error: decode " << a << " requires an output mp4 path\n";
+                    return kExitInvalidOrUnsafe;
+                }
+                dreq.output_mp4_path = argv[++i];
+            } else if (a == "--models-dir") {
+                if (i + 1 >= argc || !argv[i + 1] || !argv[i + 1][0]) {
+                    std::cerr << "Error: decode --models-dir requires a path\n";
+                    return kExitInvalidOrUnsafe;
+                }
+                dreq.models_dir = argv[++i];
+            } else if (a == "--video-vae") {
+                if (i + 1 >= argc || !argv[i + 1]) return kExitInvalidOrUnsafe;
+                dreq.video_vae_path = argv[++i];
+            } else if (a == "--audio-vae") {
+                if (i + 1 >= argc || !argv[i + 1]) return kExitInvalidOrUnsafe;
+                dreq.audio_vae_path = argv[++i];
+            } else if (a == "--video-vae-mode") {
+                if (i + 1 >= argc || !argv[i + 1]) return kExitInvalidOrUnsafe;
+                std::string m = to_lower_ascii(argv[++i]);
+                if (m == "int8_convrot" || m == "int8-convrot") m = "int8";
+                if (m != "fp16" && m != "int8") {
+                    std::cerr << "Error: unsupported --video-vae-mode: " << m << "\n";
+                    return kExitInvalidOrUnsafe;
+                }
+                dreq.video_vae_mode = m;
+            } else if (a == "--fps") {
+                if (i + 1 >= argc || !argv[i + 1]) return kExitInvalidOrUnsafe;
+                const long v = std::strtol(argv[++i], nullptr, 10);
+                if (v <= 0 || v > 120) {
+                    std::cerr << "Error: decode --fps must be in [1, 120]\n";
+                    return kExitInvalidOrUnsafe;
+                }
+                dreq.fps_override = static_cast<uint32_t>(v);
+            } else if (a == "--temporal-chunk-latents") {
+                if (i + 1 >= argc || !argv[i + 1]) return kExitInvalidOrUnsafe;
+                const long v = std::strtol(argv[++i], nullptr, 10);
+                if (v < 1 || v > kMultiDecodeMaxTemporalChunkLatents) {
+                    std::cerr << "Error: --temporal-chunk-latents must be in [1, "
+                              << kMultiDecodeMaxTemporalChunkLatents << "]\n";
+                    return kExitInvalidOrUnsafe;
+                }
+                dreq.temporal_chunk_latents = static_cast<int32_t>(v);
+            } else if (a == "--no-crc32c") {
+                dreq.verify_crc32c = false;
+            } else if (!a.empty() && a[0] != '-') {
+                dreq.segment_paths.push_back(a);
+            } else {
+                std::cerr << "Error: unknown decode option: " << a << "\n";
+                return kExitInvalidOrUnsafe;
+            }
+        }
+        if (dreq.segment_paths.empty() || dreq.output_mp4_path.empty()) {
+            std::cerr << "Error: decode requires at least one .latent segment and -o <out.mp4>\n";
+            return kExitInvalidOrUnsafe;
+        }
+#ifdef R9700_HAVE_FULL_PIPELINE
+        MultiDecodeResult dres{};
+        std::string derr;
+        const int rc = execute_multi_segment_decode_gpu(dreq, &dres, &derr);
+        if (rc != kExitOk) {
+            std::cerr << "Error: " << (derr.empty() ? dres.error : derr) << "\n";
+        }
+        return rc;
+#else
+        std::cerr << "Error: live GPU decode disabled without R9700_HAVE_FULL_PIPELINE.\n";
+        return kExitGpuPipelineDisabled;
+#endif
     }
     if (first == "doctor" || first == "serve") {
         ParsedCli cli;

@@ -623,10 +623,11 @@ bool H3AdalnPrecomputer::precompute(
             (void)hipStreamWaitEvent(compute_stream, tmp.h2d_done[cur], 0);
             const void* d_w = tmp.dev_slot[cur];
             const void* d_b = has_bias ? (tmp.dev_slot[cur] + w_off_end) : nullptr;
+            const bool apply_silu = !st.has("adaln_t_table");
             if (launch_pruned_adaln_linear_bf16(
                     t_emb_all_dev, d_w, w_dtype, d_b, b_dtype,
                     tmp.dev_adaln_raw, M_all, cfg.adaln_in_dim, cfg.adaln_out_features,
-                    compute_stream) != hipSuccess) {
+                    compute_stream, apply_silu) != hipSuccess) {
                 if (err) *err = "launch_pruned_adaln_linear_bf16 failed";
                 return false;
             }
