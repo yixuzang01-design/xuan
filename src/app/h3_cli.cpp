@@ -110,7 +110,10 @@ void print_usage() {
               << "    [--lora path[:strength]] [--pass2-lora path[:strength]] [--cfg F] [--pass2-cfg F]\n"
               << "    [--seed N] [--steps N] [--dense-steps N] [--spark-topk F] [--reuse-kv 0|1 (experimental)]\n"
               << "    [--spark-topk-schedule SPEC] [--pass2-spark-topk-schedule SPEC] [--spark-layer-mask-reuse 1|2] (opt-in Track B; default off)\n"
-              << "    [--solver euler|abm32] [--abm32-gamma F] [--pass2-abm32-gamma F] (opt-in Wave 3-A; default euler)\n"
+              << "    [--solver euler|abm32|unipc] [--abm32-gamma F] [--pass2-abm32-gamma F] [--pass2-curvature-grid [0|1]] [--tvd-beta F]\n"
+              << "    [--lora-compat exact|comfy-half|comfy-mmse] [--mux-rgb24 | --no-mux-rgb24] [--cfg-cache 0|1] [--dc-fbcache 0|1]\n"
+              << "    [--stage-a-batch <manifest.jsonl>] [--save-cond <path>] [--from-cond <path>]\n"
+              << "    [--color-anchor-latent <path>] [--color-anchor-beta F] (v0.5.0; all opt-in default lossless)\n"
               << "    [--cube-sparse | --no-cube-sparse] [--cube-keep F] [--sink-decouple | --no-sink-decouple]\n"
               << "    [--outlier-protect | --no-outlier-protect] [--fast-master] (opt-in Wave 3; all default off)\n"
               << "    [--controlnet path] [--control-video mp4 | --control-image img] [--control-mode depth|canny|pose|tile|inpaint]\n"
@@ -410,6 +413,12 @@ std::string format_parity_plan_text(const FullModeExecutionPlan& plan, const Tie
        << "  steps=" << r.steps << " dense_steps=" << r.dense_steps << " cfg=" << r.cfg
        << " shift_v=" << r.shift_v << " shift_a=" << r.shift_a
        << " solver=" << r.solver << " abm32_gamma=" << r.abm32_gamma
+       << " lora_compat=" << r.lora_compat
+       << " pixel_format=" << (r.mux_rgb24 ? "rgb24" : "yuv420p")
+       << " pass2_curvature_grid=" << (r.pass2_curvature_grid ? "true" : "false")
+       << " tvd_beta=" << r.tvd_beta
+       << " cfg_cache=" << (r.cfg_cache ? "true" : "false")
+       << " dc_fbcache=" << (r.dc_fbcache ? "true" : "false")
        << " cube_sparse=" << (r.cube_sparse ? "true" : "false")
        << " sink_decouple=" << (r.sink_decouple ? "true" : "false")
        << " outlier_protect=" << (r.outlier_protect ? "true" : "false")
@@ -511,6 +520,89 @@ int run_h3_cli(int argc, const char* const* argv) {
     if (!parse_parity_cli_args(raw_args, req, &err)) {
         std::cerr << "Error: " << err << "\n";
         return kExitInvalidOrUnsafe;
+    }
+
+    if (!req.stage_a_batch_path.empty()) {
+        std::string quant_hit;
+        if (contains_forbidden_quant_token(req.stage_a_batch_path, &quant_hit) ||
+            contains_forbidden_quant_token(req.models_dir, &quant_hit)) {
+            std::cerr << "Error: forbidden quant token '" << quant_hit << "' in --stage-a-batch options\n";
+            return kExitInvalidOrUnsafe;
+        }
+        std::error_code fec;
+        const fs::path manifest_p(req.stage_a_batch_path);
+        if (!fs::exists(manifest_p, fec) || !fs::is_regular_file(manifest_p, fec)) {
+            std::cerr << "Error: --stage-a-batch manifest not found or not a regular file: "
+                      << req.stage_a_batch_path << "\n";
+            return kExitInvalidOrUnsafe;
+        }
+        std::ifstream mifs(manifest_p);
+        if (!mifs.is_open()) {
+            std::cerr << "Error: failed to open --stage-a-batch manifest: " << req.stage_a_batch_path << "\n";
+            return kExitInvalidOrUnsafe;
+        }
+        size_t non_empty_lines = 0;
+        std::string line;
+        while (std::getline(mifs, line)) {
+            const size_t first_ns = line.find_first_not_of(" \t\r\n");
+            if (first_ns != std::string::npos && line[first_ns] != '#') {
+                ++non_empty_lines;
+            }
+        }
+        if (non_empty_lines == 0) {
+            std::cerr << "Error: --stage-a-batch manifest has 0 entries: " << req.stage_a_batch_path << "\n";
+            return kExitInvalidOrUnsafe;
+        }
+        if (req.plan_only || req.dry_run) {
+            if (req.json_output) {
+                std::cout << "{\"ok\":true,\"mode\":\"stage_a_batch\",\"plan_only\":true,\"manifest\":\""
+                          << json_escape(req.stage_a_batch_path) << "\",\"entries\":" << non_empty_lines
+                          << ",\"models_dir\":\"" << json_escape(req.models_dir) << "\"}\n";
+            } else {
+                std::cout << "[h3_cli] Stage-A Batch Plan (manifest=" << req.stage_a_batch_path
+                          << ", entries=" << non_empty_lines << ")\n";
+            }
+            return kExitOk;
+        }
+#ifdef R9700_HAVE_FULL_PIPELINE
+        StageABatchSummary summary{};
+        const int rc = execute_stage_a_batch_manifest(req.stage_a_batch_path, req, &summary, &err);
+        if (req.json_output) {
+            std::ostringstream os;
+            os << "{\"ok\":" << (rc == kExitOk ? "true" : "false")
+               << ",\"mode\":\"stage_a_batch\",\"manifest\":\"" << json_escape(req.stage_a_batch_path)
+               << "\",\"total_items\":" << summary.total_items
+               << ",\"succeeded_items\":" << summary.succeeded_items
+               << ",\"failed_items\":" << summary.failed_items
+               << ",\"vision_cache_hits\":" << summary.vision_cache_hits
+               << ",\"total_elapsed_ms\":" << summary.total_elapsed_ms
+               << ",\"cond_paths\":[";
+            for (size_t i = 0; i < summary.cond_paths.size(); ++i) {
+                if (i) os << ',';
+                os << "\"" << json_escape(summary.cond_paths[i]) << "\"";
+            }
+            os << "],\"errors\":[";
+            for (size_t i = 0; i < summary.errors.size(); ++i) {
+                if (i) os << ',';
+                os << "\"" << json_escape(summary.errors[i]) << "\"";
+            }
+            os << "]}";
+            std::cout << os.str() << "\n";
+        } else {
+            std::cout << "[h3_cli] Stage-A Batch Complete (total=" << summary.total_items
+                      << ", succeeded=" << summary.succeeded_items
+                      << ", failed=" << summary.failed_items
+                      << ", vision_cache_hits=" << summary.vision_cache_hits
+                      << ", elapsed_ms=" << summary.total_elapsed_ms << ")\n";
+        }
+        if (rc != kExitOk && !err.empty()) {
+            std::cerr << "Error: " << err << "\n";
+        }
+        return rc;
+#else
+        std::cerr << "Error: live GPU --stage-a-batch disabled without R9700_HAVE_FULL_PIPELINE; pass --plan-only or --dry-run.\n";
+        return kExitGpuPipelineDisabled;
+#endif
     }
 
     Tier1BridgeConfig bcfg{};

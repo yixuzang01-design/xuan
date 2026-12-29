@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -285,6 +286,253 @@ bool test_7_negative_gates() {
     return true;
 }
 
+// (8) v0.5.0 CLI + HTTP JSON parsing, lossless defaults, H3FullModeSpec passthrough & negative checks
+bool test_8_v050_cli_and_json_parsing(const fs::path& tmp_dir) {
+    // Default lossless preservation check
+    {
+        const std::vector<std::string> def_args = {
+            "--mode", "t2va", "--width", "512", "--height", "320", "--frames", "22", "--prompt", "default test"};
+        FullModeExecutionPlan def_plan{};
+        std::string err;
+        CHECK(parse_and_plan_parity_cli(def_args, def_plan, &err), "default CLI plan failed: " + err);
+        CHECK(def_plan.request.solver == "euler" && def_plan.full_spec.solver == "euler", "default solver!=euler");
+        CHECK(def_plan.request.lora_compat == "exact" && def_plan.full_spec.lora_compat == "exact", "default lora_compat!=exact");
+        CHECK(!def_plan.request.mux_rgb24 && !def_plan.full_spec.mux_rgb24, "default mux_rgb24 must be false");
+        CHECK(!def_plan.request.pass2_curvature_grid && !def_plan.full_spec.pass2_curvature_grid, "default curvature grid must be false");
+        CHECK(!def_plan.request.cfg_cache && !def_plan.full_spec.cfg_cache, "default cfg_cache must be false");
+        CHECK(!def_plan.request.dc_fbcache && !def_plan.full_spec.dc_fbcache, "default dc_fbcache must be false");
+        CHECK(def_plan.request.tvd_beta == 0.0f && def_plan.full_spec.tvd_beta == 0.0f, "default tvd_beta must be 0");
+        const std::string pjson = format_parity_plan_json(def_plan);
+        CHECK(has_sub(pjson, "\"pixel_format\":\"yuv420p\""), "default pixel_format!=yuv420p");
+    }
+
+    // Full v0.5.0 CLI flags
+    {
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "512", "--height", "320", "--frames", "22",
+            "--solver", "unipc", "--lora-compat", "comfy-mmse",
+            "--mux-rgb24", "--pass2-curvature-grid", "--tvd-beta", "1.25",
+            "--cfg-cache", "1", "--dc-fbcache", "1",
+            "--stage-a-batch", (tmp_dir / "shots.jsonl").string(),
+            "--save-cond", (tmp_dir / "s1.cond.safetensors").string(),
+            "--from-cond", (tmp_dir / "s0.cond.safetensors").string(),
+            "--color-anchor-latent", (tmp_dir / "prev.latent.safetensors").string(),
+            "--color-anchor-beta", "0.30",
+            "--prompt", "v050 cli test"};
+        FullModeExecutionPlan plan{};
+        std::string err;
+        CHECK(parse_and_plan_parity_cli(args, plan, &err), "v0.5.0 CLI plan failed: " + err);
+        CHECK(plan.full_spec.solver == "unipc", "solver!=unipc");
+        CHECK(plan.full_spec.lora_compat == "comfy-mmse", "lora_compat!=comfy-mmse");
+        CHECK(plan.full_spec.mux_rgb24, "mux_rgb24!=true");
+        CHECK(plan.full_spec.pass2_curvature_grid, "pass2_curvature_grid!=true");
+        CHECK(plan.full_spec.tvd_beta > 1.24f && plan.full_spec.tvd_beta < 1.26f, "tvd_beta!=1.25");
+        CHECK(plan.full_spec.cfg_cache, "cfg_cache!=true");
+        CHECK(plan.full_spec.dc_fbcache, "dc_fbcache!=true");
+        CHECK(!plan.request.stage_a_batch_path.empty(), "stage_a_batch_path empty");
+        CHECK(!plan.request.save_cond_path.empty() && !plan.request.from_cond_path.empty(), "cond paths empty");
+        CHECK(!plan.request.color_anchor_latent_path.empty(), "color_anchor_latent_path empty");
+        CHECK(plan.request.color_anchor_beta > 0.29f && plan.request.color_anchor_beta < 0.31f, "color_anchor_beta!=0.30");
+        const std::string pjson = format_parity_plan_json(plan);
+        CHECK(has_sub(pjson, "\"solver\":\"unipc\""), "plan json missing solver=unipc");
+        CHECK(has_sub(pjson, "\"lora_compat\":\"comfy-mmse\""), "plan json missing lora_compat");
+        CHECK(has_sub(pjson, "\"pixel_format\":\"rgb24\""), "plan json missing pixel_format=rgb24");
+        CHECK(has_sub(pjson, "\"pass2_curvature_grid\":true"), "plan json missing pass2_curvature_grid");
+        CHECK(has_sub(pjson, "\"cfg_cache\":true"), "plan json missing cfg_cache");
+        CHECK(has_sub(pjson, "\"dc_fbcache\":true"), "plan json missing dc_fbcache");
+        CHECK(has_sub(pjson, "\"save_cond_path\":"), "plan json missing save_cond_path");
+    }
+
+    // --no-mux-rgb24 & --pass2-curvature-grid 0
+    {
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "512", "--height", "320", "--frames", "22",
+            "--mux-rgb24", "--no-mux-rgb24", "--pass2-curvature-grid", "0", "--lora-compat", "comfy-half"};
+        ParityCliRequest req{};
+        std::string err;
+        CHECK(parse_parity_cli_args(args, req, &err), "no-mux-rgb24 parse failed: " + err);
+        CHECK(!req.mux_rgb24 && !req.pass2_curvature_grid && req.lora_compat == "comfy-half", "flag override mismatch");
+    }
+
+    // HTTP JSON fields + negative bounds
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        const std::string ok_json = R"({
+            "mode": "t2va", "width": 512, "height": 320, "frames": 22,
+            "solver": "unipc", "lora_compat": "comfy-half",
+            "mux_rgb24": true, "pass2_curvature_grid": true,
+            "tvd_beta": 0.75, "cfg_cache": true, "dc_fbcache": 1,
+            "color_anchor_beta": 0.25,
+            "prompt": "http json v050"
+        })";
+        const auto r = api.handle("POST", "/v1/h3/plan", ok_json);
+        CHECK(r.status_code == 200, "v0.5.0 HTTP plan failed: " + r.body);
+        CHECK(has_sub(r.body, "\"solver\":\"unipc\""), "HTTP plan missing solver");
+        CHECK(has_sub(r.body, "\"lora_compat\":\"comfy-half\""), "HTTP plan missing lora_compat");
+        CHECK(has_sub(r.body, "\"pixel_format\":\"rgb24\""), "HTTP plan missing rgb24");
+        CHECK(has_sub(r.body, "\"pass2_curvature_grid\":true"), "HTTP plan missing curvature grid");
+        CHECK(has_sub(r.body, "\"cfg_cache\":true"), "HTTP plan missing cfg_cache");
+        CHECK(has_sub(r.body, "\"dc_fbcache\":true"), "HTTP plan missing dc_fbcache");
+
+        const auto bad_tvd = api.handle("POST", "/v1/h3/plan",
+            R"({"mode":"t2va","width":512,"height":320,"frames":22,"tvd_beta":2.5})");
+        CHECK(bad_tvd.status_code == 400, "tvd_beta > 2.0 must return 400");
+        const auto bad_tvd_neg = api.handle("POST", "/v1/h3/plan",
+            R"({"mode":"t2va","width":512,"height":320,"frames":22,"tvd_beta":-0.1})");
+        CHECK(bad_tvd_neg.status_code == 400, "tvd_beta < 0.0 must return 400");
+        const auto bad_lc = api.handle("POST", "/v1/h3/plan",
+            R"({"mode":"t2va","width":512,"height":320,"frames":22,"lora_compat":"unknown"})");
+        CHECK(bad_lc.status_code == 400, "unknown lora_compat must return 400");
+        const auto bad_solver = api.handle("POST", "/v1/h3/plan",
+            R"({"mode":"t2va","width":512,"height":320,"frames":22,"solver":"rk4"})");
+        CHECK(bad_solver.status_code == 400, "unknown solver must return 400");
+    }
+    std::cout << "[PASS] (8) v0.5.0 CLI/JSON parsing, lossless defaults & H3FullModeSpec passthrough\n";
+    return true;
+}
+
+// (9) v0.5.0 4-Wave daemon submit/status/approve/reject + cond refcount zero auto-unlink
+bool test_9_v050_waves_refcount_and_unlink(const fs::path& tmp_dir) {
+    H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+    const fs::path cond_file = tmp_dir / "scene01_shot01.cond.safetensors";
+    const fs::path b1_a = tmp_dir / "scene01_shot01_seed0.b1.latent";
+    const fs::path prev_a = tmp_dir / "scene01_shot01_seed0_prev.mp4";
+    const fs::path b1_b = tmp_dir / "scene01_shot01_seed1.b1.latent";
+    const fs::path prev_b = tmp_dir / "scene01_shot01_seed1_prev.mp4";
+    { std::ofstream(cond_file, std::ios::binary) << "COND_PAYLOAD_SHARED"; }
+    { std::ofstream(b1_a, std::ios::binary) << "B1_SEED_0"; }
+    { std::ofstream(prev_a, std::ios::binary) << "PREV_SEED_0"; }
+    { std::ofstream(b1_b, std::ios::binary) << "B1_SEED_1"; }
+    { std::ofstream(prev_b, std::ios::binary) << "PREV_SEED_1"; }
+
+    const std::string sub_a = "{\"shot_id\":\"shot_a\",\"cond_path\":\"" + cond_file.string() +
+        "\",\"b1_latent_path\":\"" + b1_a.string() +
+        "\",\"preview_mp4_path\":\"" + prev_a.string() +
+        "\",\"cond_bytes\":33554432,\"b1_bytes\":8500000}";
+    const auto ra = api.handle("POST", "/v1/waves/submit", sub_a);
+    CHECK(ra.status_code == 200 && has_sub(ra.body, "\"cond_ref_count\":1"), "wave submit A failed: " + ra.body);
+
+    const std::string sub_b = "{\"shot_id\":\"shot_b\",\"cond_path\":\"" + cond_file.string() +
+        "\",\"b1_latent_path\":\"" + b1_b.string() +
+        "\",\"preview_mp4_path\":\"" + prev_b.string() +
+        "\",\"cond_bytes\":33554432,\"b1_bytes\":8500000}";
+    const auto rb = api.handle("POST", "/v1/waves/submit", sub_b);
+    CHECK(rb.status_code == 200 && has_sub(rb.body, "\"cond_ref_count\":2"), "wave submit B refcount!=2: " + rb.body);
+
+    auto st = api.wave_pool_status();
+    // Shared cond_bytes counted once (33554432) + two b1_bytes (17000000)
+    CHECK(st.pending_shots == 2 && st.dynamic_pool_bytes == (33554432ULL + 17000000ULL),
+          "shared cond_bytes accounting mismatch");
+
+    const auto st_resp = api.handle("GET", "/v1/waves/status");
+    CHECK(st_resp.status_code == 200 && has_sub(st_resp.body, "\"pending_shots\":2") &&
+          has_sub(st_resp.body, "\"backpressure_active\":false"), "GET /v1/waves/status failed");
+
+    // Approve shot_a, reject shot_b -> shot_b files unlinked, shared cond MUST remain (refcount=1)
+    const auto app_a = api.handle("POST", "/v1/jobs/shot_a/approve", "{}");
+    CHECK(app_a.status_code == 200 && has_sub(app_a.body, "\"wave_state\":\"approved\""), "approve shot_a failed");
+    const auto rej_b = api.handle("POST", "/v1/jobs/shot_b/reject", "{}");
+    CHECK(rej_b.status_code == 200 && has_sub(rej_b.body, "\"unlinked_b1\":true") &&
+          has_sub(rej_b.body, "\"unlinked_preview\":true") &&
+          has_sub(rej_b.body, "\"unlinked_cond\":false") &&
+          has_sub(rej_b.body, "\"remaining_cond_ref_count\":1"), "reject shot_b mismatch: " + rej_b.body);
+    CHECK(!fs::exists(b1_b) && !fs::exists(prev_b) && fs::exists(cond_file),
+          "shot_b reject must unlink b1/prev but keep shared cond");
+
+    // Rejecting shot_a drops refcount to 0 -> shared cond MUST be auto-unlinked & pool bytes drop to 0
+    const auto rej_a = api.handle("POST", "/v1/jobs/shot_a/reject", "{}");
+    CHECK(rej_a.status_code == 200 && has_sub(rej_a.body, "\"unlinked_cond\":true") &&
+          has_sub(rej_a.body, "\"remaining_cond_ref_count\":0"), "reject shot_a must unlink cond: " + rej_a.body);
+    CHECK(!fs::exists(b1_a) && !fs::exists(prev_a) && !fs::exists(cond_file),
+          "refcount 0 must unlink cond_path and b1/preview");
+    st = api.wave_pool_status();
+    CHECK(st.dynamic_pool_bytes == 0 && st.pending_shots == 0 && st.rejected_shots == 2,
+          "post-reject pool bytes/counters not cleared");
+
+    // Approving an already rejected shot must return 409; missing shot must return 404
+    CHECK(api.handle("POST", "/v1/jobs/shot_a/approve", "{}").status_code == 409, "approve rejected must 409");
+    CHECK(api.handle("POST", "/v1/jobs/missing_shot/reject", "{}").status_code == 404, "reject missing must 404");
+    std::cout << "[PASS] (9) v0.5.0 4-Wave submit/status/approve/reject + refcount-0 auto-unlink\n";
+    return true;
+}
+
+// (10) v0.5.0 4-Wave backpressure HTTP 429 (>60 pending shots, >5.2 GiB dynamic, >=8.0 GiB hard cap)
+bool test_10_v050_waves_backpressure_429(const fs::path& tmp_dir) {
+    // Case A: >60 pending shots -> 61st returns 429
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        for (int i = 0; i < 60; ++i) {
+            const std::string jb = "{\"shot_id\":\"p_" + std::to_string(i) + "\",\"b1_bytes\":1024}";
+            const auto r = api.handle("POST", "/v1/waves/submit", jb);
+            CHECK(r.status_code == 200, "shot " + std::to_string(i) + " should succeed");
+        }
+        CHECK(api.wave_pool_status().backpressure_active, "at 60 pending shots backpressure_active must be true");
+        const auto r61 = api.handle("POST", "/v1/waves/submit", "{\"shot_id\":\"p_60\",\"b1_bytes\":1024}");
+        CHECK(r61.status_code == 429 && has_sub(r61.body, "wave_pool_backpressure"), "61st shot must 429: " + r61.body);
+    }
+    // Case B: >5.2 GiB dynamic high watermark -> 429
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        const auto r_big = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"dyn_over\",\"b1_bytes\":5600000000}");
+        CHECK(r_big.status_code == 429 && has_sub(r_big.body, "wave_pool_backpressure"), "dynamic >5.2 GiB must 429");
+    }
+    // Case C: >=8.0 GiB total hard cap (static + dynamic) -> 429
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        const auto r_cap = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"cap_over\",\"static_cache_bytes\":4000000000,\"b1_bytes\":4600000000}");
+        CHECK(r_cap.status_code == 429 && has_sub(r_cap.body, "wave_pool_backpressure"), "total >=8.0 GiB must 429");
+    }
+    std::cout << "[PASS] (10) v0.5.0 4-Wave Backpressure HTTP 429 (>60 shots, >5.2 GiB dynamic, >=8.0 GiB hard cap)\n";
+    return true;
+}
+
+// (11) v0.5.0 ReleaseManifest audit fields (solver, lora_compat, pixel_format, pass2_controlnet, long_take_windowed)
+bool test_11_v050_manifest_audit_fields(const fs::path& tmp_dir) {
+    H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+    // Standard render with unipc + comfy-mmse + mux_rgb24=true
+    {
+        const std::string body = R"({
+            "mode": "t2va", "width": 320, "height": 192, "frames": 22, "steps": 2,
+            "solver": "unipc", "lora_compat": "comfy-mmse", "mux_rgb24": true,
+            "prompt": "manifest audit standard"
+        })";
+        const auto resp = api.handle("POST", "/v1/h3/render", body);
+        CHECK(resp.status_code == 200, "render failed: " + resp.body);
+        const std::string jid = extract_json_str(resp.body, "job_id");
+        ServerParityJobRecord rec{};
+        CHECK(api.get_job_record(jid, rec), "missing job record");
+        CHECK(rec.release_manifest.solver == "unipc", "manifest.solver!=unipc");
+        CHECK(rec.release_manifest.lora_compat == "comfy-mmse", "manifest.lora_compat!=comfy-mmse");
+        CHECK(rec.release_manifest.pixel_format == "rgb24", "manifest.pixel_format!=rgb24");
+        CHECK(!rec.release_manifest.pass2_controlnet, "manifest.pass2_controlnet should be false");
+        CHECK(!rec.release_manifest.long_take_windowed, "manifest.long_take_windowed should be false for 22f");
+        const std::string mj = serialize_release_manifest_json(rec.release_manifest);
+        CHECK(has_sub(mj, "\"solver\": \"unipc\"") && has_sub(mj, "\"lora_compat\": \"comfy-mmse\"") &&
+              has_sub(mj, "\"pixel_format\": \"rgb24\"") && has_sub(mj, "\"long_take_windowed\": false"),
+              "serialized manifest JSON missing v0.5.0 fields");
+    }
+    // Long-take windowed (>362 frames, e.g., 379 = 17*22+5) with default yuv420p
+    {
+        const std::string body = R"({
+            "mode": "t2va", "width": 320, "height": 192, "frames": 379, "steps": 2,
+            "solver": "abm32", "lora_compat": "exact", "mux_rgb24": false,
+            "prompt": "manifest audit long take"
+        })";
+        const auto resp = api.handle("POST", "/v1/h3/render", body);
+        CHECK(resp.status_code == 200, "long-take render failed: " + resp.body);
+        const std::string jid = extract_json_str(resp.body, "job_id");
+        ServerParityJobRecord rec{};
+        CHECK(api.get_job_record(jid, rec), "missing long-take job record");
+        CHECK(rec.release_manifest.pixel_format == "yuv420p", "manifest.pixel_format!=yuv420p");
+        CHECK(rec.release_manifest.long_take_windowed, "manifest.long_take_windowed must be true for 379f");
+        CHECK(has_sub(resp.body, "\"long_take_windowed\":true"), "job json missing long_take_windowed:true");
+    }
+    std::cout << "[PASS] (11) v0.5.0 ReleaseManifest audit fields (solver/lora_compat/pixel_format/pass2_controlnet/long_take_windowed)\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -312,6 +560,10 @@ int main() {
     ok = ok && test_5_fl2va_first_last_guide(tmp_dir);
     ok = ok && test_6_rv2v_voiceover_multilora_cfg(tmp_dir, style_lora, motion_lora);
     ok = ok && test_7_negative_gates();
+    ok = ok && test_8_v050_cli_and_json_parsing(tmp_dir);
+    ok = ok && test_9_v050_waves_refcount_and_unlink(tmp_dir);
+    ok = ok && test_10_v050_waves_backpressure_429(tmp_dir);
+    ok = ok && test_11_v050_manifest_audit_fields(tmp_dir);
 
     fs::remove_all(tmp_dir, ec);
     if (!ok) return 1;
