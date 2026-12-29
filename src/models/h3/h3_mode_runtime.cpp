@@ -1580,7 +1580,30 @@ bool H3DualPassScheduler::build_schedule(
         }
     }
 
-    if (cfg.use_abm32) {
+    if (cfg.use_unipc) {
+        if (!std::isfinite(cfg.abm32_gamma) || cfg.abm32_gamma <= 0.0f) {
+            set_err(err, "H3DualPassScheduleConfig.abm32_gamma must be finite and > 0");
+            return false;
+        }
+        H3UniPcScheduleConfig ucfg{};
+        ucfg.steps = cfg.steps;
+        ucfg.denoise = cfg.denoise;
+        ucfg.shift_v = cfg.shift_v;
+        ucfg.shift_a = cfg.shift_a;
+        ucfg.gamma = cfg.abm32_gamma;
+        ucfg.lock_audio = cfg.lock_audio;
+        ucfg.use_pass2_curvature_grid = cfg.use_pass2_curvature_grid;
+        ucfg.knot_pin_b_values = cfg.abm32_knot_pin_b;
+        ucfg.tvd_beta = cfg.tvd_beta;
+        if (!build_unipc_schedule(ucfg, out_table.unipc_sched, err)) {
+            return false;
+        }
+        out_table.is_unipc = true;
+        out_table.is_abm32 = false;
+        out_table.sigmas_v = out_table.unipc_sched.sigmas_v;
+        out_table.sigmas_a = out_table.unipc_sched.sigmas_a;
+    } else if (cfg.use_abm32) {
+        out_table.is_unipc = false;
         if (!std::isfinite(cfg.abm32_gamma) || cfg.abm32_gamma <= 0.0f) {
             set_err(err, "H3DualPassScheduleConfig.abm32_gamma must be finite and > 0");
             return false;

@@ -725,7 +725,25 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
         }
     }
     out.stage1_sigmas_v = s1.sigmas_v; out.stage1_sigmas_a = s1.sigmas_a; out.stage1_schedule = s1.schedule;
-    if (lower_trim(bs.solver) == "abm32") {
+    const std::string s2_solver = lower_trim(bs.solver);
+    if (s2_solver == "unipc") {
+        H3UniPcScheduleConfig ucfg{};
+        ucfg.steps = tp.stage2_steps;
+        ucfg.denoise = tp.stage2_denoise;
+        ucfg.shift_v = tp.stage2_shift_v;
+        ucfg.shift_a = tp.stage2_shift_a;
+        ucfg.gamma = bs.pass2_abm32_gamma;
+        ucfg.lock_audio = tp.stage2_lock_audio;
+        ucfg.use_pass2_curvature_grid = bs.pass2_curvature_grid;
+        ucfg.tvd_beta = bs.tvd_beta;
+        if (s2_cn_enabled && s2_cn_strength > 0.0f &&
+            s2_cn_end > 0.0f && s2_cn_end < 1.0f) {
+            ucfg.knot_pin_b_values.push_back(1.0f - s2_cn_end);
+        }
+        H3UniPcSchedule usched{};
+        if (!build_unipc_schedule(ucfg, usched, err)) return false;
+        out.stage2_sigmas_v = std::move(usched.sigmas_v);
+    } else if (s2_solver == "abm32") {
         H3Abm32ScheduleConfig acfg{};
         acfg.steps = tp.stage2_steps;
         acfg.denoise = tp.stage2_denoise;
@@ -872,8 +890,8 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
     H3LayoutConfig lc = sp.layout_cfg.value_or(H3LayoutConfig{});
     if (sp.sink_decouple) lc.sink_decouple = true;
     const std::string solver_low = lower_trim(sp.solver);
-    if (solver_low != "euler" && solver_low != "abm32") {
-        set_err(err, "invalid solver '" + sp.solver + "' (expected euler|abm32)");
+    if (solver_low != "euler" && solver_low != "abm32" && solver_low != "unipc") {
+        set_err(err, "invalid solver '" + sp.solver + "' (expected euler|abm32|unipc)");
         return false;
     }
     if (!std::isfinite(sp.abm32_gamma) || sp.abm32_gamma <= 0.0f ||
@@ -904,7 +922,24 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
         if (!build_h3_multimodal_packed_layout(sp.neg_text_len, out.keyframes, out.ref_blocks, out.temporal.audio_latent_t, vsh, nl, lc, err)) return false;
         out.neg_layout = std::move(nl);
     }
-    if (solver_low == "abm32") {
+    if (solver_low == "unipc") {
+        H3UniPcScheduleConfig ucfg{};
+        ucfg.steps = sp.steps;
+        ucfg.denoise = sp.denoise;
+        ucfg.shift_v = sp.shift_v;
+        ucfg.shift_a = sp.shift_a;
+        ucfg.gamma = sp.abm32_gamma;
+        ucfg.lock_audio = lock_a;
+        ucfg.use_pass2_curvature_grid = false;
+        ucfg.tvd_beta = sp.tvd_beta;
+        if (sp.controlnet.enabled && sp.controlnet.strength > 0.0f &&
+            sp.controlnet.end_percent > 0.0f && sp.controlnet.end_percent < 1.0f) {
+            ucfg.knot_pin_b_values.push_back(1.0f - sp.controlnet.end_percent);
+        }
+        H3UniPcSchedule usched{};
+        if (!build_unipc_schedule(ucfg, usched, err)) return false;
+        out.sigmas_v = std::move(usched.sigmas_v);
+    } else if (solver_low == "abm32") {
         H3Abm32ScheduleConfig acfg{};
         acfg.steps = sp.steps;
         acfg.denoise = sp.denoise;

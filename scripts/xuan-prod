@@ -1,0 +1,888 @@
+#!/usr/bin/env python3
+"""xuan-prod: Production CLI wrapper for frozen xuan releases on R9700 32GB.
+
+Strictly uses the frozen production binary at ~/.local/bin/xuan-cli
+(-> ~/.local/opt/xuan-prod/current/h3_cli), completely isolated from
+the experimental development repo at ~/r9700-h3-engine/build*.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+PROD_ROOT = os.path.expanduser("~/.local/opt/xuan-prod")
+WORKSPACE_ROOT = os.path.expanduser("~/xuan生产")
+PRESETS_PATH = os.path.join(WORKSPACE_ROOT, "workflows", "presets.json")
+VALIDATOR_PATH = os.path.join(WORKSPACE_ROOT, "workflows", "validate_h3_prompt.py")
+XUAN_CLI = os.path.expanduser("~/.local/bin/xuan-cli")
+XUAN_DOCTOR = os.path.expanduser("~/.local/bin/xuan-doctor")
+DEV_REPO = os.path.expanduser("~/r9700-h3-engine")
+
+
+def snap_frames(n: int) -> int:
+    if n <= 5:
+        return 5
+    rem = (n - 5) % 17
+    return n if rem == 0 else n + (17 - rem)
+
+
+BUILTIN_V05_PRESETS = {
+    "hd-highres": {
+        "desc": "v0.5.0 战争小目标高精档（1344x768 15步一采 -> 1920x1088 3步二采 denoise=0.40, +98% 空间采样密度）",
+        "mode": "ref2va",
+        "width": 1344,
+        "height": 768,
+        "frames": 124,
+        "steps": 15,
+        "dense_steps": 3,
+        "cfg": 1.0,
+        "shift_v": 12.0,
+        "shift_a": 3.0,
+        "spark_topk": 0.20,
+        "pass2_steps": 3,
+        "pass2_denoise": 0.40,
+        "loras": [],
+    },
+}
+
+
+def lora_spec_key(spec: str) -> str:
+    raw = spec.strip()
+    # Strip trailing :strength if present (Windows-safe rsplit on last colon when suffix is float)
+    if ":" in raw:
+        head, tail = raw.rsplit(":", 1)
+        try:
+            float(tail)
+            raw = head
+        except ValueError:
+            pass
+    return os.path.basename(raw).lower()
+
+
+def merge_lora_specs(base_loras: list[str], user_loras: list[str] | None) -> list[str]:
+    """Merge preset LoRAs with CLI --lora specs, overriding same-name LoRAs instead of duplicating."""
+    merged = list(base_loras)
+    for u in user_loras or []:
+        ukey = lora_spec_key(u)
+        replaced = False
+        for i, existing in enumerate(merged):
+            if lora_spec_key(existing) == ukey:
+                merged[i] = u
+                replaced = True
+                break
+        if not replaced:
+            merged.append(u)
+    return merged
+
+
+def resolve_media_file(raw: str, flag_name: str) -> str:
+    if not raw or not raw.strip():
+        print(f"[ERROR] {flag_name} received an empty path", file=sys.stderr)
+        sys.exit(2)
+    candidates = [raw]
+    if not os.path.isabs(raw):
+        candidates.append(os.path.join(WORKSPACE_ROOT, raw))
+        candidates.append(os.path.join(WORKSPACE_ROOT, "assets_ro", raw))
+    for c in candidates:
+        ap = os.path.abspath(c)
+        if os.path.isfile(ap):
+            return ap
+    print(f"[ERROR] {flag_name} file not found: {raw}", file=sys.stderr)
+    sys.exit(2)
+
+
+def load_presets() -> dict:
+    with open(PRESETS_PATH, encoding="utf-8") as f:
+        cfg = json.load(f)
+    presets = cfg.setdefault("presets", {})
+    for k, v in BUILTIN_V05_PRESETS.items():
+        if k not in presets:
+            presets[k] = dict(v)
+    return cfg
+
+
+def check_gpu_clean(auto_stop_comfy: bool = False) -> None:
+    # Check comfyui-r9700-video.service first
+    r = subprocess.run(
+        ["systemctl", "--user", "is-active", "comfyui-r9700-video.service"],
+        capture_output=True, text=True,
+    )
+    if r.stdout.strip() == "active":
+        if auto_stop_comfy:
+            print("[xuan-prod] stopping comfyui-r9700-video.service to free R9700...", flush=True)
+            subprocess.run(["systemctl", "--user", "stop", "comfyui-r9700-video.service"], check=True)
+            time.sleep(2.0)
+        else:
+            print(
+                "[ERROR] comfyui-r9700-video.service is active on R9700. "
+                "Stop it first (systemctl --user stop comfyui-r9700-video.service) "
+                "or pass --stop-comfyui.",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
+    # Check /dev/kfd processes directly
+    kfd_procs = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        fddir = f"/proc/{pid}/fd"
+        try:
+            for fd in os.listdir(fddir):
+                try:
+                    target = os.readlink(os.path.join(fddir, fd))
+                except OSError:
+                    continue
+                if target.endswith("/kfd"):
+                    try:
+                        comm = open(f"/proc/{pid}/comm").read().strip()
+                    except OSError:
+                        comm = "?"
+                    kfd_procs.append(f"{pid}({comm})")
+                    break
+        except OSError:
+            continue
+    if kfd_procs:
+        print(
+            f"[ERROR] R9700 /dev/kfd is busy with active process(es): {', '.join(kfd_procs)}. "
+            "Refusing concurrent GPU execution.",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+
+
+def load_validator():
+    import importlib.util
+    if not os.path.isfile(VALIDATOR_PATH):
+        return None
+    spec = importlib.util.spec_from_file_location("xuan_validate_h3_prompt", VALIDATOR_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def read_prompt_content(prompt_arg: str) -> tuple[str, str]:
+    raw = prompt_arg[1:] if prompt_arg.startswith("@") else prompt_arg
+    if os.path.isfile(raw):
+        return open(raw, encoding="utf-8").read(), os.path.abspath(raw)
+    return prompt_arg, "<inline>"
+
+
+def run_prompt_validation(
+    prompt_arg: str,
+    mode: str,
+    frames: int | None = None,
+    duration: float | None = None,
+    *,
+    n_refs: int | None = None,
+    n_videos: int | None = None,
+    n_audios: int | None = None,
+    controlnet: bool = False,
+    allow_negatives: bool = False,
+    allow_event_static: bool = False,
+    strict: bool = False,
+) -> int:
+    mod = load_validator()
+    if mod is None:
+        print(f"[WARN] prompt validator not found at {VALIDATOR_PATH}; skipping", file=sys.stderr)
+        return 0
+    text, src = read_prompt_content(prompt_arg)
+    if duration is None and frames is not None:
+        duration = frames / 24.0
+    errors, warnings = mod.validate_prompt_text(
+        text,
+        mode,
+        duration,
+        n_refs=n_refs,
+        n_videos=n_videos,
+        n_audios=n_audios,
+        controlnet=controlnet,
+        allow_negatives=allow_negatives,
+        allow_event_static=allow_event_static,
+    )
+    for w in warnings:
+        print(f"[xuan-prod] prompt WARN: {w}", file=sys.stderr)
+    if errors or (strict and warnings):
+        print(
+            f"[ERROR] prompt validation FAILED ({src}, mode={mode}): "
+            f"{len(errors)} error(s), {len(warnings)} warning(s)",
+            file=sys.stderr,
+        )
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        print("  (Fix the prompt or pass --no-prompt-check to bypass explicitly.)", file=sys.stderr)
+        return 6
+    dur_s = f", {duration:.2f}s" if duration is not None else ""
+    print(f"[xuan-prod] prompt check PASS ({mode.upper()}{dur_s}, {len(warnings)} warning(s))", flush=True)
+    return 0
+
+
+def cmd_validate(args) -> int:
+    return run_prompt_validation(
+        args.prompt,
+        args.mode,
+        frames=args.frames,
+        duration=args.duration,
+        n_refs=args.n_refs,
+        n_videos=args.n_videos,
+        n_audios=args.n_audios,
+        controlnet=args.controlnet,
+        allow_negatives=args.allow_negatives,
+        allow_event_static=args.allow_event_static,
+        strict=args.strict,
+    )
+
+
+def cmd_version(_args) -> int:
+    cur = os.path.realpath(os.path.join(PROD_ROOT, "current"))
+    vfile = os.path.join(cur, "VERSION.json")
+    print(f"current -> {cur}")
+    if os.path.exists(vfile):
+        print(open(vfile, encoding="utf-8").read().strip())
+    return 0
+
+
+def cmd_presets(_args) -> int:
+    cfg = load_presets()
+    for k, v in cfg["presets"].items():
+        print(f"{k:10s} | mode={v['mode']:6s} | steps={v['steps']:2d} (D={v['dense_steps']}) | "
+              f"shift={v['shift_v']}/{v['shift_a']} | loras={len(v.get('loras', []))} | {v['desc']}")
+    return 0
+
+
+def cmd_doctor(_args) -> int:
+    cfg = load_presets()
+    cmd = [
+        "systemd-run", "--user", "--wait", "--pipe", "--collect",
+        "-E", "HIP_VISIBLE_DEVICES=0", "-E", "ROCR_VISIBLE_DEVICES=0", "-E", "CUDA_VISIBLE_DEVICES=",
+        XUAN_DOCTOR, "--models-dir", cfg["models_dir"],
+    ]
+    return subprocess.call(cmd)
+
+
+def cmd_promote(args) -> int:
+    src_dir = os.path.abspath(args.from_build)
+    bins = ["h3_cli", "h3_server", "r9700_doctor"]
+    for b in bins:
+        p = os.path.join(src_dir, b)
+        if not os.path.isfile(p):
+            print(f"[ERROR] missing binary: {p}", file=sys.stderr)
+            return 1
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", DEV_REPO, "rev-parse", "HEAD"], text=True
+        ).strip()
+    except Exception:
+        commit = "unknown"
+    short = commit[:7] if commit != "unknown" else "custom"
+    rel_name = f"{args.tag}-{short}"
+    rel_dir = os.path.join(PROD_ROOT, "releases", rel_name)
+    if os.path.exists(rel_dir) and not args.force:
+        print(f"[ERROR] release already exists: {rel_dir} (use --force to overwrite)", file=sys.stderr)
+        return 1
+    os.makedirs(rel_dir, exist_ok=True)
+    sums = []
+    for b in bins:
+        dst = os.path.join(rel_dir, b)
+        shutil.copy2(os.path.join(src_dir, b), dst)
+        os.chmod(dst, 0o755)
+        h = hashlib.sha256(open(dst, "rb").read()).hexdigest()
+        sums.append(f"{h}  {dst}")
+    with open(os.path.join(rel_dir, "SHA256SUMS"), "w", encoding="utf-8") as f:
+        f.write("\n".join(sums) + "\n")
+    meta = {
+        "version": args.tag,
+        "git_commit": commit,
+        "source_build": src_dir,
+        "promoted_at": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+    }
+    with open(os.path.join(rel_dir, "VERSION.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    cur_link = os.path.join(PROD_ROOT, "current")
+    tmp_link = cur_link + ".tmp"
+    if os.path.lexists(tmp_link):
+        os.unlink(tmp_link)
+    os.symlink(rel_dir, tmp_link)
+    os.replace(tmp_link, cur_link)
+    # Sync repo-tracked scripts/xuan-prod -> ~/.local/bin/xuan-prod on promote
+    repo_wrapper = os.path.join(DEV_REPO, "scripts", "xuan-prod")
+    live_wrapper = os.path.expanduser("~/.local/bin/xuan-prod")
+    if os.path.isfile(repo_wrapper) and os.path.abspath(repo_wrapper) != os.path.abspath(live_wrapper):
+        tmp_wrap = live_wrapper + ".tmp"
+        shutil.copy2(repo_wrapper, tmp_wrap)
+        os.chmod(tmp_wrap, 0o755)
+        os.replace(tmp_wrap, live_wrapper)
+        print(f"[xuan-prod] synced {repo_wrapper} -> {live_wrapper}")
+    print(f"[xuan-prod] promoted {rel_name} -> {cur_link}")
+    return 0
+
+
+def cmd_run(args) -> int:
+    cfg = load_presets()
+    p = cfg["presets"][args.preset]
+    mode = args.mode or p["mode"]
+    width = args.width or p["width"]
+    height = args.height or p["height"]
+    raw_frames = args.frames or p["frames"]
+    frames = snap_frames(raw_frames)
+    if frames != raw_frames:
+        print(f"[xuan-prod] snapped frames {raw_frames} -> {frames} (5+17k rule)", flush=True)
+
+    steps = args.steps if args.steps is not None else p["steps"]
+    dense_steps = args.dense_steps if args.dense_steps is not None else p["dense_steps"]
+    shift_v = args.shift_v if args.shift_v is not None else p["shift_v"]
+    shift_a = args.shift_a if args.shift_a is not None else p["shift_a"]
+    cfg_scale = args.cfg if args.cfg is not None else p["cfg"]
+    spark_topk = args.spark_topk if args.spark_topk is not None else p["spark_topk"]
+    vae_mode = args.video_vae_mode or cfg.get("default_video_vae_mode", "int8")
+
+    # Wave 3 opt-in --fast-master preset overrides (default presets without --fast-master remain 100% unchanged)
+    if args.fast_master:
+        if args.steps is None:
+            if args.preset in ("hd", "combat", "combat-cn") or p["steps"] == 25:
+                steps = 17
+            elif args.preset in ("t2va", "fl2va", "ref2va") or p["steps"] == 20:
+                steps = 14
+        if args.dense_steps is None:
+            dense_steps = 2
+    if args.spark_topk is None:
+        if args.cube_keep is not None:
+            spark_topk = args.cube_keep
+        elif (args.fast_master and args.cube_sparse is not False) or (args.cube_sparse is True):
+            spark_topk = 0.15
+
+    prompt_val = args.prompt
+    if os.path.isfile(prompt_val) and not prompt_val.startswith("@"):
+        prompt_val = "@" + os.path.abspath(prompt_val)
+
+    cn_active = bool((args.controlnet if args.controlnet is not None else p.get("controlnet")) and not args.no_controlnet)
+    if not args.no_prompt_check:
+        val_mode = mode
+        if mode == "fl2va":
+            if args.first_frame and not args.last_frame:
+                val_mode = "i2va"
+            elif args.last_frame and not args.first_frame:
+                val_mode = "l2va"
+        vrc = run_prompt_validation(
+            args.prompt,
+            val_mode,
+            frames=frames,
+            n_refs=len(args.ref or []),
+            n_videos=len(args.ref_video or []),
+            n_audios=len(args.ref_audio or []),
+            controlnet=cn_active,
+        )
+        if vrc != 0:
+            return vrc
+
+    out_path = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    cli = [
+        XUAN_CLI, "render",
+        "--mode", mode,
+        "--models-dir", cfg["models_dir"],
+        "--tokenizer-dir", cfg["tokenizer_dir"],
+        "--width", str(width), "--height", str(height),
+        "--frames", str(frames),
+        "--steps", str(steps),
+        "--dense-steps", str(dense_steps),
+        "--cfg", str(cfg_scale),
+        "--shift-v", str(shift_v),
+        "--shift-a", str(shift_a),
+        "--spark-topk", str(spark_topk),
+        "--reuse-kv", "0",
+        "--seed", str(args.seed),
+        "--video-vae-mode", vae_mode,
+        "--prompt", prompt_val,
+        "--out", out_path,
+    ]
+
+    if args.negative_prompt:
+        cli += ["--negative-prompt", args.negative_prompt]
+
+    base_loras = [] if args.no_lora else list(p.get("loras", []))
+    loras = merge_lora_specs(base_loras, args.lora)
+    for lr in loras:
+        cli += ["--lora", lr]
+
+    for rimg in args.ref or []:
+        cli += ["--ref-image", resolve_media_file(rimg, "--ref")]
+    if args.ref_image_size:
+        cli += ["--ref-image-size", args.ref_image_size]
+    for rvid in args.ref_video or []:
+        cli += ["--ref-video", resolve_media_file(rvid, "--ref-video")]
+    rva = args.ref_video_audio or p.get("ref_video_audio")
+    if rva is not None:
+        cli += ["--ref-video-audio", str(rva)]
+    for raud in args.ref_audio or []:
+        cli += ["--ref-audio", resolve_media_file(raud, "--ref-audio")]
+    if args.first_frame:
+        cli += ["--first-frame", resolve_media_file(args.first_frame, "--first-frame")]
+    if args.last_frame:
+        cli += ["--last-frame", resolve_media_file(args.last_frame, "--last-frame")]
+    for g in args.guide or []:
+        cli += ["--guide", g]
+
+    lock_audio = args.lock_audio if args.lock_audio is not None else p.get("lock_audio", False)
+    if lock_audio:
+        cli += ["--lock-audio", "1"]
+
+    # Native GPU Fun-ControlNet Union 2.0 (v0.3+)
+    cn_model = args.controlnet if args.controlnet is not None else p.get("controlnet")
+    if cn_model and not args.no_controlnet:
+        cli += ["--controlnet", cn_model]
+        cn_mode = args.control_mode or p.get("control_mode", "depth")
+        cn_str = args.control_strength if args.control_strength is not None else p.get("control_strength", 0.70)
+        cn_start = args.control_start if args.control_start is not None else p.get("control_start", 0.0)
+        cn_end = args.control_end if args.control_end is not None else p.get("control_end", 0.40)
+        if args.control_video:
+            cli += ["--control-video", resolve_media_file(args.control_video, "--control-video")]
+        if args.control_image:
+            cli += ["--control-image", resolve_media_file(args.control_image, "--control-image")]
+        if args.control_inpaint_mask:
+            cli += ["--control-inpaint-mask", resolve_media_file(args.control_inpaint_mask, "--control-inpaint-mask")]
+        if args.control_source_video:
+            cli += ["--control-source-video", resolve_media_file(args.control_source_video, "--control-source-video")]
+        cli += [
+            "--control-mode", cn_mode,
+            "--control-strength", str(cn_str),
+            "--control-start", str(cn_start),
+            "--control-end", str(cn_end),
+        ]
+        if args.pass2_controlnet is not None:
+            cli += ["--pass2-controlnet", str(args.pass2_controlnet)]
+        if args.pass2_control_video:
+            cli += ["--pass2-control-video", resolve_media_file(args.pass2_control_video, "--pass2-control-video")]
+        if args.pass2_control_strength is not None:
+            cli += ["--pass2-control-strength", str(args.pass2_control_strength)]
+        if args.pass2_control_start is not None:
+            cli += ["--pass2-control-start", str(args.pass2_control_start)]
+        if args.pass2_control_end is not None:
+            cli += ["--pass2-control-end", str(args.pass2_control_end)]
+
+    # Opt-in Track B sparse flags & PromptCache controls (v0.3+; off by default)
+    if args.spark_topk_schedule:
+        cli += ["--spark-topk-schedule", args.spark_topk_schedule]
+    if args.pass2_spark_topk_schedule:
+        cli += ["--pass2-spark-topk-schedule", args.pass2_spark_topk_schedule]
+    if args.spark_layer_mask_reuse is not None:
+        cli += ["--spark-layer-mask-reuse", str(args.spark_layer_mask_reuse)]
+    # Opt-in Wave 3 acceleration flags (v0.4.1+; all off by default)
+    if args.fast_master:
+        cli += ["--fast-master"]
+    if args.solver is not None:
+        cli += ["--solver", args.solver]
+    if args.abm32_gamma is not None:
+        cli += ["--abm32-gamma", str(args.abm32_gamma)]
+    if args.pass2_abm32_gamma is not None:
+        cli += ["--pass2-abm32-gamma", str(args.pass2_abm32_gamma)]
+    if args.cube_sparse is True:
+        cli += ["--cube-sparse"]
+    elif args.cube_sparse is False:
+        cli += ["--no-cube-sparse"]
+    if args.cube_keep is not None:
+        cli += ["--cube-keep", str(args.cube_keep)]
+    if args.sink_decouple is True:
+        cli += ["--sink-decouple"]
+    elif args.sink_decouple is False:
+        cli += ["--no-sink-decouple"]
+    if args.outlier_protect is True:
+        cli += ["--outlier-protect"]
+    elif args.outlier_protect is False:
+        cli += ["--no-outlier-protect"]
+    if args.lora_compat:
+        cli += ["--lora-compat", args.lora_compat]
+    if args.mux_rgb24 is True:
+        cli += ["--mux-rgb24"]
+    elif args.mux_rgb24 is False:
+        cli += ["--no-mux-rgb24"]
+    if args.pass2_curvature_grid:
+        cli += ["--pass2-curvature-grid"]
+    if args.tvd_beta is not None:
+        cli += ["--tvd-beta", str(args.tvd_beta)]
+    if args.cfg_cache is not None:
+        cli += ["--cfg-cache", str(args.cfg_cache)]
+    if args.dc_fbcache is not None:
+        cli += ["--dc-fbcache", str(args.dc_fbcache)]
+    if args.save_cond:
+        cli += ["--save-cond", os.path.abspath(args.save_cond)]
+    if args.from_cond:
+        cli += ["--from-cond", resolve_media_file(args.from_cond, "--from-cond")]
+    if args.color_anchor_latent:
+        cli += ["--color-anchor-latent", resolve_media_file(args.color_anchor_latent, "--color-anchor-latent")]
+    if args.color_anchor_beta is not None:
+        cli += ["--color-anchor-beta", str(args.color_anchor_beta)]
+    if args.prompt_cache_dir:
+        cli += ["--prompt-cache-dir", os.path.abspath(args.prompt_cache_dir)]
+    if args.no_prompt_cache:
+        cli += ["--no-prompt-cache"]
+    if args.save_latent is not None:
+        if args.save_latent == "auto":
+            cli += ["--save-latent", "auto"]
+        else:
+            cli += ["--save-latent", os.path.abspath(args.save_latent)]
+
+    if args.twopass:
+        p2 = cfg["default_pass2"]
+        # v0.5.0: anchor default Pass-2 canvas to 1920x1088 (prevent 1344x768 silently doubling to 2688x1536 OOM)
+        p2_w = args.pass2_width or p.get("pass2_width", p2.get("width", 1920))
+        p2_h = args.pass2_height or p.get("pass2_height", p2.get("height", 1088))
+        default_p2_steps = 3 if args.fast_master else p.get("pass2_steps", p2["steps"])
+        p2_steps = args.pass2_steps if args.pass2_steps is not None else default_p2_steps
+        p2_denoise = args.pass2_denoise if args.pass2_denoise is not None else p.get("pass2_denoise", p2["denoise"])
+        p2_dense = args.pass2_dense_steps if args.pass2_dense_steps is not None else p2["dense_steps"]
+        p2_seed = args.pass2_seed if args.pass2_seed is not None else args.seed
+        p2_lora = args.pass2_lora if args.pass2_lora else [p2["lora"]]
+        cli += [
+            "--twopass",
+            "--pass2-width", str(p2_w),
+            "--pass2-height", str(p2_h),
+            "--pass2-steps", str(p2_steps),
+            "--pass2-denoise", str(p2_denoise),
+            "--pass2-dense-steps", str(p2_dense),
+            "--pass2-seed", str(p2_seed),
+        ]
+        for lr2 in p2_lora:
+            cli += ["--pass2-lora", lr2]
+
+    if args.plan_only:
+        cli += ["--plan-only", "--json"]
+        env = os.environ.copy()
+        env["HIP_VISIBLE_DEVICES"] = ""
+        env["ROCR_VISIBLE_DEVICES"] = ""
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        print("+", " ".join(cli), flush=True)
+        return subprocess.call(cli, env=env)
+
+    full_cmd = cli
+    if not args.no_systemd_run:
+        full_cmd = [
+            "systemd-run", "--user", "--wait", "--pipe", "--collect",
+            f"--working-directory={WORKSPACE_ROOT}",
+            "-E", "HIP_VISIBLE_DEVICES=0",
+            "-E", "ROCR_VISIBLE_DEVICES=0",
+            "-E", "CUDA_VISIBLE_DEVICES=",
+        ] + cli
+
+    print("+", " ".join(full_cmd), flush=True)
+    if args.dry_run:
+        return 0
+
+    check_gpu_clean(auto_stop_comfy=args.stop_comfyui)
+    t0 = time.monotonic()
+    rc = subprocess.call(full_cmd)
+    dt = time.monotonic() - t0
+    print(f"[xuan-prod] finished exit={rc} wall={dt:.2f}s out={out_path}", flush=True)
+    return rc
+
+
+def cmd_refine(args) -> int:
+    cfg = load_presets()
+    p2 = cfg["default_pass2"]
+    latent_path = resolve_media_file(args.from_latent, "--from-latent")
+    vae_mode = args.video_vae_mode or cfg.get("default_video_vae_mode", "int8")
+    out_path = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    p2_steps = args.pass2_steps if args.pass2_steps is not None else (3 if args.fast_master else p2["steps"])
+    p2_denoise = args.pass2_denoise if args.pass2_denoise is not None else p2["denoise"]
+    p2_dense = args.pass2_dense_steps if args.pass2_dense_steps is not None else p2["dense_steps"]
+    p2_lora = args.pass2_lora if args.pass2_lora else [p2["lora"]]
+
+    cli = [
+        XUAN_CLI, "render",
+        "--models-dir", cfg["models_dir"],
+        "--from-latent", latent_path,
+        "--twopass",
+        "--pass2-steps", str(p2_steps),
+        "--pass2-denoise", str(p2_denoise),
+        "--pass2-dense-steps", str(p2_dense),
+        "--video-vae-mode", vae_mode,
+        "--out", out_path,
+    ]
+    if args.pass2_width is not None:
+        cli += ["--pass2-width", str(args.pass2_width)]
+    if args.pass2_height is not None:
+        cli += ["--pass2-height", str(args.pass2_height)]
+    if args.pass2_seed is not None:
+        cli += ["--pass2-seed", str(args.pass2_seed)]
+    if args.spark_topk is not None:
+        cli += ["--spark-topk", str(args.spark_topk)]
+    if args.pass2_spark_topk_schedule:
+        cli += ["--pass2-spark-topk-schedule", args.pass2_spark_topk_schedule]
+    if args.spark_layer_mask_reuse is not None:
+        cli += ["--spark-layer-mask-reuse", str(args.spark_layer_mask_reuse)]
+    if args.fast_master:
+        cli += ["--fast-master"]
+    if args.solver is not None:
+        cli += ["--solver", args.solver]
+    if args.abm32_gamma is not None:
+        cli += ["--abm32-gamma", str(args.abm32_gamma)]
+    if args.pass2_abm32_gamma is not None:
+        cli += ["--pass2-abm32-gamma", str(args.pass2_abm32_gamma)]
+    if args.cube_sparse is True:
+        cli += ["--cube-sparse"]
+    elif args.cube_sparse is False:
+        cli += ["--no-cube-sparse"]
+    if args.cube_keep is not None:
+        cli += ["--cube-keep", str(args.cube_keep)]
+    if args.sink_decouple is True:
+        cli += ["--sink-decouple"]
+    elif args.sink_decouple is False:
+        cli += ["--no-sink-decouple"]
+    if args.outlier_protect is True:
+        cli += ["--outlier-protect"]
+    elif args.outlier_protect is False:
+        cli += ["--no-outlier-protect"]
+    if args.lora_compat:
+        cli += ["--lora-compat", args.lora_compat]
+    if args.mux_rgb24 is True:
+        cli += ["--mux-rgb24"]
+    elif args.mux_rgb24 is False:
+        cli += ["--no-mux-rgb24"]
+    if args.pass2_curvature_grid:
+        cli += ["--pass2-curvature-grid"]
+    if args.tvd_beta is not None:
+        cli += ["--tvd-beta", str(args.tvd_beta)]
+    if args.cfg_cache is not None:
+        cli += ["--cfg-cache", str(args.cfg_cache)]
+    for lr2 in p2_lora:
+        cli += ["--pass2-lora", lr2]
+
+    # Optional Pass-2 ControlNet attach/override during refine (v0.4.2+)
+    if args.controlnet:
+        cli += ["--controlnet", args.controlnet]
+    elif args.pass2_controlnet == 1:
+        default_cn = cfg.get("presets", {}).get("combat-cn", {}).get("controlnet")
+        if default_cn:
+            cli += ["--controlnet", default_cn]
+    if args.control_video:
+        cli += ["--control-video", resolve_media_file(args.control_video, "--control-video")]
+    if args.control_image:
+        cli += ["--control-image", resolve_media_file(args.control_image, "--control-image")]
+    if args.control_mode:
+        cli += ["--control-mode", args.control_mode]
+    if args.control_strength is not None:
+        cli += ["--control-strength", str(args.control_strength)]
+    if args.control_start is not None:
+        cli += ["--control-start", str(args.control_start)]
+    if args.control_end is not None:
+        cli += ["--control-end", str(args.control_end)]
+    if args.control_inpaint_mask:
+        cli += ["--control-inpaint-mask", resolve_media_file(args.control_inpaint_mask, "--control-inpaint-mask")]
+    if args.control_source_video:
+        cli += ["--control-source-video", resolve_media_file(args.control_source_video, "--control-source-video")]
+    if args.pass2_controlnet is not None:
+        cli += ["--pass2-controlnet", str(args.pass2_controlnet)]
+    if args.pass2_control_video:
+        cli += ["--pass2-control-video", resolve_media_file(args.pass2_control_video, "--pass2-control-video")]
+    if args.pass2_control_strength is not None:
+        cli += ["--pass2-control-strength", str(args.pass2_control_strength)]
+    if args.pass2_control_start is not None:
+        cli += ["--pass2-control-start", str(args.pass2_control_start)]
+    if args.pass2_control_end is not None:
+        cli += ["--pass2-control-end", str(args.pass2_control_end)]
+
+    if args.plan_only:
+        cli += ["--plan-only", "--json"]
+        env = os.environ.copy()
+        env["HIP_VISIBLE_DEVICES"] = ""
+        env["ROCR_VISIBLE_DEVICES"] = ""
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        print("+", " ".join(cli), flush=True)
+        return subprocess.call(cli, env=env)
+
+    full_cmd = cli
+    if not args.no_systemd_run:
+        full_cmd = [
+            "systemd-run", "--user", "--wait", "--pipe", "--collect",
+            f"--working-directory={WORKSPACE_ROOT}",
+            "-E", "HIP_VISIBLE_DEVICES=0",
+            "-E", "ROCR_VISIBLE_DEVICES=0",
+            "-E", "CUDA_VISIBLE_DEVICES=",
+        ] + cli
+
+    print("+", " ".join(full_cmd), flush=True)
+    if args.dry_run:
+        return 0
+
+    check_gpu_clean(auto_stop_comfy=args.stop_comfyui)
+    t0 = time.monotonic()
+    rc = subprocess.call(full_cmd)
+    dt = time.monotonic() - t0
+    print(f"[xuan-prod] refine finished exit={rc} wall={dt:.2f}s out={out_path}", flush=True)
+    return rc
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="xuan-prod", description="xuan R9700 frozen production runner")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("version", help="Show active frozen production release").set_defaults(func=cmd_version)
+    sub.add_parser("presets", help="List migrated ComfyUI->xuan production workflow presets").set_defaults(func=cmd_presets)
+    sub.add_parser("doctor", help="Run frozen r9700_doctor hardware/model check").set_defaults(func=cmd_doctor)
+
+    pr = sub.add_parser("promote", help="Promote a verified build_lto directory to frozen production")
+    pr.add_argument("--tag", required=True, help="Release tag e.g. v0.3.0")
+    pr.add_argument("--from-build", default=os.path.join(DEV_REPO, "build_lto"))
+    pr.add_argument("--force", action="store_true")
+    pr.set_defaults(func=cmd_promote)
+
+    valp = sub.add_parser("validate", help="Static-validate an H3 prompt (5 modes + local red-lines)")
+    valp.add_argument("prompt", help="Prompt .txt path or inline text")
+    valp.add_argument("--mode", required=True, choices=["t2va", "i2va", "fl2va", "l2va", "ref2va", "rv2v"])
+    valp.add_argument("--frames", type=int, help="Clip frames at 24fps")
+    valp.add_argument("--duration", type=float, help="Clip duration in seconds")
+    valp.add_argument("--n-refs", type=int)
+    valp.add_argument("--n-videos", type=int)
+    valp.add_argument("--n-audios", type=int)
+    valp.add_argument("--controlnet", action="store_true")
+    valp.add_argument("--allow-negatives", action="store_true")
+    valp.add_argument("--allow-event-static", action="store_true")
+    valp.add_argument("--strict", action="store_true")
+    valp.set_defaults(func=cmd_validate)
+
+    runp = sub.add_parser("run", help="Render video with a verified production preset")
+    runp.add_argument("preset", choices=["literary", "hd", "hd-highres", "combat", "combat-cn", "t2va", "fl2va", "rv2v", "lipsync"])
+    runp.add_argument("--prompt", required=True, help="Prompt text or path to .txt file")
+    runp.add_argument("-o", "--out", required=True, help="Output .mp4 path")
+    runp.add_argument("--ref", action="append", help="Reference image path (repeatable)")
+    runp.add_argument("--ref-image-size", choices=["match", "max"])
+    runp.add_argument("--ref-video", action="append", help="Reference video .mp4 (for rv2v)")
+    runp.add_argument("--ref-video-audio", choices=["auto", "0", "1"])
+    runp.add_argument("--ref-audio", action="append", help="External 32kHz voiceover .wav (for lipsync)")
+    runp.add_argument("--first-frame", help="First frame image (for fl2va)")
+    runp.add_argument("--last-frame", help="Last frame image (for fl2va)")
+    runp.add_argument("--guide", action="append", help="Keyframe guide idx:path[:strength]")
+    runp.add_argument("--controlnet", help="ControlNet Union 2.0 safetensors path/filename")
+    runp.add_argument("--no-controlnet", action="store_true", help="Strip preset default ControlNet")
+    runp.add_argument("--control-video", help="Control video .mp4 (e.g. Blender depth)")
+    runp.add_argument("--control-image", help="Control image path")
+    runp.add_argument("--control-mode", choices=["depth", "canny", "pose", "tile", "inpaint"])
+    runp.add_argument("--control-strength", type=float)
+    runp.add_argument("--control-start", type=float)
+    runp.add_argument("--control-end", type=float)
+    runp.add_argument("--control-inpaint-mask", help="Inpaint mask path")
+    runp.add_argument("--control-source-video", help="Source video for inpaint mode")
+    runp.add_argument("--pass2-controlnet", type=int, choices=[0, 1])
+    runp.add_argument("--pass2-control-video", help="Optional dedicated Pass-2 ControlNet video .mp4 (defaults to --control-video)")
+    runp.add_argument("--pass2-control-strength", type=float, help="Optional Pass-2 ControlNet strength (inherits --control-strength if omitted)")
+    runp.add_argument("--pass2-control-start", type=float, help="Optional Pass-2 ControlNet start pct in [0,1] (inherits --control-start if omitted)")
+    runp.add_argument("--pass2-control-end", type=float, help="Optional Pass-2 ControlNet end pct in [0,1] (inherits --control-end if omitted)")
+    runp.add_argument("--spark-topk-schedule", help="Opt-in Track B sparse schedule e.g. cosine:0.20:0.12")
+    runp.add_argument("--pass2-spark-topk-schedule", help="Opt-in Track B Pass-2 sparse schedule")
+    runp.add_argument("--spark-layer-mask-reuse", type=int, choices=[1, 2])
+    runp.add_argument("--solver", choices=["euler", "abm32", "unipc"], help="Opt-in ODE solver (default: euler)")
+    runp.add_argument("--abm32-gamma", type=float, help="Opt-in ABM32 base-clock gamma for Pass-1")
+    runp.add_argument("--pass2-abm32-gamma", type=float, help="Opt-in ABM32 base-clock gamma for Pass-2")
+    runp.add_argument("--lora-compat", choices=["exact", "comfy-half", "comfy-mmse"], help="Opt-in LoRA ComfyUI BF16 RNE calibration (default: exact)")
+    runp.add_argument("--mux-rgb24", action=argparse.BooleanOptionalAction, default=None, help="Use RGB24 frame-audit mux path instead of default GPU BT.709 yuv420p")
+    runp.add_argument("--pass2-curvature-grid", action="store_true", help="Opt-in Pass-2 curvature-optimal 3-step/2-step grid")
+    runp.add_argument("--tvd-beta", type=float, help="Opt-in 24-ch voxel isotropic soft TVD gate [0.0, 2.0]")
+    runp.add_argument("--cfg-cache", type=int, choices=[0, 1], help="Opt-in Adaptive Uncond Reuse when cfg > 1.0")
+    runp.add_argument("--dc-fbcache", type=int, choices=[0, 1], help="Opt-in 544p B1 Draft-only DC-FBCache (forbidden in B2)")
+    runp.add_argument("--save-cond", help="Save Stage A .cond.safetensors artifact")
+    runp.add_argument("--from-cond", help="Load pre-encoded Stage A .cond.safetensors artifact")
+    runp.add_argument("--color-anchor-latent", help="Cross-shot latent color anchor .safetensors")
+    runp.add_argument("--color-anchor-beta", type=float, help="Cross-shot latent color anchor strength (default 0.25)")
+    runp.add_argument("--cube-sparse", action=argparse.BooleanOptionalAction, default=None, help="Opt-in 4x4x4 3D cube permutation for Spark")
+    runp.add_argument("--cube-keep", type=float, help="Opt-in Spark keep ratio for --cube-sparse (default 0.15)")
+    runp.add_argument("--sink-decouple", action=argparse.BooleanOptionalAction, default=None, help="Opt-in Spark Sink segment-order decoupling")
+    runp.add_argument("--outlier-protect", action=argparse.BooleanOptionalAction, default=None, help="Opt-in outlier layer protection")
+    runp.add_argument("--fast-master", action="store_true", help="Opt-in Wave 3 fast preset (ABM32 17+3/14+3 + 2D + 4x4x4 cube + sink-decouple + outlier-protect)")
+    runp.add_argument("--prompt-cache-dir", help="Prompt cache directory for Qwen3-VL reuse")
+    runp.add_argument("--no-prompt-cache", action="store_true", help="Disable Qwen3-VL prompt cache")
+    runp.add_argument("--mode", choices=["t2va", "ref2va", "fl2va", "rv2v"])
+    runp.add_argument("--width", type=int)
+    runp.add_argument("--height", type=int)
+    runp.add_argument("--frames", type=int, help="Auto-snapped to 5+17k")
+    runp.add_argument("--seed", type=int, default=42)
+    runp.add_argument("--steps", type=int)
+    runp.add_argument("--dense-steps", type=int)
+    runp.add_argument("--cfg", type=float)
+    runp.add_argument("--shift-v", type=float)
+    runp.add_argument("--shift-a", type=float)
+    runp.add_argument("--spark-topk", type=float)
+    runp.add_argument("--negative-prompt", default="")
+    runp.add_argument("--lora", action="append", help="Extra LoRA path[:strength]")
+    runp.add_argument("--no-lora", action="store_true", help="Strip preset default LoRAs")
+    runp.add_argument("--lock-audio", type=int, choices=[0, 1])
+    runp.add_argument("--video-vae-mode", choices=["int8", "fp16"])
+    runp.add_argument("--twopass", action="store_true", help="Enable native 3D Latent 2x upscale + 1088p 4-step refine")
+    runp.add_argument("--pass2-width", type=int)
+    runp.add_argument("--pass2-height", type=int)
+    runp.add_argument("--pass2-steps", type=int)
+    runp.add_argument("--pass2-denoise", type=float)
+    runp.add_argument("--pass2-dense-steps", type=int)
+    runp.add_argument("--pass2-seed", type=int)
+    runp.add_argument("--pass2-lora", action="append")
+    runp.add_argument("--save-latent", nargs="?", const="auto", default=None,
+                      help="Save self-contained B1 .latent.safetensors (optional path or 'auto')")
+    runp.add_argument("--stop-comfyui", action="store_true", help="Stop comfyui-r9700-video.service automatically if active")
+    runp.add_argument("--no-systemd-run", action="store_true", help="Invoke xuan-cli directly without systemd-run wrapper")
+    runp.add_argument("--plan-only", action="store_true", help="Pure-CPU dry validation via h3_cli --plan-only --json")
+    runp.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
+    runp.add_argument("--no-prompt-check", action="store_true", help="Bypass built-in H3 static prompt validator")
+    runp.set_defaults(func=cmd_run)
+
+    refp = sub.add_parser("refine", help="Run Pass-2 refine (Stage C -> B2 -> D) directly from a saved .latent.safetensors")
+    refp.add_argument("--from-latent", required=True, help="Path to self-contained .latent.safetensors bundle")
+    refp.add_argument("--out", required=True, help="Output refined MP4 path")
+    refp.add_argument("--pass2-width", type=int)
+    refp.add_argument("--pass2-height", type=int)
+    refp.add_argument("--pass2-steps", type=int)
+    refp.add_argument("--pass2-denoise", type=float)
+    refp.add_argument("--pass2-dense-steps", type=int)
+    refp.add_argument("--pass2-seed", type=int)
+    refp.add_argument("--pass2-lora", action="append")
+    refp.add_argument("--controlnet", help="ControlNet Union 2.0 safetensors path/filename (for 1088p Pass-2 refine)")
+    refp.add_argument("--control-video", help="Control video .mp4 (e.g. Blender depth)")
+    refp.add_argument("--control-image", help="Control image path")
+    refp.add_argument("--control-mode", choices=["depth", "canny", "pose", "tile", "inpaint"])
+    refp.add_argument("--control-strength", type=float)
+    refp.add_argument("--control-start", type=float)
+    refp.add_argument("--control-end", type=float)
+    refp.add_argument("--control-inpaint-mask", help="Inpaint mask path")
+    refp.add_argument("--control-source-video", help="Source video for inpaint mode")
+    refp.add_argument("--pass2-controlnet", type=int, choices=[0, 1])
+    refp.add_argument("--pass2-control-video", help="Optional dedicated Pass-2 ControlNet video .mp4 (defaults to --control-video)")
+    refp.add_argument("--pass2-control-strength", type=float, help="Optional Pass-2 ControlNet strength")
+    refp.add_argument("--pass2-control-start", type=float, help="Optional Pass-2 ControlNet start pct in [0,1]")
+    refp.add_argument("--pass2-control-end", type=float, help="Optional Pass-2 ControlNet end pct in [0,1]")
+    refp.add_argument("--spark-topk", type=float)
+    refp.add_argument("--pass2-spark-topk-schedule", help="Optional Pass-2 Spark topk schedule")
+    refp.add_argument("--spark-layer-mask-reuse", type=int, choices=[1, 2])
+    refp.add_argument("--solver", choices=["euler", "abm32", "unipc"], help="Opt-in ODE solver (default: euler)")
+    refp.add_argument("--abm32-gamma", type=float, help="Opt-in ABM32 base-clock gamma for Pass-1")
+    refp.add_argument("--pass2-abm32-gamma", type=float, help="Opt-in ABM32 base-clock gamma for Pass-2")
+    refp.add_argument("--lora-compat", choices=["exact", "comfy-half", "comfy-mmse"], help="Opt-in LoRA ComfyUI BF16 RNE calibration (default: exact)")
+    refp.add_argument("--mux-rgb24", action=argparse.BooleanOptionalAction, default=None, help="Use RGB24 frame-audit mux path instead of default GPU BT.709 yuv420p")
+    refp.add_argument("--pass2-curvature-grid", action="store_true", help="Opt-in Pass-2 curvature-optimal 3-step/2-step grid")
+    refp.add_argument("--tvd-beta", type=float, help="Opt-in 24-ch voxel isotropic soft TVD gate [0.0, 2.0]")
+    refp.add_argument("--cfg-cache", type=int, choices=[0, 1], help="Opt-in Adaptive Uncond Reuse when cfg > 1.0")
+    refp.add_argument("--cube-sparse", action=argparse.BooleanOptionalAction, default=None, help="Opt-in 4x4x4 3D cube permutation for Spark")
+    refp.add_argument("--cube-keep", type=float, help="Opt-in Spark keep ratio for --cube-sparse (default 0.15)")
+    refp.add_argument("--sink-decouple", action=argparse.BooleanOptionalAction, default=None, help="Opt-in Spark Sink segment-order decoupling")
+    refp.add_argument("--outlier-protect", action=argparse.BooleanOptionalAction, default=None, help="Opt-in outlier layer protection")
+    refp.add_argument("--fast-master", action="store_true", help="Opt-in Wave 3 fast preset")
+    refp.add_argument("--video-vae-mode", choices=["fp16", "int8"])
+    refp.add_argument("--stop-comfyui", action="store_true", help="Stop comfyui-r9700-video.service automatically if active")
+    refp.add_argument("--no-systemd-run", action="store_true", help="Invoke xuan-cli directly without systemd-run wrapper")
+    refp.add_argument("--plan-only", action="store_true", help="Pure-CPU dry validation via h3_cli --plan-only --json")
+    refp.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
+    refp.set_defaults(func=cmd_refine)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
