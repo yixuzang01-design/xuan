@@ -221,10 +221,54 @@ bool GraphRunner::begin_capture(hipStream_t stream) {
     return hipStreamBeginCapture(stream, hipStreamCaptureModeRelaxed) == hipSuccess;
 }
 
-bool GraphRunner::end_capture_and_instantiate(hipStream_t stream) {
+bool GraphRunner::end_capture_graph_only(hipStream_t stream) {
+    if (exec_ != nullptr) {
+        (void)hipGraphExecDestroy(exec_);
+        exec_ = nullptr;
+    }
     if (hipStreamEndCapture(stream, &graph_) != hipSuccess || graph_ == nullptr) {
         graph_ = nullptr;
         return false;
+    }
+    return true;
+}
+
+bool GraphRunner::create_empty_graph() {
+    reset();
+    if (hipGraphCreate(&graph_, 0) != hipSuccess || graph_ == nullptr) {
+        graph_ = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool GraphRunner::add_child_graph(const GraphRunner& child,
+                                  hipGraphNode_t* out_node,
+                                  const hipGraphNode_t* deps,
+                                  size_t num_deps) {
+    if (graph_ == nullptr || child.graph_ == nullptr) {
+        return false;
+    }
+    if (num_deps > 0 && deps == nullptr) {
+        return false;
+    }
+    hipGraphNode_t node = nullptr;
+    if (hipGraphAddChildGraphNode(&node, graph_, deps, num_deps, child.graph_) != hipSuccess) {
+        return false;
+    }
+    if (out_node != nullptr) {
+        *out_node = node;
+    }
+    return true;
+}
+
+bool GraphRunner::instantiate_from_graph() {
+    if (graph_ == nullptr) {
+        return false;
+    }
+    if (exec_ != nullptr) {
+        (void)hipGraphExecDestroy(exec_);
+        exec_ = nullptr;
     }
     if (hipGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0) != hipSuccess || exec_ == nullptr) {
         (void)hipGraphDestroy(graph_);
@@ -233,6 +277,13 @@ bool GraphRunner::end_capture_and_instantiate(hipStream_t stream) {
         return false;
     }
     return true;
+}
+
+bool GraphRunner::end_capture_and_instantiate(hipStream_t stream) {
+    if (!end_capture_graph_only(stream)) {
+        return false;
+    }
+    return instantiate_from_graph();
 }
 
 bool GraphRunner::launch(hipStream_t stream) const {
