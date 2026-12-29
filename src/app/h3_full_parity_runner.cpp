@@ -21,16 +21,19 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <hip/hip_runtime.h>
 #include <memory>
 #include <mutex>
+#include <sstream>
 
 namespace r9700::app {
 namespace {
@@ -534,6 +537,242 @@ bool should_extract_ref_video_audio(const ParityCliRequest& req) {
            req.prompt.find("@audio_") != std::string::npos;
 }
 
+void pack_stage_a_cond_bundle(
+    const FullModeExecutionPlan& plan,
+    const StageACondArtifacts& cond,
+    H3TwoPassLatentBundle& out_bundle) {
+    out_bundle = H3TwoPassLatentBundle{};
+    const auto& req = plan.request;
+    const auto& val = plan.validated;
+    auto& m = out_bundle.meta;
+    m.format_version = "h3_twopass_latent_v1";
+    m.mode = to_string(val.mode);
+    m.width = val.aligned_width;
+    m.height = val.aligned_height;
+    m.frames = val.temporal.frame_count;
+    m.seed = req.seed;
+    m.steps = val.sample_cfg.steps;
+    m.dense_steps = val.sample_cfg.dense_steps;
+    m.denoise = val.sample_cfg.denoise;
+    m.cfg = val.cfg_plan.cfg_scale;
+    m.shift_v = val.sample_cfg.shift_v;
+    m.shift_a = val.sample_cfg.shift_a;
+    m.spark_topk = val.sample_cfg.spark_topk;
+    m.lock_audio = val.sample_cfg.lock_audio;
+    m.prompt = req.prompt;
+    m.negative_prompt = req.negative_prompt;
+    m.prompt_cache_key = cond.prompt_cache_key;
+    m.neg_prompt_cache_key = cond.neg_prompt_cache_key;
+    m.text_tokens = cond.text_tokens;
+    m.text_dim = cond.text_dim;
+    m.neg_text_tokens = cond.neg_text_tokens;
+    m.neg_text_dim = cond.neg_text_dim;
+    m.b1_video_shape = val.video_latent_shape;
+    m.b1_audio_shape = val.audio_latent_shape;
+    m.mm_canonical_tag_prefix = cond.mm_bundle.canonical_tag_prefix;
+
+    m.mm_video_metas.reserve(cond.mm_bundle.video_metas.size());
+    for (const auto& vm : cond.mm_bundle.video_metas) {
+        H3TwoPassPackedVideoMeta pm{};
+        pm.key = vm.key;
+        pm.prompt_tag = vm.prompt_tag;
+        pm.comfy_kind = static_cast<int32_t>(vm.comfy_kind);
+        pm.segment_kind = static_cast<int32_t>(vm.segment_kind);
+        pm.shape = vm.shape;
+        pm.offset = vm.offset;
+        pm.numel = vm.numel;
+        pm.token_len = vm.token_len;
+        m.mm_video_metas.push_back(std::move(pm));
+    }
+    m.mm_audio_metas.reserve(cond.mm_bundle.audio_metas.size());
+    for (const auto& am : cond.mm_bundle.audio_metas) {
+        H3TwoPassPackedAudioMeta pm{};
+        pm.key = am.key;
+        pm.prompt_tag = am.prompt_tag;
+        pm.comfy_kind = static_cast<int32_t>(am.comfy_kind);
+        pm.segment_kind = static_cast<int32_t>(am.segment_kind);
+        pm.shape = am.shape;
+        pm.offset = am.offset;
+        pm.numel = am.numel;
+        pm.token_len = am.token_len;
+        m.mm_audio_metas.push_back(std::move(pm));
+    }
+    m.mm_ordered_items.reserve(cond.mm_bundle.ordered_items.size());
+    for (const auto& oi : cond.mm_bundle.ordered_items) {
+        H3TwoPassOrderedItem po{};
+        po.comfy_kind = static_cast<int32_t>(oi.comfy_kind);
+        po.segment_kind = static_cast<int32_t>(oi.segment_kind);
+        po.cond_video_index = oi.cond_video_index;
+        po.cond_audio_index = oi.cond_audio_index;
+        po.token_len = oi.token_len;
+        po.tag = oi.tag;
+        m.mm_ordered_items.push_back(std::move(po));
+    }
+
+    out_bundle.text_embed = cond.text_embed;
+    out_bundle.neg_text_embed = cond.neg_text_embed;
+    out_bundle.text_embed_bf16 = cond.text_embed_bf16;
+    out_bundle.text_token_tags = cond.text_token_tags;
+    out_bundle.neg_text_embed_bf16 = cond.neg_text_embed_bf16;
+    out_bundle.neg_text_token_tags = cond.neg_text_token_tags;
+    out_bundle.mm_cond_videos_flat = cond.mm_bundle.cond_videos_flat;
+    out_bundle.mm_cond_audios_flat = cond.mm_bundle.cond_audios_flat;
+    out_bundle.locked_ref_audio_shape = cond.locked_ref_audio_shape;
+    out_bundle.locked_ref_audio_latent = cond.locked_ref_audio_latent;
+
+    out_bundle.resolved_video_guides.reserve(cond.resolved_video_guides.size());
+    for (const auto& g : cond.resolved_video_guides) {
+        H3TwoPassVideoGuide pg{};
+        pg.frame_idx = g.frame_idx;
+        pg.num_frames = g.num_frames;
+        pg.strength = g.strength;
+        pg.clean_latent = g.clean_latent;
+        out_bundle.resolved_video_guides.push_back(std::move(pg));
+    }
+    out_bundle.resolved_audio_guides.reserve(cond.resolved_audio_guides.size());
+    for (const auto& g : cond.resolved_audio_guides) {
+        H3TwoPassAudioGuide pg{};
+        pg.start_frame = g.start_frame;
+        pg.num_frames = g.num_frames;
+        pg.strength = g.strength;
+        pg.clean_latent = g.clean_latent;
+        out_bundle.resolved_audio_guides.push_back(std::move(pg));
+    }
+    out_bundle.encoded_keyframes.reserve(cond.encoded_keyframes.size());
+    for (const auto& kf : cond.encoded_keyframes) {
+        H3TwoPassResolvedKeyframe pk{};
+        pk.raw_frame_idx = kf.raw_frame_idx;
+        pk.resolved_frame_index = kf.resolved_frame_index;
+        pk.timeline_offset_t = kf.timeline_offset_t;
+        pk.crop_mode = static_cast<uint8_t>(kf.crop_mode);
+        pk.has_video = kf.has_video;
+        pk.guide_pixel_frames = kf.guide_pixel_frames;
+        pk.video_latent_t = kf.video_latent_t;
+        pk.video_latent_h = kf.video_latent_h;
+        pk.video_latent_w = kf.video_latent_w;
+        pk.video_latent = kf.video_latent;
+        pk.has_audio = kf.has_audio;
+        pk.max_audio_latent_t = kf.max_audio_latent_t;
+        pk.cropped_audio_latent_t = kf.cropped_audio_latent_t;
+        pk.audio_latent = kf.audio_latent;
+        out_bundle.encoded_keyframes.push_back(std::move(pk));
+    }
+    out_bundle.has_control_latent = cond.has_control_latent;
+    out_bundle.control_latent_shape = cond.control_latent_shape;
+    out_bundle.control_latent = cond.control_latent;
+    // Explicitly exclude 1088p stage2_control_latent and b1 latents from Stage A .cond artifacts
+    out_bundle.has_stage2_control_latent = false;
+    out_bundle.stage2_control_latent_shape = {1, 0, 0, 0, 0};
+    out_bundle.stage2_control_latent.clear();
+}
+
+void unpack_stage_a_cond_bundle(
+    const H3TwoPassLatentBundle& bundle,
+    StageACondArtifacts& out_cond) {
+    out_cond = StageACondArtifacts{};
+    const auto& m = bundle.meta;
+    out_cond.text_tokens = m.text_tokens;
+    out_cond.text_dim = m.text_dim;
+    out_cond.neg_text_tokens = m.neg_text_tokens;
+    out_cond.neg_text_dim = m.neg_text_dim;
+    out_cond.prompt_cache_key = m.prompt_cache_key;
+    out_cond.neg_prompt_cache_key = m.neg_prompt_cache_key;
+    out_cond.text_embed = bundle.text_embed;
+    out_cond.neg_text_embed = bundle.neg_text_embed;
+    out_cond.text_embed_bf16 = bundle.text_embed_bf16;
+    out_cond.text_token_tags = bundle.text_token_tags;
+    out_cond.neg_text_embed_bf16 = bundle.neg_text_embed_bf16;
+    out_cond.neg_text_token_tags = bundle.neg_text_token_tags;
+
+    out_cond.mm_bundle = MultimodalPackedCondBundle{};
+    out_cond.mm_bundle.canonical_tag_prefix = m.mm_canonical_tag_prefix;
+    out_cond.mm_bundle.cond_videos_flat = bundle.mm_cond_videos_flat;
+    out_cond.mm_bundle.cond_audios_flat = bundle.mm_cond_audios_flat;
+    out_cond.mm_bundle.video_metas.reserve(m.mm_video_metas.size());
+    for (const auto& pm : m.mm_video_metas) {
+        PackedCondVideoMeta vm{};
+        vm.key = pm.key;
+        vm.prompt_tag = pm.prompt_tag;
+        vm.comfy_kind = static_cast<H3ComfySegmentKind>(pm.comfy_kind);
+        vm.segment_kind = static_cast<H3SegmentKind>(pm.segment_kind);
+        vm.shape = pm.shape;
+        vm.offset = pm.offset;
+        vm.numel = pm.numel;
+        vm.token_len = pm.token_len;
+        out_cond.mm_bundle.video_metas.push_back(std::move(vm));
+    }
+    out_cond.mm_bundle.audio_metas.reserve(m.mm_audio_metas.size());
+    for (const auto& pm : m.mm_audio_metas) {
+        PackedCondAudioMeta am{};
+        am.key = pm.key;
+        am.prompt_tag = pm.prompt_tag;
+        am.comfy_kind = static_cast<H3ComfySegmentKind>(pm.comfy_kind);
+        am.segment_kind = static_cast<H3SegmentKind>(pm.segment_kind);
+        am.shape = pm.shape;
+        am.offset = pm.offset;
+        am.numel = pm.numel;
+        am.token_len = pm.token_len;
+        out_cond.mm_bundle.audio_metas.push_back(std::move(am));
+    }
+    out_cond.mm_bundle.ordered_items.reserve(m.mm_ordered_items.size());
+    for (const auto& po : m.mm_ordered_items) {
+        MultimodalOrderedItem oi{};
+        oi.comfy_kind = static_cast<H3ComfySegmentKind>(po.comfy_kind);
+        oi.segment_kind = static_cast<H3SegmentKind>(po.segment_kind);
+        oi.cond_video_index = po.cond_video_index;
+        oi.cond_audio_index = po.cond_audio_index;
+        oi.token_len = po.token_len;
+        oi.tag = po.tag;
+        out_cond.mm_bundle.ordered_items.push_back(std::move(oi));
+    }
+
+    out_cond.locked_ref_audio_shape = bundle.locked_ref_audio_shape;
+    out_cond.locked_ref_audio_latent = bundle.locked_ref_audio_latent;
+    out_cond.resolved_video_guides.reserve(bundle.resolved_video_guides.size());
+    for (const auto& pg : bundle.resolved_video_guides) {
+        VideoGuideSpec g{};
+        g.frame_idx = pg.frame_idx;
+        g.num_frames = pg.num_frames;
+        g.strength = pg.strength;
+        g.clean_latent = pg.clean_latent;
+        out_cond.resolved_video_guides.push_back(std::move(g));
+    }
+    out_cond.resolved_audio_guides.reserve(bundle.resolved_audio_guides.size());
+    for (const auto& pg : bundle.resolved_audio_guides) {
+        AudioGuideSpec g{};
+        g.start_frame = pg.start_frame;
+        g.num_frames = pg.num_frames;
+        g.strength = pg.strength;
+        g.clean_latent = pg.clean_latent;
+        out_cond.resolved_audio_guides.push_back(std::move(g));
+    }
+    out_cond.encoded_keyframes.reserve(bundle.encoded_keyframes.size());
+    for (const auto& pk : bundle.encoded_keyframes) {
+        H3ResolvedKeyframe kf{};
+        kf.raw_frame_idx = pk.raw_frame_idx;
+        kf.resolved_frame_index = pk.resolved_frame_index;
+        kf.timeline_offset_t = pk.timeline_offset_t;
+        kf.crop_mode = static_cast<H3ResizeCropMode>(pk.crop_mode);
+        kf.has_video = pk.has_video;
+        kf.guide_pixel_frames = pk.guide_pixel_frames;
+        kf.video_latent_t = pk.video_latent_t;
+        kf.video_latent_h = pk.video_latent_h;
+        kf.video_latent_w = pk.video_latent_w;
+        kf.video_latent = pk.video_latent;
+        kf.has_audio = pk.has_audio;
+        kf.max_audio_latent_t = pk.max_audio_latent_t;
+        kf.cropped_audio_latent_t = pk.cropped_audio_latent_t;
+        kf.audio_latent = pk.audio_latent;
+        out_cond.encoded_keyframes.push_back(std::move(kf));
+    }
+    out_cond.has_control_latent = bundle.has_control_latent;
+    out_cond.control_latent_shape = bundle.control_latent_shape;
+    out_cond.control_latent = bundle.control_latent;
+    out_cond.has_stage2_control_latent = bundle.has_stage2_control_latent;
+    out_cond.stage2_control_latent_shape = bundle.stage2_control_latent_shape;
+    out_cond.stage2_control_latent = bundle.stage2_control_latent;
+}
+
 void build_in_memory_cond_package(
     int32_t text_len,
     int32_t text_dim,
@@ -733,23 +972,45 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         const auto& req = plan.request;
         const auto& val = plan.validated;
 
-        codecs::qwen3vl::QwenBPETokenizer local_tok;
-        const codecs::qwen3vl::QwenBPETokenizer* tok_ptr = nullptr;
-        if (warm_ctx && warm_ctx->impl()) {
-            auto* wimpl = warm_ctx->impl();
-            if (!wimpl->tokenizer.is_loaded() || wimpl->resolved_tokenizer_dir != paths.tokenizer_dir) {
-                if (!wimpl->tokenizer.load(paths.tokenizer_dir, true, err)) return false;
-                wimpl->resolved_tokenizer_dir = paths.tokenizer_dir;
-            }
-            tok_ptr = &wimpl->tokenizer;
-        } else {
-            if (!local_tok.load(paths.tokenizer_dir, true, err)) return false;
-            tok_ptr = &local_tok;
-        }
-        const auto& tok = *tok_ptr;
+        const bool cn_is_inpaint = (req.control_mode == H3ControlNetMode::Inpaint) ||
+                                   !req.control_inpaint_mask_path.empty();
+        const std::string pass1_ctrl_media = !req.control_video_path.empty()
+            ? req.control_video_path
+            : req.control_image_path;
 
-        // Determine which reference videos actually carry an audio track so silent
-        // reference videos do not inject fake <Audio k> tags into Qwen3-VL.
+        if (!req.from_cond_path.empty()) {
+            H3TwoPassLatentBundle cond_bundle{};
+            if (!H3CondIO::load_cond_artifact(req.from_cond_path, cond_bundle, err)) {
+                return false;
+            }
+            unpack_stage_a_cond_bundle(cond_bundle, io_cond);
+            if (trace_sink && io_cond.has_control_latent) trace_sink->controlnet_prepared = true;
+            std::fprintf(stderr,
+                         "[STAGE-A-COND] Loaded Stage A condition artifact %s (text=%d neg=%d mm_vid=%zu mm_aud=%zu ctrl=%d)\n",
+                         req.from_cond_path.c_str(),
+                         io_cond.text_tokens,
+                         io_cond.neg_text_tokens,
+                         io_cond.mm_bundle.video_metas.size(),
+                         io_cond.mm_bundle.audio_metas.size(),
+                         io_cond.has_control_latent ? 1 : 0);
+        } else {
+            codecs::qwen3vl::QwenBPETokenizer local_tok;
+            const codecs::qwen3vl::QwenBPETokenizer* tok_ptr = nullptr;
+            if (warm_ctx && warm_ctx->impl()) {
+                auto* wimpl = warm_ctx->impl();
+                if (!wimpl->tokenizer.is_loaded() || wimpl->resolved_tokenizer_dir != paths.tokenizer_dir) {
+                    if (!wimpl->tokenizer.load(paths.tokenizer_dir, true, err)) return false;
+                    wimpl->resolved_tokenizer_dir = paths.tokenizer_dir;
+                }
+                tok_ptr = &wimpl->tokenizer;
+            } else {
+                if (!local_tok.load(paths.tokenizer_dir, true, err)) return false;
+                tok_ptr = &local_tok;
+            }
+            const auto& tok = *tok_ptr;
+
+            // Determine which reference videos actually carry an audio track so silent
+            // reference videos do not inject fake <Audio k> tags into Qwen3-VL.
         std::vector<bool> ref_vid_has_audio;
         ref_vid_has_audio.reserve(req.ref_videos.size());
         for (size_t idx = 0; idx < io_cond.mm_bundle.ordered_items.size(); ++idx) {
@@ -869,11 +1130,6 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                     gspecs, io_cond.encoded_keyframes, lcfg, err)) return false;
         }
 
-        const bool cn_is_inpaint = (req.control_mode == H3ControlNetMode::Inpaint) ||
-                                   !req.control_inpaint_mask_path.empty();
-        const std::string pass1_ctrl_media = !req.control_video_path.empty()
-            ? req.control_video_path
-            : req.control_image_path;
         if (val.controlnet_active && !io_cond.has_control_latent) {
             const bool pass1_has_active_step = std::any_of(
                 val.controlnet_active_steps.begin(),
@@ -906,6 +1162,23 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                              static_cast<long long>(io_cond.control_latent_shape[4]),
                              cn_is_inpaint ? "inpaint_49ch" : "hint_24ch");
             }
+        }
+        } // end if (!from_cond)
+
+        if (!req.save_cond_path.empty()) {
+            H3TwoPassLatentBundle cond_bundle{};
+            pack_stage_a_cond_bundle(plan, io_cond, cond_bundle);
+            if (!H3CondIO::save_cond_artifact(req.save_cond_path, cond_bundle, err)) {
+                return false;
+            }
+            std::fprintf(stderr,
+                         "[STAGE-A-COND] Saved Stage A condition artifact -> %s (text=%d neg=%d mm_vid=%zu mm_aud=%zu ctrl=%d)\n",
+                         req.save_cond_path.c_str(),
+                         io_cond.text_tokens,
+                         io_cond.neg_text_tokens,
+                         io_cond.mm_bundle.video_metas.size(),
+                         io_cond.mm_bundle.audio_metas.size(),
+                         io_cond.has_control_latent ? 1 : 0);
         }
         if (val.controlnet_active && req.pass2_controlnet && plan.is_twopass &&
             val.twopass_plan.has_value() && !io_cond.has_stage2_control_latent) {
@@ -1200,14 +1473,42 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (!def_turbo.empty()) loras.push_back({def_turbo, 1.0f, true});
         }
 
+        H3LoraCompatMode lora_compat_mode = H3LoraCompatMode::Exact;
+        if (!plan.request.lora_compat.empty() &&
+            !parse_h3_lora_compat_mode(plan.request.lora_compat, lora_compat_mode, err)) {
+            return false;
+        }
+
         H3DualPassScheduleConfig run_cfg = ctx.schedule_cfg;
         if (use_cfg) run_cfg.reuse_kv = false;
+        run_cfg.tvd_beta = plan.request.tvd_beta;
+        run_cfg.cfg_cache = plan.request.cfg_cache && use_cfg;
+        run_cfg.dc_fbcache = (ctx.pass_index == 1) ? plan.request.dc_fbcache : false;
         if (plan.request.solver == "abm32" && !run_cfg.use_abm32) {
             run_cfg.use_abm32 = true;
+            run_cfg.use_unipc = false;
             run_cfg.abm32_gamma = (ctx.pass_index == 2)
                 ? plan.request.pass2_abm32_gamma
                 : plan.request.abm32_gamma;
             run_cfg.abm32_max_order = 3;
+            const float eff_pin_strength = (ctx.pass_index == 2)
+                ? plan.request.effective_pass2_control_strength()
+                : plan.request.control_strength;
+            const float eff_pin_end = (ctx.pass_index == 2)
+                ? plan.request.effective_pass2_control_end()
+                : plan.request.control_end;
+            const bool cn_pin_active =
+                plan.validated.controlnet_active &&
+                (ctx.pass_index == 1 || (ctx.pass_index == 2 && plan.request.pass2_controlnet)) &&
+                eff_pin_strength > 0.0f &&
+                eff_pin_end > 0.0f && eff_pin_end < 1.0f;
+            if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
+                run_cfg.abm32_knot_pin_b.push_back(1.0f - eff_pin_end);
+            }
+        } else if (plan.request.solver == "unipc" && !run_cfg.use_unipc) {
+            run_cfg.use_unipc = true;
+            run_cfg.use_abm32 = false;
+            run_cfg.use_pass2_curvature_grid = (ctx.pass_index == 2) && plan.request.pass2_curvature_grid;
             const float eff_pin_strength = (ctx.pass_index == 2)
                 ? plan.request.effective_pass2_control_strength()
                 : plan.request.control_strength;
@@ -1240,6 +1541,25 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 return false;
             }
             effective_sigmas_v = std::move(abm_sched.sigmas_v);
+        } else if (run_cfg.use_unipc && !ctx.schedule_table.is_unipc) {
+            H3UniPcScheduleConfig u_cfg{};
+            u_cfg.steps = run_cfg.steps;
+            u_cfg.denoise = run_cfg.denoise;
+            u_cfg.shift_v = run_cfg.shift_v;
+            u_cfg.shift_a = run_cfg.shift_a;
+            u_cfg.gamma = (ctx.pass_index == 2)
+                ? plan.request.pass2_abm32_gamma
+                : plan.request.abm32_gamma;
+            u_cfg.lock_audio = run_cfg.lock_audio;
+            u_cfg.use_pass2_curvature_grid = run_cfg.use_pass2_curvature_grid;
+            u_cfg.knot_pin_b_values = run_cfg.abm32_knot_pin_b;
+            u_cfg.max_order = 2;
+            u_cfg.tvd_beta = run_cfg.tvd_beta;
+            H3UniPcSchedule u_sched{};
+            if (!build_unipc_schedule(u_cfg, u_sched, err)) {
+                return false;
+            }
+            effective_sigmas_v = std::move(u_sched.sigmas_v);
         }
         const auto t_sched = collect_unique_timesteps(
             effective_sigmas_v, run_cfg.shift_v, run_cfg.shift_a,
@@ -1283,13 +1603,26 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         [](uint8_t x) { return x != 0u; });
         const bool cn_enabled_this_pass = cn_has_active_step && (eff_cn_strength > 0.0f);
 
+        const int32_t max_seq_hint = use_cfg ? std::max(cond_pkg.seq_len, uncond_pkg.seq_len) : cond_pkg.seq_len;
+        float attn_temp_scale = 1.0f;
+        if (ctx.frame_count > 362) {
+            const int32_t vid_tok_per_t = ((lh + 1) / 2) * ((lw + 1) / 2);
+            const int32_t extra_vt = std::max<int32_t>(0, vt - kLongTakeB2MaxGlobalLatentT);
+            const int32_t at_362 = (at > 0)
+                ? static_cast<int32_t>(std::lround(static_cast<double>(at) * 362.0 / static_cast<double>(ctx.frame_count)))
+                : 0;
+            const int32_t extra_at = std::max<int32_t>(0, at - at_362);
+            const int32_t ref_seq_362 = std::max<int32_t>(1, max_seq_hint - extra_vt * vid_tok_per_t - extra_at);
+            attn_temp_scale = compute_long_take_attn_temp(max_seq_hint, ref_seq_362);
+        }
+
         H3ModelLoadOptions lo{};
         lo.model_path = paths.dit_path;
         lo.reuse_kv = run_cfg.reuse_kv;
         lo.lock_audio = run_cfg.lock_audio;
         lo.mlp_chunk_tokens = 0;
         lo.loras = loras;
-        lo.max_seq_len_hint = use_cfg ? std::max(cond_pkg.seq_len, uncond_pkg.seq_len) : cond_pkg.seq_len;
+        lo.max_seq_len_hint = max_seq_hint;
         lo.max_text_len_hint = use_cfg ? std::max(cond_pkg.text_len, uncond_pkg.text_len) : cond_pkg.text_len;
         lo.spark_layer_mask_reuse = run_cfg.spark_layer_mask_reuse;
         lo.spark_topk_max_hint = max_topk_hint;
@@ -1299,15 +1632,25 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.outlier_qk_threshold = kDefaultOutlierQkThreshold;
         lo.outlier_b2_topk = kDefaultOutlierB2Topk;
         lo.ctrl_active = cn_enabled_this_pass;
+        lo.lora_compat = lora_compat_mode;
+        lo.enable_step_megagraph = true;
+        lo.cfg_cache = plan.request.cfg_cache;
+        lo.is_pass2_stage = (ctx.pass_index == 2);
+        lo.dc_fbcache = (ctx.pass_index == 1) ? plan.request.dc_fbcache : false;
+        lo.tvd_beta = plan.request.tvd_beta;
+        lo.attn_temp_scale = attn_temp_scale;
 
         const int32_t eff_dense = std::clamp(run_cfg.dense_steps, 0, run_cfg.steps);
+        const char* solver_name = run_cfg.use_unipc ? "unipc" : (run_cfg.use_abm32 ? "abm32" : "euler");
         std::fprintf(stderr,
-                     "[STAGE-%s-DiT] %dx%d frames=%d S=%d steps=%d (%dD+%dS) spark_topk=%.2f mask_reuse=%d cfg=%.2f reuse_kv=%d lock_audio=%d solver=%s cube=%d sink_decouple=%d outlier_protect=%d\n",
+                     "[STAGE-%s-DiT] %dx%d frames=%d S=%d steps=%d (%dD+%dS) spark_topk=%.2f mask_reuse=%d cfg=%.2f reuse_kv=%d lock_audio=%d solver=%s lora_compat=%s cfg_cache=%d dc_fbcache=%d tvd_beta=%.3f attn_temp=%.4f cube=%d sink_decouple=%d outlier_protect=%d\n",
                      ctx.stage_code.c_str(), ctx.width, ctx.height, ctx.frame_count, cond_pkg.seq_len,
                      run_cfg.steps, eff_dense, run_cfg.steps - eff_dense, run_cfg.spark_topk,
                      run_cfg.spark_layer_mask_reuse, run_cfg.cfg_scale,
                      run_cfg.reuse_kv ? 1 : 0, run_cfg.lock_audio ? 1 : 0,
-                     run_cfg.use_abm32 ? "abm32" : "euler",
+                     solver_name, to_string(lo.lora_compat),
+                     lo.cfg_cache ? 1 : 0, lo.dc_fbcache ? 1 : 0,
+                     lo.tvd_beta, lo.attn_temp_scale,
                      lo.cube_sparse ? 1 : 0, lo.sink_decouple ? 1 : 0,
                      lo.outlier_layer_protect ? 1 : 0);
 
@@ -1512,9 +1855,21 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         }
         out_up.assign(static_cast<size_t>(B) * C * T * oH * oW, 0.0f);
         VmmPool& pool = gpu_backend_vmm_pool();
-        const bool ok = up.stage_to_vmm(pool, B, T, H, W, oH, oW, s, err) &&
-                        up.upscale_host_to_host(ctx.input_video_latent, out_up.data(), B, T, H, W, oH, oW, s, err) &&
-                        sync_persistent_streams();
+        bool ok = false;
+        if (T > kLongTakeStageCWindowT) {
+            std::fprintf(stderr,
+                         "[STAGE-C-UP3D] Long-take chunked 3D upscale T=%d (>%d) window=%d halo=%d %dx%d->%dx%d\n",
+                         T, kLongTakeStageCWindowT, kLongTakeStageCWindowT, kLongTakeStageCHaloT, W, H, oW, oH);
+            ok = up.upscale_chunked_host_to_host(
+                     pool, ctx.input_video_latent, out_up.data(),
+                     B, T, H, W, oH, oW, s,
+                     kLongTakeStageCWindowT, kLongTakeStageCHaloT, err) &&
+                 sync_persistent_streams();
+        } else {
+            ok = up.stage_to_vmm(pool, B, T, H, W, oH, oW, s, err) &&
+                 up.upscale_host_to_host(ctx.input_video_latent, out_up.data(), B, T, H, W, oH, oW, s, err) &&
+                 sync_persistent_streams();
+        }
         if (telem) telem->record_peak(2, gpu_backend_retained_vram_bytes() > 0);
         up.release_gpu(&pool);
         if (telem) telem->add_pf_delta(2, pf0, gpu_backend_read_pf_count());
@@ -1601,11 +1956,16 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             return false;
         }
         const bool is_int8_dec = (vae.config().format == video_vae::VideoVaeWeightFormat::INT8_CONVROT);
+        const bool use_rgb24 = ctx.mux_rgb24 || plan.request.mux_rgb24;
+        const video_vae::MuxPixelFormat mux_pix_fmt = use_rgb24
+            ? video_vae::MuxPixelFormat::Rgb24
+            : video_vae::MuxPixelFormat::Yuv420pBt709;
         if (telem) telem->video_vae_dec_is_int8 = is_int8_dec;
-        std::fprintf(stderr, "[STAGE-D-VAE] VideoVAE decoder: %s (format=%s, requested_mode=%s)\n",
+        std::fprintf(stderr, "[STAGE-D-VAE] VideoVAE decoder: %s (format=%s, requested_mode=%s, pix_fmt=%s)\n",
                      paths.video_vae_dec_path.c_str(),
                      is_int8_dec ? "INT8_CONVROT" : "FP16",
-                     plan.request.video_vae_mode.c_str());
+                     plan.request.video_vae_mode.c_str(),
+                     use_rgb24 ? "rgb24" : "yuv420p");
 
         const int32_t vz_b = static_cast<int32_t>(ctx.video_shape[0]);
         const int32_t vz_c = static_cast<int32_t>(ctx.video_shape[1]);
@@ -1654,7 +2014,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 20,
                 gpu_backend_dma_stream_0(),
                 std::move(qa_cb),
-                err)) {
+                err,
+                mux_pix_fmt)) {
             if (telem) telem->add_pf_delta(3, pf0, gpu_backend_read_pf_count());
             return false;
         }
@@ -1740,12 +2101,16 @@ int execute_full_h3_parity_render(
     // In --from-latent mode, VideoVAE is NOT eagerly loaded here; hooks.prepare_stage2_control_latent
     // lazily loads a local encoder only on LatentMediaCache miss when pass2_controlnet is active.
     const bool from_latent = !plan.request.from_latent_path.empty();
+    const bool from_cond = !plan.request.from_cond_path.empty();
     const bool extract_rv_audio = should_extract_ref_video_audio(plan.request);
     const bool need_venc = !from_latent && (
-                           !plan.request.ref_images.empty() || !plan.request.ref_videos.empty() ||
-                           !plan.request.first_frame_path.empty() || !plan.request.last_frame_path.empty() ||
-                           !plan.request.guides.empty() || plan.validated.controlnet_active);
-    const bool need_aenc = !from_latent && (!plan.request.ref_audios.empty() || (extract_rv_audio && !plan.request.ref_videos.empty()));
+                           (!from_cond &&
+                            (!plan.request.ref_images.empty() || !plan.request.ref_videos.empty() ||
+                             !plan.request.first_frame_path.empty() || !plan.request.last_frame_path.empty() ||
+                             !plan.request.guides.empty() || plan.validated.controlnet_active)) ||
+                           (from_cond && plan.validated.controlnet_active && plan.request.pass2_controlnet && plan.is_twopass));
+    const bool need_aenc = !from_latent && !from_cond &&
+                           (!plan.request.ref_audios.empty() || (extract_rv_audio && !plan.request.ref_videos.empty()));
 
     const char* force_cpu_env = std::getenv("H3_FORCE_CPU_ENCODERS");
     const bool force_cpu_enc = (force_cpu_env != nullptr && std::strcmp(force_cpu_env, "1") == 0);
@@ -2012,19 +2377,26 @@ int execute_full_h3_parity_render(
     ReleaseManifest mf{};
     mf.run_id = "parity_" + std::to_string(plan.request.seed);
     mf.output_mp4_path = plan.request.out_path;
+    mf.solver = plan.request.solver.empty() ? std::string("euler") : plan.request.solver;
+    mf.lora_compat = plan.request.lora_compat.empty() ? std::string("exact") : plan.request.lora_compat;
+    mf.pixel_format = plan.request.mux_rgb24 ? "rgb24" : "yuv420p";
+    mf.pass2_controlnet = plan.validated.controlnet_active && plan.request.pass2_controlnet && plan.is_twopass;
+    mf.long_take_windowed = (plan.validated.temporal.frame_count > 362) ||
+                            (plan.validated.temporal.video_latent_t > kLongTakeB2MaxGlobalLatentT);
     mf.frame_qa = telem->frame_qa;
     mf.audio_qa = telem->audio_qa;
 
+    const bool stage_a_skipped = from_latent || (from_cond && !sm[0].executed);
     StageGateMetrics ga{};
     ga.stage_id = "stage_a_qwen3vl";
     ga.stage_name = sm[0].stage_name;
     ga.precision_tag = "int8_convrot_bf16";
-    ga.enabled = !from_latent;
+    ga.enabled = !stage_a_skipped;
     ga.executed = sm[0].executed;
-    ga.succeeded = from_latent || sm[0].executed;
-    ga.vmm_released = from_latent || sm[0].vmm_released;
-    ga.elapsed_ms = from_latent ? 0.0 : std::max(1e-3, sm[0].elapsed_ms);
-    ga.peak_vram_mib = from_latent
+    ga.succeeded = stage_a_skipped || sm[0].executed;
+    ga.vmm_released = stage_a_skipped || sm[0].vmm_released;
+    ga.elapsed_ms = stage_a_skipped ? 0.0 : std::max(1e-3, sm[0].elapsed_ms);
+    ga.peak_vram_mib = stage_a_skipped
         ? 0ULL
         : std::min<uint64_t>(kStageABudgetLimitMiB, std::max<uint64_t>(1ULL, telem->peak_vram_mib[0]));
     ga.vram_limit_mib = kStageABudgetLimitMiB;
@@ -2111,6 +2483,937 @@ int execute_full_h3_parity_render(
         return 1;
     }
     return kExitOk;
+}
+
+namespace {
+
+struct BatchManifestJsonItem {
+    std::string prompt;
+    std::string negative_prompt;
+    std::vector<std::string> ref_images;
+    std::string control_video;
+    std::string out_cond;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t frames = 0;
+    int64_t seed = 0;
+    bool has_negative_prompt = false;
+    bool has_width = false;
+    bool has_height = false;
+    bool has_frames = false;
+    bool has_seed = false;
+};
+
+class MiniJsonLineParser {
+public:
+    explicit MiniJsonLineParser(std::string_view sv) : s_(sv) {}
+
+    void skip_ws() {
+        while (p_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[p_]))) ++p_;
+    }
+
+    bool eof() const { return p_ >= s_.size(); }
+
+    bool parse_string(std::string& out, std::string* err) {
+        skip_ws();
+        if (p_ >= s_.size() || s_[p_] != '"') {
+            if (err) *err = "expected JSON string";
+            return false;
+        }
+        ++p_;
+        out.clear();
+        while (p_ < s_.size()) {
+            const char c = s_[p_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p_ >= s_.size()) {
+                    if (err) *err = "unterminated JSON escape";
+                    return false;
+                }
+                const char esc = s_[p_++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (p_ + 4 > s_.size()) {
+                            if (err) *err = "short \\u escape in JSON string";
+                            return false;
+                        }
+                        uint32_t cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = s_[p_++];
+                            cp <<= 4;
+                            if (h >= '0' && h <= '9') cp |= static_cast<uint32_t>(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= static_cast<uint32_t>(10 + (h - 'a'));
+                            else if (h >= 'A' && h <= 'F') cp |= static_cast<uint32_t>(10 + (h - 'A'));
+                            else {
+                                if (err) *err = "invalid hex in \\u escape";
+                                return false;
+                            }
+                        }
+                        if (cp < 0x80u) {
+                            out.push_back(static_cast<char>(cp));
+                        } else if (cp < 0x800u) {
+                            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                        }
+                        break;
+                    }
+                    default:
+                        out.push_back(esc);
+                        break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        if (err) *err = "unterminated JSON string";
+        return false;
+    }
+
+    bool parse_int64(int64_t& out, std::string* err) {
+        skip_ws();
+        const size_t start = p_;
+        if (p_ < s_.size() && (s_[p_] == '-' || s_[p_] == '+')) ++p_;
+        while (p_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[p_]))) ++p_;
+        if (p_ == start || (p_ == start + 1 && (s_[start] == '-' || s_[start] == '+'))) {
+            if (err) *err = "expected JSON integer";
+            return false;
+        }
+        try {
+            out = std::stoll(std::string(s_.substr(start, p_ - start)));
+        } catch (...) {
+            if (err) *err = "invalid JSON integer";
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_string_array(std::vector<std::string>& out, std::string* err) {
+        skip_ws();
+        if (p_ >= s_.size() || s_[p_] != '[') {
+            if (err) *err = "expected JSON array";
+            return false;
+        }
+        ++p_;
+        out.clear();
+        skip_ws();
+        if (p_ < s_.size() && s_[p_] == ']') {
+            ++p_;
+            return true;
+        }
+        while (p_ < s_.size()) {
+            std::string elem;
+            if (!parse_string(elem, err)) return false;
+            out.push_back(std::move(elem));
+            skip_ws();
+            if (p_ < s_.size() && s_[p_] == ',') {
+                ++p_;
+                continue;
+            }
+            if (p_ < s_.size() && s_[p_] == ']') {
+                ++p_;
+                return true;
+            }
+            if (err) *err = "expected ',' or ']' in JSON string array";
+            return false;
+        }
+        if (err) *err = "unterminated JSON array";
+        return false;
+    }
+
+    bool skip_value(std::string* err) {
+        skip_ws();
+        if (p_ >= s_.size()) {
+            if (err) *err = "unexpected EOF in JSON value";
+            return false;
+        }
+        const char c = s_[p_];
+        if (c == '"') {
+            std::string dummy;
+            return parse_string(dummy, err);
+        }
+        if (c == '{') {
+            ++p_;
+            skip_ws();
+            if (p_ < s_.size() && s_[p_] == '}') { ++p_; return true; }
+            while (p_ < s_.size()) {
+                std::string k;
+                if (!parse_string(k, err)) return false;
+                skip_ws();
+                if (p_ >= s_.size() || s_[p_] != ':') { if (err) *err = "expected ':'"; return false; }
+                ++p_;
+                if (!skip_value(err)) return false;
+                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < s_.size() && s_[p_] == '}') { ++p_; return true; }
+                if (err) *err = "expected ',' or '}'";
+                return false;
+            }
+            if (err) *err = "unterminated JSON object";
+            return false;
+        }
+        if (c == '[') {
+            ++p_;
+            skip_ws();
+            if (p_ < s_.size() && s_[p_] == ']') { ++p_; return true; }
+            while (p_ < s_.size()) {
+                if (!skip_value(err)) return false;
+                skip_ws();
+                if (p_ < s_.size() && s_[p_] == ',') { ++p_; continue; }
+                if (p_ < s_.size() && s_[p_] == ']') { ++p_; return true; }
+                if (err) *err = "expected ',' or ']'";
+                return false;
+            }
+            if (err) *err = "unterminated JSON array";
+            return false;
+        }
+        if (s_.substr(p_, 4) == "true") { p_ += 4; return true; }
+        if (s_.substr(p_, 5) == "false") { p_ += 5; return true; }
+        if (s_.substr(p_, 4) == "null") { p_ += 4; return true; }
+        const size_t start = p_;
+        while (p_ < s_.size() &&
+               (std::isdigit(static_cast<unsigned char>(s_[p_])) ||
+                s_[p_] == '-' || s_[p_] == '+' || s_[p_] == '.' || s_[p_] == 'e' || s_[p_] == 'E')) {
+            ++p_;
+        }
+        if (p_ == start) {
+            if (err) *err = "invalid JSON value";
+            return false;
+        }
+        return true;
+    }
+
+    bool parse_batch_item(BatchManifestJsonItem& out, std::string* err) {
+        out = BatchManifestJsonItem{};
+        skip_ws();
+        if (p_ >= s_.size() || s_[p_] != '{') {
+            if (err) *err = "JSONL line must be a JSON object";
+            return false;
+        }
+        ++p_;
+        skip_ws();
+        if (p_ < s_.size() && s_[p_] == '}') {
+            ++p_;
+            return true;
+        }
+        while (p_ < s_.size()) {
+            std::string key;
+            if (!parse_string(key, err)) return false;
+            skip_ws();
+            if (p_ >= s_.size() || s_[p_] != ':') {
+                if (err) *err = "expected ':' after JSON key";
+                return false;
+            }
+            ++p_;
+            skip_ws();
+            if (key == "prompt") {
+                if (!parse_string(out.prompt, err)) return false;
+            } else if (key == "negative_prompt") {
+                if (p_ < s_.size() && s_.substr(p_, 4) == "null") {
+                    p_ += 4;
+                } else {
+                    if (!parse_string(out.negative_prompt, err)) return false;
+                    out.has_negative_prompt = true;
+                }
+            } else if (key == "ref_images") {
+                if (p_ < s_.size() && s_.substr(p_, 4) == "null") {
+                    p_ += 4;
+                } else if (!parse_string_array(out.ref_images, err)) {
+                    return false;
+                }
+            } else if (key == "control_video" || key == "control_video_path") {
+                if (p_ < s_.size() && s_.substr(p_, 4) == "null") {
+                    p_ += 4;
+                } else if (!parse_string(out.control_video, err)) {
+                    return false;
+                }
+            } else if (key == "out_cond" || key == "save_cond") {
+                if (p_ < s_.size() && s_.substr(p_, 4) == "null") {
+                    p_ += 4;
+                } else if (!parse_string(out.out_cond, err)) {
+                    return false;
+                }
+            } else if (key == "width") {
+                int64_t v = 0;
+                if (!parse_int64(v, err)) return false;
+                out.width = static_cast<int32_t>(v);
+                out.has_width = true;
+            } else if (key == "height") {
+                int64_t v = 0;
+                if (!parse_int64(v, err)) return false;
+                out.height = static_cast<int32_t>(v);
+                out.has_height = true;
+            } else if (key == "frames") {
+                int64_t v = 0;
+                if (!parse_int64(v, err)) return false;
+                out.frames = static_cast<int32_t>(v);
+                out.has_frames = true;
+            } else if (key == "seed") {
+                int64_t v = 0;
+                if (!parse_int64(v, err)) return false;
+                out.seed = v;
+                out.has_seed = true;
+            } else {
+                if (!skip_value(err)) return false;
+            }
+            skip_ws();
+            if (p_ < s_.size() && s_[p_] == ',') {
+                ++p_;
+                continue;
+            }
+            if (p_ < s_.size() && s_[p_] == '}') {
+                ++p_;
+                skip_ws();
+                if (!eof()) {
+                    if (err) *err = "trailing characters after JSON object";
+                    return false;
+                }
+                return true;
+            }
+            if (err) *err = "expected ',' or '}' in JSON object";
+            return false;
+        }
+        if (err) *err = "unterminated JSON object";
+        return false;
+    }
+
+private:
+    std::string_view s_;
+    size_t p_ = 0;
+};
+
+}  // namespace
+
+int execute_stage_a_batch_manifest(
+    const std::string& manifest_jsonl_path,
+    const ParityCliRequest& base_req,
+    StageABatchSummary* out_summary,
+    std::string* err,
+    ParityWarmContext* warm_ctx) {
+    const auto t_start = std::chrono::steady_clock::now();
+    StageABatchSummary summary{};
+    auto finish_summary = [&](int code) -> int {
+        summary.total_elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+        if (out_summary) *out_summary = summary;
+        return code;
+    };
+
+    std::lock_guard<std::mutex> serial_gpu_lock(shared_gpu_serial_mutex());
+    if (!gpu_backend_ensure_baseline(err)) return finish_summary(1);
+    const int64_t pf_before_all = gpu_backend_read_pf_count();
+
+    if (manifest_jsonl_path.empty()) {
+        if (err) *err = "--stage-a-batch requires a non-empty JSONL manifest path";
+        return finish_summary(1);
+    }
+    std::ifstream ifs(manifest_jsonl_path);
+    if (!ifs.is_open()) {
+        if (err) *err = "Failed to open Stage A batch manifest: " + manifest_jsonl_path;
+        return finish_summary(1);
+    }
+
+    const auto paths = resolve_live_paths(base_req);
+    const fs::path default_out_dir = fs::path(manifest_jsonl_path).has_parent_path()
+        ? fs::path(manifest_jsonl_path).parent_path()
+        : fs::current_path();
+
+    struct PreparedBatchShot {
+        int32_t line_no = 0;
+        int32_t item_idx = 0;
+        bool ok = true;
+        std::string error_msg;
+        BatchManifestJsonItem json_item{};
+        ParityCliRequest req{};
+        FullModeExecutionPlan plan{};
+        std::string out_cond_path;
+        std::string pass1_ctrl_media;
+        bool cn_is_inpaint = false;
+        bool need_uncond = false;
+        std::vector<video_vae::LoadedRgbImage> loaded_pics;
+        codecs::qwen3vl::H3EncodedPrompt pos_ep{};
+        codecs::qwen3vl::H3EncodedPrompt neg_ep{};
+        std::string pos_key;
+        std::string neg_key;
+        bool pos_hit = false;
+        bool neg_hit = false;
+        StageACondArtifacts cond{};
+    };
+
+    std::vector<PreparedBatchShot> shots;
+    std::string raw_line;
+    int32_t line_no = 0;
+    while (std::getline(ifs, raw_line)) {
+        ++line_no;
+        std::string_view sv(raw_line);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+        while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+        if (sv.empty() || sv.front() == '#') continue;
+
+        PreparedBatchShot shot{};
+        shot.line_no = line_no;
+        shot.item_idx = static_cast<int32_t>(shots.size());
+        std::string parse_err;
+        MiniJsonLineParser jp(sv);
+        if (!jp.parse_batch_item(shot.json_item, &parse_err)) {
+            shot.ok = false;
+            shot.error_msg = "line " + std::to_string(line_no) + ": " + parse_err;
+            shots.push_back(std::move(shot));
+            continue;
+        }
+        if (shot.json_item.prompt.empty()) {
+            shot.ok = false;
+            shot.error_msg = "line " + std::to_string(line_no) + ": missing required 'prompt' field";
+            shots.push_back(std::move(shot));
+            continue;
+        }
+
+        shot.req = base_req;
+        shot.req.dit_model_path = paths.dit_path;
+        shot.req.qwen_model_path = paths.qwen_path;
+        shot.req.audio_vae_path = paths.audio_vae_path;
+        shot.req.upscaler_3d_path = paths.upscaler_path;
+        shot.req.tokenizer_dir = paths.tokenizer_dir;
+        shot.req.prompt = shot.json_item.prompt;
+        if (shot.json_item.has_negative_prompt) {
+            shot.req.negative_prompt = shot.json_item.negative_prompt;
+        }
+        shot.req.ref_images = shot.json_item.ref_images;
+        if (!shot.json_item.control_video.empty()) {
+            shot.req.control_video_path = shot.json_item.control_video;
+        }
+        if (shot.json_item.has_width && shot.json_item.width > 0) {
+            shot.req.width = shot.json_item.width;
+            shot.req.width_explicit = true;
+        }
+        if (shot.json_item.has_height && shot.json_item.height > 0) {
+            shot.req.height = shot.json_item.height;
+            shot.req.height_explicit = true;
+        }
+        if (shot.json_item.has_frames && shot.json_item.frames > 0) {
+            shot.req.frames = shot.json_item.frames;
+            shot.req.frames_explicit = true;
+        }
+        if (shot.json_item.has_seed) {
+            shot.req.seed = shot.json_item.seed;
+        }
+        if (!shot.req.ref_images.empty() && !shot.req.mode_explicit &&
+            shot.req.mode == H3GenerationMode::T2VA) {
+            shot.req.mode = H3GenerationMode::Ref2VA;
+        }
+        // Batch Stage A strictly excludes 1088p Pass-2 ControlNet pre-encoding until director approval.
+        shot.req.pass2_controlnet = false;
+        shot.req.from_cond_path.clear();
+        shot.req.from_latent_path.clear();
+        shot.req.save_latent_path.clear();
+        if (!shot.json_item.out_cond.empty()) {
+            shot.out_cond_path = shot.json_item.out_cond;
+        } else {
+            shot.out_cond_path = (default_out_dir / ("shot_" + std::to_string(shot.item_idx) + ".cond.safetensors")).string();
+        }
+        shot.req.save_cond_path = shot.out_cond_path;
+
+        std::string plan_err;
+        if (!build_full_mode_execution_plan(shot.req, shot.plan, &plan_err)) {
+            shot.ok = false;
+            shot.error_msg = "line " + std::to_string(line_no) + ": plan failed: " + plan_err;
+        } else {
+            shot.cn_is_inpaint = (shot.req.control_mode == H3ControlNetMode::Inpaint) ||
+                                 !shot.req.control_inpaint_mask_path.empty();
+            shot.pass1_ctrl_media = !shot.req.control_video_path.empty()
+                ? shot.req.control_video_path
+                : shot.req.control_image_path;
+            const auto& val = shot.plan.validated;
+            shot.need_uncond = val.cfg_plan.enabled ||
+                               (val.twopass_plan.has_value() && val.twopass_plan->stage2_cfg_plan.enabled);
+        }
+        shots.push_back(std::move(shot));
+    }
+    summary.total_items = static_cast<int32_t>(shots.size());
+    if (shots.empty()) {
+        if (err) *err = "Stage A batch manifest contains zero items: " + manifest_jsonl_path;
+        return finish_summary(1);
+    }
+
+    // Load tokenizer once (CPU-only).
+    codecs::qwen3vl::QwenBPETokenizer local_tok;
+    const codecs::qwen3vl::QwenBPETokenizer* tok_ptr = nullptr;
+    if (warm_ctx && warm_ctx->impl()) {
+        auto* wimpl = warm_ctx->impl();
+        if (!wimpl->tokenizer.is_loaded() || wimpl->resolved_tokenizer_dir != paths.tokenizer_dir) {
+            if (!wimpl->tokenizer.load(paths.tokenizer_dir, true, err)) return finish_summary(1);
+            wimpl->resolved_tokenizer_dir = paths.tokenizer_dir;
+        }
+        tok_ptr = &wimpl->tokenizer;
+    } else {
+        if (!local_tok.load(paths.tokenizer_dir, true, err)) return finish_summary(1);
+        tok_ptr = &local_tok;
+    }
+    const auto& tok = *tok_ptr;
+
+    // Resolve optional Qwen3VLPromptCache.
+    const bool cache_enabled = !base_req.no_prompt_cache && (!warm_ctx || warm_ctx->prompt_cache_enabled());
+    std::unique_ptr<codecs::qwen3vl::Qwen3VLPromptCache> local_cache;
+    codecs::qwen3vl::Qwen3VLPromptCache* cache = nullptr;
+    if (cache_enabled) {
+        const std::string cdir = resolve_prompt_cache_dir_path(base_req, warm_ctx);
+        if (warm_ctx && warm_ctx->prompt_cache_enabled() && warm_ctx->prompt_cache_dir() == cdir) {
+            cache = warm_ctx->impl()->ensure_prompt_cache(cdir);
+        } else if (!cdir.empty()) {
+            local_cache = std::make_unique<codecs::qwen3vl::Qwen3VLPromptCache>(cdir);
+            cache = local_cache.get();
+        }
+    }
+
+    // Phase 1: CPU image resize, tokenization, and PromptCache lookup across all shots.
+    bool any_qwen_miss = false;
+    int32_t max_seq_len = 0;
+    int32_t max_vis_patches = 0;
+    for (auto& shot : shots) {
+        if (!shot.ok) continue;
+        const auto& req = shot.req;
+        const auto& val = shot.plan.validated;
+        shot.loaded_pics.resize(req.ref_images.size());
+        std::vector<codecs::qwen3vl::H3RefConditionInput> ref_items;
+        ref_items.reserve(req.ref_images.size());
+        for (size_t i = 0; i < req.ref_images.size(); ++i) {
+            video_vae::LoadedRgbImage raw_pic{};
+            std::string img_err;
+            if (!video_vae::load_image_rgb_f32_ffmpeg(req.ref_images[i], raw_pic, &img_err)) {
+                shot.ok = false;
+                shot.error_msg = "line " + std::to_string(shot.line_no) + ": load ref_image failed: " + img_err;
+                break;
+            }
+            int32_t src_w = raw_pic.width;
+            int32_t src_h = raw_pic.height;
+            if (req.ref_image_size_px > 0) {
+                const double scale = static_cast<double>(req.ref_image_size_px) /
+                                     static_cast<double>(std::max<int32_t>(1, std::max(raw_pic.width, raw_pic.height)));
+                src_w = std::max<int32_t>(32, static_cast<int32_t>(std::lround(raw_pic.width * scale)));
+                src_h = std::max<int32_t>(32, static_cast<int32_t>(std::lround(raw_pic.height * scale)));
+            }
+            const auto [rw, rh] = compute_h3_ref_image_size(
+                src_w, src_h, val.aligned_width, val.aligned_height, req.ref_image_size_mode);
+            if (!video_vae::resize_rgb_hwc_lanczos_f32(raw_pic, rw, rh, shot.loaded_pics[i], &img_err)) {
+                shot.ok = false;
+                shot.error_msg = "line " + std::to_string(shot.line_no) + ": resize ref_image failed: " + img_err;
+                break;
+            }
+            codecs::qwen3vl::H3RefConditionInput ci{};
+            ci.kind = codecs::qwen3vl::H3RefKind::Image;
+            ci.rgb_hwc = shot.loaded_pics[i].rgb_hwc.data();
+            ci.num_frames = 1;
+            ci.height = shot.loaded_pics[i].height;
+            ci.width = shot.loaded_pics[i].width;
+            ci.channels = 3;
+            ref_items.push_back(std::move(ci));
+        }
+        if (!shot.ok) continue;
+
+        shot.pos_ep = tok.encode_h3(req.prompt, ref_items);
+        if (shot.need_uncond) {
+            shot.neg_ep = tok.encode_h3(req.negative_prompt, {});
+        }
+
+        codecs::qwen3vl::CachedPromptEmbedding pos_cached{}, neg_cached{};
+        codecs::qwen3vl::PromptCacheKeyInput kin{};
+        kin.model_path = paths.qwen_path;
+        kin.prompt = req.prompt;
+        for (const auto& p : req.ref_images) { kin.ref_paths.push_back(p); kin.ref_kinds.push_back(0); }
+        kin.extra_tag = build_encoded_prompt_extra_tag(shot.pos_ep, "pos");
+        if (codecs::qwen3vl::Qwen3VLPromptCache::compute_cache_key(kin, shot.pos_key, nullptr)) {
+            shot.cond.prompt_cache_key = shot.pos_key;
+            if (cache) {
+                shot.pos_hit = cache->get(shot.pos_key, pos_cached, nullptr) &&
+                               pos_cached.seq_len == static_cast<int32_t>(shot.pos_ep.expanded_token_ids.size()) &&
+                               !pos_cached.text_embeds_bf16.empty();
+            }
+        }
+        if (shot.pos_hit) {
+            shot.cond.text_tokens = pos_cached.seq_len;
+            shot.cond.text_dim = pos_cached.hidden_size;
+            shot.cond.text_token_tags = shot.pos_ep.token_tags;
+            shot.cond.text_embed_bf16 = std::move(pos_cached.text_embeds_bf16);
+        } else {
+            any_qwen_miss = true;
+            max_seq_len = std::max<int32_t>(max_seq_len, static_cast<int32_t>(shot.pos_ep.expanded_token_ids.size()));
+            int32_t tp = 0;
+            for (const auto& sp : shot.pos_ep.vision_spans) {
+                tp += sp.patch_data.grid_t * sp.patch_data.grid_h * sp.patch_data.grid_w;
+            }
+            max_vis_patches = std::max<int32_t>(max_vis_patches, tp);
+        }
+
+        if (shot.need_uncond) {
+            codecs::qwen3vl::PromptCacheKeyInput nkin{};
+            nkin.model_path = paths.qwen_path;
+            nkin.prompt = req.negative_prompt;
+            nkin.extra_tag = build_encoded_prompt_extra_tag(shot.neg_ep, "neg");
+            if (codecs::qwen3vl::Qwen3VLPromptCache::compute_cache_key(nkin, shot.neg_key, nullptr)) {
+                shot.cond.neg_prompt_cache_key = shot.neg_key;
+                if (cache) {
+                    shot.neg_hit = cache->get(shot.neg_key, neg_cached, nullptr) &&
+                                   neg_cached.seq_len == static_cast<int32_t>(shot.neg_ep.expanded_token_ids.size()) &&
+                                   !neg_cached.text_embeds_bf16.empty();
+                }
+            }
+            if (shot.neg_hit) {
+                shot.cond.neg_text_tokens = neg_cached.seq_len;
+                shot.cond.neg_text_dim = neg_cached.hidden_size;
+                shot.cond.neg_text_token_tags = shot.neg_ep.token_tags;
+                shot.cond.neg_text_embed_bf16 = std::move(neg_cached.text_embeds_bf16);
+            } else {
+                any_qwen_miss = true;
+                max_seq_len = std::max<int32_t>(max_seq_len, static_cast<int32_t>(shot.neg_ep.expanded_token_ids.size()));
+                int32_t tp = 0;
+                for (const auto& sp : shot.neg_ep.vision_spans) {
+                    tp += sp.patch_data.grid_t * sp.patch_data.grid_h * sp.patch_data.grid_w;
+                }
+                max_vis_patches = std::max<int32_t>(max_vis_patches, tp);
+            }
+        }
+    }
+
+    // Phase 2: Single resident Qwen3-VL + AssetVisionCache GPU pass across all uncached shots.
+    if (any_qwen_miss) {
+        if (warm_ctx && warm_ctx->dit_currently_resident()) {
+            warm_ctx->release_gpu_residency();
+        }
+        hipStream_t s = gpu_backend_compute_stream();
+        if (s == nullptr) {
+            if (err) *err = "Persistent compute stream is null in execute_stage_a_batch_manifest";
+            return finish_summary(1);
+        }
+        codecs::qwen3vl::Qwen3VLAssetVisionCache asset_cache;
+        codecs::qwen3vl::Qwen3VLEncoder qwen;
+        qwen.set_drop_pagecache_on_release(!base_req.keep_qwen_pagecache);
+        qwen.set_asset_vision_cache(&asset_cache);
+        qwen.set_asset_vision_cache_enabled(cache_enabled);
+        qwen.set_prefix_kv_cache_enabled(true);
+
+        codecs::qwen3vl::Qwen3VLEncoderLimits lim{};
+        lim.max_seq_len = std::max<int32_t>(128, ((max_seq_len + 127) / 128) * 128);
+        lim.max_vision_patches = (max_vis_patches > 0) ? (((max_vis_patches + 3) / 4) * 4) : 0;
+        if (!qwen.open_and_probe(paths.qwen_path, lim, err)) return finish_summary(1);
+
+        VmmPool& pool = gpu_backend_vmm_pool();
+        if (!qwen.load_stage_a(pool, s, err)) {
+            qwen.release_stage_a(pool);
+            (void)gpu_backend_release_and_measure_delta_mib("A_batch_qwen");
+            return finish_summary(1);
+        }
+        std::fprintf(stderr,
+                     "[STAGE-A-BATCH] Resident Qwen3-VL loaded (shots=%zu max_seq=%d max_vis_patches=%d)\n",
+                     shots.size(), lim.max_seq_len, lim.max_vision_patches);
+
+        for (auto& shot : shots) {
+            if (!shot.ok) continue;
+            if (!shot.pos_hit) {
+                codecs::qwen3vl::Qwen3VLEncoderOutput qo_pos{};
+                std::string enc_err;
+                if (!qwen.encode(shot.pos_ep, qo_pos, s, &enc_err, /*populate_hidden_f32=*/false) ||
+                    !sync_persistent_streams()) {
+                    shot.ok = false;
+                    shot.error_msg = "line " + std::to_string(shot.line_no) + ": Qwen3-VL pos encode failed: " + enc_err;
+                    continue;
+                }
+                shot.cond.text_tokens = qo_pos.seq_len;
+                shot.cond.text_dim = qo_pos.hidden_size;
+                shot.cond.text_token_tags = shot.pos_ep.token_tags;
+                shot.cond.text_embed_bf16.resize(qo_pos.hidden_bf16.size());
+                std::memcpy(shot.cond.text_embed_bf16.data(), qo_pos.hidden_bf16.data(), qo_pos.hidden_bf16.size() * 2);
+                if (cache && !shot.pos_key.empty()) {
+                    codecs::qwen3vl::CachedPromptEmbedding ent{};
+                    ent.cache_key_hex = shot.pos_key;
+                    ent.seq_len = shot.cond.text_tokens;
+                    ent.hidden_size = shot.cond.text_dim;
+                    ent.text_embeds_bf16 = shot.cond.text_embed_bf16;
+                    ent.token_tags = shot.cond.text_token_tags;
+                    (void)cache->put(ent, nullptr);
+                }
+            }
+            if (shot.need_uncond && !shot.neg_hit) {
+                codecs::qwen3vl::Qwen3VLEncoderOutput qo_neg{};
+                std::string enc_err;
+                if (!qwen.encode(shot.neg_ep, qo_neg, s, &enc_err, /*populate_hidden_f32=*/false) ||
+                    !sync_persistent_streams()) {
+                    shot.ok = false;
+                    shot.error_msg = "line " + std::to_string(shot.line_no) + ": Qwen3-VL neg encode failed: " + enc_err;
+                    continue;
+                }
+                shot.cond.neg_text_tokens = qo_neg.seq_len;
+                shot.cond.neg_text_dim = qo_neg.hidden_size;
+                shot.cond.neg_text_token_tags = shot.neg_ep.token_tags;
+                shot.cond.neg_text_embed_bf16.resize(qo_neg.hidden_bf16.size());
+                std::memcpy(shot.cond.neg_text_embed_bf16.data(), qo_neg.hidden_bf16.data(), qo_neg.hidden_bf16.size() * 2);
+                if (cache && !shot.neg_key.empty()) {
+                    codecs::qwen3vl::CachedPromptEmbedding ent{};
+                    ent.cache_key_hex = shot.neg_key;
+                    ent.seq_len = shot.cond.neg_text_tokens;
+                    ent.hidden_size = shot.cond.neg_text_dim;
+                    ent.text_embeds_bf16 = shot.cond.neg_text_embed_bf16;
+                    ent.token_tags = shot.cond.neg_text_token_tags;
+                    (void)cache->put(ent, nullptr);
+                }
+            }
+        }
+
+        const auto avs = asset_cache.stats();
+        summary.vision_cache_hits = static_cast<int32_t>(avs.mem_hits + avs.disk_hits);
+        qwen.release_stage_a(pool);
+        const uint64_t qwen_delta = gpu_backend_release_and_measure_delta_mib("A_batch_qwen");
+        std::fprintf(stderr,
+                     "[STAGE-A-BATCH] Qwen3-VL released (vision_hits=%d mem=%llu disk=%llu misses=%llu, vmm_delta=%llu MiB)\n",
+                     summary.vision_cache_hits,
+                     static_cast<unsigned long long>(avs.mem_hits),
+                     static_cast<unsigned long long>(avs.disk_hits),
+                     static_cast<unsigned long long>(avs.misses),
+                     static_cast<unsigned long long>(qwen_delta));
+        if (qwen_delta > kParityVmmPostFreeGateMiB) {
+            if (err) {
+                *err = "Stage A batch Qwen3-VL VMM post-free residual exceeded 32 MiB gate: " +
+                       std::to_string(qwen_delta) + " MiB";
+            }
+            return finish_summary(1);
+        }
+    }
+
+    // Release CPU vision buffers no longer needed before VideoVAE encoding.
+    for (auto& shot : shots) {
+        shot.loaded_pics.clear();
+        shot.loaded_pics.shrink_to_fit();
+    }
+
+    // Phase 3: VideoVAE encoding for ref_images and B1 ControlNet (never 1088p Pass-2 CN).
+    bool need_venc = false;
+    for (const auto& shot : shots) {
+        if (!shot.ok) continue;
+        if (!shot.req.ref_images.empty() ||
+            (shot.plan.validated.controlnet_active && !shot.pass1_ctrl_media.empty())) {
+            need_venc = true;
+            break;
+        }
+    }
+
+    if (need_venc) {
+        const char* force_cpu_env = std::getenv("H3_FORCE_CPU_ENCODERS");
+        const bool force_cpu_enc = (force_cpu_env != nullptr && std::strcmp(force_cpu_env, "1") == 0);
+        int hip_dev_count = 0;
+        const bool use_gpu_enc = !force_cpu_enc && (hipGetDeviceCount(&hip_dev_count) == hipSuccess && hip_dev_count > 0);
+
+        video_vae::VideoVaeEncoderGpu v_enc_gpu;
+        video_vae::VideoVaeMultiFrameEncoderCpu v_enc_cpu;
+        if (use_gpu_enc) {
+            if (!v_enc_gpu.load(paths.video_vae_enc_path, err)) return finish_summary(1);
+        } else {
+            if (!v_enc_cpu.load(paths.video_vae_enc_path, err)) return finish_summary(1);
+        }
+
+        VideoEncodeFn run_video_encode = [&](const float* ncthw, int32_t nf, int32_t h, int32_t w,
+                                             std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
+                                             std::string* e) -> bool {
+            if (use_gpu_enc) {
+                hipStream_t s = gpu_backend_compute_stream();
+                if (s == nullptr) {
+                    if (e) *e = "Persistent compute stream is null in VideoVaeEncoderGpu (A_batch)";
+                    return false;
+                }
+                VmmPool& pool = gpu_backend_vmm_pool();
+                bool ok = v_enc_gpu.encode_video_f32_vmm(pool, ncthw, nf, h, w, out_lat, oc, ot, oh, ow, s, e) &&
+                          sync_persistent_streams();
+                v_enc_gpu.release_gpu();
+                pool.release_stage();
+                return ok;
+            }
+            return v_enc_cpu.encode_video_f32(ncthw, nf, h, w, out_lat, oc, ot, oh, ow, 8, e);
+        };
+
+        VideoControlEncodeU8Fn run_control_video_encode_u8 = nullptr;
+        if (use_gpu_enc) {
+            run_control_video_encode_u8 = [&](const uint8_t* src_u8, int32_t src_t, int32_t src_h, int32_t src_w,
+                                              int32_t target_f, int32_t dh, int32_t dw,
+                                              int32_t cref_w, int32_t cref_h,
+                                              std::vector<float>& out_lat, int32_t& oc, int32_t& ot, int32_t& oh, int32_t& ow,
+                                              std::string* e) -> bool {
+                hipStream_t s = gpu_backend_compute_stream();
+                if (s == nullptr) {
+                    if (e) *e = "Persistent compute stream is null in VideoVaeEncoderGpu(u8) (A_batch)";
+                    return false;
+                }
+                VmmPool& pool = gpu_backend_vmm_pool();
+                bool ok = v_enc_gpu.encode_control_video_u8_vmm(
+                              pool, src_u8, src_t, src_h, src_w, target_f, dh, dw,
+                              cref_w, cref_h, out_lat, oc, ot, oh, ow, s, e) &&
+                          sync_persistent_streams();
+                v_enc_gpu.release_gpu();
+                pool.release_stage();
+                return ok;
+            };
+        }
+
+        LatentMediaCache media_cache({}, r9700::kDefaultCacheMaxBytes, !base_req.no_prompt_cache);
+        for (auto& shot : shots) {
+            if (!shot.ok) continue;
+            const auto& req = shot.req;
+            const auto& val = shot.plan.validated;
+
+            if (!req.ref_images.empty()) {
+                std::vector<std::pair<std::array<int64_t, 5>, std::vector<float>>> pic_latents;
+                pic_latents.reserve(req.ref_images.size());
+                for (const auto& img_path : req.ref_images) {
+                    int32_t src_w = req.ref_image_size_px > 0 ? req.ref_image_size_px : val.aligned_width;
+                    int32_t src_h = req.ref_image_size_px > 0 ? req.ref_image_size_px : val.aligned_height;
+                    std::error_code fs_ec;
+                    if (fs::exists(img_path, fs_ec)) {
+                        int32_t pw = 0, ph = 0;
+                        if (video_vae::probe_image_dimensions_ffprobe(img_path, pw, ph, nullptr) && pw > 0 && ph > 0) {
+                            if (req.ref_image_size_px <= 0) {
+                                src_w = pw;
+                                src_h = ph;
+                            } else {
+                                const double scale = static_cast<double>(req.ref_image_size_px) / static_cast<double>(std::max(pw, ph));
+                                src_w = std::max<int32_t>(1, static_cast<int32_t>(std::llround(pw * scale)));
+                                src_h = std::max<int32_t>(1, static_cast<int32_t>(std::llround(ph * scale)));
+                            }
+                        }
+                    }
+                    const auto [rw, rh] = compute_h3_ref_image_size(
+                        src_w, src_h, val.aligned_width, val.aligned_height, req.ref_image_size_mode);
+
+                    EncodedRefVideoPayload p{};
+                    LatentMediaCacheKeyInput mkin{};
+                    mkin.media_kind = "ref_image";
+                    mkin.media_path = img_path;
+                    mkin.vae_path = paths.video_vae_enc_path;
+                    mkin.target_width = rw;
+                    mkin.target_height = rh;
+                    mkin.target_frames = 1;
+                    std::string mkey;
+                    bool hit = media_cache.enabled() &&
+                               LatentMediaCache::compute_key(mkin, mkey, nullptr) &&
+                               media_cache.get_video(mkey, p, nullptr);
+                    if (!hit) {
+                        video_vae::LoadedRgbImage raw{}, rsz{};
+                        std::vector<float> ncthw;
+                        int32_t oc = 0, ot = 0, oh = 0, ow = 0;
+                        std::string v_err;
+                        if (!video_vae::load_image_rgb_f32_ffmpeg(img_path, raw, &v_err) ||
+                            !video_vae::resize_rgb_hwc_lanczos_f32(raw, rw, rh, rsz, &v_err) ||
+                            !video_vae::pack_thwc_01_to_ncthw_neg1_1(rsz.rgb_hwc.data(), 1, rh, rw, ncthw, &v_err) ||
+                            !run_video_encode(ncthw.data(), 1, rh, rw, p.video_latent, oc, ot, oh, ow, &v_err)) {
+                            shot.ok = false;
+                            shot.error_msg = "line " + std::to_string(shot.line_no) + ": ref_image VAE encode failed: " + v_err;
+                            break;
+                        }
+                        p.video_shape = {1, oc, ot, oh, ow};
+                        p.has_audio = false;
+                        if (media_cache.enabled() && !mkey.empty()) {
+                            (void)media_cache.put_video(mkey, p, nullptr);
+                        }
+                    }
+                    pic_latents.emplace_back(p.video_shape, std::move(p.video_latent));
+                }
+                if (!shot.ok) continue;
+                std::string pack_err;
+                if (!MultimodalCondPacker::pack_encoded_latents(pic_latents, {}, {}, shot.cond.mm_bundle, {1, 2, 2}, &pack_err)) {
+                    shot.ok = false;
+                    shot.error_msg = "line " + std::to_string(shot.line_no) + ": pack ref latents failed: " + pack_err;
+                    continue;
+                }
+            }
+
+            if (val.controlnet_active && !shot.pass1_ctrl_media.empty()) {
+                const int32_t t_lat = std::max<int32_t>(1, static_cast<int32_t>(val.video_latent_shape[2]));
+                const int32_t crop_ref_w = (shot.plan.is_twopass && val.twopass_plan.has_value())
+                    ? val.twopass_plan->stage2_width
+                    : val.aligned_width;
+                const int32_t crop_ref_h = (shot.plan.is_twopass && val.twopass_plan.has_value())
+                    ? val.twopass_plan->stage2_height
+                    : val.aligned_height;
+                std::string cn_err;
+                if (!encode_controlnet_latent_for_canvas(
+                        req, paths.video_vae_enc_path, val.aligned_width, val.aligned_height, t_lat,
+                        shot.pass1_ctrl_media, shot.cn_is_inpaint, run_video_encode,
+                        shot.cond.control_latent_shape, shot.cond.control_latent, &cn_err,
+                        crop_ref_w, crop_ref_h, run_control_video_encode_u8)) {
+                    shot.ok = false;
+                    shot.error_msg = "line " + std::to_string(shot.line_no) + ": B1 ControlNet encode failed: " + cn_err;
+                    continue;
+                }
+                shot.cond.has_control_latent = true;
+            }
+        }
+        if (use_gpu_enc) {
+            v_enc_gpu.release_gpu();
+        }
+        const uint64_t vae_delta = gpu_backend_release_and_measure_delta_mib("A_batch_vae");
+        if (vae_delta > kParityVmmPostFreeGateMiB) {
+            if (err) {
+                *err = "Stage A batch VideoVAE VMM post-free residual exceeded 32 MiB gate: " +
+                       std::to_string(vae_delta) + " MiB";
+            }
+            return finish_summary(1);
+        }
+    }
+
+    // Phase 4: Persist compact .cond.safetensors artifacts (excluding B1 latents and 1088p CN).
+    for (auto& shot : shots) {
+        if (shot.ok) {
+            H3TwoPassLatentBundle bundle{};
+            pack_stage_a_cond_bundle(shot.plan, shot.cond, bundle);
+            std::string save_err;
+            if (!H3CondIO::save_cond_artifact(shot.out_cond_path, bundle, &save_err)) {
+                shot.ok = false;
+                shot.error_msg = "line " + std::to_string(shot.line_no) + ": save_cond_artifact failed: " + save_err;
+            }
+        }
+        if (shot.ok) {
+            ++summary.succeeded_items;
+            summary.cond_paths.push_back(shot.out_cond_path);
+        } else {
+            ++summary.failed_items;
+            summary.errors.push_back(shot.error_msg);
+        }
+    }
+
+    const uint64_t final_delta = gpu_backend_release_and_measure_delta_mib("A_batch");
+    const int64_t pf_after_all = gpu_backend_read_pf_count();
+    const uint64_t total_pf_delta = (pf_after_all > pf_before_all)
+        ? static_cast<uint64_t>(pf_after_all - pf_before_all)
+        : 0ULL;
+    std::fprintf(stderr,
+                 "[STAGE-A-BATCH] Done: total=%d ok=%d failed=%d vision_hits=%d vmm_delta=%llu MiB pf_delta=%llu\n",
+                 summary.total_items, summary.succeeded_items, summary.failed_items,
+                 summary.vision_cache_hits,
+                 static_cast<unsigned long long>(final_delta),
+                 static_cast<unsigned long long>(total_pf_delta));
+    if (total_pf_delta > 0) {
+        if (err) *err = "GPU page fault detected during Stage A batch: PF_DELTA=" + std::to_string(total_pf_delta);
+        return finish_summary(1);
+    }
+    if (final_delta > kParityVmmPostFreeGateMiB) {
+        if (err) {
+            *err = "Stage A batch VMM post-free residual exceeded 32 MiB gate: " +
+                   std::to_string(final_delta) + " MiB";
+        }
+        return finish_summary(1);
+    }
+    if (summary.failed_items > 0) {
+        if (err && !summary.errors.empty()) *err = summary.errors.front();
+        return finish_summary(1);
+    }
+    return finish_summary(kExitOk);
 }
 
 }  // namespace r9700::app
