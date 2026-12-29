@@ -166,15 +166,49 @@ int32_t compute_controlnet_frame_count(int32_t video_latent_t) noexcept {
     return std::max<int32_t>(blocks, 0) * 17 + 5;
 }
 
-bool load_control_media_frames_rgb_f32(
+ControlCropBox compute_center_crop_box(
+    int32_t src_w,
+    int32_t src_h,
+    int32_t target_w,
+    int32_t target_h) noexcept {
+    ControlCropBox box{};
+    if (src_w <= 0 || src_h <= 0) {
+        return box;
+    }
+    if (target_w <= 0 || target_h <= 0) {
+        box.x0 = 0;
+        box.y0 = 0;
+        box.w  = src_w;
+        box.h  = src_h;
+        return box;
+    }
+    const double old_aspect = static_cast<double>(src_w) / static_cast<double>(src_h);
+    const double new_aspect = static_cast<double>(target_w) / static_cast<double>(target_h);
+    int32_t crop_x = 0;
+    int32_t crop_y = 0;
+    if (old_aspect > new_aspect) {
+        crop_x = round_half_to_even((static_cast<double>(src_w) - static_cast<double>(src_w) * (new_aspect / old_aspect)) / 2.0);
+    } else if (old_aspect < new_aspect) {
+        crop_y = round_half_to_even((static_cast<double>(src_h) - static_cast<double>(src_h) * (old_aspect / new_aspect)) / 2.0);
+    }
+    crop_x = std::clamp<int32_t>(crop_x, 0, (src_w - 1) / 2);
+    crop_y = std::clamp<int32_t>(crop_y, 0, (src_h - 1) / 2);
+    box.x0 = crop_x;
+    box.y0 = crop_y;
+    box.w  = src_w - 2 * crop_x;
+    box.h  = src_h - 2 * crop_y;
+    return box;
+}
+
+bool load_control_media_frames_rgb_u8(
     const std::string& path,
     int32_t max_frames_needed,
-    std::vector<float>& out_frames_thwc,
+    std::vector<uint8_t>& out_frames_thwc_u8,
     int32_t& out_t,
     int32_t& out_h,
     int32_t& out_w,
     std::string* err) {
-    out_frames_thwc.clear();
+    out_frames_thwc_u8.clear();
     out_t = 0;
     out_h = 0;
     out_w = 0;
@@ -264,15 +298,37 @@ bool load_control_media_frames_rgb_f32(
     if (max_frames_needed > 0 && n_frames > static_cast<size_t>(max_frames_needed)) {
         n_frames = static_cast<size_t>(max_frames_needed);
     }
-    const size_t total_elems = n_frames * frame_bytes;
+    raw_rgb.resize(n_frames * frame_bytes);
+    out_frames_thwc_u8 = std::move(raw_rgb);
+    out_t = static_cast<int32_t>(n_frames);
+    out_h = h;
+    out_w = w;
+    return true;
+}
+
+bool load_control_media_frames_rgb_f32(
+    const std::string& path,
+    int32_t max_frames_needed,
+    std::vector<float>& out_frames_thwc,
+    int32_t& out_t,
+    int32_t& out_h,
+    int32_t& out_w,
+    std::string* err) {
+    out_frames_thwc.clear();
+    out_t = 0;
+    out_h = 0;
+    out_w = 0;
+
+    std::vector<uint8_t> raw_rgb;
+    if (!load_control_media_frames_rgb_u8(path, max_frames_needed, raw_rgb, out_t, out_h, out_w, err)) {
+        return false;
+    }
+    const size_t total_elems = raw_rgb.size();
     out_frames_thwc.resize(total_elems);
     constexpr float kInv255 = 1.0f / 255.0f;
     for (size_t i = 0; i < total_elems; ++i) {
         out_frames_thwc[i] = static_cast<float>(raw_rgb[i]) * kInv255;
     }
-    out_t = static_cast<int32_t>(n_frames);
-    out_h = h;
-    out_w = w;
     return true;
 }
 
@@ -286,26 +342,22 @@ bool fit_and_upscale_control_frames(
     int32_t dst_w,
     int32_t dst_h,
     std::vector<float>& out_thwc,
-    std::string* err) {
+    std::string* err,
+    int32_t crop_ref_w,
+    int32_t crop_ref_h) {
     if (src_thwc == nullptr || src_t <= 0 || src_h <= 0 || src_w <= 0 || src_c <= 0 ||
         target_frames <= 0 || dst_w <= 0 || dst_h <= 0) {
         set_err(err, "fit_and_upscale_control_frames: invalid input dimensions");
         return false;
     }
 
-    const double old_aspect = static_cast<double>(src_w) / static_cast<double>(src_h);
-    const double new_aspect = static_cast<double>(dst_w) / static_cast<double>(dst_h);
-    int32_t crop_x = 0;
-    int32_t crop_y = 0;
-    if (old_aspect > new_aspect) {
-        crop_x = round_half_to_even((static_cast<double>(src_w) - static_cast<double>(src_w) * (new_aspect / old_aspect)) / 2.0);
-    } else if (old_aspect < new_aspect) {
-        crop_y = round_half_to_even((static_cast<double>(src_h) - static_cast<double>(src_h) * (old_aspect / new_aspect)) / 2.0);
-    }
-    crop_x = std::clamp<int32_t>(crop_x, 0, (src_w - 1) / 2);
-    crop_y = std::clamp<int32_t>(crop_y, 0, (src_h - 1) / 2);
-    const int32_t crop_w = src_w - 2 * crop_x;
-    const int32_t crop_h = src_h - 2 * crop_y;
+    const int32_t ref_w = (crop_ref_w > 0 && crop_ref_h > 0) ? crop_ref_w : dst_w;
+    const int32_t ref_h = (crop_ref_w > 0 && crop_ref_h > 0) ? crop_ref_h : dst_h;
+    const ControlCropBox box = compute_center_crop_box(src_w, src_h, ref_w, ref_h);
+    const int32_t crop_x = box.x0;
+    const int32_t crop_y = box.y0;
+    const int32_t crop_w = box.w;
+    const int32_t crop_h = box.h;
 
     const auto y_tbl = build_align_corners_false_table(crop_h, dst_h);
     const auto x_tbl = build_align_corners_false_table(crop_w, dst_w);
