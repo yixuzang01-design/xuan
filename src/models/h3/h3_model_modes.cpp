@@ -58,6 +58,60 @@ void build_cube_perm_segments_modes(
     }
 }
 
+void build_full_sequence_cube_permutation_v2_modes(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx)
+{
+    out_perm_idx.clear();
+    if (out_inv_perm_idx) out_inv_perm_idx->clear();
+    if (seq_len <= 0) return;
+
+    out_perm_idx.resize(static_cast<size_t>(seq_len));
+    for (int32_t i = 0; i < seq_len; ++i) {
+        out_perm_idx[static_cast<size_t>(i)] = i;
+    }
+
+    H3CubePermV2Config v2_cfg{};
+    v2_cfg.isolate_causal_t0 = true;
+    std::vector<int32_t> seg_perm;
+    for (const auto& seg : segments) {
+        if (!seg.is_visual) continue;
+        if (seg.start < 0 || seg.stop <= seg.start || seg.stop > seq_len) continue;
+        const int32_t seg_len = seg.stop - seg.start;
+        if (seg.t_tok <= 0 || seg.h_tok <= 0 || seg.w_tok <= 0) continue;
+        if (static_cast<int64_t>(seg.t_tok) * seg.h_tok * seg.w_tok != seg_len) continue;
+        if (!seg.is_target_video && seg_len < 64) continue;
+
+        build_phase_aligned_4x4x4_cube_permutation_v2(
+            seg.t_tok,
+            seg.h_tok,
+            seg.w_tok,
+            /*seg_offset=*/seg.start,
+            /*base_linear_index=*/seg.start,
+            v2_cfg,
+            seg_perm,
+            nullptr,
+            nullptr);
+        if (static_cast<int32_t>(seg_perm.size()) == seg_len) {
+            for (int32_t k = 0; k < seg_len; ++k) {
+                out_perm_idx[static_cast<size_t>(seg.start + k)] = seg_perm[static_cast<size_t>(k)];
+            }
+        }
+    }
+
+    if (out_inv_perm_idx) {
+        out_inv_perm_idx->assign(static_cast<size_t>(seq_len), -1);
+        for (int32_t p = 0; p < seq_len; ++p) {
+            const int32_t lin = out_perm_idx[static_cast<size_t>(p)];
+            if (lin >= 0 && lin < seq_len) {
+                (*out_inv_perm_idx)[static_cast<size_t>(lin)] = p;
+            }
+        }
+    }
+}
+
 void fill_mod_segments_from_spans(
     const std::vector<H3SegmentDesc>& raw_segs,
     const int32_t* text_token_tags,
@@ -240,7 +294,9 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     const int32_t shared_max_s = block_ws_.empty() ? 0 : block_ws_[0].max_s;
     uncond_.use_custom_bws = (uncond_.seq_len > shared_max_s);
     const size_t n_mod_segs = uncond_.expanded_spans.size();
-    const bool preserve_spark_mask = (spark_layer_mask_reuse_ >= 2);
+    const bool cn_mask_share = (opts_.ctrl_active || (ctrl_ != nullptr && ctrl_->enabled())) &&
+                               (uncond_.seq_len <= H3DiTBlock::kLongSeqAttnThreshold);
+    const bool preserve_spark_mask = (spark_layer_mask_reuse_ >= 2) || cn_mask_share;
 
     size_t arena_cap =
         2ull * align256_modes(static_cast<size_t>(uncond_.seq_len) * half_rot * sizeof(float)) +
@@ -252,7 +308,8 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     if (uncond_.use_custom_bws) {
         arena_cap += align256_modes(static_cast<size_t>(uncond_.seq_len) * hidden * sizeof(__hip_bfloat16)) +
                      blocks_[0].workspace_bytes(uncond_.seq_len, unique_t_count_, opts_.mlp_chunk_tokens,
-                                                /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask) +
+                                                /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask,
+                                                opts_.ctrl_active) +
                      (8ull * 1024ull * 1024ull);
     }
 
@@ -275,7 +332,7 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
         if (!blocks_[0].allocate_workspace(
                 uncond_.arena, uncond_.seq_len, unique_t_count_, uncond_.custom_bws, err,
                 opts_.mlp_chunk_tokens, /*alloc_adaln_ws=*/false,
-                spark_exact_stride_cap_, preserve_spark_mask)) {
+                spark_exact_stride_cap_, preserve_spark_mask, opts_.ctrl_active)) {
             release_uncond_branch();
             return false;
         }
@@ -345,13 +402,13 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
     }
     const size_t tmp_mark = tmp_arena.mark();
 
-    // 0. Uncond-branch separate 4x4x4 cube permutation tables (independent seg_offset from Cond)
+    // 0. Uncond-branch separate 4x4x4 cube permutation v2 tables (independent seg_offset from Cond)
     if (opts_.cube_sparse) {
         std::vector<H3CubePermSegment> u_cube_segs;
         build_cube_perm_segments_modes(uncond_pkg, dims, u_cube_segs);
         std::vector<int32_t> h_u_perm;
         std::vector<int32_t> h_u_inv_perm;
-        build_full_sequence_cube_permutation(uncond_.seq_len, u_cube_segs, h_u_perm, &h_u_inv_perm);
+        build_full_sequence_cube_permutation_v2_modes(uncond_.seq_len, u_cube_segs, h_u_perm, &h_u_inv_perm);
         if (static_cast<int32_t>(h_u_perm.size()) != uncond_.seq_len ||
             static_cast<int32_t>(h_u_inv_perm.size()) != uncond_.seq_len ||
             !io_stage_.h2d(uncond_.d_perm_idx, h_u_perm.data(), static_cast<size_t>(uncond_.seq_len) * sizeof(int32_t), stream_) ||
@@ -446,19 +503,14 @@ bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* e
                 return false;
             }
             if (opts_.cube_sparse && cv_seg_len >= 64) {
-                auto* d_cv_lin = static_cast<__hip_bfloat16*>(
-                    tmp_arena.alloc(static_cast<size_t>(cv_seg_len) * hidden * sizeof(__hip_bfloat16), 256));
-                if (!d_cv_lin ||
-                    !non_block_.forward_video_patch_embed_fused_bf16(
+                if (!non_block_.forward_video_patch_embed_fused_permuted_bf16(
                         d_cv, static_cast<int32_t>(cv.shape[2]),
                         static_cast<int32_t>(cv.shape[3]), static_cast<int32_t>(cv.shape[4]),
-                        d_cv_lin, stream_, err)) {
+                        dst_seg, uncond_.d_perm_idx + s.start, /*perm_index_bias=*/s.start,
+                        stream_, err)) {
                     release_uncond_branch();
                     return false;
                 }
-                launch_permute_tokens_bf16(
-                    d_cv_lin, dst_seg, uncond_.d_perm_idx + s.start, cv_seg_len, cv_seg_len,
-                    hidden, stream_, /*index_bias=*/s.start);
             } else {
                 if (!non_block_.forward_video_patch_embed_fused_bf16(
                         d_cv, static_cast<int32_t>(cv.shape[2]),
@@ -640,12 +692,19 @@ bool H3Model::sample_mode_runtime(
                                            !has_aud_reinject;
     const bool cfg_active = (sample_cfg.cfg_scale > 1.0f);
 
-    // RAII guard ensures locked_audio_embedded_ & spark_layer_mask_reuse_ are restored on every exit path
+    // RAII guard ensures locked_audio_embedded_, spark_layer_mask_reuse_, and temporary
+    // sample_arena pointers on H3Model are cleanly restored/cleared on every exit path.
     struct SamplingScopeGuard {
         H3Model& self;
         int32_t saved_mask_reuse;
         bool changed_locked_audio = false;
         ~SamplingScopeGuard() {
+            self.d_fbcache_dyn_[0] = nullptr;
+            self.d_fbcache_dyn_[1] = nullptr;
+            self.d_fbcache_metrics_ = nullptr;
+            self.d_cfg_video_delta_ = nullptr;
+            self.d_cfg_audio_delta_ = nullptr;
+            self.cfg_delta_valid_ = false;
             if (changed_locked_audio) {
                 self.locked_audio_embedded_ = false;
                 self.uncond_.locked_audio_embedded = false;
@@ -697,11 +756,35 @@ bool H3Model::sample_mode_runtime(
     const bool audio_preembedded = locked_audio_embedded_;
 
     // Compute exact device-resident sampling arena capacity (zero per-step H2D/D2H)
-    const bool use_abm32 = sample_cfg.use_abm32;
+    const bool use_unipc = sample_cfg.use_unipc;
+    const bool use_abm32 = !use_unipc && sample_cfg.use_abm32;
+    if (use_unipc && (!sched.is_unipc || sched.unipc_sched.steps.size() != sched.steps.size())) {
+        if (err) *err = "sample_mode_runtime: UniPC schedule build/size mismatch";
+        return false;
+    }
     if (use_abm32 && (!sched.is_abm32 || sched.abm32_sched.steps.size() != sched.steps.size())) {
         if (err) *err = "sample_mode_runtime: ABM32 schedule build/size mismatch";
         return false;
     }
+    const bool need_vel_hist = use_abm32 || use_unipc;
+    const bool enable_cfg_cache = cfg_active && (opts_.cfg_cache || sample_cfg.cfg_cache);
+    // Red-team hard lock: Stage B2 (opts_.is_pass2_stage == true) strictly disables DC-FBCache (+0 B VRAM).
+    const bool enable_dc_fbcache = !opts_.is_pass2_stage &&
+                                   (opts_.dc_fbcache || sample_cfg.dc_fbcache) &&
+                                   (video_numel_ > 0);
+    const float effective_tvd_beta = (std::isfinite(sample_cfg.tvd_beta) && sample_cfg.tvd_beta > 0.0f)
+                                         ? sample_cfg.tvd_beta
+                                         : ((std::isfinite(opts_.tvd_beta) && opts_.tvd_beta > 0.0f) ? opts_.tvd_beta : 0.0f);
+
+    const int32_t fb_vid_tok = vid_tokens_;
+    const int32_t fb_aud_tok = (!audio_preembedded && has_audio_seg_ && audio_numel_ > 0 && !sample_cfg.lock_audio)
+                                   ? aud_tokens_
+                                   : 0;
+    const int32_t fb_hidden = non_block_.dims().hidden_size;
+    const size_t fb_dyn_bytes = enable_dc_fbcache
+        ? align256_modes(static_cast<size_t>(fb_vid_tok + fb_aud_tok) * static_cast<size_t>(fb_hidden) * sizeof(__hip_bfloat16))
+        : 0ull;
+
     size_t sample_arena_cap = 0;
     const size_t vid_bytes = align256_modes(std::max<size_t>(video_numel_, 1) * sizeof(float));
     const size_t aud_bytes = align256_modes(std::max<size_t>(audio_numel_, 1) * sizeof(float));
@@ -709,7 +792,9 @@ bool H3Model::sample_mode_runtime(
     if (video_numel_ > 0) {
         sample_arena_cap += vid_bytes; // d_video_x
         if (cfg_active) sample_arena_cap += vid_bytes; // d_v_cond_video
-        if (use_abm32) sample_arena_cap += 2ull * vid_bytes; // d_video_v_hist1, d_video_v_hist2
+        if (enable_cfg_cache) sample_arena_cap += vid_bytes; // d_cfg_video_delta_
+        if (need_vel_hist) sample_arena_cap += 2ull * vid_bytes; // d_video_v_hist1, d_video_v_hist2
+        if (enable_dc_fbcache) sample_arena_cap += vid_bytes; // d_fbcache_prev_v_video
         if (has_vid_reinject) {
             sample_arena_cap += 3ull * vid_bytes; // d_video_model_in, d_video_clean, d_video_noise
             sample_arena_cap += align256_modes(reinject_engine->video_temporal_mask().size() * sizeof(float));
@@ -718,11 +803,17 @@ bool H3Model::sample_mode_runtime(
     if (audio_numel_ > 0 && !audio_preembedded) {
         sample_arena_cap += aud_bytes; // d_audio_x
         if (cfg_active && !sample_cfg.lock_audio) sample_arena_cap += aud_bytes; // d_v_cond_audio
-        if (use_abm32 && !sample_cfg.lock_audio) sample_arena_cap += 2ull * aud_bytes; // d_audio_v_hist1, d_audio_v_hist2
+        if (enable_cfg_cache && !sample_cfg.lock_audio) sample_arena_cap += aud_bytes; // d_cfg_audio_delta_
+        if (need_vel_hist && !sample_cfg.lock_audio) sample_arena_cap += 2ull * aud_bytes; // d_audio_v_hist1, d_audio_v_hist2
+        if (enable_dc_fbcache && !sample_cfg.lock_audio) sample_arena_cap += aud_bytes; // d_fbcache_prev_v_audio
         if (has_aud_reinject) {
             sample_arena_cap += 3ull * aud_bytes; // d_audio_model_in, d_audio_clean, d_audio_noise
             sample_arena_cap += align256_modes(reinject_engine->audio_temporal_mask().size() * sizeof(float));
         }
+    }
+    if (enable_dc_fbcache) {
+        sample_arena_cap += 2ull * fb_dyn_bytes; // d_fbcache_dyn_[0..1]
+        sample_arena_cap += align256_modes(sizeof(H3DcFbCacheGateMetrics)); // d_fbcache_metrics_
     }
     sample_arena_cap += 4096ull;
 
@@ -736,6 +827,7 @@ bool H3Model::sample_mode_runtime(
     float* d_v_cond_video = nullptr;
     float* d_video_v_hist1 = nullptr;
     float* d_video_v_hist2 = nullptr;
+    float* d_fbcache_prev_v_video = nullptr;
     float* d_video_model_in = nullptr;
     float* d_video_clean = nullptr;
     float* d_video_noise = nullptr;
@@ -744,19 +836,25 @@ bool H3Model::sample_mode_runtime(
     if (video_numel_ > 0) {
         d_video_x = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
         if (cfg_active) d_v_cond_video = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
-        if (use_abm32) {
+        if (enable_cfg_cache) d_cfg_video_delta_ = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+        if (need_vel_hist) {
             d_video_v_hist1 = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
             d_video_v_hist2 = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
         }
+        if (enable_dc_fbcache) {
+            d_fbcache_prev_v_video = static_cast<float*>(sample_arena.alloc(vid_bytes, 256));
+        }
         if (!d_video_x || (cfg_active && !d_v_cond_video) ||
-            (use_abm32 && (!d_video_v_hist1 || !d_video_v_hist2))) {
+            (enable_cfg_cache && !d_cfg_video_delta_) ||
+            (need_vel_hist && (!d_video_v_hist1 || !d_video_v_hist2)) ||
+            (enable_dc_fbcache && !d_fbcache_prev_v_video)) {
             if (err) *err = "sample_arena OOM carving video sampling buffers";
             return false;
         }
-        if (use_abm32) {
+        if (need_vel_hist) {
             if (hipMemsetAsync(d_video_v_hist1, 0, video_numel_ * sizeof(float), stream_) != hipSuccess ||
                 hipMemsetAsync(d_video_v_hist2, 0, video_numel_ * sizeof(float), stream_) != hipSuccess) {
-                if (err) *err = "hipMemsetAsync failed initializing video ABM32 history buffers";
+                if (err) *err = "hipMemsetAsync failed initializing video multistep history buffers";
                 return false;
             }
         }
@@ -817,6 +915,7 @@ bool H3Model::sample_mode_runtime(
     float* d_v_cond_audio = nullptr;
     float* d_audio_v_hist1 = nullptr;
     float* d_audio_v_hist2 = nullptr;
+    float* d_fbcache_prev_v_audio = nullptr;
     float* d_audio_model_in = nullptr;
     float* d_audio_clean = nullptr;
     float* d_audio_noise = nullptr;
@@ -827,19 +926,27 @@ bool H3Model::sample_mode_runtime(
         if (cfg_active && !sample_cfg.lock_audio) {
             d_v_cond_audio = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
         }
-        if (use_abm32 && !sample_cfg.lock_audio) {
+        if (enable_cfg_cache && !sample_cfg.lock_audio) {
+            d_cfg_audio_delta_ = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+        }
+        if (need_vel_hist && !sample_cfg.lock_audio) {
             d_audio_v_hist1 = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
             d_audio_v_hist2 = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
         }
+        if (enable_dc_fbcache && !sample_cfg.lock_audio) {
+            d_fbcache_prev_v_audio = static_cast<float*>(sample_arena.alloc(aud_bytes, 256));
+        }
         if (!d_audio_x || (cfg_active && !sample_cfg.lock_audio && !d_v_cond_audio) ||
-            (use_abm32 && !sample_cfg.lock_audio && (!d_audio_v_hist1 || !d_audio_v_hist2))) {
+            (enable_cfg_cache && !sample_cfg.lock_audio && !d_cfg_audio_delta_) ||
+            (need_vel_hist && !sample_cfg.lock_audio && (!d_audio_v_hist1 || !d_audio_v_hist2)) ||
+            (enable_dc_fbcache && !sample_cfg.lock_audio && !d_fbcache_prev_v_audio)) {
             if (err) *err = "sample_arena OOM carving audio sampling buffers";
             return false;
         }
-        if (use_abm32 && !sample_cfg.lock_audio) {
+        if (need_vel_hist && !sample_cfg.lock_audio) {
             if (hipMemsetAsync(d_audio_v_hist1, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess ||
                 hipMemsetAsync(d_audio_v_hist2, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess) {
-                if (err) *err = "hipMemsetAsync failed initializing audio ABM32 history buffers";
+                if (err) *err = "hipMemsetAsync failed initializing audio multistep history buffers";
                 return false;
             }
         }
@@ -907,6 +1014,26 @@ bool H3Model::sample_mode_runtime(
         }
     }
 
+    if (enable_dc_fbcache) {
+        d_fbcache_dyn_[0] = static_cast<__hip_bfloat16*>(sample_arena.alloc(fb_dyn_bytes, 256));
+        d_fbcache_dyn_[1] = static_cast<__hip_bfloat16*>(sample_arena.alloc(fb_dyn_bytes, 256));
+        d_fbcache_metrics_ = static_cast<H3DcFbCacheGateMetrics*>(
+            sample_arena.alloc(sizeof(H3DcFbCacheGateMetrics), 256));
+        if (!d_fbcache_dyn_[0] || !d_fbcache_dyn_[1] || !d_fbcache_metrics_) {
+            if (err) *err = "sample_arena OOM carving DC-FBCache buffers";
+            return false;
+        }
+        if (h_fbcache_metrics_pinned_ == nullptr) {
+            if (hipHostMalloc(reinterpret_cast<void**>(&h_fbcache_metrics_pinned_),
+                              sizeof(H3DcFbCacheGateMetrics)) != hipSuccess) {
+                if (err) *err = "hipHostMalloc failed for h_fbcache_metrics_pinned_";
+                return false;
+            }
+        }
+        *h_fbcache_metrics_pinned_ = H3DcFbCacheGateMetrics{};
+    }
+    cfg_delta_valid_ = false;
+
     // Clear non-finite sentinel once before sampling loop
     if (hipMemsetAsync(d_nan_flag_, 0, sizeof(uint32_t), stream_) != hipSuccess) {
         if (err) *err = "hipMemsetAsync d_nan_flag_ failed";
@@ -916,6 +1043,21 @@ bool H3Model::sample_mode_runtime(
     int32_t cond_n = 0;
     int32_t uncond_n = 0;
     int32_t total_evals = 0;
+
+    // v0.5.0 CFG Uncond Reuse & DC-FBCache + UniPC true-node tracking state
+    bool prev_ctrl_active = false;
+    int32_t consec_cfg_reuses = 0;
+    int fb_prev_slot = 0;
+    bool fb_has_prev = false;
+    int32_t fb_consec_skips = 0;
+    bool fb_had_skip_v = false;
+    bool fb_had_skip_a = false;
+    double unipc_b_prev_v = 0.0;
+    double unipc_b_prev2_v = 0.0;
+    int32_t unipc_avail_hist_v = 0;
+    double unipc_b_prev_a = 0.0;
+    double unipc_b_prev2_a = 0.0;
+    int32_t unipc_avail_hist_a = 0;
 
     // -------------------------------------------------------------------------
     // Device-resident Flow-Matching Euler + CFG + KeyframeReinject loop
@@ -959,35 +1101,262 @@ bool H3Model::sample_mode_runtime(
         float* d_vc_v = sp.need_uncond_pass ? d_v_cond_video : d_video_out_;
         float* d_vc_a = want_aud_vel ? (sp.need_uncond_pass ? d_v_cond_audio : d_audio_out_) : nullptr;
 
-        ++cond_n;
-        ++total_evals;
-        if (!run_step_branch_device(
-                sctx, /*is_uncond=*/false,
-                d_vx_in, d_ax_in,
-                d_vc_v, d_vc_a,
-                /*embed_audio_dynamic=*/!audio_preembedded,
-                /*compute_audio_vel=*/want_aud_vel,
-                err)) {
-            return false;
+        const bool curr_ctrl_active = (ctrl_ != nullptr && ctrl_->enabled() && ctrl_->embed_ready() &&
+                                       ctrl_->is_step_active(sp.step));
+        const bool ctrl_transition = (sp.step > 0) && (curr_ctrl_active != prev_ctrl_active);
+        const bool is_first_step = (sp.step == 0);
+        const bool is_final_step = (sp.step == sp.total_steps - 1);
+        const bool can_reuse_uncond = sp.need_uncond_pass && enable_cfg_cache && cfg_delta_valid_ &&
+                                      !is_first_step && !is_final_step && !ctrl_transition &&
+                                      (consec_cfg_reuses < 1);
+
+        // v0.5.0 Opt-in 544p B1 DC-FBCache (strictly OFF in Stage B2 / dense / CN / first / last / consecutive)
+        bool step_skipped_fbcache = false;
+        int fb_curr_slot = 0;
+        if (enable_dc_fbcache) {
+            fb_curr_slot = fb_has_prev ? (fb_prev_slot ^ 1) : 0;
+            if (!non_block_.forward_video_patch_embed_fused_bf16(
+                    d_vx_in, vid_t_, vid_h_, vid_w_,
+                    d_fbcache_dyn_[fb_curr_slot], stream_, err)) {
+                return false;
+            }
+            if (fb_aud_tok > 0 && d_ax_in != nullptr) {
+                if (!non_block_.forward_audio_patch_embed_fused_bf16(
+                        d_ax_in, aud_t_,
+                        d_fbcache_dyn_[fb_curr_slot] + static_cast<size_t>(fb_vid_tok) * fb_hidden,
+                        stream_, err)) {
+                    return false;
+                }
+            }
+            const bool fb_eligible = sp.use_spark && !curr_ctrl_active && !is_first_step && !is_final_step &&
+                                     fb_has_prev && (fb_consec_skips < 1) && !sp.need_uncond_pass;
+            if (fb_eligible) {
+                launch_dc_fbcache_drift_gate_bf16(
+                    d_fbcache_dyn_[fb_curr_slot],
+                    d_fbcache_dyn_[fb_prev_slot],
+                    fb_vid_tok, fb_aud_tok, fb_hidden,
+                    /*brick16_thresh=*/0.14f,
+                    /*p995_thresh=*/0.22f,
+                    /*audio_thresh=*/0.040f,
+                    d_fbcache_metrics_, stream_);
+                if (hipMemcpyAsync(h_fbcache_metrics_pinned_, d_fbcache_metrics_,
+                                   sizeof(H3DcFbCacheGateMetrics), hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+                    hipStreamSynchronize(stream_) != hipSuccess) {
+                    if (err) *err = "DC-FBCache drift gate D2H/sync failed";
+                    return false;
+                }
+                if (h_fbcache_metrics_pinned_->pass_flag != 0u) {
+                    step_skipped_fbcache = true;
+                    if (hipMemcpyAsync(d_vc_v, d_fbcache_prev_v_video, video_numel_ * sizeof(float),
+                                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                        if (err) *err = "DC-FBCache D2D video velocity reuse failed";
+                        return false;
+                    }
+                    if (want_aud_vel && d_fbcache_prev_v_audio != nullptr) {
+                        if (hipMemcpyAsync(d_vc_a, d_fbcache_prev_v_audio, audio_numel_ * sizeof(float),
+                                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                            if (err) *err = "DC-FBCache D2D audio velocity reuse failed";
+                            return false;
+                        }
+                    }
+                    ++fb_consec_skips;
+                    fb_had_skip_v = true;
+                    fb_had_skip_a = true;
+                }
+            }
         }
 
-        if (sp.need_uncond_pass) {
-            H3StepContext uctx = sctx;
-            uctx.reuse_kv = false;
-            ++uncond_n;
+        if (!step_skipped_fbcache) {
+            ++cond_n;
             ++total_evals;
             if (!run_step_branch_device(
-                    uctx, /*is_uncond=*/true,
+                    sctx, /*is_uncond=*/false,
                     d_vx_in, d_ax_in,
-                    d_video_out_, want_aud_vel ? d_audio_out_ : nullptr,
+                    d_vc_v, d_vc_a,
                     /*embed_audio_dynamic=*/!audio_preembedded,
                     /*compute_audio_vel=*/want_aud_vel,
                     err)) {
                 return false;
             }
+            if (enable_dc_fbcache) {
+                if (hipMemcpyAsync(d_fbcache_prev_v_video, d_vc_v, video_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "DC-FBCache D2D video velocity snapshot failed";
+                    return false;
+                }
+                if (want_aud_vel && d_fbcache_prev_v_audio != nullptr) {
+                    if (hipMemcpyAsync(d_fbcache_prev_v_audio, d_vc_a, audio_numel_ * sizeof(float),
+                                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                        if (err) *err = "DC-FBCache D2D audio velocity snapshot failed";
+                        return false;
+                    }
+                }
+                fb_prev_slot = fb_curr_slot;
+                fb_has_prev = true;
+                fb_consec_skips = 0;
+            }
         }
 
-        if (use_abm32) {
+        if (sp.need_uncond_pass) {
+            if (can_reuse_uncond) {
+                // Synthesize d_video_out_ = d_vc_v - d_cfg_video_delta_ on device (FP64, zero host sync)
+                if (video_numel_ > 0 && d_cfg_video_delta_ != nullptr) {
+                    launch_cfg_euler_step_f64acc(
+                        d_video_out_, d_vc_v, d_cfg_video_delta_, nullptr,
+                        video_numel_, /*cfg_scale=*/1.0f, /*sigma_cur=*/1.0f, /*sigma_next=*/0.0f,
+                        d_nan_flag_, stream_);
+                }
+                if (want_aud_vel && d_cfg_audio_delta_ != nullptr) {
+                    launch_cfg_euler_step_f64acc(
+                        d_audio_out_, d_vc_a, d_cfg_audio_delta_, nullptr,
+                        audio_numel_, /*cfg_scale=*/1.0f, /*sigma_cur=*/1.0f, /*sigma_next=*/0.0f,
+                        d_nan_flag_, stream_);
+                }
+                ++consec_cfg_reuses;
+            } else {
+                H3StepContext uctx = sctx;
+                uctx.reuse_kv = false;
+                ++uncond_n;
+                ++total_evals;
+                if (!run_step_branch_device(
+                        uctx, /*is_uncond=*/true,
+                        d_vx_in, d_ax_in,
+                        d_video_out_, want_aud_vel ? d_audio_out_ : nullptr,
+                        /*embed_audio_dynamic=*/!audio_preembedded,
+                        /*compute_audio_vel=*/want_aud_vel,
+                        err)) {
+                    return false;
+                }
+                if (enable_cfg_cache) {
+                    if (video_numel_ > 0 && d_cfg_video_delta_ != nullptr) {
+                        launch_cfg_euler_step_f64acc(
+                            d_cfg_video_delta_, d_vc_v, d_video_out_, nullptr,
+                            video_numel_, /*cfg_scale=*/1.0f, /*sigma_cur=*/1.0f, /*sigma_next=*/0.0f,
+                            d_nan_flag_, stream_);
+                    }
+                    if (want_aud_vel && d_cfg_audio_delta_ != nullptr) {
+                        launch_cfg_euler_step_f64acc(
+                            d_cfg_audio_delta_, d_vc_a, d_audio_out_, nullptr,
+                            audio_numel_, /*cfg_scale=*/1.0f, /*sigma_cur=*/1.0f, /*sigma_next=*/0.0f,
+                            d_nan_flag_, stream_);
+                    }
+                    cfg_delta_valid_ = true;
+                    consec_cfg_reuses = 0;
+                }
+            }
+        }
+        prev_ctrl_active = curr_ctrl_active;
+
+        const bool step_update_history = !step_skipped_fbcache;
+
+        if (use_unipc) {
+            const H3UniPcStepPlan& u_sp = sched.unipc_sched.steps[static_cast<size_t>(sp.step)];
+            if (video_numel_ > 0) {
+                if (u_sp.video.reset_history && sp.step > 0) {
+                    if (hipMemsetAsync(d_video_v_hist1, 0, video_numel_ * sizeof(float), stream_) != hipSuccess ||
+                        hipMemsetAsync(d_video_v_hist2, 0, video_numel_ * sizeof(float), stream_) != hipSuccess) {
+                        if (err) *err = "hipMemsetAsync failed resetting video UniPC history at pinned knot";
+                        return false;
+                    }
+                    unipc_avail_hist_v = 0;
+                    fb_had_skip_v = false;
+                }
+                StepUniPcCoeffs v_coeffs = u_sp.video;
+                if (step_skipped_fbcache) {
+                    v_coeffs = reintegrate_unipc_true_nodes(
+                        u_sp.b, u_sp.b_next, unipc_b_prev_v, unipc_b_prev2_v,
+                        sample_cfg.shift_v, /*avail_history=*/0, is_final_step);
+                } else if (fb_had_skip_v) {
+                    v_coeffs = reintegrate_unipc_true_nodes(
+                        u_sp.b, u_sp.b_next, unipc_b_prev_v, unipc_b_prev2_v,
+                        sample_cfg.shift_v, unipc_avail_hist_v, is_final_step);
+                }
+                const size_t v_inner_stride = has_vid_reinject
+                    ? (static_cast<size_t>(reinject_engine->video_height()) *
+                       static_cast<size_t>(reinject_engine->video_width()))
+                    : 0u;
+                const size_t v_mask_len = has_vid_reinject
+                    ? static_cast<size_t>(reinject_engine->video_frames())
+                    : 0u;
+                launch_cfg_unipc_step_f64acc(
+                    d_video_x,
+                    has_vid_reinject ? d_video_model_in : nullptr,
+                    d_vc_v,
+                    sp.need_uncond_pass ? d_video_out_ : nullptr,
+                    d_video_v_hist1,
+                    d_video_v_hist2,
+                    video_numel_,
+                    non_block_.dims().video_channels,
+                    vid_h_ * vid_w_,
+                    sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                    static_cast<double>(v_coeffs.c0),
+                    static_cast<double>(v_coeffs.c1),
+                    static_cast<double>(v_coeffs.c2),
+                    static_cast<double>(v_coeffs.dt_euler),
+                    step_update_history,
+                    effective_tvd_beta,
+                    has_vid_reinject ? d_video_mask_t : nullptr,
+                    v_inner_stride,
+                    v_mask_len,
+                    d_nan_flag_, stream_);
+                if (step_update_history) {
+                    unipc_b_prev2_v = unipc_b_prev_v;
+                    unipc_b_prev_v = u_sp.b;
+                    unipc_avail_hist_v = std::min<int32_t>(unipc_avail_hist_v + 1, 2);
+                }
+            }
+            if (want_aud_vel) {
+                if (u_sp.audio.reset_history && sp.step > 0) {
+                    if (hipMemsetAsync(d_audio_v_hist1, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess ||
+                        hipMemsetAsync(d_audio_v_hist2, 0, audio_numel_ * sizeof(float), stream_) != hipSuccess) {
+                        if (err) *err = "hipMemsetAsync failed resetting audio UniPC history at pinned knot";
+                        return false;
+                    }
+                    unipc_avail_hist_a = 0;
+                    fb_had_skip_a = false;
+                }
+                StepUniPcCoeffs a_coeffs = u_sp.audio;
+                if (step_skipped_fbcache) {
+                    a_coeffs = reintegrate_unipc_true_nodes(
+                        u_sp.b, u_sp.b_next, unipc_b_prev_a, unipc_b_prev2_a,
+                        sample_cfg.shift_a, /*avail_history=*/0, is_final_step);
+                } else if (fb_had_skip_a) {
+                    a_coeffs = reintegrate_unipc_true_nodes(
+                        u_sp.b, u_sp.b_next, unipc_b_prev_a, unipc_b_prev2_a,
+                        sample_cfg.shift_a, unipc_avail_hist_a, is_final_step);
+                }
+                const size_t a_inner_stride = has_aud_reinject ? 1u : 0u;
+                const size_t a_mask_len = has_aud_reinject
+                    ? static_cast<size_t>(reinject_engine->audio_length())
+                    : 0u;
+                launch_cfg_unipc_step_f64acc(
+                    d_audio_x,
+                    has_aud_reinject ? d_audio_model_in : nullptr,
+                    d_vc_a,
+                    sp.need_uncond_pass ? d_audio_out_ : nullptr,
+                    d_audio_v_hist1,
+                    d_audio_v_hist2,
+                    audio_numel_,
+                    non_block_.dims().audio_patch_dim,
+                    non_block_.dims().audio_channels * aud_t_,
+                    sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
+                    static_cast<double>(a_coeffs.c0),
+                    static_cast<double>(a_coeffs.c1),
+                    static_cast<double>(a_coeffs.c2),
+                    static_cast<double>(a_coeffs.dt_euler),
+                    step_update_history,
+                    /*tvd_beta=*/0.0f,
+                    has_aud_reinject ? d_audio_mask_l : nullptr,
+                    a_inner_stride,
+                    a_mask_len,
+                    d_nan_flag_, stream_);
+                if (step_update_history) {
+                    unipc_b_prev2_a = unipc_b_prev_a;
+                    unipc_b_prev_a = u_sp.b;
+                    unipc_avail_hist_a = std::min<int32_t>(unipc_avail_hist_a + 1, 2);
+                }
+            }
+        } else if (use_abm32) {
             const H3Abm32StepPlan& abm_sp = sched.abm32_sched.steps[static_cast<size_t>(sp.step)];
             if (video_numel_ > 0) {
                 if (abm_sp.video.reset_history && sp.step > 0) {
@@ -1013,11 +1382,11 @@ bool H3Model::sample_mode_runtime(
                     d_video_v_hist2,
                     video_numel_,
                     sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
-                    static_cast<double>(abm_sp.video.c0),
-                    static_cast<double>(abm_sp.video.c1),
-                    static_cast<double>(abm_sp.video.c2),
+                    static_cast<double>(step_skipped_fbcache ? abm_sp.video.dt_euler : abm_sp.video.c0),
+                    static_cast<double>(step_skipped_fbcache ? 0.0f : abm_sp.video.c1),
+                    static_cast<double>(step_skipped_fbcache ? 0.0f : abm_sp.video.c2),
                     static_cast<double>(abm_sp.video.dt_euler),
-                    /*update_history=*/true,
+                    step_update_history,
                     has_vid_reinject ? d_video_mask_t : nullptr,
                     v_inner_stride,
                     v_mask_len,
@@ -1044,11 +1413,11 @@ bool H3Model::sample_mode_runtime(
                     d_audio_v_hist2,
                     audio_numel_,
                     sp.need_uncond_pass ? sample_cfg.cfg_scale : 1.0f,
-                    static_cast<double>(abm_sp.audio.c0),
-                    static_cast<double>(abm_sp.audio.c1),
-                    static_cast<double>(abm_sp.audio.c2),
+                    static_cast<double>(step_skipped_fbcache ? abm_sp.audio.dt_euler : abm_sp.audio.c0),
+                    static_cast<double>(step_skipped_fbcache ? 0.0f : abm_sp.audio.c1),
+                    static_cast<double>(step_skipped_fbcache ? 0.0f : abm_sp.audio.c2),
                     static_cast<double>(abm_sp.audio.dt_euler),
-                    /*update_history=*/true,
+                    step_update_history,
                     has_aud_reinject ? d_audio_mask_l : nullptr,
                     a_inner_stride,
                     a_mask_len,

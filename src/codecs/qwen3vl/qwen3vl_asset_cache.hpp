@@ -519,13 +519,22 @@ struct PrefixKvCacheStats {
     uint64_t cached_tokens_reused = 0;
     size_t vram_bytes = 0;
     int32_t active_prefix_tokens = 0;
+    int32_t active_slots = 0;
+    uint64_t evictions = 0;
+};
+
+struct PrefixMatchResult {
+    int32_t slot_index = -1;
+    int32_t prefix_len = 0;
 };
 
 class Qwen3VLPrefixKvCache {
 public:
-    // ~355 MiB at 1,800 tokens (50L * 2 * 1024 * 2 B + 5120 * 2 B ~= 215 KB/tok).
-    // Default cap 512 MiB covers ~2,400 prefix tokens with safe VRAM headroom.
-    static constexpr size_t kDefaultMaxVramBytes = 512ULL << 20;
+    // 4-Slot Visual Prefix LRU (<= 1 GiB total VRAM budget across all slots).
+    // Stores [0, last_vis_end & ~15) (16-token aligned visual prefix, or general prefix capped to budget).
+    static constexpr int32_t kMaxSlots = 4;
+    static constexpr int32_t kVisualPrefixAlign = 16;
+    static constexpr size_t kDefaultMaxVramBytes = 1024ULL << 20;
     static constexpr size_t kMinFreeHeadroomBytes = 3200ULL << 20; // Keep total VRAM < 29.0 GiB on 32 GiB GPU
 
     Qwen3VLPrefixKvCache() = default;
@@ -544,69 +553,120 @@ public:
         return static_cast<size_t>(num_layers) * 2ULL * kv_layer + out_bytes;
     }
 
-    // Compute longest valid causal prefix length P in [0, min(cached_tokens_, S)].
+    // Compute 16-token aligned visual prefix length [0, last_vis_end & ~15) when vision spans exist,
+    // or full sequence length for text-only prompts.
+    static int32_t compute_visual_prefix_len(const H3EncodedPrompt& prompt) noexcept {
+        const int32_t S = static_cast<int32_t>(prompt.expanded_token_ids.size());
+        if (S <= 0) return 0;
+        if (prompt.vision_spans.empty()) return S;
+        int32_t last_vis_end = 0;
+        for (const auto& sp : prompt.vision_spans) {
+            const int32_t sp_end = sp.embed_start + sp.embed_size;
+            if (sp_end > last_vis_end) last_vis_end = sp_end;
+        }
+        last_vis_end = std::min(last_vis_end, S);
+        return (last_vis_end > 0) ? (last_vis_end & ~(kVisualPrefixAlign - 1)) : 0;
+    }
+
+    // Compute target prefix length to store, capped to max_vram_bytes_ (16-token aligned when capped).
+    int32_t compute_store_len(
+        const H3EncodedPrompt& prompt,
+        int32_t num_layers,
+        int32_t kv_dim,
+        int32_t hidden_size) const noexcept
+    {
+        const int32_t len = compute_visual_prefix_len(prompt);
+        if (len <= 0 || num_layers <= 0 || kv_dim <= 0 || hidden_size <= 0 || max_vram_bytes_ == 0) {
+            return 0;
+        }
+        if (calc_slab_bytes(num_layers, kv_dim, hidden_size, len) <= max_vram_bytes_) {
+            return len;
+        }
+        const size_t approx_per_tok =
+            (static_cast<size_t>(num_layers) * 2ULL * static_cast<size_t>(kv_dim) +
+             static_cast<size_t>(hidden_size)) * sizeof(uint16_t);
+        if (approx_per_tok == 0) return 0;
+        int32_t cap = static_cast<int32_t>(max_vram_bytes_ / approx_per_tok);
+        cap = std::min(cap, len) & ~(kVisualPrefixAlign - 1);
+        while (cap > 0 && calc_slab_bytes(num_layers, kv_dim, hidden_size, cap) > max_vram_bytes_) {
+            cap -= kVisualPrefixAlign;
+        }
+        return std::max<int32_t>(0, cap);
+    }
+
+    // Search all 4 LRU slots for the longest valid causal prefix match. Updates active slot & LRU clock on hit.
+    PrefixMatchResult match_prefix(
+        const H3EncodedPrompt& prompt,
+        const std::vector<std::string>& span_keys,
+        int32_t num_layers,
+        int32_t kv_dim,
+        int32_t hidden_size) noexcept
+    {
+        int32_t best_slot = -1;
+        int32_t best_len = 0;
+        uint64_t best_tick = 0;
+        for (int32_t i = 0; i < kMaxSlots; ++i) {
+            const auto& sl = slots_[i];
+            if (!sl.valid || sl.cached_tokens <= 0 ||
+                sl.num_layers != num_layers || sl.kv_dim != kv_dim || sl.hidden_size != hidden_size) {
+                continue;
+            }
+            const int32_t p = match_slot_prefix_len(sl, prompt, span_keys);
+            if (p > best_len || (p > 0 && p == best_len && sl.lru_tick > best_tick)) {
+                best_len = p;
+                best_slot = i;
+                best_tick = sl.lru_tick;
+            }
+        }
+        active_slot_ = best_slot;
+        if (best_slot >= 0) {
+            slots_[best_slot].lru_tick = ++lru_clock_;
+        }
+        return PrefixMatchResult{best_slot, best_len};
+    }
+
+    // Compute longest valid causal prefix length P in [0, S] across the 4-slot LRU.
     int32_t match_prefix_len(
         const H3EncodedPrompt& prompt,
         const std::vector<std::string>& span_keys,
         int32_t num_layers,
         int32_t kv_dim,
-        int32_t hidden_size) const noexcept
+        int32_t hidden_size) noexcept
     {
-        if (!d_slab_ || cached_tokens_ <= 0 || num_layers_ != num_layers ||
-            kv_dim_ != kv_dim || hidden_size_ != hidden_size) {
-            return 0;
-        }
-        const int32_t S = static_cast<int32_t>(prompt.expanded_token_ids.size());
-        const int32_t lim = std::min(cached_tokens_, S);
-        if (lim <= 0) return 0;
+        return match_prefix(prompt, span_keys, num_layers, kv_dim, hidden_size).prefix_len;
+    }
 
-        const bool cur_has_mrope = (prompt.mrope_position_ids.size() == static_cast<size_t>(3) * static_cast<size_t>(S));
-        const bool cache_has_mrope = (mrope_pos_3xs_.size() == static_cast<size_t>(3) * static_cast<size_t>(cached_tokens_));
-        if (cur_has_mrope != cache_has_mrope) return 0;
-
-        int32_t p = 0;
-        while (p < lim && token_ids_[p] == prompt.expanded_token_ids[p]) {
-            if (cur_has_mrope) {
-                if (mrope_pos_3xs_[p] != prompt.mrope_position_ids[p] ||
-                    mrope_pos_3xs_[static_cast<size_t>(cached_tokens_) + p] != prompt.mrope_position_ids[static_cast<size_t>(S) + p] ||
-                    mrope_pos_3xs_[static_cast<size_t>(2) * cached_tokens_ + p] != prompt.mrope_position_ids[static_cast<size_t>(2) * S + p]) {
-                    break;
-                }
-            }
-            ++p;
+    // Pure-CPU metadata-only slot reservation (zero GPU calls; used by CPU unit tests).
+    bool prepare_store_metadata_only(
+        int32_t num_layers,
+        int32_t kv_dim,
+        int32_t hidden_size,
+        int32_t seq_len,
+        int32_t protect_slot = -1) noexcept
+    {
+        pending_store_slot_ = -1;
+        const size_t need = calc_slab_bytes(num_layers, kv_dim, hidden_size, seq_len);
+        if (need == 0 || need > max_vram_bytes_) {
+            return false;
         }
-        if (p == 0) return 0;
-
-        // Verify all vision spans intersecting [0, p) match identically and never straddle p.
-        size_t ci = 0, pi = 0;
-        const size_t n_cached_sp = vision_spans_.size();
-        const size_t n_cur_sp = prompt.vision_spans.size();
-        while (ci < n_cached_sp || pi < n_cur_sp) {
-            const bool c_in = (ci < n_cached_sp && vision_spans_[ci].embed_start < p);
-            const bool p_in = (pi < n_cur_sp && prompt.vision_spans[pi].embed_start < p);
-            if (!c_in && !p_in) break;
-            if (c_in != p_in) {
-                const int32_t cut = c_in ? vision_spans_[ci].embed_start : prompt.vision_spans[pi].embed_start;
-                p = std::min(p, cut);
-                break;
-            }
-            const auto& cs = vision_spans_[ci];
-            const auto& ps = prompt.vision_spans[pi];
-            const std::string_view pkey = (pi < span_keys.size()) ? std::string_view(span_keys[pi]) : std::string_view{};
-            if (cs.embed_start != ps.embed_start || cs.embed_size != ps.embed_size ||
-                pkey.empty() || cs.asset_key_hex != pkey) {
-                p = std::min(p, std::min(cs.embed_start, ps.embed_start));
-                break;
-            }
-            if (cs.embed_start + cs.embed_size > p) {
-                // Do not split mid-vision span.
-                p = std::min(p, cs.embed_start);
-                break;
-            }
-            ++ci;
-            ++pi;
+        const int32_t victim = select_victim_slot(protect_slot);
+        if (victim < 0) return false;
+        clear_slot_metadata(victim, /*free_gpu_slab=*/false);
+        while (total_vram_bytes() + need > max_vram_bytes_) {
+            const int32_t ev = select_oldest_allocated_slot(victim, protect_slot);
+            if (ev < 0) return false;
+            clear_slot_metadata(ev, /*free_gpu_slab=*/false);
         }
-        return std::max<int32_t>(0, p);
+        auto& sl = slots_[victim];
+        sl.slab_capacity = need;
+        sl.num_layers = num_layers;
+        sl.kv_dim = kv_dim;
+        sl.hidden_size = hidden_size;
+        sl.cached_tokens = 0;
+        sl.valid = false;
+        sl.kv_layer_stride_bytes = align256(static_cast<size_t>(seq_len) * static_cast<size_t>(kv_dim) * sizeof(uint16_t));
+        pending_store_slot_ = victim;
+        return true;
     }
 
 #ifndef R9700_QWEN3VL_CPU_ONLY
@@ -615,66 +675,74 @@ public:
         int32_t kv_dim,
         int32_t hidden_size,
         int32_t seq_len,
-        std::string* err = nullptr)
+        std::string* err = nullptr,
+        int32_t protect_slot = -1)
     {
+        pending_store_slot_ = -1;
         const size_t need = calc_slab_bytes(num_layers, kv_dim, hidden_size, seq_len);
         if (need == 0 || need > max_vram_bytes_) {
             return false;
         }
-        if (d_slab_ == nullptr || slab_capacity_ < need) {
-            release_gpu();
-            size_t free_b = 0, total_b = 0;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
-                if (free_b < need + kMinFreeHeadroomBytes) {
-                    return false;
-                }
+        const int32_t victim = select_victim_slot(protect_slot);
+        if (victim < 0) return false;
+
+        auto& sl = slots_[victim];
+        const bool can_reuse = (sl.d_slab != nullptr && sl.slab_capacity >= need &&
+                                sl.slab_capacity <= need + (64ULL << 20) &&
+                                total_vram_bytes() <= max_vram_bytes_);
+        if (can_reuse) {
+            if (sl.valid) {
+                ++evictions_;
             }
-            if (hipMalloc(&d_slab_, need) != hipSuccess || !d_slab_) {
-                d_slab_ = nullptr;
-                slab_capacity_ = 0;
+            sl.valid = false;
+            sl.cached_tokens = 0;
+            sl.token_ids.clear();
+            sl.mrope_pos_3xs.clear();
+            sl.vision_spans.clear();
+        } else {
+            clear_slot_metadata(victim, /*free_gpu_slab=*/true);
+            while (total_vram_bytes() + need > max_vram_bytes_) {
+                const int32_t ev = select_oldest_allocated_slot(victim, protect_slot);
+                if (ev < 0) return false;
+                clear_slot_metadata(ev, /*free_gpu_slab=*/true);
+            }
+            size_t free_b = 0, total_b = 0;
+            while (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+                   free_b < need + kMinFreeHeadroomBytes) {
+                const int32_t ev = select_oldest_allocated_slot(victim, protect_slot);
+                if (ev < 0) return false;
+                clear_slot_metadata(ev, /*free_gpu_slab=*/true);
+            }
+            if (hipMalloc(&sl.d_slab, need) != hipSuccess || !sl.d_slab) {
+                sl.d_slab = nullptr;
+                sl.slab_capacity = 0;
                 if (err) *err = "PrefixKvCache transient hipMalloc failed";
                 return false;
             }
-            slab_capacity_ = need;
+            sl.slab_capacity = need;
         }
-        num_layers_ = num_layers;
-        kv_dim_ = kv_dim;
-        hidden_size_ = hidden_size;
-        cached_tokens_ = 0; // Marked valid only after commit_metadata().
-        kv_layer_stride_bytes_ = align256(static_cast<size_t>(seq_len) * static_cast<size_t>(kv_dim) * sizeof(uint16_t));
+        sl.num_layers = num_layers;
+        sl.kv_dim = kv_dim;
+        sl.hidden_size = hidden_size;
+        sl.cached_tokens = 0; // Marked valid only after commit_metadata().
+        sl.valid = false;
+        sl.kv_layer_stride_bytes = align256(static_cast<size_t>(seq_len) * static_cast<size_t>(kv_dim) * sizeof(uint16_t));
+        pending_store_slot_ = victim;
         return true;
     }
 
-    __hip_bfloat16* layer_k_ptr(int32_t layer) noexcept {
-        if (!d_slab_ || layer < 0 || layer >= num_layers_) return nullptr;
-        return reinterpret_cast<__hip_bfloat16*>(
-            static_cast<uint8_t*>(d_slab_) + static_cast<size_t>(layer) * 2ULL * kv_layer_stride_bytes_);
-    }
-    const __hip_bfloat16* layer_k_ptr(int32_t layer) const noexcept {
-        if (!d_slab_ || layer < 0 || layer >= num_layers_) return nullptr;
-        return reinterpret_cast<const __hip_bfloat16*>(
-            static_cast<const uint8_t*>(d_slab_) + static_cast<size_t>(layer) * 2ULL * kv_layer_stride_bytes_);
-    }
-    __hip_bfloat16* layer_v_ptr(int32_t layer) noexcept {
-        if (!d_slab_ || layer < 0 || layer >= num_layers_) return nullptr;
-        return reinterpret_cast<__hip_bfloat16*>(
-            static_cast<uint8_t*>(d_slab_) + (static_cast<size_t>(layer) * 2ULL + 1ULL) * kv_layer_stride_bytes_);
-    }
-    const __hip_bfloat16* layer_v_ptr(int32_t layer) const noexcept {
-        if (!d_slab_ || layer < 0 || layer >= num_layers_) return nullptr;
-        return reinterpret_cast<const __hip_bfloat16*>(
-            static_cast<const uint8_t*>(d_slab_) + (static_cast<size_t>(layer) * 2ULL + 1ULL) * kv_layer_stride_bytes_);
-    }
-    __hip_bfloat16* out_bf16_ptr() noexcept {
-        if (!d_slab_) return nullptr;
-        return reinterpret_cast<__hip_bfloat16*>(
-            static_cast<uint8_t*>(d_slab_) + static_cast<size_t>(num_layers_) * 2ULL * kv_layer_stride_bytes_);
-    }
-    const __hip_bfloat16* out_bf16_ptr() const noexcept {
-        if (!d_slab_) return nullptr;
-        return reinterpret_cast<const __hip_bfloat16*>(
-            static_cast<const uint8_t*>(d_slab_) + static_cast<size_t>(num_layers_) * 2ULL * kv_layer_stride_bytes_);
-    }
+    // Active (matched) slot device pointers (read path for prefix_len > 0).
+    __hip_bfloat16* layer_k_ptr(int32_t layer) noexcept { return slot_layer_k_ptr(active_slot_, layer); }
+    const __hip_bfloat16* layer_k_ptr(int32_t layer) const noexcept { return slot_layer_k_ptr(active_slot_, layer); }
+    __hip_bfloat16* layer_v_ptr(int32_t layer) noexcept { return slot_layer_v_ptr(active_slot_, layer); }
+    const __hip_bfloat16* layer_v_ptr(int32_t layer) const noexcept { return slot_layer_v_ptr(active_slot_, layer); }
+    __hip_bfloat16* out_bf16_ptr() noexcept { return slot_out_bf16_ptr(active_slot_); }
+    const __hip_bfloat16* out_bf16_ptr() const noexcept { return slot_out_bf16_ptr(active_slot_); }
+
+    // Pending store slot device pointers (write path after prepare_store()).
+    __hip_bfloat16* store_layer_k_ptr(int32_t layer) noexcept { return slot_layer_k_ptr(pending_store_slot_, layer); }
+    __hip_bfloat16* store_layer_v_ptr(int32_t layer) noexcept { return slot_layer_v_ptr(pending_store_slot_, layer); }
+    __hip_bfloat16* store_out_bf16_ptr() noexcept { return slot_out_bf16_ptr(pending_store_slot_); }
 #endif
 
     void commit_metadata(
@@ -682,31 +750,40 @@ public:
         const std::vector<std::string>& span_keys,
         int32_t seq_len)
     {
-        token_ids_.assign(prompt.expanded_token_ids.begin(), prompt.expanded_token_ids.begin() + seq_len);
+        if (pending_store_slot_ < 0 || pending_store_slot_ >= kMaxSlots || seq_len <= 0) {
+            pending_store_slot_ = -1;
+            return;
+        }
+        auto& sl = slots_[pending_store_slot_];
+        sl.token_ids.assign(prompt.expanded_token_ids.begin(), prompt.expanded_token_ids.begin() + seq_len);
         const int32_t S_full = static_cast<int32_t>(prompt.expanded_token_ids.size());
         if (prompt.mrope_position_ids.size() == static_cast<size_t>(3) * static_cast<size_t>(S_full)) {
-            mrope_pos_3xs_.resize(static_cast<size_t>(3) * static_cast<size_t>(seq_len));
+            sl.mrope_pos_3xs.resize(static_cast<size_t>(3) * static_cast<size_t>(seq_len));
             for (int32_t ax = 0; ax < 3; ++ax) {
                 std::memcpy(
-                    mrope_pos_3xs_.data() + static_cast<size_t>(ax) * seq_len,
+                    sl.mrope_pos_3xs.data() + static_cast<size_t>(ax) * seq_len,
                     prompt.mrope_position_ids.data() + static_cast<size_t>(ax) * S_full,
                     static_cast<size_t>(seq_len) * sizeof(int64_t));
             }
         } else {
-            mrope_pos_3xs_.clear();
+            sl.mrope_pos_3xs.clear();
         }
-        vision_spans_.clear();
+        sl.vision_spans.clear();
         for (size_t i = 0; i < prompt.vision_spans.size(); ++i) {
             const auto& sp = prompt.vision_spans[i];
-            if (sp.embed_start + sp.embed_size <= seq_len) {
+            if (sp.embed_start < seq_len) {
                 PrefixVisionSpanSig sig{};
                 sig.embed_start = sp.embed_start;
                 sig.embed_size = sp.embed_size;
                 sig.asset_key_hex = (i < span_keys.size()) ? span_keys[i] : std::string{};
-                vision_spans_.push_back(std::move(sig));
+                sl.vision_spans.push_back(std::move(sig));
             }
         }
-        cached_tokens_ = seq_len;
+        sl.cached_tokens = seq_len;
+        sl.valid = true;
+        sl.lru_tick = ++lru_clock_;
+        active_slot_ = pending_store_slot_;
+        pending_store_slot_ = -1;
     }
 
     void record_hit(int32_t reused_tokens) noexcept {
@@ -715,49 +792,257 @@ public:
     }
     void record_miss() noexcept { ++misses_; }
 
+    int32_t active_slot_index() const noexcept { return active_slot_; }
+    int32_t pending_store_slot_index() const noexcept { return pending_store_slot_; }
+
     void release_gpu() noexcept {
-#ifndef R9700_QWEN3VL_CPU_ONLY
-        if (d_slab_) {
-            (void)hipFree(d_slab_);
-            d_slab_ = nullptr;
+        for (int32_t i = 0; i < kMaxSlots; ++i) {
+            free_slot_uncounted(i);
         }
-#else
-        d_slab_ = nullptr;
-#endif
-        slab_capacity_ = 0;
-        kv_layer_stride_bytes_ = 0;
-        num_layers_ = 0;
-        kv_dim_ = 0;
-        hidden_size_ = 0;
-        cached_tokens_ = 0;
-        token_ids_.clear();
-        mrope_pos_3xs_.clear();
-        vision_spans_.clear();
+        active_slot_ = -1;
+        pending_store_slot_ = -1;
     }
 
     PrefixKvCacheStats stats() const noexcept {
-        return PrefixKvCacheStats{hits_, misses_, cached_tokens_reused_, slab_capacity_, cached_tokens_};
+        size_t total_vram = 0;
+        int32_t active_slots = 0;
+        int32_t active_tokens = 0;
+        for (const auto& sl : slots_) {
+            total_vram += sl.slab_capacity;
+            if (sl.valid) {
+                ++active_slots;
+            }
+        }
+        if (active_slot_ >= 0 && active_slot_ < kMaxSlots && slots_[active_slot_].valid) {
+            active_tokens = slots_[active_slot_].cached_tokens;
+        }
+        return PrefixKvCacheStats{
+            hits_, misses_, cached_tokens_reused_, total_vram, active_tokens, active_slots, evictions_};
     }
 
 private:
+    struct Slot {
+        void* d_slab = nullptr;
+        size_t slab_capacity = 0;
+        size_t kv_layer_stride_bytes = 0;
+        int32_t num_layers = 0;
+        int32_t kv_dim = 0;
+        int32_t hidden_size = 0;
+        int32_t cached_tokens = 0;
+        uint64_t lru_tick = 0;
+        bool valid = false;
+        std::vector<int32_t> token_ids;
+        std::vector<int64_t> mrope_pos_3xs;
+        std::vector<PrefixVisionSpanSig> vision_spans;
+    };
+
     static constexpr size_t align256(size_t n) noexcept {
         return (n + 255ULL) & ~255ULL;
     }
 
-    void* d_slab_ = nullptr;
-    size_t slab_capacity_ = 0;
+    size_t total_vram_bytes() const noexcept {
+        size_t total = 0;
+        for (const auto& sl : slots_) total += sl.slab_capacity;
+        return total;
+    }
+
+    int32_t select_victim_slot(int32_t protect_slot) const noexcept {
+        for (int32_t i = 0; i < kMaxSlots; ++i) {
+            if (i == protect_slot) continue;
+            if (!slots_[i].valid && slots_[i].slab_capacity == 0) return i;
+        }
+        for (int32_t i = 0; i < kMaxSlots; ++i) {
+            if (i == protect_slot) continue;
+            if (!slots_[i].valid) return i;
+        }
+        int32_t victim = -1;
+        uint64_t oldest_tick = UINT64_MAX;
+        for (int32_t i = 0; i < kMaxSlots; ++i) {
+            if (i == protect_slot) continue;
+            if (slots_[i].lru_tick < oldest_tick) {
+                oldest_tick = slots_[i].lru_tick;
+                victim = i;
+            }
+        }
+        return victim;
+    }
+
+    int32_t select_oldest_allocated_slot(int32_t exclude_a, int32_t exclude_b) const noexcept {
+        int32_t victim = -1;
+        uint64_t oldest_tick = UINT64_MAX;
+        for (int32_t i = 0; i < kMaxSlots; ++i) {
+            if (i == exclude_a || i == exclude_b) continue;
+            if (slots_[i].slab_capacity == 0) continue;
+            if (!slots_[i].valid) return i;
+            if (slots_[i].lru_tick < oldest_tick) {
+                oldest_tick = slots_[i].lru_tick;
+                victim = i;
+            }
+        }
+        return victim;
+    }
+
+    void free_slot_uncounted(int32_t idx) noexcept {
+        auto& sl = slots_[idx];
+#ifndef R9700_QWEN3VL_CPU_ONLY
+        if (sl.d_slab) {
+            (void)hipFree(sl.d_slab);
+            sl.d_slab = nullptr;
+        }
+#else
+        sl.d_slab = nullptr;
+#endif
+        sl.slab_capacity = 0;
+        sl.kv_layer_stride_bytes = 0;
+        sl.num_layers = 0;
+        sl.kv_dim = 0;
+        sl.hidden_size = 0;
+        sl.cached_tokens = 0;
+        sl.lru_tick = 0;
+        sl.valid = false;
+        sl.token_ids.clear();
+        sl.mrope_pos_3xs.clear();
+        sl.vision_spans.clear();
+    }
+
+    void clear_slot_metadata(int32_t idx, bool free_gpu_slab) noexcept {
+        auto& sl = slots_[idx];
+        if (sl.valid) {
+            ++evictions_;
+        }
+        if (active_slot_ == idx) {
+            active_slot_ = -1;
+        }
+        if (free_gpu_slab) {
+            free_slot_uncounted(idx);
+        } else {
+            sl.d_slab = nullptr;
+            sl.slab_capacity = 0;
+            sl.kv_layer_stride_bytes = 0;
+            sl.num_layers = 0;
+            sl.kv_dim = 0;
+            sl.hidden_size = 0;
+            sl.cached_tokens = 0;
+            sl.lru_tick = 0;
+            sl.valid = false;
+            sl.token_ids.clear();
+            sl.mrope_pos_3xs.clear();
+            sl.vision_spans.clear();
+        }
+    }
+
+    static int32_t match_slot_prefix_len(
+        const Slot& sl,
+        const H3EncodedPrompt& prompt,
+        const std::vector<std::string>& span_keys) noexcept
+    {
+        const int32_t S = static_cast<int32_t>(prompt.expanded_token_ids.size());
+        const int32_t lim = std::min(sl.cached_tokens, S);
+        if (lim <= 0) return 0;
+
+        const bool cur_has_mrope = (prompt.mrope_position_ids.size() == static_cast<size_t>(3) * static_cast<size_t>(S));
+        const bool cache_has_mrope = (sl.mrope_pos_3xs.size() == static_cast<size_t>(3) * static_cast<size_t>(sl.cached_tokens));
+        if (cur_has_mrope != cache_has_mrope) return 0;
+
+        int32_t p = 0;
+        while (p < lim && sl.token_ids[p] == prompt.expanded_token_ids[p]) {
+            if (cur_has_mrope) {
+                if (sl.mrope_pos_3xs[p] != prompt.mrope_position_ids[p] ||
+                    sl.mrope_pos_3xs[static_cast<size_t>(sl.cached_tokens) + p] != prompt.mrope_position_ids[static_cast<size_t>(S) + p] ||
+                    sl.mrope_pos_3xs[static_cast<size_t>(2) * sl.cached_tokens + p] != prompt.mrope_position_ids[static_cast<size_t>(2) * S + p]) {
+                    break;
+                }
+            }
+            ++p;
+        }
+        if (p == 0) return 0;
+
+        // Verify all vision spans intersecting [0, p) match identically (start, size, asset key).
+        // A matching span may straddle the 16-token-aligned visual prefix boundary p.
+        size_t ci = 0, pi = 0;
+        const size_t n_cached_sp = sl.vision_spans.size();
+        const size_t n_cur_sp = prompt.vision_spans.size();
+        while (ci < n_cached_sp || pi < n_cur_sp) {
+            const bool c_in = (ci < n_cached_sp && sl.vision_spans[ci].embed_start < p);
+            const bool p_in = (pi < n_cur_sp && prompt.vision_spans[pi].embed_start < p);
+            if (!c_in && !p_in) break;
+            if (c_in != p_in) {
+                const int32_t cut = c_in ? sl.vision_spans[ci].embed_start : prompt.vision_spans[pi].embed_start;
+                p = std::min(p, cut);
+                break;
+            }
+            const auto& cs = sl.vision_spans[ci];
+            const auto& ps = prompt.vision_spans[pi];
+            const std::string_view pkey = (pi < span_keys.size()) ? std::string_view(span_keys[pi]) : std::string_view{};
+            if (cs.embed_start != ps.embed_start || cs.embed_size != ps.embed_size ||
+                pkey.empty() || cs.asset_key_hex != pkey) {
+                p = std::min(p, std::min(cs.embed_start, ps.embed_start));
+                break;
+            }
+            ++ci;
+            ++pi;
+        }
+        p = std::max<int32_t>(0, p);
+        if (p < S) {
+            p &= ~(kVisualPrefixAlign - 1);
+        }
+        return p;
+    }
+
+#ifndef R9700_QWEN3VL_CPU_ONLY
+    __hip_bfloat16* slot_layer_k_ptr(int32_t slot_idx, int32_t layer) noexcept {
+        if (slot_idx < 0 || slot_idx >= kMaxSlots) return nullptr;
+        const auto& sl = slots_[slot_idx];
+        if (!sl.d_slab || layer < 0 || layer >= sl.num_layers) return nullptr;
+        return reinterpret_cast<__hip_bfloat16*>(
+            static_cast<uint8_t*>(sl.d_slab) + static_cast<size_t>(layer) * 2ULL * sl.kv_layer_stride_bytes);
+    }
+    const __hip_bfloat16* slot_layer_k_ptr(int32_t slot_idx, int32_t layer) const noexcept {
+        if (slot_idx < 0 || slot_idx >= kMaxSlots) return nullptr;
+        const auto& sl = slots_[slot_idx];
+        if (!sl.d_slab || layer < 0 || layer >= sl.num_layers) return nullptr;
+        return reinterpret_cast<const __hip_bfloat16*>(
+            static_cast<const uint8_t*>(sl.d_slab) + static_cast<size_t>(layer) * 2ULL * sl.kv_layer_stride_bytes);
+    }
+    __hip_bfloat16* slot_layer_v_ptr(int32_t slot_idx, int32_t layer) noexcept {
+        if (slot_idx < 0 || slot_idx >= kMaxSlots) return nullptr;
+        const auto& sl = slots_[slot_idx];
+        if (!sl.d_slab || layer < 0 || layer >= sl.num_layers) return nullptr;
+        return reinterpret_cast<__hip_bfloat16*>(
+            static_cast<uint8_t*>(sl.d_slab) + (static_cast<size_t>(layer) * 2ULL + 1ULL) * sl.kv_layer_stride_bytes);
+    }
+    const __hip_bfloat16* slot_layer_v_ptr(int32_t slot_idx, int32_t layer) const noexcept {
+        if (slot_idx < 0 || slot_idx >= kMaxSlots) return nullptr;
+        const auto& sl = slots_[slot_idx];
+        if (!sl.d_slab || layer < 0 || layer >= sl.num_layers) return nullptr;
+        return reinterpret_cast<const __hip_bfloat16*>(
+            static_cast<const uint8_t*>(sl.d_slab) + (static_cast<size_t>(layer) * 2ULL + 1ULL) * sl.kv_layer_stride_bytes);
+    }
+    __hip_bfloat16* slot_out_bf16_ptr(int32_t slot_idx) noexcept {
+        if (slot_idx < 0 || slot_idx >= kMaxSlots) return nullptr;
+        const auto& sl = slots_[slot_idx];
+        if (!sl.d_slab) return nullptr;
+        return reinterpret_cast<__hip_bfloat16*>(
+            static_cast<uint8_t*>(sl.d_slab) + static_cast<size_t>(sl.num_layers) * 2ULL * sl.kv_layer_stride_bytes);
+    }
+    const __hip_bfloat16* slot_out_bf16_ptr(int32_t slot_idx) const noexcept {
+        if (slot_idx < 0 || slot_idx >= kMaxSlots) return nullptr;
+        const auto& sl = slots_[slot_idx];
+        if (!sl.d_slab) return nullptr;
+        return reinterpret_cast<const __hip_bfloat16*>(
+            static_cast<const uint8_t*>(sl.d_slab) + static_cast<size_t>(sl.num_layers) * 2ULL * sl.kv_layer_stride_bytes);
+    }
+#endif
+
+    std::array<Slot, kMaxSlots> slots_{};
     size_t max_vram_bytes_ = kDefaultMaxVramBytes;
-    size_t kv_layer_stride_bytes_ = 0;
-    int32_t num_layers_ = 0;
-    int32_t kv_dim_ = 0;
-    int32_t hidden_size_ = 0;
-    int32_t cached_tokens_ = 0;
-    std::vector<int32_t> token_ids_;
-    std::vector<int64_t> mrope_pos_3xs_;
-    std::vector<PrefixVisionSpanSig> vision_spans_;
+    int32_t active_slot_ = -1;
+    int32_t pending_store_slot_ = -1;
+    uint64_t lru_clock_ = 0;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
     uint64_t cached_tokens_reused_ = 0;
+    uint64_t evictions_ = 0;
 };
 
 } // namespace r9700::codecs::qwen3vl

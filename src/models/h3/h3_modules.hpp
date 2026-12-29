@@ -403,6 +403,87 @@ void launch_cfg_abm32_pec_step_f64acc(
     uint32_t* d_nan_flag,
     hipStream_t stream);
 
+// v0.5.0 Dual-Clock UniPC-bh2+ fused single-step kernel (FP64 accumulation) with optional
+// 24-channel per-voxel (t,h,w) joint-L2 isotropic soft TVD gating (tvd_beta == 0 -> 100% lossless).
+void launch_cfg_unipc_step_f64acc(
+    float* d_x_inout,
+    const float* d_x_model_in,
+    const float* d_v_cond,
+    const float* d_v_uncond,
+    float* d_v_hist1,
+    float* d_v_hist2,
+    size_t n,
+    int32_t channels,
+    int32_t spatial_hw,
+    float cfg_scale,
+    double c0,
+    double c1,
+    double c2,
+    double dt_euler,
+    bool update_history,
+    float tvd_beta,
+    const float* d_mask_t,
+    size_t mask_inner_stride,
+    size_t mask_len,
+    uint32_t* d_nan_flag,
+    hipStream_t stream);
+
+// v0.5.0 3D Sparse v2 options: isolate causal t_lat=0 into 1x8x8=64 2D anchor bricks,
+// build 3D temporal halo neighbors {prev_t, self, next_t}, and compute B1->B2 Laplacian priority.
+struct H3CubePermV2Config {
+    bool isolate_causal_t0 = true;   // Separate t_lat=0 (and tail remainder) into 1x8x8 anchor bricks
+    float t0_anchor_min_ratio = 0.35f;
+    int32_t token_aug = 64;          // Rescue budget for isolated fine-detail tokens
+    float homogeneity_guard = 0.82f; // SpargeAttn rho_hom >= 0.82 guard
+};
+
+struct H3TemporalHaloNeighbors {
+    int32_t prev_qb = -1;
+    int32_t self_qb = -1;
+    int32_t next_qb = -1;
+}; // Indexed by 64-token Spark query block id
+
+void build_phase_aligned_4x4x4_cube_permutation_v2(
+    int32_t t_tok,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t seg_offset,
+    int32_t base_linear_index,
+    const H3CubePermV2Config& cfg,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr,
+    std::vector<H3TemporalHaloNeighbors>* out_temporal_halo = nullptr);
+
+// Compute per-64-token-brick 3D Laplacian energy priority from noiseless Stage C z_up [1, C, T, H, W].
+void compute_3d_laplacian_brick_priority(
+    const float* z_up_ncthw,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    const std::vector<int32_t>& perm_idx,
+    std::vector<float>& out_brick_priority);
+
+// v0.5.0 16-token micro-brick DC-FBCache drift gate summary (544p Draft opt-in only; B2 forbidden).
+struct H3DcFbCacheGateMetrics {
+    float max_brick16_drift = 0.0f; // Gate < 0.14
+    float p995_token_drift = 0.0f;  // Gate < 0.22
+    float max_audio_drift = 0.0f;   // Gate < 0.040
+    uint32_t pass_flag = 0;         // 1 iff all three gates satisfied
+}; // 16 B device-resident summary
+
+void launch_dc_fbcache_drift_gate_bf16(
+    const __hip_bfloat16* d_curr_dyn_bf16,
+    const __hip_bfloat16* d_prev_dyn_bf16,
+    int32_t n_vid_tokens,
+    int32_t n_aud_tokens,
+    int32_t hidden,
+    float brick16_thresh,
+    float p995_thresh,
+    float audio_thresh,
+    H3DcFbCacheGateMetrics* d_out_metrics,
+    hipStream_t stream);
+
 // W4-MODULES: Segment descriptor for full-sequence 4x4x4 cube permutation (supports Text,
 // RefAudio, Audio, multiple RV2V multi-frame CondVideo segments, and target Video).
 // Non-visual segments set is_visual = false and remain at identity [start..stop).
@@ -721,6 +802,18 @@ public:
         hipStream_t stream,
         std::string* err = nullptr) const;
 
+    // v0.5.0 2-Term Ozaki Video PatchEmbed with direct fused d_perm_idx scatter.
+    bool forward_video_patch_embed_fused_permuted_bf16(
+        const float* video_ncthw_f32,
+        int32_t T,
+        int32_t H,
+        int32_t W,
+        __hip_bfloat16* out_tokens_bf16,
+        const int32_t* d_perm_idx_opt,
+        int32_t perm_index_bias,
+        hipStream_t stream,
+        std::string* err = nullptr) const;
+
     // 3b-fused. Wave32 0-spill fused Audio PatchEmbed (zero proj_f32 / patch_buf_f32 scratch)
     bool forward_audio_patch_embed_fused_bf16(
         const float* audio_f32,
@@ -729,7 +822,7 @@ public:
         hipStream_t stream,
         std::string* err = nullptr) const;
 
-    // 5b-fused. Wave32 0-spill fused FinalLayer modulate + linear + unpatchify/unpack (-out velocity).
+    // 5b-fused. Wave32 0-spill fused FinalLayer v2 (offline pre-split [w_hi, w_lo], BM=64) modulate + linear + unpatchify.
     // Optional GPU mod_row pointers enable zero-recapture full-step HIP Graph capture.
     bool forward_final_layer_fused_unpatchify(
         const __hip_bfloat16* x_bf16,
@@ -749,6 +842,15 @@ public:
         const int32_t* d_vid_mod_row_opt = nullptr,
         const int32_t* d_aud_mod_row_opt = nullptr) const;
 
+    // v0.5.0 TokenRefiner 2-layer BF16 clean backup (~432 MiB) for <10 ms zero-mmap multi-LoRA switch
+    bool snapshot_refiner_clean_backup(hipStream_t stream, std::string* err = nullptr);
+    bool restore_refiner_clean_backup(hipStream_t stream, std::string* err = nullptr);
+    bool has_refiner_clean_backup() const noexcept { return !refiner_clean_backup_host_.empty(); }
+    void release_refiner_clean_backup() noexcept {
+        refiner_clean_backup_host_.clear();
+        refiner_clean_backup_host_.shrink_to_fit();
+    }
+
 private:
     H3NonBlockDims dims_{};
     int32_t loaded_tensors_ = 0;
@@ -764,24 +866,31 @@ private:
     const __hip_bfloat16* cond_proj_b_ = nullptr;
     std::vector<H3RefinerLayerWeights> refiner_layers_;
     const __hip_bfloat16* refiner_final_norm_w_ = nullptr;
+    std::vector<uint16_t> refiner_clean_backup_host_;
 
-    // Patch projections (F32)
+    // Patch projections (F32 + v0.5.0 offline pre-split BF16 [w_hi, w_lo] for 2-Term Ozaki)
     const float* video_patch_w_ = nullptr;
     const float* video_patch_b_ = nullptr;
+    const __hip_bfloat16* video_patch_w_hi_ = nullptr;
+    const __hip_bfloat16* video_patch_w_lo_ = nullptr;
     const float* audio_patch_w_ = nullptr;
     const float* audio_patch_b_ = nullptr;
 
     // RoPE (F32)
     const float* rope_inv_freq_ = nullptr;
 
-    // FinalLayer (BF16 norm/adaln + F32 heads)
+    // FinalLayer (BF16 norm/adaln + F32 heads + v0.5.0 offline pre-split BF16 [w_hi, w_lo])
     const __hip_bfloat16* final_norm_w_ = nullptr;
     const __hip_bfloat16* final_adaln_w_ = nullptr;
     const __hip_bfloat16* final_adaln_b_ = nullptr;
     const float* final_video_w_ = nullptr;
     const float* final_video_b_ = nullptr;
+    const __hip_bfloat16* final_video_w_hi_ = nullptr;
+    const __hip_bfloat16* final_video_w_lo_ = nullptr;
     const float* final_audio_w_ = nullptr;
     const float* final_audio_b_ = nullptr;
+    const __hip_bfloat16* final_audio_w_hi_ = nullptr;
+    const __hip_bfloat16* final_audio_w_lo_ = nullptr;
 };
 
 } // namespace r9700::models::h3

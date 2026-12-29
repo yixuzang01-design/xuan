@@ -224,9 +224,22 @@ void SafetensorsMmap::close() {
     metadata_.clear();
 }
 
+void SafetensorsMmap::advise_file_dontneed() const noexcept {
+    if (fd_ >= 0) {
+        (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
 void SafetensorsMmap::advise(int posix_advice) const noexcept {
+    if (posix_advice == POSIX_MADV_DONTNEED) {
+        advise_file_dontneed();
+        return;
+    }
     if (map_base_ != nullptr && map_size_ > 0) {
         (void)::posix_madvise(const_cast<uint8_t*>(map_base_), map_size_, posix_advice);
+    }
+    if (posix_advice == POSIX_MADV_WILLNEED && fd_ >= 0) {
+        (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_WILLNEED);
     }
 }
 

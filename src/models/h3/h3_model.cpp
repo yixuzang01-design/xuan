@@ -61,6 +61,84 @@ void build_cube_perm_segments_from_pkg(
     }
 }
 
+void build_full_sequence_cube_permutation_v2(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx)
+{
+    out_perm_idx.clear();
+    if (out_inv_perm_idx) out_inv_perm_idx->clear();
+    if (seq_len <= 0) return;
+
+    out_perm_idx.resize(static_cast<size_t>(seq_len));
+    for (int32_t i = 0; i < seq_len; ++i) {
+        out_perm_idx[static_cast<size_t>(i)] = i;
+    }
+
+    H3CubePermV2Config v2_cfg{};
+    v2_cfg.isolate_causal_t0 = true;
+    std::vector<int32_t> seg_perm;
+    for (const auto& seg : segments) {
+        if (!seg.is_visual) continue;
+        if (seg.start < 0 || seg.stop <= seg.start || seg.stop > seq_len) continue;
+        const int32_t seg_len = seg.stop - seg.start;
+        if (seg.t_tok <= 0 || seg.h_tok <= 0 || seg.w_tok <= 0) continue;
+        if (static_cast<int64_t>(seg.t_tok) * seg.h_tok * seg.w_tok != seg_len) continue;
+        if (!seg.is_target_video && seg_len < 64) continue;
+
+        build_phase_aligned_4x4x4_cube_permutation_v2(
+            seg.t_tok,
+            seg.h_tok,
+            seg.w_tok,
+            /*seg_offset=*/seg.start,
+            /*base_linear_index=*/seg.start,
+            v2_cfg,
+            seg_perm,
+            nullptr,
+            nullptr);
+        if (static_cast<int32_t>(seg_perm.size()) == seg_len) {
+            for (int32_t k = 0; k < seg_len; ++k) {
+                out_perm_idx[static_cast<size_t>(seg.start + k)] = seg_perm[static_cast<size_t>(k)];
+            }
+        }
+    }
+
+    if (out_inv_perm_idx) {
+        out_inv_perm_idx->assign(static_cast<size_t>(seq_len), -1);
+        for (int32_t p = 0; p < seq_len; ++p) {
+            const int32_t lin = out_perm_idx[static_cast<size_t>(p)];
+            if (lin >= 0 && lin < seq_len) {
+                (*out_inv_perm_idx)[static_cast<size_t>(lin)] = p;
+            }
+        }
+    }
+}
+
+inline uint16_t f32_to_bf16_rne_u16(float x) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, sizeof(u));
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float bf16_u16_to_f32_host(uint16_t bits) noexcept {
+    const uint32_t u = static_cast<uint32_t>(bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+void scale_bf16_vec_host(const uint16_t* src, uint16_t* dst, size_t count, float scale) noexcept {
+    for (size_t i = 0; i < count; ++i) {
+        dst[i] = f32_to_bf16_rne_u16(bf16_u16_to_f32_host(src[i]) * scale);
+    }
+}
+
 std::vector<H3LoraSpec> normalize_loras(std::span<const H3LoraSpec> loras) {
     std::vector<H3LoraSpec> out;
     out.reserve(loras.size());
@@ -166,6 +244,8 @@ H3Model::~H3Model() {
 void H3Model::release_controlnet_graphs() noexcept {
     graph_ctrl_dense_.reset();
     graph_ctrl_spark_.reset();
+    mega_graph_ctrl_dense_.reset();
+    mega_graph_ctrl_spark_.reset();
     uncond_.graph_ctrl_dense.reset();
     uncond_.graph_ctrl_spark.reset();
 }
@@ -175,6 +255,18 @@ void H3Model::reset_all_graphs() noexcept {
     graph_spark_.reset();
     graph_ctrl_dense_.reset();
     graph_ctrl_spark_.reset();
+    mega_graph_dense_.reset();
+    mega_graph_spark_.reset();
+    mega_graph_ctrl_dense_.reset();
+    mega_graph_ctrl_spark_.reset();
+    for (auto& g : child_block_graphs_dense_) {
+        g.reset();
+    }
+    child_block_graphs_dense_.clear();
+    for (auto& g : child_block_graphs_spark_) {
+        g.reset();
+    }
+    child_block_graphs_spark_.clear();
     for (auto& g : chunked_graphs_dense_) {
         g.reset();
     }
@@ -255,6 +347,30 @@ void H3Model::release_session() noexcept {
     if (h_nan_flag_pinned_ != nullptr) {
         (void)hipHostFree(h_nan_flag_pinned_);
         h_nan_flag_pinned_ = nullptr;
+    }
+    if (h_fbcache_metrics_pinned_ != nullptr) {
+        (void)hipHostFree(h_fbcache_metrics_pinned_);
+        h_fbcache_metrics_pinned_ = nullptr;
+    }
+    d_fbcache_dyn_[0] = nullptr;
+    d_fbcache_dyn_[1] = nullptr;
+    d_fbcache_metrics_ = nullptr;
+    d_cfg_video_delta_ = nullptr;
+    d_cfg_audio_delta_ = nullptr;
+    cfg_delta_valid_ = false;
+    if (weights_loaded_ && stream_ != nullptr &&
+        std::abs(opts_.attn_temp_scale - 1.0f) > 1e-6f &&
+        !model_mmap_.keys().empty()) {
+        for (int l = 0; l < cfg_.num_layers && static_cast<size_t>(l) < blocks_.size(); ++l) {
+            const auto keys = block_keys(l);
+            const __hip_bfloat16* qw = blocks_[static_cast<size_t>(l)].q_norm_w();
+            if (qw != nullptr && model_mmap_.has(keys.q_norm_weight)) {
+                const auto& eq = model_mmap_.at(keys.q_norm_weight);
+                (void)io_stage_.h2d(const_cast<__hip_bfloat16*>(qw), eq.host_ptr, eq.nbytes(), stream_);
+            }
+        }
+        (void)hipStreamSynchronize(stream_);
+        opts_.attn_temp_scale = 1.0f;
     }
     if (h_static_kv_ != nullptr) {
         (void)hipHostFree(h_static_kv_);
@@ -366,6 +482,7 @@ void H3Model::release() {
         (void)hipDeviceSynchronize();
     }
 
+    non_block_.release_refiner_clean_backup();
     non_block_ = H3NonBlockModules{};
     blocks_.clear();
     blocks_.shrink_to_fit();
@@ -506,11 +623,19 @@ bool H3Model::restore_base_matrices_from_mmap(
         }
     }
 
-    for (const auto& item : ref_items) {
-        const auto& ew = model_mmap_.at(item.w_key);
-        if (!io_stage_.h2d(item.dst, ew.host_ptr, ew.nbytes(), stream_)) {
-            if (err) *err = "Pinned H2D failed restoring refiner weight " + item.w_key;
-            return false;
+    if (!ref_items.empty()) {
+        if (non_block_.has_refiner_clean_backup()) {
+            if (!non_block_.restore_refiner_clean_backup(stream_, err)) {
+                return false;
+            }
+        } else {
+            for (const auto& item : ref_items) {
+                const auto& ew = model_mmap_.at(item.w_key);
+                if (!io_stage_.h2d(item.dst, ew.host_ptr, ew.nbytes(), stream_)) {
+                    if (err) *err = "Pinned H2D failed restoring refiner weight " + item.w_key;
+                    return false;
+                }
+            }
         }
     }
 
@@ -616,8 +741,9 @@ bool H3Model::apply_loras_inplace(
     // 2. Build exact runtime BF16 low-rank bypass tables for low-rank non-Turbo LoRAs (zero INT8 SR noise).
     if (!bypass_loras.empty()) {
         std::vector<H3BlockLoraBypass> bypass_tables;
-        if (!H3LoRAFolder::build_block_bypass_tables(
-                bypass_loras, cfg_, lora_bypass_arena_, bypass_tables, stream_, err, refiner_prefixes)) {
+        if (!H3LoRAFolder::build_block_bypass_tables_compat(
+                bypass_loras, cfg_, lora_bypass_arena_, bypass_tables, stream_,
+                opts_.lora_compat, &model_mmap_, err, refiner_prefixes)) {
             return false;
         }
         for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -878,6 +1004,10 @@ bool H3Model::load_persistent_weights(
     applied_loras_.clear();
     weights_loaded_ = true;
 
+    if (!non_block_.snapshot_refiner_clean_backup(stream_, err)) {
+        return false;
+    }
+
     if (!norm_loras.empty()) {
         if (!apply_loras_inplace(norm_loras, err, nullptr)) {
             return false;
@@ -1126,11 +1256,14 @@ bool H3Model::capture_backbone_graph(
         if (ctrl_active) {
             const int32_t ci = ctrl_->control_index_for_base_layer(l);
             if (ci >= 0) {
+                const auto& lws_ref = block_ws_[static_cast<size_t>(l)];
+                const bool reuse_base_spark_mask =
+                    use_spark && layer_use_spark && !lws_ref.chunked_attn && lws_ref.preserve_spark_mask;
                 if (!ctrl_->after_block(
                         ci, /*is_uncond=*/false, d_h_work_, d_cos_, d_sin_,
-                        block_ws_[static_cast<size_t>(l)], blas_,
+                        lws_ref, blas_,
                         use_spark, spark_topk, /*spark_sink_kv0=*/0, spark_sink_kv1, stream_, err,
-                        d_spark_topk_ratio_)) {
+                        d_spark_topk_ratio_, reuse_base_spark_mask)) {
                     (void)runner.end_capture_and_instantiate(stream_);
                     runner.reset();
                     return false;
@@ -1244,6 +1377,17 @@ bool H3Model::init_session(
     opts_.outlier_layer_protect = opts.outlier_layer_protect;
     opts_.outlier_qk_threshold = opts.outlier_qk_threshold;
     opts_.outlier_b2_topk = opts.outlier_b2_topk;
+    opts_.ctrl_active = opts.ctrl_active;
+    opts_.lora_compat = opts.lora_compat;
+    opts_.enable_step_megagraph = opts.enable_step_megagraph;
+    opts_.cfg_cache = opts.cfg_cache;
+    opts_.is_pass2_stage = opts.is_pass2_stage;
+    // Red-team hard lock: Stage B2 (is_pass2_stage == true) strictly disables DC-FBCache (+0 B VRAM).
+    opts_.dc_fbcache = opts.is_pass2_stage ? false : opts.dc_fbcache;
+    opts_.tvd_beta = (std::isfinite(opts.tvd_beta) && opts.tvd_beta > 0.0f) ? opts.tvd_beta : 0.0f;
+    opts_.attn_temp_scale = (std::isfinite(opts.attn_temp_scale) && opts.attn_temp_scale > 0.0f)
+                                ? opts.attn_temp_scale
+                                : 1.0f;
 
     const auto& dims = non_block_.dims();
     seq_len_ = pkg.seq_len;
@@ -1336,7 +1480,9 @@ bool H3Model::init_session(
     const int32_t alloc_seq_len = std::max(seq_len_, opts.max_seq_len_hint);
     const int32_t alloc_text_len = std::max<int32_t>(std::max(text_len_, opts.max_text_len_hint), 1);
     spark_layer_mask_reuse_ = std::max<int32_t>(1, opts.spark_layer_mask_reuse);
-    const bool preserve_spark_mask = (spark_layer_mask_reuse_ >= 2);
+    const bool cn_mask_share = (opts_.ctrl_active || (ctrl_ != nullptr && ctrl_->enabled())) &&
+                               (alloc_seq_len <= H3DiTBlock::kLongSeqAttnThreshold);
+    const bool preserve_spark_mask = (spark_layer_mask_reuse_ >= 2) || cn_mask_share;
     spark_exact_stride_cap_ = 0;
     float effective_topk_max_hint = opts.spark_topk_max_hint;
     if (opts_.outlier_layer_protect && effective_topk_max_hint > 0.0f && effective_topk_max_hint < 1.0f) {
@@ -1413,7 +1559,8 @@ bool H3Model::init_session(
 
     const size_t branch_a_bytes = blocks_[0].workspace_bytes(
         alloc_seq_len, unique_t_count_, opts.mlp_chunk_tokens,
-        /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask);
+        /*alloc_adaln_ws=*/false, spark_exact_stride_cap_, preserve_spark_mask,
+        opts.ctrl_active);
 
     const size_t l_txt_sz = static_cast<size_t>(alloc_text_len);
     size_t max_init_stage_bytes = align256(static_cast<size_t>(alloc_seq_len) * 3 * sizeof(double));
@@ -1569,7 +1716,7 @@ bool H3Model::init_session(
     if (!blocks_[0].allocate_workspace(
             act_arena_, alloc_seq_len, unique_t_count_, shared_bws, err,
             opts.mlp_chunk_tokens, /*alloc_adaln_ws=*/false,
-            spark_exact_stride_cap_, preserve_spark_mask)) {
+            spark_exact_stride_cap_, preserve_spark_mask, opts.ctrl_active)) {
         return false;
     }
     const size_t end_branch_a = act_arena_.mark();
@@ -1623,13 +1770,42 @@ bool H3Model::init_session(
     h_final_mod_rows_pinned_[1] = 0;
     *h_nan_flag_pinned_ = 0u;
 
-    // Wave 3-B.2: Build & upload Cond-branch phase-aligned 4x4x4 3D cube permutation tables
+    // v0.5.0 >362f attention temperature entropy compensation (tau = opts_.attn_temp_scale).
+    // Scaling Q-RMSNorm weight linearly multiplies Q @ K^T / sqrt(D) by tau across all DiT paths;
+    // release_session() restores clean base q_norm_w from model_mmap_.
+    if (std::abs(opts_.attn_temp_scale - 1.0f) > 1e-6f) {
+        if (model_mmap_.keys().empty()) {
+            if (err) *err = "attn_temp_scale != 1.0 requires open model_mmap_ to read base q_norm weights";
+            return false;
+        }
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto keys = block_keys(l);
+            const __hip_bfloat16* qw = blocks_[static_cast<size_t>(l)].q_norm_w();
+            if (qw == nullptr || !model_mmap_.has(keys.q_norm_weight)) {
+                continue;
+            }
+            const auto& eq = model_mmap_.at(keys.q_norm_weight);
+            const size_t n_elems = eq.nbytes() / sizeof(uint16_t);
+            std::vector<uint16_t> scaled_q(n_elems);
+            scale_bf16_vec_host(static_cast<const uint16_t*>(eq.host_ptr), scaled_q.data(), n_elems, opts_.attn_temp_scale);
+            if (!io_stage_.h2d(const_cast<__hip_bfloat16*>(qw), scaled_q.data(), eq.nbytes(), stream_)) {
+                if (err) *err = "Pinned H2D failed applying attn_temp_scale to q_norm_w";
+                return false;
+            }
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) {
+            if (err) *err = "hipStreamSynchronize failed after applying attn_temp_scale";
+            return false;
+        }
+    }
+
+    // Wave 3-B.2 / v0.5.0: Build & upload Cond-branch phase-aligned 4x4x4 3D cube permutation v2 tables
     if (opts_.cube_sparse) {
         std::vector<H3CubePermSegment> cube_segs;
         build_cube_perm_segments_from_pkg(pkg, dims, cube_segs);
         std::vector<int32_t> h_perm_idx;
         std::vector<int32_t> h_inv_perm_idx;
-        build_full_sequence_cube_permutation(seq_len_, cube_segs, h_perm_idx, &h_inv_perm_idx);
+        build_full_sequence_cube_permutation_v2(seq_len_, cube_segs, h_perm_idx, &h_inv_perm_idx);
         if (static_cast<int32_t>(h_perm_idx.size()) != seq_len_ ||
             static_cast<int32_t>(h_inv_perm_idx.size()) != seq_len_) {
             if (err) *err = "Failed building Cond-branch 4x4x4 cube permutation table";
@@ -1746,23 +1922,15 @@ bool H3Model::init_session(
             }
             const int32_t cv_seg_len = s.stop - s.start;
             if (opts_.cube_sparse && cv_seg_len >= 64) {
-                auto* d_cv_lin = static_cast<__hip_bfloat16*>(
-                    act_arena_.alloc(static_cast<size_t>(cv_seg_len) * hidden * sizeof(__hip_bfloat16), 256));
-                if (!d_cv_lin) {
-                    if (err) *err = "act_arena OOM staging linear CondVideo tokens for cube permutation";
-                    return false;
-                }
-                if (!non_block_.forward_video_patch_embed_fused_bf16(
+                if (!non_block_.forward_video_patch_embed_fused_permuted_bf16(
                         d_cv,
                         static_cast<int32_t>(cv.shape[2]),
                         static_cast<int32_t>(cv.shape[3]),
                         static_cast<int32_t>(cv.shape[4]),
-                        d_cv_lin, stream_, err)) {
+                        dst_seg, d_perm_idx_ + s.start, /*perm_index_bias=*/s.start,
+                        stream_, err)) {
                     return false;
                 }
-                launch_permute_tokens_bf16(
-                    d_cv_lin, dst_seg, d_perm_idx_ + s.start, cv_seg_len, cv_seg_len,
-                    static_cast<int32_t>(hidden), stream_, /*index_bias=*/s.start);
             } else {
                 if (!non_block_.forward_video_patch_embed_fused_bf16(
                         d_cv,
@@ -1900,16 +2068,9 @@ bool H3Model::run_step_branch_device(
     const bool do_aud_vel = has_aud && audio_numel_ > 0 && d_v_pred_audio != nullptr &&
                             compute_audio_vel && !ctx.lock_audio;
 
-    // Fun-ControlNet Union 2.0 step activation & immediate graph teardown on first inactive step
+    // Fun-ControlNet Union 2.0 step activation (no mid-sampling host sync; CN graphs are released at session teardown)
     const bool ctrl_active = (ctrl_ != nullptr && ctrl_->enabled() && ctrl_->embed_ready() &&
                               ctrl_->is_step_active(ctx.step));
-    if (!ctrl_active) {
-        if (graph_ctrl_dense_.valid() || graph_ctrl_spark_.valid() ||
-            uncond_.graph_ctrl_dense.valid() || uncond_.graph_ctrl_spark.valid()) {
-            (void)hipStreamSynchronize(stream_);
-            release_controlnet_graphs();
-        }
-    }
 
     const bool allow_kv_reuse = !is_uncond && !uncond_.ready && !use_chunked_attn && !ctrl_active;
     const bool kv_reuse_session = allow_kv_reuse && (reuse_rows_ > 0);
@@ -2015,11 +2176,343 @@ bool H3Model::run_step_branch_device(
                 graph_spark_.reset();
                 graph_ctrl_dense_.reset();
                 graph_ctrl_spark_.reset();
+                mega_graph_dense_.reset();
+                mega_graph_spark_.reset();
+                mega_graph_ctrl_dense_.reset();
+                mega_graph_ctrl_spark_.reset();
+                for (auto& g : child_block_graphs_dense_) {
+                    g.reset();
+                }
+                child_block_graphs_dense_.clear();
+                for (auto& g : child_block_graphs_spark_) {
+                    g.reset();
+                }
+                child_block_graphs_spark_.clear();
             }
             cap_full = true;
             cap_aud = do_aud_vel;
             cap_mr = spark_layer_mask_reuse_;
             cap_topk = -1.0f;
+        }
+
+        auto emit_pre_step_ops = [&](std::string* op_err) -> bool {
+            for (const auto& sp : static_spans) {
+                if (sp.stop > sp.start) {
+                    if (hipMemcpyAsync(d_h_work + static_cast<size_t>(sp.start) * hidden,
+                                       d_h_static + static_cast<size_t>(sp.start) * hidden,
+                                       static_cast<size_t>(sp.stop - sp.start) * hidden * sizeof(__hip_bfloat16),
+                                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                        if (op_err) *op_err = "Static span D2D failed during full-step graph capture";
+                        return false;
+                    }
+                }
+            }
+            if (do_locked_aud_copy) {
+                if (hipMemcpyAsync(d_h_work + static_cast<size_t>(aud_seg.start) * hidden,
+                                   d_h_static + static_cast<size_t>(aud_seg.start) * hidden,
+                                   static_cast<size_t>(aud_seg.stop - aud_seg.start) * hidden * sizeof(__hip_bfloat16),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (op_err) *op_err = "Locked audio D2D failed during full-step graph capture";
+                    return false;
+                }
+            } else if (do_aud_embed) {
+                if (!non_block_.forward_audio_patch_embed_fused_bf16(
+                        d_audio_in_, aud_t_,
+                        d_h_work + static_cast<size_t>(aud_seg.start) * hidden,
+                        stream_, op_err)) {
+                    return false;
+                }
+            }
+            if (cube_perm_vid) {
+                if (!non_block_.forward_video_patch_embed_fused_permuted_bf16(
+                        d_video_in_, vid_t_, vid_h_, vid_w_,
+                        d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
+                        d_perm_idx + vid_seg.start, /*perm_index_bias=*/vid_seg.start,
+                        stream_, op_err)) {
+                    return false;
+                }
+            } else {
+                if (!non_block_.forward_video_patch_embed_fused_bf16(
+                        d_video_in_, vid_t_, vid_h_, vid_w_,
+                        d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
+                        stream_, op_err)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        auto emit_post_step_ops = [&](std::string* op_err) -> bool {
+            const ModSegment final_aud_seg{aud_seg.start, aud_seg.stop, 0};
+            if (cube_perm_vid) {
+                __hip_bfloat16* d_vid_lin_tmp = get_layer_ws(0).proj_out_bf16;
+                launch_unpermute_tokens_bf16(
+                    d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
+                    d_vid_lin_tmp,
+                    d_perm_idx + vid_seg.start,
+                    vid_tokens_, vid_tokens_, hidden,
+                    stream_, /*index_bias=*/vid_seg.start);
+                const ModSegment final_vid_seg_lin{0, vid_tokens_, 0};
+                if (!non_block_.forward_final_layer_fused_unpatchify(
+                        d_vid_lin_tmp, d_final_adaln_table_,
+                        final_vid_seg_lin, vid_t_, vid_h_, vid_w_, vid_h_pad_, vid_w_pad_, d_video_out_,
+                        nullptr, 0, nullptr,
+                        stream_, op_err,
+                        &d_final_mod_rows_[0], nullptr)) {
+                    return false;
+                }
+                if (do_aud_vel) {
+                    const ModSegment empty_vid_seg{0, 0, 0};
+                    if (!non_block_.forward_final_layer_fused_unpatchify(
+                            d_h_work, d_final_adaln_table_,
+                            empty_vid_seg, vid_t_, vid_h_, vid_w_, vid_h_pad_, vid_w_pad_, nullptr,
+                            &final_aud_seg, aud_t_, d_audio_out_,
+                            stream_, op_err,
+                            nullptr, &d_final_mod_rows_[1])) {
+                        return false;
+                    }
+                }
+            } else {
+                const ModSegment final_vid_seg{vid_seg.start, vid_seg.stop, 0};
+                if (!non_block_.forward_final_layer_fused_unpatchify(
+                        d_h_work, d_final_adaln_table_,
+                        final_vid_seg, vid_t_, vid_h_, vid_w_, vid_h_pad_, vid_w_pad_, d_video_out_,
+                        do_aud_vel ? &final_aud_seg : nullptr, aud_t_,
+                        do_aud_vel ? d_audio_out_ : nullptr,
+                        stream_, op_err,
+                        &d_final_mod_rows_[0],
+                        do_aud_vel ? &d_final_mod_rows_[1] : nullptr)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        auto copy_outputs_if_needed = [&]() -> bool {
+            if (d_v_pred_video != d_video_out_ && video_numel_ > 0) {
+                if (hipMemcpyAsync(d_v_pred_video, d_video_out_, video_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "D2D d_video_out_ -> d_v_pred_video failed";
+                    return false;
+                }
+            }
+            if (do_aud_vel && d_v_pred_audio != d_audio_out_ && audio_numel_ > 0) {
+                if (hipMemcpyAsync(d_v_pred_audio, d_audio_out_, audio_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "D2D d_audio_out_ -> d_v_pred_audio failed";
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        // v0.5.0 100% lossless StepMegaGraph (ChildGraph hierarchy: pre -> [50x layer | ctrl_backbone] -> post).
+        // If any ChildGraph capture/assembly/instantiation step fails, cleanly resets and falls back to flat graph_*_.
+        if (opts_.enable_step_megagraph && !is_uncond) {
+            GraphRunner& mega_runner = ctrl_active
+                ? (ctx.use_spark ? mega_graph_ctrl_spark_ : mega_graph_ctrl_dense_)
+                : (ctx.use_spark ? mega_graph_spark_ : mega_graph_dense_);
+            bool mega_ok = mega_runner.valid();
+            if (!mega_ok) {
+                mega_runner.reset();
+                std::string mega_err;
+                auto abort_child = [&](GraphRunner& cg) {
+                    (void)cg.end_capture_graph_only(stream_);
+                    cg.reset();
+                };
+
+                bool build_ok = mega_runner.create_empty_graph();
+                hipGraphNode_t prev_node = nullptr;
+
+                // 1) Pre-step child graph (static D2D + PatchEmbed + optional resident CN before_block0)
+                if (build_ok) {
+                    GraphRunner pre_child;
+                    if (!pre_child.begin_capture(stream_)) {
+                        build_ok = false;
+                    } else {
+                        if (!emit_pre_step_ops(&mega_err)) {
+                            abort_child(pre_child);
+                            build_ok = false;
+                        } else if (ctrl_active && ctrl_->resident_blocks_mode()) {
+                            const H3BlockWorkspace bws0 = get_layer_ws(0);
+                            if (!ctrl_->before_block0(is_uncond, d_h_work, bws0, blas_, stream_, &mega_err,
+                                                      opts_.cube_sparse ? d_perm_idx : nullptr)) {
+                                abort_child(pre_child);
+                                build_ok = false;
+                            }
+                        }
+                        if (build_ok && !pre_child.end_capture_graph_only(stream_)) {
+                            pre_child.reset();
+                            build_ok = false;
+                        }
+                        if (build_ok) {
+                            hipGraphNode_t node = nullptr;
+                            build_ok = mega_runner.add_child_graph(pre_child, &node, nullptr, 0);
+                            prev_node = node;
+                        }
+                    }
+                }
+
+                // 2) Backbone child graph(s)
+                if (build_ok) {
+                    if (ctrl_active && !ctrl_->resident_blocks_mode()) {
+                        // Streaming DMA ControlNet forks ctrl_dma_stream_ across layers and joins after L49;
+                        // keep entire backbone + CN DMA fork/join inside one child graph.
+                        GraphRunner backbone_ctrl_child;
+                        if (!backbone_ctrl_child.begin_capture(stream_)) {
+                            build_ok = false;
+                        } else {
+                            const H3BlockWorkspace bws0 = get_layer_ws(0);
+                            if (!ctrl_->before_block0(is_uncond, d_h_work, bws0, blas_, stream_, &mega_err,
+                                                      opts_.cube_sparse ? d_perm_idx : nullptr)) {
+                                abort_child(backbone_ctrl_child);
+                                build_ok = false;
+                            }
+                            for (int l = 0; build_ok && l < cfg_.num_layers; ++l) {
+                                const H3BlockWorkspace lws = get_layer_ws(l);
+                                bool layer_use_spark = ctx.use_spark;
+                                float layer_topk = effective_topk;
+                                kernels::SparkExecOpts sopts{};
+                                configure_layer_spark(
+                                    l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                                    spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+                                if (!blocks_[static_cast<size_t>(l)].forward_body(
+                                        d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
+                                        layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
+                                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                                    abort_child(backbone_ctrl_child);
+                                    build_ok = false;
+                                    break;
+                                }
+                                const int32_t ci = ctrl_->control_index_for_base_layer(l);
+                                if (ci >= 0) {
+                                    const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
+                                                                  !lws.chunked_attn && lws.preserve_spark_mask;
+                                    if (!ctrl_->after_block(
+                                            ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
+                                            ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
+                                            stream_, &mega_err, d_spark_topk_ratio_, share_spark_mask)) {
+                                        abort_child(backbone_ctrl_child);
+                                        build_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (build_ok && !ctrl_->join_dma_on_compute_stream(stream_, &mega_err)) {
+                                abort_child(backbone_ctrl_child);
+                                build_ok = false;
+                            }
+                            if (build_ok && !backbone_ctrl_child.end_capture_graph_only(stream_)) {
+                                backbone_ctrl_child.reset();
+                                build_ok = false;
+                            }
+                            if (build_ok) {
+                                hipGraphNode_t node = nullptr;
+                                build_ok = mega_runner.add_child_graph(
+                                    backbone_ctrl_child, &node, &prev_node, prev_node ? 1u : 0u);
+                                prev_node = node;
+                            }
+                        }
+                    } else {
+                        // Non-CN or VRAM-resident CN (0 DMA fork): assemble 50 per-layer ChildGraphs.
+                        auto& cached_children = ctx.use_spark ? child_block_graphs_spark_ : child_block_graphs_dense_;
+                        if (!ctrl_active && static_cast<int>(cached_children.size()) != cfg_.num_layers) {
+                            for (auto& g : cached_children) {
+                                g.reset();
+                            }
+                            cached_children.resize(static_cast<size_t>(cfg_.num_layers));
+                        }
+                        for (int l = 0; build_ok && l < cfg_.num_layers; ++l) {
+                            const H3BlockWorkspace lws = get_layer_ws(l);
+                            bool layer_use_spark = ctx.use_spark;
+                            float layer_topk = effective_topk;
+                            kernels::SparkExecOpts sopts{};
+                            configure_layer_spark(
+                                l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                                spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+
+                            GraphRunner local_child;
+                            GraphRunner& layer_child = ctrl_active ? local_child : cached_children[static_cast<size_t>(l)];
+                            if (!layer_child.has_graph()) {
+                                if (!layer_child.begin_capture(stream_)) {
+                                    build_ok = false;
+                                    break;
+                                }
+                                if (!blocks_[static_cast<size_t>(l)].forward_body(
+                                        d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
+                                        layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
+                                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                                    abort_child(layer_child);
+                                    build_ok = false;
+                                    break;
+                                }
+                                if (ctrl_active) {
+                                    const int32_t ci = ctrl_->control_index_for_base_layer(l);
+                                    if (ci >= 0) {
+                                        const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
+                                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                                        if (!ctrl_->after_block(
+                                                ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
+                                                ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
+                                                stream_, &mega_err, d_spark_topk_ratio_, share_spark_mask)) {
+                                            abort_child(layer_child);
+                                            build_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!layer_child.end_capture_graph_only(stream_)) {
+                                    layer_child.reset();
+                                    build_ok = false;
+                                    break;
+                                }
+                            }
+                            hipGraphNode_t node = nullptr;
+                            build_ok = mega_runner.add_child_graph(
+                                layer_child, &node, &prev_node, prev_node ? 1u : 0u);
+                            prev_node = node;
+                        }
+                    }
+                }
+
+                // 3) Post-step child graph (FinalLayer + unpatchify)
+                if (build_ok) {
+                    GraphRunner post_child;
+                    if (!post_child.begin_capture(stream_)) {
+                        build_ok = false;
+                    } else {
+                        if (!emit_post_step_ops(&mega_err)) {
+                            abort_child(post_child);
+                            build_ok = false;
+                        } else if (!post_child.end_capture_graph_only(stream_)) {
+                            post_child.reset();
+                            build_ok = false;
+                        }
+                        if (build_ok) {
+                            hipGraphNode_t node = nullptr;
+                            build_ok = mega_runner.add_child_graph(
+                                post_child, &node, &prev_node, prev_node ? 1u : 0u);
+                            prev_node = node;
+                        }
+                    }
+                }
+
+                if (build_ok && mega_runner.instantiate_from_graph()) {
+                    mega_ok = true;
+                    if (ctrl_active && ctx.use_spark) {
+                        cap_topk = effective_topk;
+                    }
+                } else {
+                    mega_runner.reset();
+                    mega_ok = false;
+                }
+            }
+
+            if (mega_ok && mega_runner.launch(stream_)) {
+                return copy_outputs_if_needed();
+            }
+            // Cleanly fall back to legacy flat graph_*_ on ChildGraph failure
+            mega_runner.reset();
         }
 
         GraphRunner& runner = is_uncond
@@ -2040,59 +2533,9 @@ bool H3Model::run_step_branch_device(
                 runner.reset();
             };
 
-            for (const auto& sp : static_spans) {
-                if (sp.stop > sp.start) {
-                    if (hipMemcpyAsync(d_h_work + static_cast<size_t>(sp.start) * hidden,
-                                       d_h_static + static_cast<size_t>(sp.start) * hidden,
-                                       static_cast<size_t>(sp.stop - sp.start) * hidden * sizeof(__hip_bfloat16),
-                                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-                        abort_capture();
-                        if (err) *err = "Static span D2D failed during full-step graph capture";
-                        return false;
-                    }
-                }
-            }
-            if (do_locked_aud_copy) {
-                if (hipMemcpyAsync(d_h_work + static_cast<size_t>(aud_seg.start) * hidden,
-                                   d_h_static + static_cast<size_t>(aud_seg.start) * hidden,
-                                   static_cast<size_t>(aud_seg.stop - aud_seg.start) * hidden * sizeof(__hip_bfloat16),
-                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-                    abort_capture();
-                    if (err) *err = "Locked audio D2D failed during full-step graph capture";
-                    return false;
-                }
-            } else if (do_aud_embed) {
-                if (!non_block_.forward_audio_patch_embed_fused_bf16(
-                        d_audio_in_, aud_t_,
-                        d_h_work + static_cast<size_t>(aud_seg.start) * hidden,
-                        stream_, err)) {
-                    abort_capture();
-                    return false;
-                }
-            }
-            if (cube_perm_vid) {
-                __hip_bfloat16* d_vid_lin_tmp = get_layer_ws(0).proj_out_bf16;
-                if (!non_block_.forward_video_patch_embed_fused_bf16(
-                        d_video_in_, vid_t_, vid_h_, vid_w_,
-                        d_vid_lin_tmp,
-                        stream_, err)) {
-                    abort_capture();
-                    return false;
-                }
-                launch_permute_tokens_bf16(
-                    d_vid_lin_tmp,
-                    d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
-                    d_perm_idx + vid_seg.start,
-                    vid_tokens_, vid_tokens_, hidden,
-                    stream_, /*index_bias=*/vid_seg.start);
-            } else {
-                if (!non_block_.forward_video_patch_embed_fused_bf16(
-                        d_video_in_, vid_t_, vid_h_, vid_w_,
-                        d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
-                        stream_, err)) {
-                    abort_capture();
-                    return false;
-                }
+            if (!emit_pre_step_ops(err)) {
+                abort_capture();
+                return false;
             }
             if (ctrl_active) {
                 const H3BlockWorkspace bws0 = get_layer_ws(0);
@@ -2121,10 +2564,12 @@ bool H3Model::run_step_branch_device(
                 if (ctrl_active) {
                     const int32_t ci = ctrl_->control_index_for_base_layer(l);
                     if (ci >= 0) {
+                        const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
+                                                      !lws.chunked_attn && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
-                                stream_, err, d_spark_topk_ratio_)) {
+                                stream_, err, d_spark_topk_ratio_, share_spark_mask)) {
                             abort_capture();
                             return false;
                         }
@@ -2137,50 +2582,9 @@ bool H3Model::run_step_branch_device(
                     return false;
                 }
             }
-            const ModSegment final_aud_seg{aud_seg.start, aud_seg.stop, 0};
-            if (cube_perm_vid) {
-                __hip_bfloat16* d_vid_lin_tmp = get_layer_ws(0).proj_out_bf16;
-                launch_unpermute_tokens_bf16(
-                    d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
-                    d_vid_lin_tmp,
-                    d_perm_idx + vid_seg.start,
-                    vid_tokens_, vid_tokens_, hidden,
-                    stream_, /*index_bias=*/vid_seg.start);
-                const ModSegment final_vid_seg_lin{0, vid_tokens_, 0};
-                if (!non_block_.forward_final_layer_fused_unpatchify(
-                        d_vid_lin_tmp, d_final_adaln_table_,
-                        final_vid_seg_lin, vid_t_, vid_h_, vid_w_, vid_h_pad_, vid_w_pad_, d_video_out_,
-                        nullptr, 0, nullptr,
-                        stream_, err,
-                        &d_final_mod_rows_[0], nullptr)) {
-                    abort_capture();
-                    return false;
-                }
-                if (do_aud_vel) {
-                    const ModSegment empty_vid_seg{0, 0, 0};
-                    if (!non_block_.forward_final_layer_fused_unpatchify(
-                            d_h_work, d_final_adaln_table_,
-                            empty_vid_seg, vid_t_, vid_h_, vid_w_, vid_h_pad_, vid_w_pad_, nullptr,
-                            &final_aud_seg, aud_t_, d_audio_out_,
-                            stream_, err,
-                            nullptr, &d_final_mod_rows_[1])) {
-                        abort_capture();
-                        return false;
-                    }
-                }
-            } else {
-                const ModSegment final_vid_seg{vid_seg.start, vid_seg.stop, 0};
-                if (!non_block_.forward_final_layer_fused_unpatchify(
-                        d_h_work, d_final_adaln_table_,
-                        final_vid_seg, vid_t_, vid_h_, vid_w_, vid_h_pad_, vid_w_pad_, d_video_out_,
-                        do_aud_vel ? &final_aud_seg : nullptr, aud_t_,
-                        do_aud_vel ? d_audio_out_ : nullptr,
-                        stream_, err,
-                        &d_final_mod_rows_[0],
-                        do_aud_vel ? &d_final_mod_rows_[1] : nullptr)) {
-                    abort_capture();
-                    return false;
-                }
+            if (!emit_post_step_ops(err)) {
+                abort_capture();
+                return false;
             }
             if (!runner.end_capture_and_instantiate(stream_)) {
                 if (err) *err = "GraphRunner::end_capture_and_instantiate failed for full-step graph";
@@ -2195,21 +2599,7 @@ bool H3Model::run_step_branch_device(
             if (err) *err = "Full-step HIP Graph launch failed";
             return false;
         }
-        if (d_v_pred_video != d_video_out_ && video_numel_ > 0) {
-            if (hipMemcpyAsync(d_v_pred_video, d_video_out_, video_numel_ * sizeof(float),
-                               hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-                if (err) *err = "D2D d_video_out_ -> d_v_pred_video failed";
-                return false;
-            }
-        }
-        if (do_aud_vel && d_v_pred_audio != d_audio_out_ && audio_numel_ > 0) {
-            if (hipMemcpyAsync(d_v_pred_audio, d_audio_out_, audio_numel_ * sizeof(float),
-                               hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-                if (err) *err = "D2D d_audio_out_ -> d_v_pred_audio failed";
-                return false;
-            }
-        }
-        return true;
+        return copy_outputs_if_needed();
     }
 
     // -------------------------------------------------------------------------
@@ -2263,19 +2653,13 @@ bool H3Model::run_step_branch_device(
         }
     }
     if (cube_perm_vid) {
-        __hip_bfloat16* d_vid_lin_tmp = get_layer_ws(0).proj_out_bf16;
-        if (!non_block_.forward_video_patch_embed_fused_bf16(
+        if (!non_block_.forward_video_patch_embed_fused_permuted_bf16(
                 d_video_x, vid_t_, vid_h_, vid_w_,
-                d_vid_lin_tmp,
+                d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
+                d_perm_idx + vid_seg.start, /*perm_index_bias=*/vid_seg.start,
                 stream_, err)) {
             return false;
         }
-        launch_permute_tokens_bf16(
-            d_vid_lin_tmp,
-            d_h_work + static_cast<size_t>(vid_seg.start) * hidden,
-            d_perm_idx + vid_seg.start,
-            vid_tokens_, vid_tokens_, hidden,
-            stream_, /*index_bias=*/vid_seg.start);
     } else {
         if (!non_block_.forward_video_patch_embed_fused_bf16(
                 d_video_x, vid_t_, vid_h_, vid_w_,
@@ -2423,10 +2807,12 @@ bool H3Model::run_step_branch_device(
             if (ctrl_active) {
                 const int32_t ci = ctrl_->control_index_for_base_layer(l);
                 if (ci >= 0) {
+                    const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
+                                                  !lws.chunked_attn && lws.preserve_spark_mask;
                     if (!ctrl_->after_block(
                             ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                             ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
-                            stream_, err, d_spark_topk_ratio_)) {
+                            stream_, err, d_spark_topk_ratio_, share_spark_mask)) {
                         return false;
                     }
                 }

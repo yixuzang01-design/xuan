@@ -245,6 +245,14 @@ void launch_swiglu_bf16(
     int32_t I,
     hipStream_t stream);
 
+// SwiGLU activation from concatenated [S, 2*I] buffer (row s: gate[0..I), up[I..2*I))
+void launch_swiglu_concat_bf16(
+    const __hip_bfloat16* gate_up_bf16, // [S, 2*I]
+    __hip_bfloat16* out_bf16,           // [S, I]
+    int32_t S,
+    int32_t I,
+    hipStream_t stream);
+
 // Fused FP32 RMSNorm + Hadamard ConvRot + Row-wise INT8 Dynamic Quantization
 void launch_rmsnorm_f32_convrot_quant_i8(
     const float* x_f32,                 // [S, K]
@@ -263,6 +271,19 @@ void launch_rmsnorm_f32_convrot_quant_i8(
 void launch_swiglu_convrot_quant_i8(
     const __hip_bfloat16* gate_bf16,    // [S, K]
     const __hip_bfloat16* up_bf16,      // [S, K]
+    int8_t* out_q_i8,                   // [align_up(S,128), K] if tiled_a else [S, K]
+    float* out_scale_f32,               // [S]
+    int32_t S,
+    int32_t K,
+    int32_t group_size,
+    bool tiled_a,
+    hipStream_t stream,
+    bool preswizzle_a = false);
+
+// Fused SwiGLU (in FP32) from single concatenated [S, 2*K] GEMM output + ConvRot + INT8 quant
+// (0-ULP equivalent to separated gate/up GEMMs, saves 50x d_quant_a_ rereads).
+void launch_swiglu_concat_convrot_quant_i8(
+    const __hip_bfloat16* gate_up_bf16, // [S, 2*K]
     int8_t* out_q_i8,                   // [align_up(S,128), K] if tiled_a else [S, K]
     float* out_scale_f32,               // [S]
     int32_t S,

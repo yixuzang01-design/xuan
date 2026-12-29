@@ -690,6 +690,128 @@ void k_unpatchify_finalize_rgb_thwc(
     out_rgb_bthwc[idx] = v;
 }
 
+struct alignas(16) Half8 { __half v[8]; };
+
+// v0.5.0 Stage D: Vectorized uint4/BF16x8 unpatchify to FP16 (__half, NEVER BF16!),
+// emitting only active frames [frame_start, frame_start + frame_count) and skipping discarded edge frames.
+// Grid: (latent_w, latent_h, batch * n_lt), Block: 128 (4 waves = 4 dt frames x 16 dh rows x 2 halves of 8 pixels).
+__global__ __launch_bounds__(128)
+void k_unpatchify_finalize_rgb_thwc_p16t4_f16(
+    const __hip_bfloat16* __restrict__ proj_tokens,
+    __half* __restrict__ out_rgb_bthwc_f16,
+    int32_t seq_stride,
+    int32_t latent_h, int32_t latent_w,
+    int32_t lt_start,
+    r9700::kernels::FastDivmod fd_n_lt,
+    int32_t frame_start,
+    int32_t frame_count,
+    bool finalize_imagenet_rgb)
+{
+    const int32_t lw = static_cast<int32_t>(blockIdx.x);
+    const int32_t lh = static_cast<int32_t>(blockIdx.y);
+    uint32_t b_u = 0u, lt_rel_u = 0u;
+    fd_n_lt.divmod(static_cast<uint32_t>(blockIdx.z), b_u, lt_rel_u);
+    const int32_t b  = static_cast<int32_t>(b_u);
+    const int32_t lt = lt_start + static_cast<int32_t>(lt_rel_u);
+
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t dt  = tid >> 5;
+    const int32_t ft  = (lt << 2) + dt;
+    if (ft < frame_start || ft >= frame_start + frame_count) return;
+
+    const int32_t dh      = (tid >> 1) & 15;
+    const int32_t dw_half = tid & 1;
+    const int32_t sub0    = (dt << 8) + (dh << 4) + (dw_half << 3);
+
+    const int64_t pidx = (static_cast<int64_t>(lt) * latent_h + lh) * latent_w + lw;
+    const __hip_bfloat16* tok = proj_tokens + (static_cast<int64_t>(b) * seq_stride + pidx) * 3072;
+
+    const BF16x8 pr = *reinterpret_cast<const BF16x8*>(tok + sub0);
+    const BF16x8 pg = *reinterpret_cast<const BF16x8*>(tok + sub0 + 1024);
+    const BF16x8 pb = *reinterpret_cast<const BF16x8*>(tok + sub0 + 2048);
+
+    __half hr[8], hg[8], hb[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float vr = __bfloat162float(pr.v[i]);
+        float vg = __bfloat162float(pg.v[i]);
+        float vb = __bfloat162float(pb.v[i]);
+        if (finalize_imagenet_rgb) {
+            vr = fminf(fmaxf(fmaf(vr, 0.229f, 0.485f), 0.0f), 1.0f);
+            vg = fminf(fmaxf(fmaf(vg, 0.224f, 0.456f), 0.0f), 1.0f);
+            vb = fminf(fmaxf(fmaf(vb, 0.225f, 0.406f), 0.0f), 1.0f);
+        }
+        hr[i] = __float2half(vr);
+        hg[i] = __float2half(vg);
+        hb[i] = __float2half(vb);
+    }
+
+    Half8 s0{{hr[0], hg[0], hb[0], hr[1], hg[1], hb[1], hr[2], hg[2]}};
+    Half8 s1{{hb[2], hr[3], hg[3], hb[3], hr[4], hg[4], hb[4], hr[5]}};
+    Half8 s2{{hg[5], hb[5], hr[6], hg[6], hb[6], hr[7], hg[7], hb[7]}};
+
+    const int32_t out_ft = ft - frame_start;
+    const int32_t out_h  = latent_h << 4;
+    const int32_t out_w  = latent_w << 4;
+    const int32_t fh     = (lh << 4) + dh;
+    const int32_t fw0    = (lw << 4) + (dw_half << 3);
+    __half* dst = out_rgb_bthwc_f16 + ((((static_cast<int64_t>(b) * frame_count + out_ft) * out_h + fh) * out_w + fw0) * 3);
+    Half8* dst_h8 = reinterpret_cast<Half8*>(dst);
+    dst_h8[0] = s0;
+    dst_h8[1] = s1;
+    dst_h8[2] = s2;
+}
+
+__global__ __launch_bounds__(256)
+void k_unpatchify_finalize_rgb_thwc_f16(
+    const __hip_bfloat16* __restrict__ proj_tokens,
+    __half* __restrict__ out_rgb_bthwc_f16,
+    int32_t batch,
+    int32_t seq_stride,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    int32_t out_channels, int32_t patch_size_t, int32_t patch_size,
+    bool finalize_imagenet_rgb,
+    int32_t frame_start,
+    int32_t frame_count)
+{
+    int32_t out_h = latent_h * patch_size;
+    int32_t out_w = latent_w * patch_size;
+    int64_t total_pixels = static_cast<int64_t>(batch) * frame_count * out_h * out_w * out_channels;
+    int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pixels) return;
+
+    int32_t c = static_cast<int32_t>(idx % out_channels);
+    int64_t rem = idx / out_channels;
+    int32_t fw = static_cast<int32_t>(rem % out_w);
+    rem /= out_w;
+    int32_t fh = static_cast<int32_t>(rem % out_h);
+    rem /= out_h;
+    int32_t out_ft = static_cast<int32_t>(rem % frame_count);
+    int32_t b = static_cast<int32_t>(rem / frame_count);
+    int32_t ft = frame_start + out_ft;
+
+    int32_t lt = ft / patch_size_t;
+    int32_t dt = ft % patch_size_t;
+    int32_t lh = fh / patch_size;
+    int32_t dh = fh % patch_size;
+    int32_t lw = fw / patch_size;
+    int32_t dw = fw % patch_size;
+
+    int64_t pidx = (static_cast<int64_t>(lt) * latent_h + lh) * latent_w + lw;
+    int32_t patch_dim = out_channels * patch_size_t * patch_size * patch_size;
+    int32_t sub = (((c * patch_size_t + dt) * patch_size + dh) * patch_size) + dw;
+
+    const __hip_bfloat16* tok = proj_tokens +
+        (static_cast<int64_t>(b) * seq_stride + pidx) * patch_dim;
+    float v = __bfloat162float(tok[sub]);
+    if (finalize_imagenet_rgb) {
+        float std_c = (c == 0) ? 0.229f : ((c == 1) ? 0.224f : 0.225f);
+        float mean_c = (c == 0) ? 0.485f : ((c == 1) ? 0.456f : 0.406f);
+        v = fminf(fmaxf(fmaf(v, std_c, mean_c), 0.0f), 1.0f);
+    }
+    out_rgb_bthwc_f16[idx] = __float2half(v);
+}
+
 __global__ __launch_bounds__(256)
 void k_patchify_rgb_thwc_to_bf16(
     const float* __restrict__ in_rgb_bthwc,
@@ -1074,6 +1196,55 @@ void launch_unpatchify_finalize_rgb_thwc(
                        proj_tokens, out_rgb_bthwc, batch, seq_stride,
                        latent_t, latent_h, latent_w, out_channels, patch_size_t, patch_size,
                        finalize_imagenet_rgb);
+}
+
+void launch_unpatchify_finalize_rgb_thwc_f16(
+    const __hip_bfloat16* proj_tokens,
+    __half* out_rgb_bthwc_f16,
+    int32_t batch,
+    int32_t seq_stride,
+    int32_t latent_t, int32_t latent_h, int32_t latent_w,
+    int32_t out_channels, int32_t patch_size_t, int32_t patch_size,
+    bool finalize_imagenet_rgb,
+    int32_t frame_start,
+    int32_t frame_count,
+    hipStream_t stream)
+{
+    if (batch <= 0 || latent_t <= 0 || latent_h <= 0 || latent_w <= 0 ||
+        out_channels <= 0 || patch_size_t <= 0 || patch_size <= 0) return;
+    const int32_t total_t = latent_t * patch_size_t;
+    if (frame_start < 0) frame_start = 0;
+    if (frame_start >= total_t) return;
+    const int32_t n_frames = (frame_count < 0)
+                                 ? (total_t - frame_start)
+                                 : std::min(frame_count, total_t - frame_start);
+    if (n_frames <= 0) return;
+
+    if (patch_size == 16 && patch_size_t == 4 && out_channels == 3 &&
+        ((reinterpret_cast<uintptr_t>(proj_tokens) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(out_rgb_bthwc_f16) & 15u) == 0u)) {
+        const int32_t lt_start = frame_start >> 2;
+        const int32_t lt_end   = (frame_start + n_frames - 1) >> 2;
+        const int32_t n_lt     = lt_end - lt_start + 1;
+        const int64_t b_nlt    = static_cast<int64_t>(batch) * n_lt;
+        if (b_nlt <= 65535) {
+            const auto fd_n_lt = r9700::kernels::FastDivmod::make(static_cast<uint32_t>(n_lt));
+            dim3 grid(static_cast<uint32_t>(latent_w), static_cast<uint32_t>(latent_h), static_cast<uint32_t>(b_nlt));
+            hipLaunchKernelGGL(k_unpatchify_finalize_rgb_thwc_p16t4_f16, grid, dim3(128), 0, stream,
+                               proj_tokens, out_rgb_bthwc_f16, seq_stride, latent_h, latent_w,
+                               lt_start, fd_n_lt, frame_start, n_frames, finalize_imagenet_rgb);
+            return;
+        }
+    }
+    int64_t total = static_cast<int64_t>(batch) * n_frames *
+                    (latent_h * patch_size) * (latent_w * patch_size) * out_channels;
+    if (total <= 0) return;
+    dim3 block(256);
+    dim3 grid(static_cast<uint32_t>((total + 255) / 256));
+    hipLaunchKernelGGL(k_unpatchify_finalize_rgb_thwc_f16, grid, block, 0, stream,
+                       proj_tokens, out_rgb_bthwc_f16, batch, seq_stride,
+                       latent_t, latent_h, latent_w, out_channels, patch_size_t, patch_size,
+                       finalize_imagenet_rgb, frame_start, n_frames);
 }
 
 void launch_patchify_rgb_thwc_to_bf16(

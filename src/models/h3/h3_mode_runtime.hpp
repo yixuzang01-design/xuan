@@ -369,8 +369,13 @@ struct H3DualPassScheduleConfig {
     std::string spark_topk_schedule = {};        // Optional schedule string (e.g. "0.20->0.10" or CSV); empty = flat spark_topk
     std::vector<float> spark_topk_per_step = {}; // Optional pre-expanded per-step Top-K ratios (overrides schedule when non-empty)
     int32_t spark_layer_mask_reuse = 1;          // 1 = OFF (default lossless); >= 2 = adjacent-layer exact-mask reuse
-    // Wave 3-A opt-in Dual-Clock b-Exact ABM32-PEC solver (all default OFF -> 100% lossless Euler)
+    // Wave 3-A opt-in Dual-Clock b-Exact ABM32-PEC / v0.5.0 UniPC-bh2+ solver (all default OFF -> 100% lossless Euler)
     bool use_abm32 = false;
+    bool use_unipc = false;
+    bool use_pass2_curvature_grid = false;
+    float tvd_beta = 0.0f;
+    bool cfg_cache = false;
+    bool dc_fbcache = false;
     float abm32_gamma = 1.0f;                    // Base-clock power warp (1.0 for B1, 1.25 for B2 --fast-master)
     int32_t abm32_max_order = 3;                 // 3 = ABM32-PEC, 2 = ABM22, 1 = Euler
     std::vector<float> abm32_knot_pin_b = {};    // Optional ControlNet boundary knots b_end = 1.0f - control_end
@@ -396,7 +401,9 @@ struct H3DualPassScheduleTable {
     std::vector<float> sigmas_a;  // [steps + 1], ending in 0.0f (or constant 0 when lock_audio)
     std::vector<H3DualPassStepPlan> steps;
     bool is_abm32 = false;
+    bool is_unipc = false;
     H3Abm32Schedule abm32_sched{}; // Populated when cfg.use_abm32 == true
+    H3UniPcSchedule unipc_sched{}; // Populated when cfg.use_unipc == true
 };
 
 using DualPassVelocityCallback = std::function<bool(

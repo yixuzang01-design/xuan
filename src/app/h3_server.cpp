@@ -807,6 +807,37 @@ private:
             return;
         }
 
+        // v0.5.0 4-Wave Horizontal Daemon API routes
+        if (method == "POST" && (clean == "/v1/waves/submit" || clean == "/v1/h3/waves/submit")) {
+            const auto r = parity_api_.handle_post_wave_submit(body);
+            send_http(fd, r.status_code, r.body, r.content_type);
+            return;
+        }
+        if (method == "GET" && (clean == "/v1/waves/status" || clean == "/v1/h3/waves/status")) {
+            const auto r = parity_api_.handle_get_wave_status();
+            send_http(fd, r.status_code, r.body, r.content_type);
+            return;
+        }
+        for (std::string_view pfx : {"/v1/jobs/", "/v1/h3/jobs/"}) {
+            if (method == "POST" && clean.starts_with(pfx) && clean.size() > pfx.size()) {
+                const std::string_view tail = std::string_view(clean).substr(pfx.size());
+                constexpr std::string_view kApproveSfx = "/approve";
+                constexpr std::string_view kRejectSfx = "/reject";
+                if (tail.ends_with(kApproveSfx) && tail.size() > kApproveSfx.size()) {
+                    const auto r = parity_api_.handle_post_job_approve(
+                        tail.substr(0, tail.size() - kApproveSfx.size()), body);
+                    send_http(fd, r.status_code, r.body, r.content_type);
+                    return;
+                }
+                if (tail.ends_with(kRejectSfx) && tail.size() > kRejectSfx.size()) {
+                    const auto r = parity_api_.handle_post_job_reject(
+                        tail.substr(0, tail.size() - kRejectSfx.size()), body);
+                    send_http(fd, r.status_code, r.body, r.content_type);
+                    return;
+                }
+            }
+        }
+
         // Queue & GPU status
         if (method == "GET" && (clean == "/v1/status" || clean == "/v1/h3/status")) {
             size_t qlen = 0, done_n = 0, err_n = 0;
@@ -1156,6 +1187,36 @@ int run_self_test() {
         if (!done) return 1;
         if (!http_call(p, "GET", "/v1/h3/artifacts/" + ids[static_cast<size_t>(i)], "", code, body) ||
             code != 200 || body.find("\"output_exists\":true") == std::string::npos) {
+            return 1;
+        }
+    }
+    // v0.5.0 4-Wave daemon routes self-test (submit / status / approve / reject + cond refcount unlink)
+    {
+        const fs::path wave_cond = scratch / "selftest_s1.cond.safetensors";
+        const fs::path wave_b1 = scratch / "selftest_s1_seed0.b1.latent";
+        const fs::path wave_prev = scratch / "selftest_s1_seed0_prev.mp4";
+        { std::ofstream(wave_cond, std::ios::binary) << "COND"; }
+        { std::ofstream(wave_b1, std::ios::binary) << "B1"; }
+        { std::ofstream(wave_prev, std::ios::binary) << "MP4"; }
+        const std::string sub1 = "{\"shot_id\":\"w_s1_0\",\"cond_path\":\"" + wave_cond.string() +
+                                 "\",\"b1_latent_path\":\"" + wave_b1.string() +
+                                 "\",\"preview_mp4_path\":\"" + wave_prev.string() +
+                                 "\",\"cond_bytes\":1024,\"b1_bytes\":512}";
+        if (!http_call(p, "POST", "/v1/waves/submit", sub1, code, body) || code != 200 ||
+            body.find("\"cond_ref_count\":1") == std::string::npos) {
+            return 1;
+        }
+        if (!http_call(p, "GET", "/v1/waves/status", "", code, body) || code != 200 ||
+            body.find("\"pending_shots\":1") == std::string::npos) {
+            return 1;
+        }
+        if (!http_call(p, "POST", "/v1/jobs/w_s1_0/approve", "{}", code, body) || code != 200 ||
+            body.find("\"wave_state\":\"approved\"") == std::string::npos) {
+            return 1;
+        }
+        if (!http_call(p, "POST", "/v1/jobs/w_s1_0/reject", "{}", code, body) || code != 200 ||
+            body.find("\"unlinked_cond\":true") == std::string::npos ||
+            fs::exists(wave_cond) || fs::exists(wave_b1) || fs::exists(wave_prev)) {
             return 1;
         }
     }

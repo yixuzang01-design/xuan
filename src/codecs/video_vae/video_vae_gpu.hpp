@@ -48,6 +48,7 @@ struct VideoVaeGpuSession {
     float* d_rope_cos = nullptr;
     float* d_rope_sin = nullptr;
     float* d_tile_rgb = nullptr;
+    __half* d_tile_rgb_f16 = nullptr;
     uint8_t* d_blend_arena = nullptr;
     size_t blend_arena_bytes = 0;
 };

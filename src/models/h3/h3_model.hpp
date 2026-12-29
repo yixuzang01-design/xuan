@@ -43,6 +43,15 @@ struct H3ModelLoadOptions {
     bool outlier_layer_protect = false;
     float outlier_qk_threshold = 50.0f;
     float outlier_b2_topk = 0.38f;
+    bool ctrl_active = false;
+    // v0.5.0 Wave 2 options (approximations all default OFF; lossless StepMegaGraph default ON)
+    H3LoraCompatMode lora_compat = H3LoraCompatMode::Exact;
+    bool enable_step_megagraph = true;   // 100% lossless ChildGraph StepMegaGraph + <64KiB control table
+    bool cfg_cache = false;              // Opt-in Adaptive Uncond Reuse when cfg_scale > 1.0 (every 2nd step)
+    bool dc_fbcache = false;             // Opt-in 544p B1 Draft-only 16-token DC-FBCache (hard-locked OFF in B2)
+    bool is_pass2_stage = false;         // True in Stage B2 (hard-locks dc_fbcache OFF -> +0 B VRAM)
+    float tvd_beta = 0.0f;               // Opt-in 24-ch voxel isotropic soft TVD gate
+    float attn_temp_scale = 1.0f;        // >362f entropy compensation tau = 1 + 0.07*ln(S/S_362)
 };
 
 struct H3OracleStepInputs {
@@ -462,8 +471,23 @@ private:
     GraphRunner graph_spark_;
     GraphRunner graph_ctrl_dense_;
     GraphRunner graph_ctrl_spark_;
+    // v0.5.0 StepMegaGraph ChildGraph hierarchy & <64 KiB full-step control table
+    GraphRunner mega_graph_dense_;
+    GraphRunner mega_graph_spark_;
+    GraphRunner mega_graph_ctrl_dense_;
+    GraphRunner mega_graph_ctrl_spark_;
+    std::vector<GraphRunner> child_block_graphs_dense_;
+    std::vector<GraphRunner> child_block_graphs_spark_;
     std::vector<GraphRunner> chunked_graphs_dense_;
     std::vector<GraphRunner> chunked_graphs_spark_;
+    // v0.5.0 Opt-in 544p B1 DC-FBCache dynamic dual-slot [2, N_va, H] BF16 (B2 always nullptr/+0 B)
+    __hip_bfloat16* d_fbcache_dyn_[2] = {nullptr, nullptr};
+    H3DcFbCacheGateMetrics* d_fbcache_metrics_ = nullptr;
+    H3DcFbCacheGateMetrics* h_fbcache_metrics_pinned_ = nullptr;
+    // v0.5.0 Opt-in Adaptive Uncond Reuse (cfg_scale > 1.0): d_cfg_delta [video+audio]
+    float* d_cfg_video_delta_ = nullptr;
+    float* d_cfg_audio_delta_ = nullptr;
+    bool cfg_delta_valid_ = false;
     float captured_spark_topk_ = -1.0f;
     int32_t captured_spark_mask_reuse_ = 1;
     bool captured_graph_full_step_ = false;

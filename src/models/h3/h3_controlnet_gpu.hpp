@@ -83,6 +83,8 @@ struct H3ControlNetBranchState {
     int32_t video_stop  = 0;
     int32_t non_audio_tokens = 0;
     int32_t last_block_q_row_start = 0; // 128-aligned leading zero-mask audio skip for k == num_blocks-1
+    int32_t stream_row_base = 0;        // First logical row backed by d_ctrl_stream (0 if uncropped)
+    int32_t stream_alloc_rows = 0;      // Allocated rows in d_ctrl_stream (<= seq_len)
     std::vector<H3ControlNetRowSpan> zero_cond_img_spans;
     std::vector<H3ControlNetRowSpan> active_non_audio_spans; // maximal contiguous spans where non_audio_mask == 1
 
@@ -158,7 +160,8 @@ void launch_ctrl_scatter_init_stream_bf16(
     int32_t row_offset,
     int32_t video_start,
     hipStream_t stream,
-    const int32_t* d_perm_idx = nullptr);
+    const int32_t* d_perm_idx = nullptr,
+    int32_t embed_base_vid_row = 0);
 
 // Segmented RMSNorm + AdaLN modulation: out[r] = rmsnorm(x[r], norm_w, eps) * (1 + scale[m]) + shift[m].
 void launch_ctrl_rmsnorm_mod_bf16(
@@ -207,6 +210,10 @@ public:
     // Explicit pre-Stage-B2 VRAM teardown aliases (guarantees post-free VRAM <= 32 MiB).
     void release_weights() noexcept { release(); }
     void release_gpu() noexcept { release(); }
+    // Release any process-level pinned INT8 ControlNet cache (ensures Swap == 0 B after B2).
+    static void release_shared_pinned_cache() noexcept;
+    void set_keep_pinned_cache_for_b2(bool enable) noexcept { keep_pinned_cache_for_b2_ = enable; }
+    bool keep_pinned_cache_for_b2() const noexcept { return keep_pinned_cache_for_b2_; }
 
     static H3ControlNetBlockPacketLayout compute_block_packet_layout(
         int32_t hidden,
@@ -329,7 +336,8 @@ public:
         int32_t spark_sink_kv1,
         hipStream_t compute_stream,
         std::string* err = nullptr,
-        const float* d_topk_ratio = nullptr);
+        const float* d_topk_ratio = nullptr,
+        bool reuse_base_spark_mask = false);
 
     bool after_block(
         int32_t ctrl_idx,
@@ -345,7 +353,8 @@ public:
         int32_t spark_sink_kv1,
         hipStream_t compute_stream,
         std::string* err = nullptr,
-        const float* d_topk_ratio = nullptr);
+        const float* d_topk_ratio = nullptr,
+        bool reuse_base_spark_mask = false);
 
     // Stage 3d: Rejoin forked ctrl_dma_stream_ wrap-around prefetch onto compute_stream after base.blocks[49]
     // and BEFORE hipStreamEndCapture (prevents hipErrorStreamCaptureUnjoined).
@@ -418,7 +427,8 @@ private:
         int32_t spark_sink_kv1,
         const float* d_topk_ratio,
         hipStream_t compute_stream,
-        std::string* err) const;
+        std::string* err,
+        bool reuse_base_spark_mask = false) const;
 
     bool forward_block_body_chunked(
         int32_t ctrl_idx,
@@ -433,15 +443,36 @@ private:
         int32_t spark_sink_kv1,
         const float* d_topk_ratio,
         hipStream_t compute_stream,
-        std::string* err) const;
+        std::string* err,
+        bool reuse_base_spark_mask = false) const;
+
+    bool forward_block_body_head_outer(
+        int32_t ctrl_idx,
+        const StreamedBlockView& bw,
+        H3ControlNetBranchState& branch,
+        const float* d_cos,
+        const float* d_sin,
+        const H3BlockWorkspace& ws,
+        bool use_spark,
+        float spark_topk,
+        int32_t spark_sink_kv0,
+        int32_t spark_sink_kv1,
+        const float* d_topk_ratio,
+        hipStream_t compute_stream,
+        std::string* err,
+        bool reuse_base_spark_mask = false) const;
 
     bool enabled_ = false;
     bool embed_ready_ = false;
     bool resident_blocks_mode_ = false;
     bool pinned_blocks_mode_ = false;
+    bool fc1_interleaved_ = false;
+    bool keep_pinned_cache_for_b2_ = false;
+    bool borrowed_pinned_blocks_ = false;
     bool block0_preloaded_ = false;
     bool dma_forked_in_step_ = false;
     int  last_prefetched_slot_ = 0;
+    std::string loaded_safetensors_path_;
 
     float strength_ = 0.0f;
     mutable float cached_strength_gate_val_ = 0.0f;
@@ -496,9 +527,10 @@ private:
     DoublePinnedStagingBuffer fallback_stage_;
     StaticArena fallback_quant_arena_;
 
-    // Shared step-invariant stem embeddings (~214.1 MiB @ 544p 124f)
+    // Shared step-invariant compact control patches (~28-79 MiB vs 0.67-1.92 GiB full embed)
     StaticArena embed_arena_;
-    __hip_bfloat16* d_ctrl_embed_ = nullptr;     // [N_vid, 5376]
+    float*          d_ctrl_patches_   = nullptr; // [N_vid, control_in_dim_ (196)] F32
+    __hip_bfloat16* d_ctrl_embed_     = nullptr; // Legacy nullptr (projected lazily into slab0 tail in before_block0)
     __hip_bfloat16* d_ctrl_zero_bias_ = nullptr; // [5376]
 
     // Async DMA stream & cross-stream events

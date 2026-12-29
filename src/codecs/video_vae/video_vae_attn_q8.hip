@@ -243,18 +243,20 @@ void k_vit3d_qkv_quant_d64(
     vt_u32[48] = o3;
 }
 
-__global__ __launch_bounds__(256, 4)
+__global__ __launch_bounds__(512, 2)
 void k_vit3d_flash_attn_d64_q8_fp8_batched(
     const int8_t* __restrict__ q_i8, const float* __restrict__ q_scale, const int8_t* __restrict__ k_i8, const float* __restrict__ k_scale,
     const uint8_t* __restrict__ v_t_fp8, const float* __restrict__ v_scale, __hip_bfloat16* __restrict__ out_bf16,
     int32_t S, int32_t H, int32_t NK, float attn_scale) {
     __shared__ alignas(16) int8_t  smem_k[2][64][64];
     __shared__ alignas(16) uint8_t smem_vt[2][64][64];
-    const int32_t qb128 = static_cast<int32_t>(blockIdx.x), h = static_cast<int32_t>(blockIdx.y), b = static_cast<int32_t>(blockIdx.z);
+    const int32_t qb256 = static_cast<int32_t>(blockIdx.x), h = static_cast<int32_t>(blockIdx.y), b = static_cast<int32_t>(blockIdx.z);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t wave_id = tid >> 5, lane = tid & 31, half = lane >> 4, idx16 = lane & 15;
+    const int32_t load_idx = tid & 255;
+    const bool is_k_loader = (tid < 256);
     const size_t bh = static_cast<size_t>(b) * H + h, s_pad = static_cast<size_t>(NK) * 64;
-    const int32_t q_global = qb128 * 128 + wave_id * 16 + idx16, q_clamped = (q_global < S) ? q_global : (S - 1);
+    const int32_t q_global = qb256 * 256 + wave_id * 16 + idx16, q_clamped = (q_global < S) ? q_global : (S - 1);
     i32x2 q_reg[4];
     const int8_t* q_row_ptr = q_i8 + (bh * s_pad + q_clamped) * 64;
     #pragma unroll
@@ -265,8 +267,11 @@ void k_vit3d_flash_attn_d64_q8_fp8_batched(
     const uint4* k_head_u4  = reinterpret_cast<const uint4*>(k_i8 + bh * s_pad * 64);
     const float* ks_head_base = k_scale + bh * NK;
     const uint4* vt_head_u4 = reinterpret_cast<const uint4*>(v_t_fp8 + bh * NK * 4096);
-    store_lds_64x64(smem_k[0],  tid >> 2, tid & 3, k_head_u4[tid]);
-    store_lds_64x64(smem_vt[0], tid >> 2, tid & 3, vt_head_u4[tid]);
+    if (is_k_loader) {
+        store_lds_64x64(smem_k[0], load_idx >> 2, load_idx & 3, k_head_u4[load_idx]);
+    } else {
+        store_lds_64x64(smem_vt[0], load_idx >> 2, load_idx & 3, vt_head_u4[load_idx]);
+    }
     float s_scale = q_row_scale_log2e * ks_head_base[0];
     lds_barrier_gfx12();
     const uint8_t* smem_k_u8 = reinterpret_cast<const uint8_t*>(&smem_k[0][0][0]), *smem_vt_u8 = &smem_vt[0][0][0];
@@ -353,18 +358,19 @@ void k_vit3d_flash_attn_d64_q8_fp8_batched(
     for (int32_t kb = 0; kb < main_end; ++kb) {
         const int32_t cur = kb & 1, nxt = cur ^ 1;
         const uint32_t stage_bytes = static_cast<uint32_t>(cur) << 12;
-        const size_t pf_off = static_cast<size_t>(kb + 1) * 256 + static_cast<size_t>(tid);
-        const uint4 pf_k = k_head_u4[pf_off];
+        const size_t pf_off = static_cast<size_t>(kb + 1) * 256 + static_cast<size_t>(load_idx);
+        const uint4 pf_val = is_k_loader ? k_head_u4[pf_off] : vt_head_u4[pf_off];
+        const float next_ks = ks_head_base[kb + 1];
         __builtin_amdgcn_sched_barrier(0);
         run_pair_full(stage_bytes, 0);
         __builtin_amdgcn_sched_barrier(0);
-        store_lds_64x64(smem_k[nxt], tid >> 2, tid & 3, pf_k);
-        const uint4 pf_vt = vt_head_u4[pf_off];
-        const float next_ks = ks_head_base[kb + 1];
+        if (is_k_loader) {
+            store_lds_64x64(smem_k[nxt], load_idx >> 2, load_idx & 3, pf_val);
+        } else {
+            store_lds_64x64(smem_vt[nxt], load_idx >> 2, load_idx & 3, pf_val);
+        }
         __builtin_amdgcn_sched_barrier(0);
         run_pair_full(stage_bytes, 2);
-        __builtin_amdgcn_sched_barrier(0);
-        store_lds_64x64(smem_vt[nxt], tid >> 2, tid & 3, pf_vt);
         s_scale = q_row_scale_log2e * next_ks;
         lds_barrier_gfx12();
     }
@@ -442,7 +448,7 @@ void launch_vit3d_flash_attn_d64_q8_fp8_batched(const __hip_bfloat16* qkv_bf16, 
     k_vit3d_v_scale_d64<<<dim3(H, B_tiles), 256, 0, stream>>>(qkv_bf16, v_scale, S, H);
     k_vit3d_qkv_quant_d64<false><<<dim3(nk, H, B_tiles), 256, 0, stream>>>(
         qkv_bf16, v_scale, nullptr, nullptr, q_i8, q_scale, k_i8, k_scale, p, S, H, nk, 1e-5f);
-    k_vit3d_flash_attn_d64_q8_fp8_batched<<<dim3((S + 127) / 128, H, B_tiles), 256, 0, stream>>>(
+    k_vit3d_flash_attn_d64_q8_fp8_batched<<<dim3((S + 255) / 256, H, B_tiles), 512, 0, stream>>>(
         q_i8, q_scale, k_i8, k_scale, p, v_scale, out_bf16, S, H, nk, scale);
 }
 
@@ -480,7 +486,7 @@ void launch_vit3d_qk_rope_q8_fp8_attn_d64(
     k_vit3d_v_scale_d64<<<dim3(H, B_tiles), 256, 0, stream>>>(qkv_bf16, v_scale, S, H);
     k_vit3d_qkv_quant_d64<true><<<dim3(nk, H, B_tiles), 256, 0, stream>>>(
         qkv_bf16, v_scale, rope_cos, rope_sin, q_i8, q_scale, k_i8, k_scale, p, S, H, nk, norm_eps);
-    k_vit3d_flash_attn_d64_q8_fp8_batched<<<dim3((S + 127) / 128, H, B_tiles), 256, 0, stream>>>(
+    k_vit3d_flash_attn_d64_q8_fp8_batched<<<dim3((S + 255) / 256, H, B_tiles), 512, 0, stream>>>(
         q_i8, q_scale, k_i8, k_scale, p, v_scale, out_bf16, S, H, nk, scale);
 }
 

@@ -147,6 +147,7 @@ void launch_gemm_i8_bf16_lora(
     const GemmFusedGatedResidualDesc* fused_res = nullptr,
     bool a_preswizzled = false,
     int64_t out_row_stride_elems = 0,
-    const GemmFusedLoraDesc* lora_desc = nullptr);
+    const GemmFusedLoraDesc* lora_desc = nullptr,
+    const int32_t* d_runtime_m = nullptr);
 
 } // namespace r9700::kernels

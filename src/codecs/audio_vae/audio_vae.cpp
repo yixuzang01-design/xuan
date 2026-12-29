@@ -250,6 +250,8 @@ __attribute__((weak)) void launch_snake_beta_f32(
     const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, hipStream_t) {}
 __attribute__((weak)) void launch_downsample1d_kaiser_f32(
     const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, hipStream_t) {}
+__attribute__((weak)) void launch_act1d_fused_f32(
+    const float*, const float*, const float*, const float*, const float*, float*, int32_t, int32_t, int32_t, int32_t, int32_t, hipStream_t) {}
 __attribute__((weak)) void launch_add_inplace_f32(float*, const float*, int64_t, hipStream_t) {}
 __attribute__((weak)) void launch_scale_inplace_f32(float*, float, int64_t, hipStream_t) {}
 __attribute__((weak)) void launch_add_scale_inplace_f32(float*, const float*, float, int64_t, hipStream_t) {}
@@ -957,6 +959,12 @@ bool MiniMaxAudioVAE::decode_gpu(const float* d_latents,
     float* buf_up = reinterpret_cast<float*>(ws_base + 3ULL * chunk_bytes);
 
     auto run_act1d = [&](const DeviceAct1d& act, const float* in_ptr, float* out_ptr, int32_t len) {
+        if (act.up_ratio == 2 && act.down_ratio == 2 && act.up_kernel == 12 && act.down_kernel == 12) {
+            launch_act1d_fused_f32(
+                in_ptr, act.up_filter, act.exp_alpha, act.inv_exp_beta, act.down_filter,
+                out_ptr, bs, act.channels, len, 2, 12, stream);
+            return;
+        }
         launch_upsample1d_kaiser_f32(
             in_ptr, act.up_filter, buf_up, bs, act.channels, len, act.up_ratio, act.up_kernel, stream);
         launch_snake_beta_f32(

@@ -520,6 +520,35 @@ if(TARGET test_gpu_encoders_gpu AND R9700_HIPBLASLT_LIB)
     target_link_libraries(test_gpu_encoders_gpu PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gpu_encoders_offline.cpp")
+    r9700_add_hip_executable(test_gpu_encoders_offline
+        src/kernels/bf16_gemm.hip
+        src/kernels/conv3d_wmma.hip
+        src/codecs/audio_vae/audio_vae_encoder_gpu.hip
+        src/codecs/audio_vae/audio_vae_encoder_gpu.cpp
+        src/codecs/video_vae/video_vae_encoder_gpu.hip
+        src/codecs/video_vae/video_vae_encoder_gpu.cpp
+        tests/test_gpu_encoders_offline.cpp
+    )
+    if(TARGET test_gpu_encoders_offline AND R9700_HIPBLASLT_LIB)
+        target_compile_definitions(test_gpu_encoders_offline PRIVATE R9700_HAS_HIPBLASLT=1)
+        target_link_libraries(test_gpu_encoders_offline PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_image_vae_offline.cpp")
+    r9700_add_hip_executable(test_h3_image_vae_offline
+        src/codecs/image_vae/h3_image_vae_probe.cpp
+        src/codecs/image_vae/h3_image_vae_cpu.cpp
+        src/codecs/image_vae/h3_image_vae.cpp
+        tests/test_h3_image_vae_offline.cpp
+    )
+    if(TARGET test_h3_image_vae_offline)
+        target_compile_definitions(test_h3_image_vae_offline PRIVATE R9700_H3_IMAGE_VAE_CPU_ONLY=1)
+        target_link_libraries(test_h3_image_vae_offline PRIVATE r9700_runtime)
+    endif()
+endif()
+
 # ---------------- Wave 3 CPU pre-build merge & E2E app targets ----------------
 function(r9700_add_cpu_exe TARGET_NAME)
     add_executable(${TARGET_NAME} ${ARGN})
@@ -677,11 +706,27 @@ endif()
 # v0.4.1 Gate 2: Pure CPU 3D Cube Permutation, Sink Decoupling, ABM32 & 5-Batch Compaction Proof
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v041_cube_abm32_cpu.cpp")
     r9700_add_hip_executable(test_v041_cube_abm32_cpu
+        src/kernels/bf16_gemm.hip
+        src/kernels/convrot_quant.hip
+        src/kernels/rmsnorm_rope.hip
+        src/kernels/residual.hip
+        src/kernels/gemm_i8_wmma.hip
+        src/kernels/gemm_i8_paired_swiglu.hip
+        src/kernels/attn_dense_wmma.hip
+        src/kernels/attn_spark_wmma.hip
+        src/kernels/lora_bypass.hip
+        src/models/h3/h3_adaln_split.hip
+        src/models/h3/h3_block.cpp
+        src/models/h3/h3_lora_fold.hip
+        src/models/h3/h3_lora_fold.cpp
         src/models/h3/h3_modules.hip
         tests/test_v041_cube_abm32_cpu.cpp
     )
     if(TARGET test_v041_cube_abm32_cpu)
         target_link_libraries(test_v041_cube_abm32_cpu PRIVATE r9700_tier1_parity)
+        if(R9700_HIPBLASLT_LIB)
+            target_link_libraries(test_v041_cube_abm32_cpu PRIVATE "${R9700_HIPBLASLT_LIB}")
+        endif()
     endif()
 endif()
 

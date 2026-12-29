@@ -38,8 +38,11 @@ SparkMaskOffsets compute_full_spark_mask_offsets(
                                : static_cast<int32_t>(nk);
     size_t off = 0;
     off += align256(static_cast<size_t>(kStatChunks) * h * d * sizeof(float)); // partial_ksum
+    off += align256(static_cast<size_t>(kStatChunks) * h * d * sizeof(float)); // partial_vsum
     off += align256(static_cast<size_t>(kStatChunks) * h * d * sizeof(float)); // partial_vmax
+    off += align256(static_cast<size_t>(kStatChunks) * h * d * sizeof(float)); // partial_vmin
     off += align256(h * d * sizeof(float));                                    // k_mean
+    off += align256(h * d * sizeof(float));                                    // v_mean
     off += align256(h * d * sizeof(float));                                    // v_scale
     off += align256(h * s_pad * d * sizeof(int8_t));                           // q_i8
     off += align256(h * s_pad * sizeof(float));                                // q_scale
@@ -141,39 +144,6 @@ struct BlockWsLayout {
     size_t  total_bytes = 0;
 };
 
-struct KvWsOffsets {
-    size_t k_i8_off = 0;
-    size_t k_scale_off = 0;
-    size_t v_t_fp8_off = 0;
-    size_t kv_ws_false_end = 0;
-    int32_t nk = 0;
-    int32_t s_pad = 0;
-};
-
-// Mirrors attn_detail::bind_attn_kv_workspace(..., sparse=false) layout.
-KvWsOffsets compute_kv_ws_offsets(int32_t S_kv, int32_t H, int32_t D) {
-    KvWsOffsets o{};
-    o.nk = (S_kv + kAttnBc - 1) / kAttnBc;
-    o.s_pad = o.nk * kAttnBc;
-    const size_t h = static_cast<size_t>(H);
-    const size_t d = static_cast<size_t>(D);
-    const size_t nk = static_cast<size_t>(o.nk);
-    const size_t sp = static_cast<size_t>(o.s_pad);
-    size_t off = 0;
-    off += align256(static_cast<size_t>(kStatChunks) * h * d * sizeof(float)); // partial_ksum
-    off += align256(static_cast<size_t>(kStatChunks) * h * d * sizeof(float)); // partial_vmax
-    off += align256(h * d * sizeof(float));                                    // k_mean
-    off += align256(h * d * sizeof(float));                                    // v_scale
-    o.k_i8_off = off;
-    off += align256(h * sp * d * sizeof(int8_t));                              // k_i8
-    o.k_scale_off = off;
-    off += align256(h * nk * sizeof(float));                                   // k_scale
-    o.v_t_fp8_off = off;
-    off += align256(h * nk * d * static_cast<size_t>(kAttnBc) * sizeof(uint8_t)); // v_t_fp8
-    o.kv_ws_false_end = off;
-    return o;
-}
-
 inline float bf16_u16_to_f32(uint16_t bits) noexcept {
     const uint32_t u = static_cast<uint32_t>(bits) << 16;
     float f = 0.0f;
@@ -219,7 +189,8 @@ BlockWsLayout compute_block_ws_layout(
     bool alloc_adaln_ws,
     int32_t n_modalities,
     int32_t exact_stride_cap,
-    bool preserve_spark_mask)
+    bool preserve_spark_mask,
+    bool ctrl_active = false)
 {
     BlockWsLayout l{};
     const int32_t resolved_chunk = H3DiTBlock::resolve_mlp_chunk_tokens(max_s, mlp_chunk_tokens);
@@ -300,37 +271,27 @@ BlockWsLayout compute_block_ws_layout(
         size_t ho_slab0 = 0;
         size_t ho_slab1 = 0;
         if (l.use_head_outer_1x) {
-            const KvWsOffsets ko = compute_kv_ws_offsets(max_s, cfg.num_heads, cfg.head_dim);
+            const kernels::AttnKvWsOffsets ko = kernels::compute_attn_kv_ws_offsets(max_s, cfg.num_heads, cfg.head_dim);
             l.kv_ws_false_bytes = ko.kv_ws_false_end;
             l.ho_hm_stride_rows = ko.s_pad;
-            l.ho_q_chunk = H3DiTBlock::resolve_ho_q_chunk_tokens(max_s);
-            l.ho_kv_micro = std::min<int32_t>(l.attn_chunk, 16384);
+            l.ho_q_chunk = H3DiTBlock::resolve_ho_q_chunk_tokens(max_s, ctrl_active);
+            l.ho_kv_micro = std::min<int32_t>(l.attn_chunk, 16512);
+            l.ho_slack_bytes = 0;
 
-            // Red-team Guardrail #2: >= 2 * head_bytes_1b slack guarantees exact 5-batch forward doubling
-            // [0..1], [2..5], [6..13], [14..29], [30..55] with ZERO overwrite of unread heads.
-            const size_t head_bytes_1b = static_cast<size_t>(ko.s_pad) * static_cast<size_t>(cfg.head_dim);
-            l.ho_slack_bytes = align256(2ull * head_bytes_1b);
-            const size_t hm_stage_bytes = align256(
-                static_cast<size_t>(cfg.num_heads) * static_cast<size_t>(ko.s_pad) *
-                static_cast<size_t>(cfg.head_dim) * sizeof(__hip_bfloat16));
-
-            // Red-team Guardrail #1: k_blk_mean & v_blk_sum live in external slab1 aux buffer outside compaction.
+            // Red-team Guardrail #1: k_blk_mean & v_blk_sum live in external slab1 aux buffer.
             l.ho_kv_stats_aux_bytes = align256(
                 kernels::attn_kv_stats_aux_bytes(max_s, cfg.num_heads, cfg.head_dim));
             l.ho_q_ws_bytes = align256(kernels::attn_q_chunk_ho_workspace_bytes(
                 l.ho_q_chunk, max_s, cfg.head_dim, true, l.exact_stride_cap));
             const size_t kv_micro_row_bytes = align256(
                 static_cast<size_t>(l.ho_kv_micro) * inner * sizeof(__hip_bfloat16));
-            // slab1 layout in Wave 2-A: [ho_kv_stats_aux | max(kv_micro_row_bf16, ho_q_workspace)]
+            // slab1 layout in K3 Head-Outer: [ho_kv_stats_aux | max(kv_micro_row_bf16, ho_q_workspace)]
             ho_slab1 = align256(l.ho_kv_stats_aux_bytes + std::max(kv_micro_row_bytes, l.ho_q_ws_bytes));
 
-            const size_t pass_k_end = ko.k_i8_off + l.ho_slack_bytes + hm_stage_bytes;
-            const size_t pass_v_end = ko.v_t_fp8_off + l.ho_slack_bytes + hm_stage_bytes;
             const size_t q_super_bytes = align256(
                 static_cast<size_t>(l.ho_q_chunk) * inner * sizeof(__hip_bfloat16));
-            // In-place Head-Outer: out_chunk_bf16 aliases q_super_bf16 (100% race-free per head).
-            const size_t pass_q_end = ko.kv_ws_false_end + q_super_bytes;
-            const size_t ho_region0 = align256(std::max({pass_k_end, pass_v_end, pass_q_end}));
+            // K3 Zero-HM-Staging + In-place Head-Outer: out_chunk_bf16 aliases q_super_bf16 (no k_hm/v_hm).
+            const size_t ho_region0 = align256(ko.kv_ws_false_end + q_super_bytes);
 
             // Check 1.00x Norm1 full cache vs Plan 4B budget (strictly <= 5,800 MiB total workspace at 362f).
             const size_t norm1_full_bytes = align256(
@@ -348,7 +309,8 @@ BlockWsLayout compute_block_ws_layout(
                 ctrl_slab0,
                 l.proj_bytes + l.act_q_bytes
             }));
-            if (slab0_with_full_norm1 + slab1_est + norm1_scale_bytes + misc_est <= kHoWorkspaceBudgetBytes) {
+            if (!(ctrl_active && max_s > 150000) &&
+                slab0_with_full_norm1 + slab1_est + norm1_scale_bytes + misc_est <= kHoWorkspaceBudgetBytes) {
                 // Case 3 (243f) & <= ~205k tokens: 1.00x Norm1 + 1.00x QKV (cached full norm1_q_i8)
                 l.ho_cache_norm1_full = true;
                 l.ho_norm1_q_bytes = norm1_full_bytes;
@@ -370,9 +332,10 @@ BlockWsLayout compute_block_ws_layout(
             l.proj_bytes + l.act_q_bytes
         }));
 
-        // W0-A: When auto-chunked (mlp_chunk_tokens <= 0), expand chunk_s up to 73216 tokens
-        // strictly within baseline_slab0 (zero extra VRAM, safe even for non-paired LoRA fallback).
-        if (mlp_chunk_tokens <= 0 && max_s > 84000) {
+        // W0-A / Veto #4: When auto-chunked (mlp_chunk_tokens <= 0), expand chunk_s up to 73216 tokens
+        // strictly within baseline_slab0 (zero extra VRAM, safe even for non-paired LoRA fallback),
+        // while enforcing tail_group_m == 0 || tail_group_m >= 16 (never 49,280 runt tail).
+        if (mlp_chunk_tokens <= 0 && max_s > H3DiTBlock::kLongSeqAttnThreshold) {
             const size_t bytes_per_tok =
                 static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16) + std::max(hidden, ffn);
             int32_t max_fit = (bytes_per_tok > 0)
@@ -384,6 +347,12 @@ BlockWsLayout compute_block_ws_layout(
             while (max_fit > 16384) {
                 auto [fb, mq] = mlp_chunk_slab_bytes(max_fit);
                 if (fb + mq <= baseline_slab0) break;
+                max_fit -= 128;
+            }
+            while (max_fit > 16384) {
+                const int32_t gm = (max_fit + 127) / 128;
+                const int32_t rem64 = gm % 64;
+                if (rem64 == 0 || rem64 >= 16) break;
                 max_fit -= 128;
             }
             l.chunk_s = std::max<int32_t>(16384, std::min<int32_t>(max_fit, max_s));
@@ -431,7 +400,7 @@ BlockWsLayout compute_block_ws_layout(
             l.attn_ws_off + std::max(l.attn_ws_bytes, l.act_q_bytes),
             l.proj_bytes + l.act_q_bytes
         }));
-        if (mlp_chunk_tokens <= 0 && max_s > 84000) {
+        if (mlp_chunk_tokens <= 0 && max_s > H3DiTBlock::kLongSeqAttnThreshold) {
             const size_t bytes_per_tok =
                 static_cast<size_t>(l.fc1_row_stride) * sizeof(__hip_bfloat16) + std::max(hidden, ffn);
             int32_t max_fit = (bytes_per_tok > 0)
@@ -906,9 +875,9 @@ int32_t H3DiTBlock::resolve_mlp_chunk_tokens(int32_t max_s, int32_t mlp_chunk_to
         int32_t aligned = ((mlp_chunk_tokens + 127) / 128) * 128;
         return (aligned >= max_s) ? 0 : aligned;
     }
-    // Auto policy: unchunked for standard <= 84K tokens; >= 32768-token chunk baseline for long sequences
+    // Auto policy: unchunked for standard <= 48K tokens; >= 32768-token chunk baseline for long sequences
     // (further expanded up to 73216 in compute_block_ws_layout within existing slab0 budget at 0 extra VRAM).
-    return (max_s > 84000) ? std::min<int32_t>(max_s, 32768) : 0;
+    return (max_s > kLongSeqAttnThreshold) ? std::min<int32_t>(max_s, 32768) : 0;
 }
 
 int32_t H3DiTBlock::resolve_attn_chunk_tokens(int32_t seq_len) noexcept {
@@ -922,12 +891,16 @@ int32_t H3DiTBlock::resolve_attn_chunk_tokens(int32_t seq_len) noexcept {
     return std::min(seq_len, balanced);
 }
 
-int32_t H3DiTBlock::resolve_ho_q_chunk_tokens(int32_t seq_len) noexcept {
+int32_t H3DiTBlock::resolve_ho_q_chunk_tokens(int32_t seq_len, bool ctrl_active) noexcept {
     if (seq_len <= 0) return 0;
     if (seq_len <= kLongSeqAttnThreshold) return seq_len;
     // Wave 2-A Plan 4B: 2 balanced Q super-chunks (e.g. 73,984 @ 243f; 109,824 @ 362f).
+    // Guardrail for 362f + P2-CN: cap ho_q_chunk to 65536 when ctrl_active && seq_len > 150000 (< 29.5 GiB).
     const int32_t half = (seq_len + 1) / 2;
     int32_t aligned = ((half + 255) / 256) * 256;
+    if (ctrl_active && seq_len > 150000 && aligned > 65536) {
+        aligned = 65536;
+    }
     if (aligned < 256) aligned = 256;
     return std::min(seq_len, aligned);
 }
@@ -940,11 +913,12 @@ size_t H3DiTBlock::workspace_bytes(
     bool alloc_adaln_ws,
     int32_t n_modalities,
     int32_t exact_stride_cap,
-    bool preserve_spark_mask)
+    bool preserve_spark_mask,
+    bool ctrl_active)
 {
     return compute_block_ws_layout(
                cfg, max_s, max_m, mlp_chunk_tokens, alloc_adaln_ws, n_modalities,
-               exact_stride_cap, preserve_spark_mask)
+               exact_stride_cap, preserve_spark_mask, ctrl_active)
         .total_bytes;
 }
 
@@ -954,11 +928,12 @@ size_t H3DiTBlock::workspace_bytes(
     int32_t mlp_chunk_tokens,
     bool alloc_adaln_ws,
     int32_t exact_stride_cap,
-    bool preserve_spark_mask) const
+    bool preserve_spark_mask,
+    bool ctrl_active) const
 {
     return workspace_bytes(
         cfg_, max_s, max_m, mlp_chunk_tokens, alloc_adaln_ws, n_modalities_,
-        exact_stride_cap, preserve_spark_mask);
+        exact_stride_cap, preserve_spark_mask, ctrl_active);
 }
 
 bool H3DiTBlock::allocate_workspace(
@@ -970,11 +945,12 @@ bool H3DiTBlock::allocate_workspace(
     int32_t mlp_chunk_tokens,
     bool alloc_adaln_ws,
     int32_t exact_stride_cap,
-    bool preserve_spark_mask) const
+    bool preserve_spark_mask,
+    bool ctrl_active) const
 {
     const BlockWsLayout l = compute_block_ws_layout(
         cfg_, max_s, max_m, mlp_chunk_tokens, alloc_adaln_ws, n_modalities_,
-        exact_stride_cap, preserve_spark_mask);
+        exact_stride_cap, preserve_spark_mask, ctrl_active);
 
     ws = H3BlockWorkspace{};
     ws.max_s = max_s;
@@ -1290,7 +1266,9 @@ bool H3DiTBlock::forward_attn_mlp(
                 c_len, /*a_tiled=*/true, compute_stream,
                 /*a_preswizzled=*/fc1_w_.weight_preswizzled,
                 /*out_row_stride_elems=*/mid_stride,
-                /*interleaved_gate_up=*/fc1_interleaved_);
+                /*interleaved_gate_up=*/fc1_interleaved_,
+                /*d_runtime_m=*/nullptr,
+                /*nt_store_out=*/(chunk_s >= 16384));
             kernels::launch_convrot_quant_i8(
                 ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
@@ -1387,21 +1365,14 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
         return false;
     }
 
-    const KvWsOffsets ko = compute_kv_ws_offsets(S, H, D);
-    const int32_t hm_stride_rows = ko.s_pad;
-    const size_t head_bytes_1b = static_cast<size_t>(ko.s_pad) * static_cast<size_t>(D);
-    const size_t slack_rt = align256(2ull * head_bytes_1b);
-    const size_t hm_stage_bytes = align256(
-        static_cast<size_t>(H) * static_cast<size_t>(ko.s_pad) *
-        static_cast<size_t>(D) * sizeof(__hip_bfloat16));
+    const kernels::AttnKvWsOffsets ko = kernels::compute_attn_kv_ws_offsets(S, H, D);
 
     const int32_t kv_micro = std::max<int32_t>(
-        256, (ws.ho_kv_micro_chunk > 0 ? (ws.ho_kv_micro_chunk & ~127) : 16384));
+        256, (ws.ho_kv_micro_chunk > 0 ? (ws.ho_kv_micro_chunk & ~127) : 16512));
     const int32_t n_kv_chunks = (S + kv_micro - 1) / kv_micro;
-    if (n_kv_chunks <= 0 || n_kv_chunks > kStatChunks) {
+    if (n_kv_chunks <= 0) {
         return false;
     }
-    const int32_t slots_per_chunk = std::max<int32_t>(1, kStatChunks / n_kv_chunks);
 
     const int32_t q_super_cap = std::max<int32_t>(
         256, ws.ho_q_chunk_tokens > 0 ? (ws.ho_q_chunk_tokens & ~255) : resolve_ho_q_chunk_tokens(S));
@@ -1410,17 +1381,11 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
 
     uint8_t* slab0 = ws.ho_slab0_base;
     void* kv_workspace = slab0;
-    __hip_bfloat16* k_hm_bf16 = reinterpret_cast<__hip_bfloat16*>(slab0 + ko.k_i8_off + slack_rt);
-    __hip_bfloat16* v_hm_bf16 = reinterpret_cast<__hip_bfloat16*>(slab0 + ko.v_t_fp8_off + slack_rt);
     __hip_bfloat16* q_super_bf16 = reinterpret_cast<__hip_bfloat16*>(slab0 + ko.kv_ws_false_end);
     __hip_bfloat16* kv_row_buf = reinterpret_cast<__hip_bfloat16*>(ws.ho_q_workspace);
 
     const bool cache_norm1_full = (ws.ho_norm1_q_i8 != nullptr && ws.ho_norm1_scale_f32 != nullptr);
-    const size_t ho_region0_end = std::max({
-        ko.k_i8_off + slack_rt + hm_stage_bytes,
-        ko.v_t_fp8_off + slack_rt + hm_stage_bytes,
-        ko.kv_ws_false_end + q_super_bytes
-    });
+    const size_t ho_region0_end = ko.kv_ws_false_end + q_super_bytes;
     const uintptr_t slab0_lo = reinterpret_cast<uintptr_t>(slab0);
     const uintptr_t act_tail_lo = cache_norm1_full
                                       ? reinterpret_cast<uintptr_t>(ws.ho_norm1_q_i8)
@@ -1435,6 +1400,16 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
     if (reinterpret_cast<uintptr_t>(kv_row_buf) + kv_row_bytes_need > slab1_end) {
         return false;
     }
+
+    kernels::SparkExecOpts base_opts = spark_opts ? *spark_opts : kernels::SparkExecOpts{};
+    if (base_opts.exact_stride_cap <= 0 && ws.exact_stride_cap > 0) {
+        base_opts.exact_stride_cap = ws.exact_stride_cap;
+    }
+    base_opts.reuse_exact_mask = false;
+    base_opts.kv_stats_aux_override = ws.ho_kv_stats_aux;
+    // Strictly H=1 single-head L3-locked Head-Outer: measured batching (H=4/8) regressed
+    // +6.3s..+8.0s by evicting single-head KV (38-54 MiB) out of 64 MiB L3.
+    base_opts.ho_head_batch = 1;
 
     // 1. Optional 1.00x Norm1 full cache into ho_norm1_q_i8 (Case 3 243f & <= ~205k tokens)
     if (cache_norm1_full) {
@@ -1479,52 +1454,42 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
         }
     };
 
-    // 2. Pass K (1.00x w_k): micro-chunked K GEMM -> head-major K-RMSNorm+RoPE+stats -> reduce -> 5-batch safe quant
+    // 2. Pass K (1.00x w_k): K3 Zero-HM-Staging micro-chunked K GEMM -> direct RMSNorm+RoPE+quant into kv_workspace
     for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
         const int32_t r0 = ci * kv_micro;
         const int32_t c_len = std::min(kv_micro, S - r0);
         const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
         const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
         run_proj_slice(w_k, l_k, r0, c_len, kv_row_buf);
-        kernels::launch_k_rmsnorm_rope_to_hm_and_stats_chunk(
+        kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
             kv_row_buf, static_cast<int64_t>(inner),
             k_norm_w_, cos_chunk, sin_chunk,
-            k_hm_bf16, hm_stride_rows, r0, c_len,
-            kv_workspace, H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
-            ci * slots_per_chunk, slots_per_chunk, compute_stream);
+            r0, c_len, S,
+            kv_workspace, ws.ho_kv_stats_aux,
+            H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+            /*write_k_blk_mean=*/use_spark,
+            /*is_first_chunk=*/(ci == 0),
+            compute_stream);
     }
-    kernels::launch_attn_kv_reduce_stats(kv_workspace, S, H, D, n_kv_chunks * slots_per_chunk, compute_stream);
-    kernels::launch_quant_k_hm_to_kv_ws(
-        k_hm_bf16, hm_stride_rows, kv_workspace, ws.ho_kv_stats_aux,
-        S, H, D, /*write_k_blk_mean=*/use_spark, compute_stream);
 
-    // 3. Pass V (1.00x w_v): micro-chunked V GEMM -> head-major V+stats -> reduce -> 5-batch safe quant
-    //    (k_i8 & k_scale strictly below v_t_fp8_off; k_blk_mean & v_blk_sum live in slab1 ho_kv_stats_aux)
+    // 3. Pass V (1.00x w_v): K3 Zero-HM-Staging micro-chunked V GEMM -> direct quant into kv_workspace
+    //    (k_blk_mean & v_blk_sum live in slab1 ho_kv_stats_aux)
     for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
         const int32_t r0 = ci * kv_micro;
         const int32_t c_len = std::min(kv_micro, S - r0);
         run_proj_slice(w_v, l_v, r0, c_len, kv_row_buf);
-        kernels::launch_v_to_hm_and_stats_chunk(
+        kernels::launch_v_direct_quant_chunk(
             kv_row_buf, static_cast<int64_t>(inner),
-            v_hm_bf16, hm_stride_rows, r0, c_len,
-            kv_workspace, H, D,
-            ci * slots_per_chunk, slots_per_chunk, compute_stream);
+            r0, c_len, S,
+            kv_workspace, ws.ho_kv_stats_aux,
+            H, D,
+            /*write_v_blk_sum=*/use_spark,
+            /*is_first_chunk=*/(ci == 0),
+            /*smooth_v=*/base_opts.smooth_v,
+            compute_stream);
     }
-    kernels::launch_attn_kv_reduce_stats(kv_workspace, S, H, D, n_kv_chunks * slots_per_chunk, compute_stream);
-    kernels::launch_quant_v_hm_to_kv_ws(
-        v_hm_bf16, hm_stride_rows, kv_workspace, ws.ho_kv_stats_aux,
-        S, H, D, /*write_v_blk_sum=*/use_spark, compute_stream);
 
-    // 4. Pass Q (1.00x w_q, 2 balanced super-chunks): w_q -> in-place Head-Outer L3 Attn -> OutProj + Res1
-    kernels::SparkExecOpts base_opts = spark_opts ? *spark_opts : kernels::SparkExecOpts{};
-    if (base_opts.exact_stride_cap <= 0 && ws.exact_stride_cap > 0) {
-        base_opts.exact_stride_cap = ws.exact_stride_cap;
-    }
-    base_opts.reuse_exact_mask = false;
-    base_opts.kv_stats_aux_override = ws.ho_kv_stats_aux;
-    // Strictly H=1 single-head L3-locked Head-Outer: measured batching (H=4/8) regressed
-    // +6.3s..+8.0s by evicting single-head KV (38-54 MiB) out of 64 MiB L3.
-    base_opts.ho_head_batch = 1;
+    // 4. Pass Q (1.00x w_q, balanced super-chunks): w_q -> in-place Head-Outer L3 Attn -> OutProj + Res1
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
     const int32_t lora_max_rows = (ws.lora_tmp_elems >= 128ull)
                                       ? static_cast<int32_t>((ws.lora_tmp_elems / 128ull) & ~size_t(127u))
@@ -2149,7 +2114,9 @@ bool H3DiTBlock::forward_body_chunked(
                 c_len, /*a_tiled=*/true, compute_stream,
                 /*a_preswizzled=*/fc1_w_.weight_preswizzled,
                 /*out_row_stride_elems=*/mid_stride,
-                /*interleaved_gate_up=*/fc1_interleaved_);
+                /*interleaved_gate_up=*/fc1_interleaved_,
+                /*d_runtime_m=*/nullptr,
+                /*nt_store_out=*/(chunk_s >= 16384));
             kernels::launch_convrot_quant_i8(
                 ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,

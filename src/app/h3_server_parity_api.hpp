@@ -106,6 +106,23 @@ public:
     ServerHttpResponse handle_post_plan(std::string_view json_body) const;
     ServerHttpResponse handle_post_render(std::string_view json_body);
     ServerHttpResponse handle_get_job(std::string_view job_id) const;
+    // v0.5.0 4-Wave Horizontal Daemon API: approve/reject preview & <8.0 GiB ref-counted pool watermark
+    ServerHttpResponse handle_post_wave_submit(std::string_view json_body);
+    ServerHttpResponse handle_post_job_approve(std::string_view job_id, std::string_view json_body);
+    ServerHttpResponse handle_post_job_reject(std::string_view job_id, std::string_view json_body);
+    ServerHttpResponse handle_get_wave_status() const;
+
+    struct WavePoolWatermarkStatus {
+        uint64_t static_cache_bytes = 0;         // <= 2.5 GiB
+        uint64_t dynamic_pool_bytes = 0;         // High watermark 5.2 GiB, hard cap 8.0 GiB
+        uint64_t dynamic_high_water_bytes = 5583457485ULL; // 5.2 GiB
+        uint64_t hard_cap_bytes = 8589934592ULL; // 8.0 GiB
+        size_t pending_shots = 0;                // Cap <= 60 shots
+        size_t approved_shots = 0;
+        size_t rejected_shots = 0;
+        bool backpressure_active = false;
+    };
+    WavePoolWatermarkStatus wave_pool_status() const;
 
     bool prepare_http_plan(
         std::string_view json_body,
@@ -127,11 +144,27 @@ private:
         const FullModeExecutionPlan& plan,
         const Tier1BridgeResult& bridge_res);
 
+    struct WaveShotRecord {
+        std::string shot_id;
+        std::string wave_state = "wave_a_pending"; // wave_a_pending|wave_b1_preview|approved|rejected|completed
+        std::string cond_path;
+        std::string b1_latent_path;
+        std::string preview_mp4_path;
+        std::string final_mp4_path;
+        uint64_t cond_bytes = 0;
+        uint64_t b1_bytes = 0;
+        int32_t cond_ref_count = 0;
+    };
+
     ServerParityApiConfig cfg_{};
     mutable std::mutex mu_;
     uint64_t next_job_seq_ = 1;
     std::deque<std::string> job_order_;
     std::unordered_map<std::string, ServerParityJobRecord> jobs_;
+    std::unordered_map<std::string, WaveShotRecord> wave_shots_;
+    std::unordered_map<std::string, int32_t> cond_ref_counts_;
+    std::unordered_map<std::string, uint64_t> cond_file_bytes_;
+    uint64_t static_cache_bytes_ = 0;
 };
 
 std::string serialize_capabilities_json(const ServerParityCapabilities& caps);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -602,16 +603,104 @@ bool build_spark_topk_schedule(
     return false;
 }
 
+bool validate_twopass_aspect_and_scale(
+    int32_t w1,
+    int32_t h1,
+    int32_t w2,
+    int32_t h2,
+    bool allow_aspect_stretch,
+    double max_ar_drift,
+    double* out_scale_w,
+    double* out_scale_h,
+    double* out_ar_drift,
+    std::string* err) {
+    if (out_scale_w != nullptr) *out_scale_w = 0.0;
+    if (out_scale_h != nullptr) *out_scale_h = 0.0;
+    if (out_ar_drift != nullptr) *out_ar_drift = 0.0;
+
+    if (w1 <= 0 || h1 <= 0 || w2 <= 0 || h2 <= 0) {
+        set_err(err, "twopass canvas dimensions must be positive");
+        return false;
+    }
+    if ((w1 % H3_CANVAS_MULTIPLE) != 0 || (h1 % H3_CANVAS_MULTIPLE) != 0 ||
+        (w2 % H3_CANVAS_MULTIPLE) != 0 || (h2 % H3_CANVAS_MULTIPLE) != 0) {
+        set_err(err, "twopass canvas dimensions must be 32-aligned (multiples of 32)");
+        return false;
+    }
+    if (!std::isfinite(max_ar_drift) || max_ar_drift < 0.0) {
+        set_err(err, "twopass max_aspect_ratio_drift must be finite and >= 0");
+        return false;
+    }
+
+    const double scale_w = static_cast<double>(w2) / static_cast<double>(w1);
+    const double scale_h = static_cast<double>(h2) / static_cast<double>(h1);
+    const double ar1 = static_cast<double>(w1) / static_cast<double>(h1);
+    const double ar2 = static_cast<double>(w2) / static_cast<double>(h2);
+    const double signed_drift = (ar2 / ar1) - 1.0;
+    const double ar_drift = std::abs(signed_drift);
+
+    if (out_scale_w != nullptr) *out_scale_w = scale_w;
+    if (out_scale_h != nullptr) *out_scale_h = scale_h;
+    if (out_ar_drift != nullptr) *out_ar_drift = ar_drift;
+
+    const int64_t w1_64 = static_cast<int64_t>(w1);
+    const int64_t h1_64 = static_cast<int64_t>(h1);
+    const int64_t w2_64 = static_cast<int64_t>(w2);
+    const int64_t h2_64 = static_cast<int64_t>(h2);
+    if (w2_64 < w1_64 || w2_64 > 4 * w1_64 || h2_64 < h1_64 || h2_64 > 4 * h1_64) {
+        char buf[256];
+        std::snprintf(
+            buf, sizeof(buf),
+            "twopass spatial scale out of supported [1.0x, 4.0x] range: %dx%d -> %dx%d (scale_w=%.3fx, scale_h=%.3fx)",
+            w1, h1, w2, h2, scale_w, scale_h);
+        set_err(err, buf);
+        return false;
+    }
+
+    if (!allow_aspect_stretch && ar_drift > max_ar_drift + 1e-9) {
+        char buf[384];
+        std::snprintf(
+            buf, sizeof(buf),
+            "twopass aspect-ratio drift %+.2f%% exceeds %.2f%% limit for %dx%d -> %dx%d; "
+            "for 1920x1088 recommend 1344x768 (+0.84%%) or 1280x736 (+1.47%%), or set allow_aspect_stretch=true",
+            signed_drift * 100.0, max_ar_drift * 100.0, w1, h1, w2, h2);
+        set_err(err, buf);
+        return false;
+    }
+    return true;
+}
+
 bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& s1, H3TwoPassPlan& out, std::string* err) {
     const auto& tp = bs.twopass;
-    int32_t w2 = tp.stage2_width > 0 ? tp.stage2_width : 2 * s1.aligned_width, h2 = tp.stage2_height > 0 ? tp.stage2_height : 2 * s1.aligned_height;
-    if (bs.mode == H3GenerationMode::H3Image || w2 != 2 * s1.aligned_width || h2 != 2 * s1.aligned_height || w2 % 32 != 0 || h2 % 32 != 0 || tp.stage2_steps <= 0 || tp.stage2_denoise <= 0.0f || tp.stage2_denoise > 1.0f) {
-        set_err(err, "invalid twopass canvas or schedule"); return false;
+    if (bs.mode == H3GenerationMode::H3Image) {
+        set_err(err, "twopass is not supported for H3Image mode");
+        return false;
+    }
+    if ((tp.stage2_width != 0 || tp.stage2_height != 0) &&
+        (tp.stage2_width <= 0 || tp.stage2_height <= 0)) {
+        set_err(err, "twopass requires both stage2_width and stage2_height to be positive when specified");
+        return false;
+    }
+    const int32_t w2 = tp.stage2_width > 0 ? tp.stage2_width : 2 * s1.aligned_width;
+    const int32_t h2 = tp.stage2_height > 0 ? tp.stage2_height : 2 * s1.aligned_height;
+    double scale_w = 0.0, scale_h = 0.0, ar_drift = 0.0;
+    if (!validate_twopass_aspect_and_scale(
+            s1.aligned_width, s1.aligned_height, w2, h2,
+            tp.allow_aspect_stretch, static_cast<double>(tp.max_aspect_ratio_drift),
+            &scale_w, &scale_h, &ar_drift, err)) {
+        return false;
+    }
+    if (tp.stage2_steps <= 0 || !std::isfinite(tp.stage2_denoise) ||
+        tp.stage2_denoise <= 0.0f || tp.stage2_denoise > 1.0f) {
+        set_err(err, "invalid twopass schedule");
+        return false;
     }
     for (const auto& l : tp.stage2_loras) if (contains_forbidden_quant_token(l.path)) { set_err(err, "forbidden stage2 lora"); return false; }
     if (!tp.upscaler_3d_path.empty() && contains_forbidden_quant_token(tp.upscaler_3d_path)) { set_err(err, "forbidden upscaler"); return false; }
     out = H3TwoPassPlan{};
-    out.stage1_width = s1.aligned_width; out.stage1_height = s1.aligned_height; out.stage2_width = w2; out.stage2_height = h2;
+    out.stage1_width = s1.aligned_width; out.stage1_height = s1.aligned_height;
+    out.stage2_width = w2; out.stage2_height = h2;
+    out.scale_w = scale_w; out.scale_h = scale_h; out.aspect_ratio_drift = ar_drift;
     out.stage1_video_latent_shape = s1.video_latent_shape; out.stage2_video_latent_shape = {1, 24, s1.temporal.video_latent_t, h2 / 16, w2 / 16};
     out.audio_latent_shape = s1.audio_latent_shape;
     out.stage1_seed = bs.seed; out.stage2_seed = tp.stage2_seed_override >= 0 ? tp.stage2_seed_override : (bs.seed + tp.stage2_seed_offset);
@@ -636,7 +725,25 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
         }
     }
     out.stage1_sigmas_v = s1.sigmas_v; out.stage1_sigmas_a = s1.sigmas_a; out.stage1_schedule = s1.schedule;
-    if (lower_trim(bs.solver) == "abm32") {
+    const std::string s2_solver = lower_trim(bs.solver);
+    if (s2_solver == "unipc") {
+        H3UniPcScheduleConfig ucfg{};
+        ucfg.steps = tp.stage2_steps;
+        ucfg.denoise = tp.stage2_denoise;
+        ucfg.shift_v = tp.stage2_shift_v;
+        ucfg.shift_a = tp.stage2_shift_a;
+        ucfg.gamma = bs.pass2_abm32_gamma;
+        ucfg.lock_audio = tp.stage2_lock_audio;
+        ucfg.use_pass2_curvature_grid = bs.pass2_curvature_grid;
+        ucfg.tvd_beta = bs.tvd_beta;
+        if (s2_cn_enabled && s2_cn_strength > 0.0f &&
+            s2_cn_end > 0.0f && s2_cn_end < 1.0f) {
+            ucfg.knot_pin_b_values.push_back(1.0f - s2_cn_end);
+        }
+        H3UniPcSchedule usched{};
+        if (!build_unipc_schedule(ucfg, usched, err)) return false;
+        out.stage2_sigmas_v = std::move(usched.sigmas_v);
+    } else if (s2_solver == "abm32") {
         H3Abm32ScheduleConfig acfg{};
         acfg.steps = tp.stage2_steps;
         acfg.denoise = tp.stage2_denoise;
@@ -656,16 +763,60 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
     }
     out.stage2_schedule = calc_sched(out.stage2_sigmas_v, tp.stage2_shift_v, tp.stage2_shift_a, tp.stage2_lock_audio, !s1.keyframes.empty() || !s1.ref_blocks.empty(), true);
     out.stage2_sigmas_a = out.stage2_schedule.sigmas_a;
-    out.handoff_cfg = {tp.stage2_seed_override, tp.stage2_seed_offset, tp.stage2_steps, tp.stage2_denoise, tp.stage2_shift_v, tp.stage2_shift_a, tp.stage2_dense_steps, tp.stage2_spark_topk, tp.stage2_lock_audio, std::to_string(std::min(w2, h2)) + "p", true, bs.layout_cfg};
-    const double s2_tokens = double(s1.temporal.video_latent_t) * (h2 / 32) * (w2 / 32);
-    // Long sequences (>96k tokens) use Q-chunked attention (16384-row chunks) + chunked MLP,
-    // bounding activation workspace growth to ~0.026 MiB/token instead of unchunked 0.08 MiB/token.
-    const double b2_act = (s2_tokens > 96000.0)
-        ? (1800.0 + s2_tokens * 0.026)
-        : (1024.0 + s2_tokens * 0.08);
-    // 2-slot INT8 ControlNet streaming adds ~900 MiB during Stage B2 when pass2 ControlNet is active
+    out.handoff_cfg = r9700::app::Stage2HandoffConfig{};
+    out.handoff_cfg.seed_override = tp.stage2_seed_override;
+    out.handoff_cfg.seed_offset = tp.stage2_seed_offset;
+    out.handoff_cfg.steps = tp.stage2_steps;
+    out.handoff_cfg.denoise = tp.stage2_denoise;
+    out.handoff_cfg.shift_v = tp.stage2_shift_v;
+    out.handoff_cfg.shift_a = tp.stage2_shift_a;
+    out.handoff_cfg.dense_steps = tp.stage2_dense_steps;
+    out.handoff_cfg.spark_topk = tp.stage2_spark_topk;
+    out.handoff_cfg.lock_audio = tp.stage2_lock_audio;
+    out.handoff_cfg.stage = std::to_string(std::min(w2, h2)) + "p";
+    out.handoff_cfg.enforce_2x_spatial = false;
+    out.handoff_cfg.min_spatial_scale = 1.0f;
+    out.handoff_cfg.max_spatial_scale = 4.0f;
+    out.handoff_cfg.max_aspect_ratio_drift = tp.max_aspect_ratio_drift;
+    out.handoff_cfg.allow_aspect_stretch = tp.allow_aspect_stretch;
+    out.handoff_cfg.layout_cfg = bs.layout_cfg;
+
+    constexpr double kLongSeqAttnThreshold = 48000.0;
+    const double s1_vid_tokens = double(s1.temporal.video_latent_t) * (s1.aligned_height / 32) * (s1.aligned_width / 32);
+    const double s2_vid_tokens = double(s1.temporal.video_latent_t) * (h2 / 32) * (w2 / 32);
+    const double extra_tokens = std::max(0.0, double(s1.pos_layout.packed.seq_len) - s1_vid_tokens);
+    const double s1_tokens = s1_vid_tokens + extra_tokens;
+    const double s2_tokens = s2_vid_tokens + extra_tokens;
+
+    // Long sequences (> kLongSeqAttnThreshold = 48000 tokens) use chunked Head-Outer (1.00x H=1)
+    // + chunked MLP, bounding marginal activation workspace growth to ~0.025 MiB/token.
+    // Lazy ControlNet embed stores compact F32 patches [N_vid, 196] (~0.0008 MiB/vid_token)
+    // instead of full BF16 [N_vid, 5376], keeping high-res B1 and P2-CN well under 29.5 GiB.
+    auto estimate_dit_act_mib = [](double total_tokens, double vid_tokens, bool cn_active) -> double {
+        const double base_act = (total_tokens > kLongSeqAttnThreshold)
+            ? (2200.0 + total_tokens * 0.025)
+            : (1024.0 + total_tokens * 0.068);
+        const double cn_patch_act = cn_active ? (64.0 + vid_tokens * 0.0008) : 0.0;
+        return base_act + cn_patch_act;
+    };
+
+    const bool s1_cn_vram = s1.controlnet_active && bs.controlnet.strength > 0.0f;
     const bool s2_cn_vram = s2_cn_enabled && s2_cn_strength > 0.0f;
+    const double b1_weights = 20500.0 + (s1_cn_vram ? 900.0 : 0.0);
+    const double b1_act = estimate_dit_act_mib(s1_tokens, s1_vid_tokens, s1_cn_vram);
+    const double c_weights = 22100.0;
+    const double c_act = 1600.0 + s1_tokens * 0.005 + s2_tokens * 0.012;
     const double b2_weights = 20500.0 + (s2_cn_vram ? 900.0 : 0.0);
+    const double b2_act = estimate_dit_act_mib(s2_tokens, s2_vid_tokens, s2_cn_vram);
+
+    std::vector<std::string> b1_load{"h3_dit_int8"};
+    std::vector<std::string> b1_res{"h3_dit_int8"};
+    std::vector<std::string> b1_evict{};
+    if (s1_cn_vram) {
+        b1_load.push_back("controlnet_int8_2slot");
+        b1_res.push_back("controlnet_int8_2slot");
+        b1_evict.push_back("controlnet_int8_2slot");
+    }
     std::vector<std::string> b2_load{};
     std::vector<std::string> b2_res{"h3_dit_int8"};
     std::vector<std::string> b2_evict{"h3_dit_int8"};
@@ -676,8 +827,8 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
     }
     out.vram_stages = {
         {H3PipelineStageId::StageA_EncodeCond, "StageA_EncodeCond", {"qwen3_vl", "vae_enc"}, {"qwen3_vl", "vae_enc"}, {"qwen3_vl", "vae_enc"}, 9200.0, 2200.0, 11400.0},
-        {H3PipelineStageId::StageB1_Pass1DiT, "StageB1_Pass1DiT", {"h3_dit_int8"}, {"h3_dit_int8"}, {}, 20500.0, 2400.0, 22900.0},
-        {H3PipelineStageId::StageC_LatentUpscale3D, "StageC_LatentUpscale3D", {"upscaler_3d"}, {"h3_dit_int8", "upscaler_3d"}, {"upscaler_3d"}, 22100.0, 1800.0, 23900.0},
+        {H3PipelineStageId::StageB1_Pass1DiT, "StageB1_Pass1DiT", std::move(b1_load), std::move(b1_res), std::move(b1_evict), b1_weights, b1_act, b1_weights + b1_act},
+        {H3PipelineStageId::StageC_LatentUpscale3D, "StageC_LatentUpscale3D", {"upscaler_3d"}, {"h3_dit_int8", "upscaler_3d"}, {"upscaler_3d"}, c_weights, c_act, c_weights + c_act},
         {H3PipelineStageId::StageB2_Pass2DiT, "StageB2_Pass2DiT", std::move(b2_load), std::move(b2_res), std::move(b2_evict), b2_weights, b2_act, b2_weights + b2_act},
         {H3PipelineStageId::StageD_DecodeMux, "StageD_DecodeMux", {"vit3d_vae_dec", "bigvgan"}, {"vit3d_vae_dec", "bigvgan"}, {"vit3d_vae_dec", "bigvgan"}, 2600.0, 4800.0, 7400.0},
     };
@@ -739,8 +890,8 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
     H3LayoutConfig lc = sp.layout_cfg.value_or(H3LayoutConfig{});
     if (sp.sink_decouple) lc.sink_decouple = true;
     const std::string solver_low = lower_trim(sp.solver);
-    if (solver_low != "euler" && solver_low != "abm32") {
-        set_err(err, "invalid solver '" + sp.solver + "' (expected euler|abm32)");
+    if (solver_low != "euler" && solver_low != "abm32" && solver_low != "unipc") {
+        set_err(err, "invalid solver '" + sp.solver + "' (expected euler|abm32|unipc)");
         return false;
     }
     if (!std::isfinite(sp.abm32_gamma) || sp.abm32_gamma <= 0.0f ||
@@ -771,7 +922,24 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
         if (!build_h3_multimodal_packed_layout(sp.neg_text_len, out.keyframes, out.ref_blocks, out.temporal.audio_latent_t, vsh, nl, lc, err)) return false;
         out.neg_layout = std::move(nl);
     }
-    if (solver_low == "abm32") {
+    if (solver_low == "unipc") {
+        H3UniPcScheduleConfig ucfg{};
+        ucfg.steps = sp.steps;
+        ucfg.denoise = sp.denoise;
+        ucfg.shift_v = sp.shift_v;
+        ucfg.shift_a = sp.shift_a;
+        ucfg.gamma = sp.abm32_gamma;
+        ucfg.lock_audio = lock_a;
+        ucfg.use_pass2_curvature_grid = false;
+        ucfg.tvd_beta = sp.tvd_beta;
+        if (sp.controlnet.enabled && sp.controlnet.strength > 0.0f &&
+            sp.controlnet.end_percent > 0.0f && sp.controlnet.end_percent < 1.0f) {
+            ucfg.knot_pin_b_values.push_back(1.0f - sp.controlnet.end_percent);
+        }
+        H3UniPcSchedule usched{};
+        if (!build_unipc_schedule(ucfg, usched, err)) return false;
+        out.sigmas_v = std::move(usched.sigmas_v);
+    } else if (solver_low == "abm32") {
         H3Abm32ScheduleConfig acfg{};
         acfg.steps = sp.steps;
         acfg.denoise = sp.denoise;

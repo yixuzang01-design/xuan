@@ -19,10 +19,21 @@ struct alignas(16) Half8 {
 struct alignas(16) BF16_8 {
     __hip_bfloat16 v[8];
 };
+struct alignas(8) Half4 {
+    __half v[4];
+};
+struct alignas(8) BF16_4 {
+    __hip_bfloat16 v[4];
+};
 static_assert(sizeof(Half8) == 16 && sizeof(BF16_8) == 16);
+static_assert(sizeof(Half4) == 8 && sizeof(BF16_4) == 8);
 
 inline bool is_aligned_16b(const void* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
+}
+
+inline bool is_aligned_8b(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 7ULL) == 0ULL;
 }
 
 __device__ __forceinline__ void lds_barrier_gfx12() {
@@ -844,6 +855,561 @@ void k_video_enc_check_isfinite_f32(
     }
 }
 
+// ============================================================================
+// v0.5.0 Wave 0: GPU uint8 [src_t, src_h, src_w, 3] center-crop + FP64-coord
+// align_corners=False bilinear resize + optional ImageNet norm -> batched NDHWC
+// ============================================================================
+
+__device__ __forceinline__ void eval_u8_bilinear_crop_pixel(
+    const uint8_t* __restrict__ src_thwc_u8,
+    int64_t frame_base_u8,
+    int32_t src_w,
+    int32_t crop_x0, int32_t crop_y0,
+    int32_t crop_w, int32_t crop_h,
+    int32_t dst_h, int32_t dst_w,
+    int32_t oy, int32_t ox,
+    bool apply_imagenet_norm,
+    float& out_r, float& out_g, float& out_b)
+{
+    if (oy < 0) oy = 0;
+    if (oy >= dst_h) oy = dst_h - 1;
+    if (ox < 0) ox = 0;
+    if (ox >= dst_w) ox = dst_w - 1;
+
+    const double scale_y = static_cast<double>(crop_h) / static_cast<double>(dst_h);
+    const double scale_x = static_cast<double>(crop_w) / static_cast<double>(dst_w);
+    const double max_y = static_cast<double>(crop_h - 1);
+    const double max_x = static_cast<double>(crop_w - 1);
+
+    double sy = (static_cast<double>(oy) + 0.5) * scale_y - 0.5;
+    if (sy < 0.0) sy = 0.0;
+    if (sy > max_y) sy = max_y;
+    const int32_t y0 = static_cast<int32_t>(floor(sy));
+    const int32_t y1 = (y0 + 1 < crop_h) ? (y0 + 1) : (crop_h - 1);
+    const float wy1 = static_cast<float>(sy - static_cast<double>(y0));
+    const float wy0 = 1.0f - wy1;
+
+    double sx = (static_cast<double>(ox) + 0.5) * scale_x - 0.5;
+    if (sx < 0.0) sx = 0.0;
+    if (sx > max_x) sx = max_x;
+    const int32_t x0 = static_cast<int32_t>(floor(sx));
+    const int32_t x1 = (x0 + 1 < crop_w) ? (x0 + 1) : (crop_w - 1);
+    const float wx1 = static_cast<float>(sx - static_cast<double>(x0));
+    const float wx0 = 1.0f - wx1;
+
+    const int64_t row0 = frame_base_u8 + static_cast<int64_t>(crop_y0 + y0) * src_w * 3;
+    const int64_t row1 = frame_base_u8 + static_cast<int64_t>(crop_y0 + y1) * src_w * 3;
+    const int64_t c0 = static_cast<int64_t>(crop_x0 + x0) * 3;
+    const int64_t c1 = static_cast<int64_t>(crop_x0 + x1) * 3;
+
+    const uint8_t* p00 = src_thwc_u8 + row0 + c0;
+    const uint8_t* p01 = src_thwc_u8 + row0 + c1;
+    const uint8_t* p10 = src_thwc_u8 + row1 + c0;
+    const uint8_t* p11 = src_thwc_u8 + row1 + c1;
+
+    const float w00 = wy0 * wx0;
+    const float w01 = wy0 * wx1;
+    const float w10 = wy1 * wx0;
+    const float w11 = wy1 * wx1;
+    constexpr float kInv255 = 1.0f / 255.0f;
+
+    float v0 = (w00 * (static_cast<float>(p00[0]) * kInv255) +
+                w01 * (static_cast<float>(p01[0]) * kInv255) +
+                w10 * (static_cast<float>(p10[0]) * kInv255) +
+                w11 * (static_cast<float>(p11[0]) * kInv255));
+    float v1 = (w00 * (static_cast<float>(p00[1]) * kInv255) +
+                w01 * (static_cast<float>(p01[1]) * kInv255) +
+                w10 * (static_cast<float>(p10[1]) * kInv255) +
+                w11 * (static_cast<float>(p11[1]) * kInv255));
+    float v2 = (w00 * (static_cast<float>(p00[2]) * kInv255) +
+                w01 * (static_cast<float>(p01[2]) * kInv255) +
+                w10 * (static_cast<float>(p10[2]) * kInv255) +
+                w11 * (static_cast<float>(p11[2]) * kInv255));
+
+    if (apply_imagenet_norm) {
+        v0 = (v0 - 0.485f) * (1.0f / 0.229f);
+        v1 = (v1 - 0.456f) * (1.0f / 0.224f);
+        v2 = (v2 - 0.406f) * (1.0f / 0.225f);
+    } else {
+        v0 = fmaf(v0, 2.0f, -1.0f);
+        v1 = fmaf(v1, 2.0f, -1.0f);
+        v2 = fmaf(v2, 2.0f, -1.0f);
+    }
+    out_r = v0;
+    out_g = v1;
+    out_b = v2;
+}
+
+template <bool IsBF16>
+__global__ __launch_bounds__(256)
+void k_video_enc_u8_bilinear_crop_to_ndhwc8_vec8(
+    const uint8_t* __restrict__ src_thwc_u8,
+    uint4* __restrict__ out_vec,
+    int32_t max_src_frame,
+    int32_t src_h, int32_t src_w,
+    int32_t crop_x0, int32_t crop_y0, int32_t crop_w, int32_t crop_h,
+    int32_t dst_h, int32_t dst_w,
+    int32_t t_start, int32_t t_len,
+    int32_t tile_y0, int32_t tile_x0,
+    const int32_t* __restrict__ d_tile_y0_list,
+    const int32_t* __restrict__ d_tile_x0_list,
+    int32_t tile_h, int32_t tile_w,
+    FastDivmod fd_tile_w,
+    bool apply_imagenet_norm)
+{
+    const int32_t b = static_cast<int32_t>(blockIdx.z);
+    const int32_t dt = static_cast<int32_t>(blockIdx.y);
+    const uint32_t sp = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t tile_hw = static_cast<uint32_t>(tile_h) * static_cast<uint32_t>(tile_w);
+    if (sp >= tile_hw) return;
+
+    uint32_t ly_u = 0u, lx_u = 0u;
+    fd_tile_w.divmod(sp, ly_u, lx_u);
+
+    const int32_t ty0 = (d_tile_y0_list != nullptr) ? d_tile_y0_list[b] : tile_y0;
+    const int32_t tx0 = (d_tile_x0_list != nullptr) ? d_tile_x0_list[b] : tile_x0;
+    const int32_t oy = ty0 + static_cast<int32_t>(ly_u);
+    const int32_t ox = tx0 + static_cast<int32_t>(lx_u);
+
+    int32_t f = t_start + dt;
+    if (f < 0) f = 0;
+    if (f > max_src_frame) f = max_src_frame;
+    const int64_t frame_base_u8 = static_cast<int64_t>(f) * src_h * src_w * 3;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
+    eval_u8_bilinear_crop_pixel(
+        src_thwc_u8, frame_base_u8, src_w,
+        crop_x0, crop_y0, crop_w, crop_h,
+        dst_h, dst_w, oy, ox, apply_imagenet_norm,
+        v0, v1, v2);
+
+    const int64_t out_sp = (static_cast<int64_t>(b) * t_len + dt) * static_cast<int64_t>(tile_hw) + static_cast<int64_t>(sp);
+    if constexpr (IsBF16) {
+        BF16_8 o{};
+        o.v[0] = __float2bfloat16(v0);
+        o.v[1] = __float2bfloat16(v1);
+        o.v[2] = __float2bfloat16(v2);
+        const __hip_bfloat16 z = __float2bfloat16(0.0f);
+        o.v[3] = z; o.v[4] = z; o.v[5] = z; o.v[6] = z; o.v[7] = z;
+        out_vec[out_sp] = __builtin_bit_cast(uint4, o);
+    } else {
+        Half8 o{};
+        o.v[0] = __float2half(v0);
+        o.v[1] = __float2half(v1);
+        o.v[2] = __float2half(v2);
+        const __half z = __float2half(0.0f);
+        o.v[3] = z; o.v[4] = z; o.v[5] = z; o.v[6] = z; o.v[7] = z;
+        out_vec[out_sp] = __builtin_bit_cast(uint4, o);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_video_enc_u8_bilinear_crop_to_ndhwc_generic(
+    const uint8_t* __restrict__ src_thwc_u8,
+    void* __restrict__ out_ndhwc,
+    DType out_dtype,
+    int32_t max_src_frame,
+    int32_t src_h, int32_t src_w,
+    int32_t crop_x0, int32_t crop_y0, int32_t crop_w, int32_t crop_h,
+    int32_t dst_h, int32_t dst_w,
+    int32_t t_start, int32_t t_len,
+    int32_t tile_y0, int32_t tile_x0,
+    const int32_t* __restrict__ d_tile_y0_list,
+    const int32_t* __restrict__ d_tile_x0_list,
+    int32_t tile_h, int32_t tile_w,
+    int32_t out_channels,
+    FastDivmod fd_tile_w,
+    bool apply_imagenet_norm)
+{
+    const int32_t b = static_cast<int32_t>(blockIdx.z);
+    const int32_t dt = static_cast<int32_t>(blockIdx.y);
+    const uint32_t sp = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t tile_hw = static_cast<uint32_t>(tile_h) * static_cast<uint32_t>(tile_w);
+    if (sp >= tile_hw) return;
+
+    uint32_t ly_u = 0u, lx_u = 0u;
+    fd_tile_w.divmod(sp, ly_u, lx_u);
+
+    const int32_t ty0 = (d_tile_y0_list != nullptr) ? d_tile_y0_list[b] : tile_y0;
+    const int32_t tx0 = (d_tile_x0_list != nullptr) ? d_tile_x0_list[b] : tile_x0;
+    const int32_t oy = ty0 + static_cast<int32_t>(ly_u);
+    const int32_t ox = tx0 + static_cast<int32_t>(lx_u);
+
+    int32_t f = t_start + dt;
+    if (f < 0) f = 0;
+    if (f > max_src_frame) f = max_src_frame;
+    const int64_t frame_base_u8 = static_cast<int64_t>(f) * src_h * src_w * 3;
+
+    float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f;
+    eval_u8_bilinear_crop_pixel(
+        src_thwc_u8, frame_base_u8, src_w,
+        crop_x0, crop_y0, crop_w, crop_h,
+        dst_h, dst_w, oy, ox, apply_imagenet_norm,
+        v0, v1, v2);
+
+    const int64_t out_base = ((static_cast<int64_t>(b) * t_len + dt) * static_cast<int64_t>(tile_hw) + static_cast<int64_t>(sp)) * out_channels;
+    store_elem_from_f32(out_ndhwc, out_dtype, out_base + 0, v0);
+    if (out_channels > 1) store_elem_from_f32(out_ndhwc, out_dtype, out_base + 1, v1);
+    if (out_channels > 2) store_elem_from_f32(out_ndhwc, out_dtype, out_base + 2, v2);
+    for (int32_t c = 3; c < out_channels; ++c) {
+        store_elem_from_f32(out_ndhwc, out_dtype, out_base + c, 0.0f);
+    }
+}
+
+// ============================================================================
+// v0.5.0 Wave 0: 2-Pass Fused Batched Temporal GroupNorm + SiLU (NDHWC)
+// Supports 128-bit vec8 (cpg % 8 == 0), 64-bit vec4 (cpg % 4 == 0, e.g. C=128 G=32),
+// and scalar fallback, with single-CTA Pass 1 stats when total_btg >= 64.
+// ============================================================================
+
+template <bool IsBF16>
+__global__ __launch_bounds__(256)
+void k_video_enc_temporal_gn_stats_1cta_ndhwc_vec8(
+    const uint4* __restrict__ x_vec,
+    float* __restrict__ out_mean_tg,
+    float* __restrict__ out_rstd_tg,
+    int32_t total_btg,
+    int64_t hw,
+    int32_t c_vec,
+    int32_t cpg_vec,
+    int64_t elems_per_group,
+    float eps,
+    FastDivmod fd_num_groups,
+    FastDivmod fd_cpg_vec)
+{
+    __shared__ float lds_sum[8];
+    __shared__ float lds_sq[8];
+
+    const int32_t btg = static_cast<int32_t>(blockIdx.x);
+    if (btg >= total_btg) return;
+    uint32_t bt_u = 0u, g_u = 0u;
+    fd_num_groups.divmod(static_cast<uint32_t>(btg), bt_u, g_u);
+    const int32_t c_base_vec = static_cast<int32_t>(g_u) * cpg_vec;
+
+    const int64_t group_vecs = hw * cpg_vec;
+    const int64_t frame_base_vec = static_cast<int64_t>(bt_u) * hw * c_vec;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (int64_t i = tid; i < group_vecs; i += 256) {
+        uint32_t sp_u = 0u, cov_u = 0u;
+        fd_cpg_vec.divmod(static_cast<uint32_t>(i), sp_u, cov_u);
+        const int64_t off = frame_base_vec + static_cast<int64_t>(sp_u) * c_vec + c_base_vec + static_cast<int32_t>(cov_u);
+        if constexpr (IsBF16) {
+            const BF16_8 xv = __builtin_bit_cast(BF16_8, x_vec[off]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float v = __bfloat162float(xv.v[k]);
+                sum += v;
+                sq = fmaf(v, v, sq);
+            }
+        } else {
+            const Half8 xv = __builtin_bit_cast(Half8, x_vec[off]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float v = __half2float(xv.v[k]);
+                sum += v;
+                sq = fmaf(v, v, sq);
+            }
+        }
+    }
+
+    sum = wave32_sum(sum);
+    sq = wave32_sum(sq);
+    if ((tid & 31) == 0) {
+        lds_sum[tid >> 5] = sum;
+        lds_sq[tid >> 5] = sq;
+    }
+    lds_barrier_gfx12();
+
+    if (tid == 0) {
+        double total_s = 0.0;
+        double total_q = 0.0;
+        #pragma unroll
+        for (int wv = 0; wv < 8; ++wv) {
+            total_s += static_cast<double>(lds_sum[wv]);
+            total_q += static_cast<double>(lds_sq[wv]);
+        }
+        const double inv_n = 1.0 / static_cast<double>(elems_per_group);
+        const double mean = total_s * inv_n;
+        const double var_raw = total_q * inv_n - mean * mean;
+        const double var = var_raw > 0.0 ? var_raw : 0.0;
+        out_mean_tg[btg] = static_cast<float>(mean);
+        out_rstd_tg[btg] = rsqrtf(static_cast<float>(var) + eps);
+    }
+}
+
+template <bool IsBF16>
+__global__ __launch_bounds__(256)
+void k_video_enc_temporal_gn_stats_1cta_ndhwc_vec4(
+    const uint2* __restrict__ x_vec4,
+    float* __restrict__ out_mean_tg,
+    float* __restrict__ out_rstd_tg,
+    int32_t total_btg,
+    int64_t hw,
+    int32_t c_vec4,
+    int32_t cpg_vec4,
+    int64_t elems_per_group,
+    float eps,
+    FastDivmod fd_num_groups,
+    FastDivmod fd_cpg_vec4)
+{
+    __shared__ float lds_sum[8];
+    __shared__ float lds_sq[8];
+
+    const int32_t btg = static_cast<int32_t>(blockIdx.x);
+    if (btg >= total_btg) return;
+    uint32_t bt_u = 0u, g_u = 0u;
+    fd_num_groups.divmod(static_cast<uint32_t>(btg), bt_u, g_u);
+    const int32_t c_base_vec4 = static_cast<int32_t>(g_u) * cpg_vec4;
+
+    const int64_t group_vecs = hw * cpg_vec4;
+    const int64_t frame_base_vec = static_cast<int64_t>(bt_u) * hw * c_vec4;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (int64_t i = tid; i < group_vecs; i += 256) {
+        uint32_t sp_u = 0u, cov_u = 0u;
+        fd_cpg_vec4.divmod(static_cast<uint32_t>(i), sp_u, cov_u);
+        const int64_t off = frame_base_vec + static_cast<int64_t>(sp_u) * c_vec4 + c_base_vec4 + static_cast<int32_t>(cov_u);
+        if constexpr (IsBF16) {
+            const BF16_4 xv = __builtin_bit_cast(BF16_4, x_vec4[off]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = __bfloat162float(xv.v[k]);
+                sum += v;
+                sq = fmaf(v, v, sq);
+            }
+        } else {
+            const Half4 xv = __builtin_bit_cast(Half4, x_vec4[off]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = __half2float(xv.v[k]);
+                sum += v;
+                sq = fmaf(v, v, sq);
+            }
+        }
+    }
+
+    sum = wave32_sum(sum);
+    sq = wave32_sum(sq);
+    if ((tid & 31) == 0) {
+        lds_sum[tid >> 5] = sum;
+        lds_sq[tid >> 5] = sq;
+    }
+    lds_barrier_gfx12();
+
+    if (tid == 0) {
+        double total_s = 0.0;
+        double total_q = 0.0;
+        #pragma unroll
+        for (int wv = 0; wv < 8; ++wv) {
+            total_s += static_cast<double>(lds_sum[wv]);
+            total_q += static_cast<double>(lds_sq[wv]);
+        }
+        const double inv_n = 1.0 / static_cast<double>(elems_per_group);
+        const double mean = total_s * inv_n;
+        const double var_raw = total_q * inv_n - mean * mean;
+        const double var = var_raw > 0.0 ? var_raw : 0.0;
+        out_mean_tg[btg] = static_cast<float>(mean);
+        out_rstd_tg[btg] = rsqrtf(static_cast<float>(var) + eps);
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_video_enc_temporal_gn_stats_1cta_ndhwc_scalar(
+    const void* __restrict__ x_ndhwc,
+    DType x_dtype,
+    float* __restrict__ out_mean_tg,
+    float* __restrict__ out_rstd_tg,
+    int32_t total_btg,
+    int64_t hw,
+    int32_t channels,
+    int32_t num_groups,
+    float eps)
+{
+    __shared__ float lds_sum[8];
+    __shared__ float lds_sq[8];
+
+    const int32_t btg = static_cast<int32_t>(blockIdx.x);
+    if (btg >= total_btg) return;
+    const int32_t bt = btg / num_groups;
+    const int32_t g = btg % num_groups;
+    const int32_t cpg = channels / num_groups;
+    const int32_t c_base = g * cpg;
+
+    const int64_t group_elems = hw * cpg;
+    const int64_t frame_base = static_cast<int64_t>(bt) * hw * channels;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (int64_t i = tid; i < group_elems; i += 256) {
+        const int64_t sp = i / cpg;
+        const int32_t co = static_cast<int32_t>(i % cpg);
+        const float v = load_elem_f32(x_ndhwc, x_dtype, frame_base + sp * channels + c_base + co);
+        sum += v;
+        sq = fmaf(v, v, sq);
+    }
+
+    sum = wave32_sum(sum);
+    sq = wave32_sum(sq);
+    if ((tid & 31) == 0) {
+        lds_sum[tid >> 5] = sum;
+        lds_sq[tid >> 5] = sq;
+    }
+    lds_barrier_gfx12();
+
+    if (tid == 0) {
+        double total_s = 0.0;
+        double total_q = 0.0;
+        #pragma unroll
+        for (int wv = 0; wv < 8; ++wv) {
+            total_s += static_cast<double>(lds_sum[wv]);
+            total_q += static_cast<double>(lds_sq[wv]);
+        }
+        const double inv_n = 1.0 / static_cast<double>(group_elems);
+        const double mean = total_s * inv_n;
+        const double var_raw = total_q * inv_n - mean * mean;
+        const double var = var_raw > 0.0 ? var_raw : 0.0;
+        out_mean_tg[btg] = static_cast<float>(mean);
+        out_rstd_tg[btg] = rsqrtf(static_cast<float>(var) + eps);
+    }
+}
+
+template <bool IsBF16>
+__global__ __launch_bounds__(256)
+void k_video_enc_temporal_gn_partial_ndhwc_vec4(
+    const uint2* __restrict__ x_vec4,
+    float* __restrict__ partial_sum,
+    float* __restrict__ partial_sq,
+    int32_t bt_dim,
+    int64_t hw,
+    int32_t c_vec4,
+    int32_t num_groups,
+    int32_t cpg_vec4,
+    int32_t num_chunks,
+    FastDivmod fd_num_groups,
+    FastDivmod fd_cpg_vec4)
+{
+    __shared__ float lds_sum[8];
+    __shared__ float lds_sq[8];
+
+    const int32_t tg = static_cast<int32_t>(blockIdx.y);
+    if (tg >= bt_dim * num_groups) return;
+    uint32_t bt_u = 0u, g_u = 0u;
+    fd_num_groups.divmod(static_cast<uint32_t>(tg), bt_u, g_u);
+    const int32_t c_base_vec4 = static_cast<int32_t>(g_u) * cpg_vec4;
+
+    const int64_t group_vecs = hw * cpg_vec4;
+    const int64_t frame_base_vec = static_cast<int64_t>(bt_u) * hw * c_vec4;
+    const int64_t stride = static_cast<int64_t>(num_chunks) * 256;
+    const int64_t start = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+
+    float sum = 0.0f;
+    float sq = 0.0f;
+    for (int64_t i = start; i < group_vecs; i += stride) {
+        uint32_t sp_u = 0u, cov_u = 0u;
+        fd_cpg_vec4.divmod(static_cast<uint32_t>(i), sp_u, cov_u);
+        const int64_t off = frame_base_vec + static_cast<int64_t>(sp_u) * c_vec4 + c_base_vec4 + static_cast<int32_t>(cov_u);
+        if constexpr (IsBF16) {
+            const BF16_4 xv = __builtin_bit_cast(BF16_4, x_vec4[off]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = __bfloat162float(xv.v[k]);
+                sum += v;
+                sq = fmaf(v, v, sq);
+            }
+        } else {
+            const Half4 xv = __builtin_bit_cast(Half4, x_vec4[off]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float v = __half2float(xv.v[k]);
+                sum += v;
+                sq = fmaf(v, v, sq);
+            }
+        }
+    }
+
+    sum = wave32_sum(sum);
+    sq = wave32_sum(sq);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        lds_sum[tid >> 5] = sum;
+        lds_sq[tid >> 5] = sq;
+    }
+    lds_barrier_gfx12();
+
+    if (tid == 0) {
+        float b_sum = 0.0f;
+        float b_sq = 0.0f;
+        #pragma unroll
+        for (int32_t wv = 0; wv < 8; ++wv) {
+            b_sum += lds_sum[wv];
+            b_sq += lds_sq[wv];
+        }
+        const int64_t out_idx = static_cast<int64_t>(tg) * num_chunks + blockIdx.x;
+        partial_sum[out_idx] = b_sum;
+        partial_sq[out_idx] = b_sq;
+    }
+}
+
+template <bool IsBF16>
+__global__ __launch_bounds__(256)
+void k_video_enc_temporal_gn_silu_ndhwc_vec4(
+    const uint2* __restrict__ x_vec4,
+    const float4* __restrict__ gamma_f4,
+    const float4* __restrict__ beta_f4,
+    const float* __restrict__ mean_tg,
+    const float* __restrict__ rstd_tg,
+    uint2* __restrict__ y_vec4,
+    uint32_t frame_vecs4,
+    int32_t num_groups,
+    FastDivmod fd_c_vec4,
+    FastDivmod fd_cpg_vec4)
+{
+    const uint32_t bt = blockIdx.y;
+    const uint32_t local_v = blockIdx.x * 256u + threadIdx.x;
+    if (local_v >= frame_vecs4) return;
+
+    uint32_t sp_unused = 0u, cv = 0u;
+    fd_c_vec4.divmod(local_v, sp_unused, cv);
+    uint32_t g = 0u, cg_unused = 0u;
+    fd_cpg_vec4.divmod(cv, g, cg_unused);
+
+    const int32_t btg = static_cast<int32_t>(bt) * num_groups + static_cast<int32_t>(g);
+    const float mean = mean_tg[btg];
+    const float rstd = rstd_tg[btg];
+
+    const float4 g0 = gamma_f4[cv];
+    const float4 b0 = beta_f4[cv];
+    const float ga[4] = {g0.x, g0.y, g0.z, g0.w};
+    const float ba[4] = {b0.x, b0.y, b0.z, b0.w};
+
+    const int64_t vec_off = static_cast<int64_t>(bt) * static_cast<int64_t>(frame_vecs4) + static_cast<int64_t>(local_v);
+    if constexpr (IsBF16) {
+        const BF16_4 xv = __builtin_bit_cast(BF16_4, x_vec4[vec_off]);
+        BF16_4 yv{};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float nv = fmaf((__bfloat162float(xv.v[i]) - mean) * rstd, ga[i], ba[i]);
+            yv.v[i] = __float2bfloat16(fast_silu(nv));
+        }
+        y_vec4[vec_off] = __builtin_bit_cast(uint2, yv);
+    } else {
+        const Half4 xv = __builtin_bit_cast(Half4, x_vec4[vec_off]);
+        Half4 yv{};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float nv = fmaf((__half2float(xv.v[i]) - mean) * rstd, ga[i], ba[i]);
+            yv.v[i] = __float2half(fast_silu(nv));
+        }
+        y_vec4[vec_off] = __builtin_bit_cast(uint2, yv);
+    }
+}
+
 } // namespace
 
 void launch_video_enc_repack_weight_oikdhw_to_ok(
@@ -1271,6 +1837,306 @@ void launch_video_enc_check_isfinite_f32(
         k_video_enc_check_isfinite_f32,
         dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream,
         data_f32, numel, nonfinite_flag);
+}
+
+void launch_video_enc_u8_bilinear_crop_to_ndhwc(
+    const uint8_t* src_thwc_u8,
+    void* out_ndhwc,
+    DType out_dtype,
+    int32_t src_t, int32_t src_h, int32_t src_w,
+    int32_t crop_x0, int32_t crop_y0, int32_t crop_w, int32_t crop_h,
+    int32_t target_frames, int32_t dst_h, int32_t dst_w,
+    int32_t t_start, int32_t t_len,
+    int32_t tile_y0, int32_t tile_x0,
+    const int32_t* d_tile_y0_list,
+    const int32_t* d_tile_x0_list,
+    int32_t batch_tiles,
+    int32_t tile_h, int32_t tile_w,
+    int32_t out_channels_pad,
+    bool apply_imagenet_norm,
+    hipStream_t stream)
+{
+    if (!src_thwc_u8 || !out_ndhwc) return;
+    if (src_t <= 0 || src_h <= 0 || src_w <= 0) return;
+    if (crop_w <= 0 || crop_h <= 0 || dst_h <= 0 || dst_w <= 0) return;
+    if (t_len <= 0 || tile_h <= 0 || tile_w <= 0) return;
+
+    const int32_t eff_batch = (d_tile_y0_list != nullptr && d_tile_x0_list != nullptr && batch_tiles > 0)
+        ? batch_tiles : 1;
+    const int32_t eff_out_ch = (out_channels_pad > 3) ? out_channels_pad : 3;
+    const int32_t max_src_frame = (target_frames > 0 && target_frames < src_t)
+        ? (target_frames - 1) : (src_t - 1);
+
+    const uint32_t tile_hw = static_cast<uint32_t>(tile_h) * static_cast<uint32_t>(tile_w);
+    const uint32_t gx = (tile_hw + 255u) / 256u;
+    const dim3 grid(gx, static_cast<uint32_t>(t_len), static_cast<uint32_t>(eff_batch));
+    const dim3 block(256, 1, 1);
+    const FastDivmod fd_tile_w = FastDivmod::make(static_cast<uint32_t>(tile_w));
+
+    if (eff_out_ch == 8 && (out_dtype == DType::F16 || out_dtype == DType::BF16) && is_aligned_16b(out_ndhwc)) {
+        if (out_dtype == DType::BF16) {
+            hipLaunchKernelGGL(
+                (k_video_enc_u8_bilinear_crop_to_ndhwc8_vec8<true>),
+                grid, block, 0, stream,
+                src_thwc_u8, reinterpret_cast<uint4*>(out_ndhwc),
+                max_src_frame, src_h, src_w,
+                crop_x0, crop_y0, crop_w, crop_h,
+                dst_h, dst_w, t_start, t_len,
+                tile_y0, tile_x0, d_tile_y0_list, d_tile_x0_list,
+                tile_h, tile_w, fd_tile_w, apply_imagenet_norm);
+        } else {
+            hipLaunchKernelGGL(
+                (k_video_enc_u8_bilinear_crop_to_ndhwc8_vec8<false>),
+                grid, block, 0, stream,
+                src_thwc_u8, reinterpret_cast<uint4*>(out_ndhwc),
+                max_src_frame, src_h, src_w,
+                crop_x0, crop_y0, crop_w, crop_h,
+                dst_h, dst_w, t_start, t_len,
+                tile_y0, tile_x0, d_tile_y0_list, d_tile_x0_list,
+                tile_h, tile_w, fd_tile_w, apply_imagenet_norm);
+        }
+        return;
+    }
+
+    hipLaunchKernelGGL(
+        k_video_enc_u8_bilinear_crop_to_ndhwc_generic,
+        grid, block, 0, stream,
+        src_thwc_u8, out_ndhwc, out_dtype,
+        max_src_frame, src_h, src_w,
+        crop_x0, crop_y0, crop_w, crop_h,
+        dst_h, dst_w, t_start, t_len,
+        tile_y0, tile_x0, d_tile_y0_list, d_tile_x0_list,
+        tile_h, tile_w, eff_out_ch, fd_tile_w, apply_imagenet_norm);
+}
+
+void launch_video_enc_temporal_groupnorm_silu_2pass_ndhwc(
+    const void* x_ndhwc,
+    DType x_dtype,
+    const float* gamma_f32,
+    const float* beta_f32,
+    float* partial_scratch,
+    float* mean_tg,
+    float* rstd_tg,
+    void* y_ndhwc,
+    DType y_dtype,
+    int32_t batch_tiles,
+    int32_t t,
+    int32_t h,
+    int32_t w,
+    int32_t channels,
+    int32_t num_groups,
+    float eps,
+    hipStream_t stream)
+{
+    if (!x_ndhwc || !gamma_f32 || !beta_f32 || !mean_tg || !rstd_tg || !y_ndhwc) return;
+    if (batch_tiles <= 0 || t <= 0 || h <= 0 || w <= 0 || channels <= 0 || num_groups <= 0) return;
+    if ((channels % num_groups) != 0) return;
+
+    const int32_t bt_dim = batch_tiles * t;
+    const int32_t cpg = channels / num_groups;
+    const int64_t hw = static_cast<int64_t>(h) * w;
+    const int64_t group_elems = hw * cpg;
+    const int32_t total_btg = bt_dim * num_groups;
+    const FastDivmod fd_ng = FastDivmod::make(static_cast<uint32_t>(num_groups));
+
+    const bool can_vec8_in = (x_dtype == DType::F16 || x_dtype == DType::BF16) &&
+                             ((channels & 7) == 0) && ((cpg & 7) == 0) &&
+                             is_aligned_16b(x_ndhwc) &&
+                             ((hw * (cpg >> 3)) <= 0x7FFFFFFFLL);
+    const bool can_vec4_in = !can_vec8_in &&
+                             (x_dtype == DType::F16 || x_dtype == DType::BF16) &&
+                             ((channels & 3) == 0) && ((cpg & 3) == 0) &&
+                             is_aligned_8b(x_ndhwc) &&
+                             ((hw * (cpg >> 2)) <= 0x7FFFFFFFLL);
+
+    // Pass 1: Compute per-(b, t, g) mean and rstd.
+    // Use single-CTA per (b, t, g) whenever total_btg >= 64 (saturates all 64 CUs on R9700 with true 2-pass launch)
+    // or when partial_scratch is unavailable / spatial group is small.
+    if (can_vec8_in) {
+        const int32_t c_vec = channels >> 3;
+        const int32_t cpg_vec = cpg >> 3;
+        const int64_t group_vecs = hw * cpg_vec;
+        const FastDivmod fd_cpg_vec = FastDivmod::make(static_cast<uint32_t>(cpg_vec));
+        if (total_btg >= 64 || !partial_scratch || group_vecs <= 4096) {
+            if (x_dtype == DType::BF16) {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_stats_1cta_ndhwc_vec8<true>),
+                    dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint4*>(x_ndhwc), mean_tg, rstd_tg,
+                    total_btg, hw, c_vec, cpg_vec, group_elems, eps, fd_ng, fd_cpg_vec);
+            } else {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_stats_1cta_ndhwc_vec8<false>),
+                    dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint4*>(x_ndhwc), mean_tg, rstd_tg,
+                    total_btg, hw, c_vec, cpg_vec, group_elems, eps, fd_ng, fd_cpg_vec);
+            }
+        } else {
+            float* partial_sum = partial_scratch;
+            float* partial_sq = partial_scratch + static_cast<size_t>(total_btg) * kMaxGnSpatialChunks;
+            const int32_t needed_chunks = static_cast<int32_t>((group_vecs + 255) / 256);
+            const int32_t num_chunks = std::clamp(needed_chunks, 1, kMaxGnSpatialChunks);
+            if (x_dtype == DType::BF16) {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_partial_ndhwc_vec8<true>),
+                    dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(total_btg), 1),
+                    dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint4*>(x_ndhwc), partial_sum, partial_sq,
+                    bt_dim, hw, c_vec, num_groups, cpg_vec, num_chunks, fd_ng, fd_cpg_vec);
+            } else {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_partial_ndhwc_vec8<false>),
+                    dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(total_btg), 1),
+                    dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint4*>(x_ndhwc), partial_sum, partial_sq,
+                    bt_dim, hw, c_vec, num_groups, cpg_vec, num_chunks, fd_ng, fd_cpg_vec);
+            }
+            hipLaunchKernelGGL(
+                k_video_enc_temporal_gn_finalize,
+                dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(64, 1, 1), 0, stream,
+                partial_sum, partial_sq, mean_tg, rstd_tg, total_btg, num_chunks, group_elems, eps);
+        }
+    } else if (can_vec4_in) {
+        const int32_t c_vec4 = channels >> 2;
+        const int32_t cpg_vec4 = cpg >> 2;
+        const int64_t group_vecs = hw * cpg_vec4;
+        const FastDivmod fd_cpg_vec4 = FastDivmod::make(static_cast<uint32_t>(cpg_vec4));
+        if (total_btg >= 64 || !partial_scratch || group_vecs <= 4096) {
+            if (x_dtype == DType::BF16) {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_stats_1cta_ndhwc_vec4<true>),
+                    dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint2*>(x_ndhwc), mean_tg, rstd_tg,
+                    total_btg, hw, c_vec4, cpg_vec4, group_elems, eps, fd_ng, fd_cpg_vec4);
+            } else {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_stats_1cta_ndhwc_vec4<false>),
+                    dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint2*>(x_ndhwc), mean_tg, rstd_tg,
+                    total_btg, hw, c_vec4, cpg_vec4, group_elems, eps, fd_ng, fd_cpg_vec4);
+            }
+        } else {
+            float* partial_sum = partial_scratch;
+            float* partial_sq = partial_scratch + static_cast<size_t>(total_btg) * kMaxGnSpatialChunks;
+            const int32_t needed_chunks = static_cast<int32_t>((group_vecs + 255) / 256);
+            const int32_t num_chunks = std::clamp(needed_chunks, 1, kMaxGnSpatialChunks);
+            if (x_dtype == DType::BF16) {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_partial_ndhwc_vec4<true>),
+                    dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(total_btg), 1),
+                    dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint2*>(x_ndhwc), partial_sum, partial_sq,
+                    bt_dim, hw, c_vec4, num_groups, cpg_vec4, num_chunks, fd_ng, fd_cpg_vec4);
+            } else {
+                hipLaunchKernelGGL(
+                    (k_video_enc_temporal_gn_partial_ndhwc_vec4<false>),
+                    dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(total_btg), 1),
+                    dim3(256, 1, 1), 0, stream,
+                    reinterpret_cast<const uint2*>(x_ndhwc), partial_sum, partial_sq,
+                    bt_dim, hw, c_vec4, num_groups, cpg_vec4, num_chunks, fd_ng, fd_cpg_vec4);
+            }
+            hipLaunchKernelGGL(
+                k_video_enc_temporal_gn_finalize,
+                dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(64, 1, 1), 0, stream,
+                partial_sum, partial_sq, mean_tg, rstd_tg, total_btg, num_chunks, group_elems, eps);
+        }
+    } else {
+        if (total_btg >= 64 || !partial_scratch || group_elems <= 4096) {
+            hipLaunchKernelGGL(
+                k_video_enc_temporal_gn_stats_1cta_ndhwc_scalar,
+                dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(256, 1, 1), 0, stream,
+                x_ndhwc, x_dtype, mean_tg, rstd_tg, total_btg, hw, channels, num_groups, eps);
+        } else {
+            float* partial_sum = partial_scratch;
+            float* partial_sq = partial_scratch + static_cast<size_t>(total_btg) * kMaxGnSpatialChunks;
+            const int32_t needed_chunks = static_cast<int32_t>((group_elems + 255) / 256);
+            const int32_t num_chunks = std::clamp(needed_chunks, 1, kMaxGnSpatialChunks);
+            hipLaunchKernelGGL(
+                k_video_enc_temporal_gn_partial_ndhwc,
+                dim3(static_cast<uint32_t>(num_chunks), static_cast<uint32_t>(total_btg), 1),
+                dim3(256, 1, 1), 0, stream,
+                x_ndhwc, x_dtype, partial_sum, partial_sq, bt_dim, h, w, channels, num_groups, num_chunks);
+            hipLaunchKernelGGL(
+                k_video_enc_temporal_gn_finalize,
+                dim3(static_cast<uint32_t>(total_btg), 1, 1), dim3(64, 1, 1), 0, stream,
+                partial_sum, partial_sq, mean_tg, rstd_tg, total_btg, num_chunks, group_elems, eps);
+        }
+    }
+
+    // Pass 2: Normalize + affine (gamma * x_norm + beta) + SiLU in a single read/write pass.
+    const int64_t frame_vecs8 = hw * (channels >> 3);
+    if (bt_dim <= 65535 && x_dtype == y_dtype && (x_dtype == DType::F16 || x_dtype == DType::BF16) &&
+        (channels & 7) == 0 && (cpg & 7) == 0 &&
+        is_aligned_16b(x_ndhwc) && is_aligned_16b(y_ndhwc) &&
+        is_aligned_16b(gamma_f32) && is_aligned_16b(beta_f32) &&
+        frame_vecs8 <= 0x7FFFFFFFLL) {
+        const uint32_t gx = static_cast<uint32_t>((frame_vecs8 + 255) / 256);
+        const FastDivmod fd_c_vec = FastDivmod::make(static_cast<uint32_t>(channels >> 3));
+        const FastDivmod fd_cpg_vec = FastDivmod::make(static_cast<uint32_t>(cpg >> 3));
+        if (x_dtype == DType::BF16) {
+            hipLaunchKernelGGL(
+                (k_video_enc_temporal_gn_silu_ndhwc_vec8<true>),
+                dim3(gx, static_cast<uint32_t>(bt_dim), 1), dim3(256, 1, 1), 0, stream,
+                reinterpret_cast<const uint4*>(x_ndhwc),
+                reinterpret_cast<const float4*>(gamma_f32),
+                reinterpret_cast<const float4*>(beta_f32),
+                mean_tg, rstd_tg,
+                reinterpret_cast<uint4*>(y_ndhwc),
+                static_cast<uint32_t>(frame_vecs8), num_groups, fd_c_vec, fd_cpg_vec);
+        } else {
+            hipLaunchKernelGGL(
+                (k_video_enc_temporal_gn_silu_ndhwc_vec8<false>),
+                dim3(gx, static_cast<uint32_t>(bt_dim), 1), dim3(256, 1, 1), 0, stream,
+                reinterpret_cast<const uint4*>(x_ndhwc),
+                reinterpret_cast<const float4*>(gamma_f32),
+                reinterpret_cast<const float4*>(beta_f32),
+                mean_tg, rstd_tg,
+                reinterpret_cast<uint4*>(y_ndhwc),
+                static_cast<uint32_t>(frame_vecs8), num_groups, fd_c_vec, fd_cpg_vec);
+        }
+        return;
+    }
+
+    const int64_t frame_vecs4 = hw * (channels >> 2);
+    if (bt_dim <= 65535 && x_dtype == y_dtype && (x_dtype == DType::F16 || x_dtype == DType::BF16) &&
+        (channels & 3) == 0 && (cpg & 3) == 0 &&
+        is_aligned_8b(x_ndhwc) && is_aligned_8b(y_ndhwc) &&
+        is_aligned_16b(gamma_f32) && is_aligned_16b(beta_f32) &&
+        frame_vecs4 <= 0x7FFFFFFFLL) {
+        const uint32_t gx = static_cast<uint32_t>((frame_vecs4 + 255) / 256);
+        const FastDivmod fd_c_vec4 = FastDivmod::make(static_cast<uint32_t>(channels >> 2));
+        const FastDivmod fd_cpg_vec4 = FastDivmod::make(static_cast<uint32_t>(cpg >> 2));
+        if (x_dtype == DType::BF16) {
+            hipLaunchKernelGGL(
+                (k_video_enc_temporal_gn_silu_ndhwc_vec4<true>),
+                dim3(gx, static_cast<uint32_t>(bt_dim), 1), dim3(256, 1, 1), 0, stream,
+                reinterpret_cast<const uint2*>(x_ndhwc),
+                reinterpret_cast<const float4*>(gamma_f32),
+                reinterpret_cast<const float4*>(beta_f32),
+                mean_tg, rstd_tg,
+                reinterpret_cast<uint2*>(y_ndhwc),
+                static_cast<uint32_t>(frame_vecs4), num_groups, fd_c_vec4, fd_cpg_vec4);
+        } else {
+            hipLaunchKernelGGL(
+                (k_video_enc_temporal_gn_silu_ndhwc_vec4<false>),
+                dim3(gx, static_cast<uint32_t>(bt_dim), 1), dim3(256, 1, 1), 0, stream,
+                reinterpret_cast<const uint2*>(x_ndhwc),
+                reinterpret_cast<const float4*>(gamma_f32),
+                reinterpret_cast<const float4*>(beta_f32),
+                mean_tg, rstd_tg,
+                reinterpret_cast<uint2*>(y_ndhwc),
+                static_cast<uint32_t>(frame_vecs4), num_groups, fd_c_vec4, fd_cpg_vec4);
+        }
+        return;
+    }
+
+    const int64_t total = static_cast<int64_t>(bt_dim) * hw * channels;
+    const uint32_t gx = static_cast<uint32_t>((total + 255) / 256);
+    hipLaunchKernelGGL(
+        k_video_enc_temporal_gn_silu_ndhwc,
+        dim3(gx, 1, 1), dim3(256, 1, 1), 0, stream,
+        x_ndhwc, x_dtype, gamma_f32, beta_f32, mean_tg, rstd_tg, y_ndhwc, y_dtype,
+        bt_dim, h, w, channels, num_groups);
 }
 
 } // namespace r9700::video_vae::gpu_enc_kernels

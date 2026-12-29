@@ -24,7 +24,11 @@ struct Stage2HandoffConfig {
     float spark_topk = 0.20f;
     bool lock_audio = true;
     std::string stage = "1088p";
-    bool enforce_2x_spatial = true;
+    bool enforce_2x_spatial = false;
+    float min_spatial_scale = 1.0f;
+    float max_spatial_scale = 4.0f;
+    float max_aspect_ratio_drift = 0.02f;
+    bool allow_aspect_stretch = false;
     std::optional<r9700::models::h3::H3LayoutConfig> layout_cfg = std::nullopt;
 };
 

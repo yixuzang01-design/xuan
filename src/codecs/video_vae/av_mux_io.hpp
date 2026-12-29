@@ -44,6 +44,11 @@ bool mux_rgb24_and_planar_f32_audio_mp4(
 using StreamingChunkHostCallback = std::function<
     void(const uint8_t* rgb24_chunk, int32_t frame_start_0based, int32_t chunk_frames, int32_t height, int32_t width)>;
 
+enum class MuxPixelFormat : uint8_t {
+    Yuv420pBt709 = 0, // v0.5.0 default: GPU BT.709 TV-range left-chroma yuv420p direct to libx264
+    Rgb24        = 1, // Legacy / --mux-rgb24 bit-exact RGB24 pipe
+};
+
 // Double-buffered async GPU-u8 -> pinned-host -> ffmpeg (pipe2+fork+execv) MP4 muxer.
 // Keeps exact BT.709 VUI tags + libx264 -preset medium -crf 16 -threads 12 + optional AAC audio.
 class StreamingMp4Muxer {
@@ -67,7 +72,10 @@ public:
         int32_t max_chunk_frames = 20,
         hipStream_t d2h_stream = nullptr,
         StreamingChunkHostCallback on_host_chunk = nullptr,
-        std::string* err = nullptr);
+        std::string* err = nullptr,
+        MuxPixelFormat pix_fmt = MuxPixelFormat::Yuv420pBt709);
+
+    MuxPixelFormat pixel_format() const;
 
     // Active double-buffer slot index (0 or 1) that the next submit_gpu_chunk_u8 will use.
     int current_slot() const;

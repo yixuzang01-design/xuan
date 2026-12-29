@@ -711,6 +711,169 @@ int main() {
         all_pass = all_pass && pass_perf;
     }
 
+    // =========================================================================
+    // PART 4: v0.5.0 Modules v2 Gate (UniPC-bh2+ TVD24, DC-FBCache 16-tok Gate,
+    //         3D Sparse v2 t_lat=0 Anchor + Temporal Halo + Laplacian Priority,
+    //         Offline Pre-Split PatchEmbed Permuted Ozaki & FinalLayer v2 BM=64)
+    // =========================================================================
+    {
+        std::printf("\n--- [4] v0.5.0 Modules v2 Gate (UniPC TVD24 / DC-FBCache / Sparse v2) ---\n");
+        bool p4_ok = true;
+
+        // 4.1 3D Sparse v2: t_lat=0 1x8x8 anchor isolation, bijection, and 3D temporal halo
+        {
+            r9700::models::h3::H3CubePermV2Config v2_cfg{};
+            v2_cfg.isolate_causal_t0 = true;
+            std::vector<int32_t> perm, inv;
+            std::vector<r9700::models::h3::H3TemporalHaloNeighbors> halo;
+            const int32_t T_tok = 9, H_tok = 16, W_tok = 16, seg_off = 192;
+            r9700::models::h3::build_phase_aligned_4x4x4_cube_permutation_v2(
+                T_tok, H_tok, W_tok, seg_off, /*base_linear_index=*/seg_off,
+                v2_cfg, perm, &inv, &halo);
+            const int32_t N_tok = T_tok * H_tok * W_tok;
+            bool bij_ok = (static_cast<int32_t>(perm.size()) == N_tok) &&
+                          (static_cast<int32_t>(inv.size()) == N_tok);
+            std::vector<uint8_t> seen(static_cast<size_t>(N_tok), 0);
+            for (int32_t p = 0; p < N_tok && bij_ok; ++p) {
+                const int32_t lin = perm[static_cast<size_t>(p)] - seg_off;
+                if (lin < 0 || lin >= N_tok || seen[static_cast<size_t>(lin)] ||
+                    inv[static_cast<size_t>(lin)] != p) {
+                    bij_ok = false;
+                } else {
+                    seen[static_cast<size_t>(lin)] = 1;
+                }
+            }
+            // Verify t_lat=0 tokens occupy pure 64-token 2D anchor bricks (no mixing with t>0)
+            bool t0_isolated = bij_ok;
+            int32_t halo_linked = 0;
+            for (int32_t qb = seg_off / 64; qb < static_cast<int32_t>(halo.size()); ++qb) {
+                const auto& nh = halo[static_cast<size_t>(qb)];
+                if (nh.self_qb != qb) t0_isolated = false;
+                if (nh.prev_qb >= 0 || nh.next_qb >= 0) ++halo_linked;
+            }
+            for (int32_t p = 0; p + 64 <= N_tok && t0_isolated; p += 64) {
+                bool has_t0 = false, has_tpos = false;
+                for (int32_t k = 0; k < 64; ++k) {
+                    const int32_t lin = perm[static_cast<size_t>(p + k)] - seg_off;
+                    const int32_t t_c = lin / (H_tok * W_tok);
+                    if (t_c == 0) has_t0 = true; else has_tpos = true;
+                }
+                if (has_t0 && has_tpos) t0_isolated = false;
+            }
+            // 4.2 3D Laplacian brick priority (impulse at frame 4 center must outrank flat bricks)
+            const int32_t C_lap = 4;
+            std::vector<float> z_up(static_cast<size_t>(C_lap) * T_tok * H_tok * W_tok, 0.0f);
+            const int32_t imp_t = 4, imp_h = 8, imp_w = 8;
+            for (int32_t c = 0; c < C_lap; ++c) {
+                const size_t idx = (((static_cast<size_t>(c) * T_tok + imp_t) * H_tok + imp_h) * W_tok) + imp_w;
+                z_up[idx] = 10.0f;
+            }
+            std::vector<float> prio;
+            r9700::models::h3::compute_3d_laplacian_brick_priority(
+                z_up.data(), C_lap, T_tok, H_tok, W_tok, perm, prio);
+            const int32_t imp_lin = (imp_t * H_tok + imp_h) * W_tok + imp_w;
+            const int32_t imp_brick = inv[static_cast<size_t>(imp_lin)] / 64;
+            const bool lap_ok = (static_cast<int32_t>(prio.size()) == (N_tok + 63) / 64) &&
+                                (imp_brick >= 0 && imp_brick < static_cast<int32_t>(prio.size())) &&
+                                (prio[static_cast<size_t>(imp_brick)] > 1.0f) &&
+                                (prio[0] == 0.0f);
+            const bool sparse_ok = bij_ok && t0_isolated && (halo_linked > 0) && lap_ok;
+            std::printf("  [4.1-4.2] Sparse v2 (t0_anchor + halo=%d + laplacian=%.3f) -> %s\n",
+                        halo_linked,
+                        (imp_brick >= 0 && imp_brick < static_cast<int32_t>(prio.size())) ? prio[static_cast<size_t>(imp_brick)] : -1.0f,
+                        sparse_ok ? "PASS" : "FAIL");
+            p4_ok = p4_ok && sparse_ok;
+        }
+
+        // 4.3 Dual-Clock UniPC-bh2+ FP64 step (tvd_beta=0 lossless + tvd_beta>0 24-ch isotropic TVD + mask Euler fallback)
+        {
+            const int32_t C_u = 24, T_u = 2, H_u = 4, W_u = 4;
+            const int32_t HW_u = H_u * W_u;
+            const size_t N_u = static_cast<size_t>(C_u) * T_u * HW_u;
+            std::vector<float> h_x0(N_u, 1.0f), h_vc(N_u, 0.5f), h_h1(N_u, -2.0f), h_h2(N_u, 0.25f);
+            std::vector<float> h_mask(static_cast<size_t>(T_u), 0.0f);
+            h_mask[0] = 1.0f; // t=0 forced 1st-order Euler
+
+            float *d_x = nullptr, *d_vc = nullptr, *d_h1 = nullptr, *d_h2 = nullptr, *d_mask = nullptr;
+            uint32_t* d_nan = nullptr;
+            HIP_CHECK(hipMalloc(&d_x, N_u * sizeof(float)));
+            HIP_CHECK(hipMalloc(&d_vc, N_u * sizeof(float)));
+            HIP_CHECK(hipMalloc(&d_h1, N_u * sizeof(float)));
+            HIP_CHECK(hipMalloc(&d_h2, N_u * sizeof(float)));
+            HIP_CHECK(hipMalloc(&d_mask, h_mask.size() * sizeof(float)));
+            HIP_CHECK(hipMalloc(&d_nan, sizeof(uint32_t)));
+            HIP_CHECK(hipMemcpy(d_x, h_x0.data(), N_u * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_vc, h_vc.data(), N_u * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_h1, h_h1.data(), N_u * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_h2, h_h2.data(), N_u * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_mask, h_mask.data(), h_mask.size() * sizeof(float), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemset(d_nan, 0, sizeof(uint32_t)));
+
+            r9700::models::h3::launch_cfg_unipc_step_f64acc(
+                d_x, nullptr, d_vc, nullptr, d_h1, d_h2,
+                N_u, C_u, HW_u, 1.0f, -0.3, 0.15, -0.05, -0.2, /*update_history=*/false,
+                /*tvd_beta=*/1.0f, d_mask, static_cast<size_t>(HW_u), static_cast<size_t>(T_u),
+                d_nan, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            std::vector<float> h_out(N_u);
+            uint32_t h_nan = 1;
+            HIP_CHECK(hipMemcpy(h_out.data(), d_x, N_u * sizeof(float), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(&h_nan, d_nan, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            // Masked t=0 must equal Euler (1.0 + (-0.2)*0.5 = 0.9); unmasked t=1 is isotropically damped between Euler & HO
+            const float t0_val = h_out[0];
+            const float t1_val = h_out[static_cast<size_t>(HW_u)];
+            const float euler_v = 1.0f + (-0.2f) * 0.5f;
+            const float ho_v = 1.0f + (-0.3f * 0.5f + 0.15f * (-2.0f) - 0.05f * 0.25f);
+            const bool unipc_ok = (h_nan == 0u) && (std::fabs(t0_val - euler_v) < 1e-6f) &&
+                                  (t1_val < euler_v && t1_val > ho_v);
+            std::printf("  [4.3] UniPC-bh2+ TVD24 + mask Euler (t0=%.5f, t1=%.5f, nan=%u) -> %s\n",
+                        t0_val, t1_val, h_nan, unipc_ok ? "PASS" : "FAIL");
+            p4_ok = p4_ok && unipc_ok;
+            HIP_CHECK(hipFree(d_x)); HIP_CHECK(hipFree(d_vc)); HIP_CHECK(hipFree(d_h1));
+            HIP_CHECK(hipFree(d_h2)); HIP_CHECK(hipFree(d_mask)); HIP_CHECK(hipFree(d_nan));
+        }
+
+        // 4.4 DC-FBCache 16-token micro-brick drift gate (pass on tiny drift, fail on spike)
+        {
+            const int32_t n_vid = 64, n_aud = 16, hid = 64;
+            const size_t elems = static_cast<size_t>(n_vid + n_aud) * hid;
+            std::vector<__hip_bfloat16> h_prev(elems, __float2bfloat16(1.0f));
+            std::vector<__hip_bfloat16> h_curr(elems, __float2bfloat16(1.01f));
+            __hip_bfloat16 *d_prev = nullptr, *d_curr = nullptr;
+            r9700::models::h3::H3DcFbCacheGateMetrics* d_met = nullptr;
+            HIP_CHECK(hipMalloc(&d_prev, elems * sizeof(__hip_bfloat16)));
+            HIP_CHECK(hipMalloc(&d_curr, elems * sizeof(__hip_bfloat16)));
+            HIP_CHECK(hipMalloc(&d_met, sizeof(r9700::models::h3::H3DcFbCacheGateMetrics)));
+            HIP_CHECK(hipMemcpy(d_prev, h_prev.data(), elems * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            HIP_CHECK(hipMemcpy(d_curr, h_curr.data(), elems * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+
+            r9700::models::h3::launch_dc_fbcache_drift_gate_bf16(
+                d_curr, d_prev, n_vid, n_aud, hid, 0.14f, 0.22f, 0.040f, d_met, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            r9700::models::h3::H3DcFbCacheGateMetrics m_pass{};
+            HIP_CHECK(hipMemcpy(&m_pass, d_met, sizeof(m_pass), hipMemcpyDeviceToHost));
+
+            // Inject large single-token spike -> must fail p995 gate
+            for (int32_t c = 0; c < hid; ++c) h_curr[static_cast<size_t>(c)] = __float2bfloat16(5.0f);
+            HIP_CHECK(hipMemcpy(d_curr, h_curr.data(), elems * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+            r9700::models::h3::launch_dc_fbcache_drift_gate_bf16(
+                d_curr, d_prev, n_vid, n_aud, hid, 0.14f, 0.22f, 0.040f, d_met, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            r9700::models::h3::H3DcFbCacheGateMetrics m_fail{};
+            HIP_CHECK(hipMemcpy(&m_fail, d_met, sizeof(m_fail), hipMemcpyDeviceToHost));
+
+            const bool fb_ok = (m_pass.pass_flag == 1u) && (m_fail.pass_flag == 0u) &&
+                               (m_fail.p995_token_drift >= 0.22f);
+            std::printf("  [4.4] DC-FBCache 16-tok Gate (pass=%u [%.4f/%.4f/%.4f], fail=%u [%.4f/%.4f]) -> %s\n",
+                        m_pass.pass_flag, m_pass.max_brick16_drift, m_pass.p995_token_drift, m_pass.max_audio_drift,
+                        m_fail.pass_flag, m_fail.max_brick16_drift, m_fail.p995_token_drift,
+                        fb_ok ? "PASS" : "FAIL");
+            p4_ok = p4_ok && fb_ok;
+            HIP_CHECK(hipFree(d_prev)); HIP_CHECK(hipFree(d_curr)); HIP_CHECK(hipFree(d_met));
+        }
+        all_pass = all_pass && p4_ok;
+    }
+
     blas.release();
     HIP_CHECK(hipStreamDestroy(stream));
 

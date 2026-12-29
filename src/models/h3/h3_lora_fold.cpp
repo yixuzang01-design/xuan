@@ -780,6 +780,75 @@ bool fold_opened_loras_bf16_inplace(
 
 } // namespace
 
+const char* to_string(H3LoraCompatMode mode) noexcept {
+    switch (mode) {
+        case H3LoraCompatMode::Exact:     return "exact";
+        case H3LoraCompatMode::ComfyHalf: return "comfy-half";
+        case H3LoraCompatMode::ComfyMmse: return "comfy-mmse";
+    }
+    return "exact";
+}
+
+bool parse_h3_lora_compat_mode(std::string_view text, H3LoraCompatMode& out_mode, std::string* err) {
+    size_t b = 0;
+    size_t e = text.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(text[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(text[e - 1]))) --e;
+    std::string low;
+    low.reserve(e - b);
+    for (size_t i = b; i < e; ++i) {
+        low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(text[i]))));
+    }
+    if (low == "exact") {
+        out_mode = H3LoraCompatMode::Exact;
+        return true;
+    }
+    if (low == "comfy-half" || low == "comfy_half") {
+        out_mode = H3LoraCompatMode::ComfyHalf;
+        return true;
+    }
+    if (low == "comfy-mmse" || low == "comfy_mmse") {
+        out_mode = H3LoraCompatMode::ComfyMmse;
+        return true;
+    }
+    if (err) {
+        *err = "invalid lora compat mode '" + std::string(text) + "' (expected exact|comfy-half|comfy-mmse)";
+    }
+    return false;
+}
+
+float compute_bf16_rne_mmse_gain_host(
+    const float* base_w_f32,
+    const float* delta_f32,
+    size_t numel) noexcept
+{
+    if (base_w_f32 == nullptr || delta_f32 == nullptr || numel == 0) {
+        return 1.0f;
+    }
+    double num = 0.0;
+    double den = 0.0;
+    for (size_t i = 0; i < numel; ++i) {
+        const float base_bf16 = bf16_u16_to_f32(f32_to_bf16_u16_rne(base_w_f32[i]));
+        const float d = delta_f32[i];
+        if (!std::isfinite(base_bf16) || !std::isfinite(d)) {
+            continue;
+        }
+        const float sum_bf16 = bf16_u16_to_f32(f32_to_bf16_u16_rne(base_bf16 + d));
+        const double d_rne = static_cast<double>(sum_bf16) - static_cast<double>(base_bf16);
+        const double d_exact = static_cast<double>(d);
+        num += d_rne * d_exact;
+        den += d_rne * d_rne;
+    }
+    if (!(den > 1e-30) || !std::isfinite(num) || !std::isfinite(den)) {
+        return 1.0f;
+    }
+    const double alpha = num / den;
+    if (!std::isfinite(alpha)) {
+        return 1.0f;
+    }
+    return static_cast<float>(std::clamp(alpha, 0.80, 1.35));
+}
+
 bool H3LoRAFolder::resolve_block_arena_targets(
     const SafetensorsMmap& model_st,
     const H3Config& cfg,
@@ -1065,6 +1134,31 @@ bool H3LoRAFolder::build_block_bypass_tables(
     std::span<const std::string> extra_known_prefixes,
     int32_t convrot_group)
 {
+    return build_block_bypass_tables_compat(
+        bypass_loras,
+        cfg,
+        bypass_arena,
+        out_blocks,
+        stream,
+        H3LoraCompatMode::Exact,
+        nullptr,
+        err,
+        extra_known_prefixes,
+        convrot_group);
+}
+
+bool H3LoRAFolder::build_block_bypass_tables_compat(
+    std::span<const H3LoRASpec> bypass_loras,
+    const H3Config& cfg,
+    StaticArena& bypass_arena,
+    std::vector<H3BlockLoraBypass>& out_blocks,
+    hipStream_t stream,
+    H3LoraCompatMode compat_mode,
+    const SafetensorsMmap* base_model_st_opt,
+    std::string* err,
+    std::span<const std::string> extra_known_prefixes,
+    int32_t convrot_group)
+{
     out_blocks.clear();
     out_blocks.resize(static_cast<size_t>(cfg.num_layers));
     bypass_arena.release();
@@ -1185,8 +1279,121 @@ bool H3LoRAFolder::build_block_bypass_tables(
     std::vector<int8_t>   h_a_rot_i8;
     std::vector<float>    h_a_rot_scale;
     std::vector<float>    h_row_f32;
+    std::vector<float>    h_mmse_base;
+    std::vector<float>    h_mmse_delta;
+    std::vector<float>    h_mmse_a_row;
+
+    auto estimate_mmse_gain = [&](const LinearSpec& s) -> float {
+        if (s.N <= 0 || s.K <= 0 || s.items.empty()) {
+            return 1.0f;
+        }
+        const int32_t sample_rows = std::min<int32_t>(s.N, 64);
+        const size_t sample_elems = static_cast<size_t>(sample_rows) * static_cast<size_t>(s.K);
+        h_mmse_base.resize(sample_elems);
+        h_mmse_delta.assign(sample_elems, 0.0f);
+        h_mmse_a_row.resize(static_cast<size_t>(s.K));
+
+        const SafetensorEntry* base_w = nullptr;
+        const SafetensorEntry* base_sc = nullptr;
+        if (base_model_st_opt != nullptr) {
+            const std::string wk = s.prefix + ".weight";
+            if (base_model_st_opt->has(wk)) {
+                const auto& ew = base_model_st_opt->at(wk);
+                if (ew.host_ptr != nullptr && ew.shape.size() == 2 &&
+                    ew.shape[0] == s.N && ew.shape[1] == s.K) {
+                    base_w = &ew;
+                    const std::string sk = s.prefix + ".weight_scale";
+                    if (base_model_st_opt->has(sk)) {
+                        const auto& es = base_model_st_opt->at(sk);
+                        if (es.host_ptr != nullptr && es.shape.size() >= 1 && es.shape[0] == s.N) {
+                            base_sc = &es;
+                        }
+                    }
+                }
+            }
+        }
+
+        const float synth_std = 1.0f / std::sqrt(static_cast<float>(s.K));
+        uint32_t rng = crc32_ieee(s.prefix) ^ 0x9e3779b9u;
+        auto next_synth = [&]() -> float {
+            // Deterministic Irwin-Hall zero-mean approx unit-variance sample.
+            float acc = -2.0f;
+            for (int t = 0; t < 4; ++t) {
+                rng = rng * 1664525u + 1013904223u;
+                acc += static_cast<float>((rng >> 8) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+            }
+            return acc * (synth_std * 1.7320508f);
+        };
+
+        const int32_t row_stride = std::max<int32_t>(1, s.N / sample_rows);
+        for (int32_t sr = 0; sr < sample_rows; ++sr) {
+            const int32_t n = std::min<int32_t>(sr * row_stride, s.N - 1);
+            float* base_dst = h_mmse_base.data() + static_cast<size_t>(sr) * static_cast<size_t>(s.K);
+            if (base_w != nullptr && base_w->dtype == DType::I8 && base_sc != nullptr) {
+                float sc_n = 1.0f;
+                if (base_sc->dtype == DType::F32) {
+                    sc_n = static_cast<const float*>(base_sc->host_ptr)[n];
+                } else if (base_sc->dtype == DType::BF16) {
+                    sc_n = bf16_u16_to_f32(static_cast<const uint16_t*>(base_sc->host_ptr)[n]);
+                } else if (base_sc->dtype == DType::F16) {
+                    sc_n = f16_u16_to_f32(static_cast<const uint16_t*>(base_sc->host_ptr)[n]);
+                }
+                const auto* qrow = static_cast<const int8_t*>(base_w->host_ptr) +
+                                   static_cast<size_t>(n) * static_cast<size_t>(s.K);
+                for (int32_t k = 0; k < s.K; ++k) {
+                    base_dst[k] = static_cast<float>(qrow[k]) * sc_n;
+                }
+                apply_regular_hadamard_row_f32(base_dst, s.K, convrot_group);
+            } else if (base_w != nullptr && (base_w->dtype == DType::BF16 || base_w->dtype == DType::F16)) {
+                const auto* urow = static_cast<const uint16_t*>(base_w->host_ptr) +
+                                   static_cast<size_t>(n) * static_cast<size_t>(s.K);
+                lora_row_to_f32(urow, base_w->dtype, base_dst, static_cast<size_t>(s.K));
+            } else if (base_w != nullptr && base_w->dtype == DType::F32) {
+                const auto* frow = static_cast<const float*>(base_w->host_ptr) +
+                                   static_cast<size_t>(n) * static_cast<size_t>(s.K);
+                std::memcpy(base_dst, frow, static_cast<size_t>(s.K) * sizeof(float));
+            } else {
+                for (int32_t k = 0; k < s.K; ++k) {
+                    base_dst[k] = next_synth();
+                }
+            }
+        }
+
+        for (const auto& item : s.items) {
+            const int32_t ri = item.match.rank;
+            const float scale_raw = (item.match.alpha / static_cast<float>(ri)) * item.strength;
+            if (scale_raw == 0.0f) continue;
+            const DType dt_a = item.match.lora_a->dtype;
+            const DType dt_b = item.match.lora_b->dtype;
+            const auto* src_a_u16 = static_cast<const uint16_t*>(item.match.lora_a->host_ptr);
+            const auto* src_b_u16 = static_cast<const uint16_t*>(item.match.lora_b->host_ptr);
+            for (int32_t r = 0; r < ri; ++r) {
+                lora_row_to_f32(
+                    src_a_u16 + static_cast<size_t>(r) * static_cast<size_t>(s.K),
+                    dt_a,
+                    h_mmse_a_row.data(),
+                    static_cast<size_t>(s.K));
+                for (int32_t sr = 0; sr < sample_rows; ++sr) {
+                    const int32_t n = std::min<int32_t>(sr * row_stride, s.N - 1);
+                    const uint16_t b_u16 = src_b_u16[static_cast<size_t>(n) * static_cast<size_t>(ri) + static_cast<size_t>(r)];
+                    const float b_nr = (dt_b == DType::BF16) ? bf16_u16_to_f32(b_u16) : f16_u16_to_f32(b_u16);
+                    const float coeff = scale_raw * b_nr;
+                    if (coeff == 0.0f) continue;
+                    float* delta_dst = h_mmse_delta.data() + static_cast<size_t>(sr) * static_cast<size_t>(s.K);
+                    for (int32_t k = 0; k < s.K; ++k) {
+                        delta_dst[k] += coeff * h_mmse_a_row[static_cast<size_t>(k)];
+                    }
+                }
+            }
+        }
+
+        return compute_bf16_rne_mmse_gain_host(h_mmse_base.data(), h_mmse_delta.data(), sample_elems);
+    };
 
     for (const auto& s : specs) {
+        const float mmse_layer_gain = (compat_mode == H3LoraCompatMode::ComfyMmse)
+            ? estimate_mmse_gain(s)
+            : 1.0f;
         const int32_t r_pad = ((s.total_rank + 15) / 16) * 16;
         const size_t a_elems = static_cast<size_t>(s.total_rank) * static_cast<size_t>(s.K);
         const size_t b_elems = static_cast<size_t>(s.N) * static_cast<size_t>(s.total_rank);
@@ -1229,7 +1436,14 @@ bool H3LoRAFolder::build_block_bypass_tables(
         int32_t r_off = 0;
         for (const auto& item : s.items) {
             const int32_t ri = item.match.rank;
-            const float scale_i = (item.match.alpha / static_cast<float>(ri)) * item.strength;
+            float scale_i = (item.match.alpha / static_cast<float>(ri)) * item.strength;
+            if (compat_mode == H3LoraCompatMode::ComfyHalf) {
+                if (ri <= kDefaultBypassMaxRank) {
+                    scale_i *= 0.5f;
+                }
+            } else if (compat_mode == H3LoraCompatMode::ComfyMmse) {
+                scale_i *= mmse_layer_gain;
+            }
             const DType dt_a = item.match.lora_a->dtype;
             const DType dt_b = item.match.lora_b->dtype;
             const auto* src_a_u16 = static_cast<const uint16_t*>(item.match.lora_a->host_ptr);

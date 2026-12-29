@@ -138,8 +138,8 @@ struct ParityCliRequest {
     std::string save_latent_path;
     std::string from_latent_path;
 
-    // v0.4.1 Wave 3 opt-in acceleration options (ALL default OFF -> 100% lossless Euler + linear Spark)
-    std::string solver = "euler"; // "euler" or "abm32"
+    // v0.4.1 Wave 3 + v0.5.0 opt-in acceleration & compatibility options (ALL default OFF -> 100% lossless Track A)
+    std::string solver = "euler"; // "euler", "abm32", or "unipc"
     float abm32_gamma = 1.0f;
     float pass2_abm32_gamma = 1.0f;
     bool cube_sparse = false;
@@ -147,6 +147,18 @@ struct ParityCliRequest {
     bool sink_decouple = false;
     bool outlier_protect = false;
     bool fast_master = false;
+    // v0.5.0 new CLI flags
+    std::string lora_compat = "exact"; // "exact" | "comfy-half" | "comfy-mmse"
+    bool mux_rgb24 = false;            // Default false -> GPU BT.709 left-chroma yuv420p; true -> RGB24 frame-audit path
+    bool pass2_curvature_grid = false; // Opt-in curvature-optimal 3-step/2-step Pass-2 grid
+    float tvd_beta = 0.0f;             // Opt-in 24-ch voxel isotropic soft TVD gate
+    bool cfg_cache = false;            // Opt-in Adaptive Uncond Reuse when cfg > 1.0
+    bool dc_fbcache = false;           // Opt-in 544p B1 Draft-only DC-FBCache (forbidden in B2)
+    std::string stage_a_batch_path;    // --stage-a-batch <manifest.jsonl> batch pre-encode to .cond.safetensors
+    std::string save_cond_path;        // --save-cond <path.cond.safetensors>
+    std::string from_cond_path;        // --from-cond <path.cond.safetensors>
+    std::string color_anchor_latent_path; // Cross-shot latent low-freq mean/std soft anchor (beta=0.25)
+    float color_anchor_beta = 0.25f;
 
     // Explicit flag tracking so user-supplied flags always override --fast-master / --cube-sparse defaults
     bool steps_explicit = false;

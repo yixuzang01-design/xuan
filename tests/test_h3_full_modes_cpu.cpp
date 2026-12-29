@@ -202,6 +202,182 @@ void test_multilora_cfg_and_twopass() {
     std::cout << "[PASS] Multi-LoRA + CFG>1 + Two-Pass B1->C->B2(1088p Turbo denoise=0.50 lock_audio)->D verified\n";
 }
 
+void test_twopass_arbitrary_scale_and_ar_guard() {
+    double sw = 0.0, sh = 0.0, drift = 0.0;
+    std::string err;
+
+    // 1. 1344x768 -> 1920x1088 (+0.84% AR drift) PASS
+    CHECK(validate_twopass_aspect_and_scale(1344, 768, 1920, 1088, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(sw - (1920.0 / 1344.0)) < 1e-9 && std::fabs(sh - (1088.0 / 768.0)) < 1e-9);
+    CHECK(std::fabs(drift - (1.0 / 119.0)) < 1e-9);
+
+    // 2. 1280x736 -> 1920x1088 (+1.47% AR drift) PASS
+    CHECK(validate_twopass_aspect_and_scale(1280, 736, 1920, 1088, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(sw - 1.5) < 1e-9 && std::fabs(sh - (1088.0 / 736.0)) < 1e-9);
+    CHECK(std::fabs(drift - (1.0 / 68.0)) < 1e-9);
+
+    // 3. 1152x640 -> 1920x1088 (-1.96% AR drift) and 864x480 -> 1920x1088 (-1.96% AR drift) PASS
+    CHECK(validate_twopass_aspect_and_scale(1152, 640, 1920, 1088, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(drift - (1.0 / 51.0)) < 1e-9);
+    CHECK(validate_twopass_aspect_and_scale(864, 480, 1920, 1088, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(drift - (1.0 / 51.0)) < 1e-9);
+
+    // 4. 768x448 -> 1920x1120 (exact 2.5x, 0.0% AR) PASS; 768x448 -> 1920x1088 (+2.94% AR) REJECTED by default, PASS with allow_aspect_stretch
+    CHECK(validate_twopass_aspect_and_scale(768, 448, 1920, 1120, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(sw - 2.5) < 1e-9 && std::fabs(sh - 2.5) < 1e-9 && drift < 1e-12);
+    err.clear();
+    CHECK(!validate_twopass_aspect_and_scale(768, 448, 1920, 1088, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(drift - (1.0 / 34.0)) < 1e-9 && err.find("1344x768") != std::string::npos);
+    CHECK(validate_twopass_aspect_and_scale(768, 448, 1920, 1088, true, 0.02, &sw, &sh, &drift, &err));
+
+    // 5. 1280x704 -> 1920x1088 (-2.94% AR drift) REJECTED by default, PASS with allow_aspect_stretch=true
+    err.clear();
+    CHECK(!validate_twopass_aspect_and_scale(1280, 704, 1920, 1088, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(std::fabs(drift - (1.0 / 34.0)) < 1e-9);
+    CHECK(err.find("1344x768") != std::string::npos && err.find("1280x736") != std::string::npos);
+    CHECK(validate_twopass_aspect_and_scale(1280, 704, 1920, 1088, true, 0.02, &sw, &sh, &drift, &err));
+
+    // 6. Scale < 1.0, Scale > 4.0, and non-32-aligned REJECTED; exact 1.0x and 4.0x PASS
+    CHECK(!validate_twopass_aspect_and_scale(1920, 1088, 960, 544, true, 0.02, &sw, &sh, &drift, &err));
+    CHECK(!validate_twopass_aspect_and_scale(480, 288, 1952, 1152, true, 0.02, &sw, &sh, &drift, &err));
+    CHECK(!validate_twopass_aspect_and_scale(384, 224, 1920, 1088, true, 0.02, &sw, &sh, &drift, &err));
+    CHECK(!validate_twopass_aspect_and_scale(1340, 768, 1920, 1088, true, 0.02, &sw, &sh, &drift, &err));
+    CHECK(!validate_twopass_aspect_and_scale(1344, 768, 1920, 1080, true, 0.02, &sw, &sh, &drift, &err));
+    CHECK(validate_twopass_aspect_and_scale(1344, 768, 1344, 768, false, 0.02, &sw, &sh, &drift, &err));
+    CHECK(validate_twopass_aspect_and_scale(480, 288, 1920, 1152, false, 0.02, &sw, &sh, &drift, &err));
+
+    // 7. Full plan validation for 1344x768 -> 1920x1088 (with B1 + P2 ControlNet) and VRAM < 29.5 GiB
+    {
+        H3FullModeSpec sp;
+        sp.mode = H3GenerationMode::Ref2VA;
+        sp.width = 1344; sp.height = 768; sp.length = 243;
+        sp.ref_images = {{1280, 720, nullptr, 0}};
+        sp.prompt = "<Picture 1> walking";
+        sp.controlnet.enabled = true;
+        sp.controlnet.strength = 0.70f;
+        sp.controlnet.start_percent = 0.0f;
+        sp.controlnet.end_percent = 0.40f;
+        sp.controlnet.pass2_enabled = true;
+        sp.controlnet.pass2_strength = 0.55f;
+        sp.controlnet.pass2_start_percent = 0.35f;
+        sp.controlnet.pass2_end_percent = 0.70f;
+        sp.twopass.enabled = true;
+        sp.twopass.stage2_width = 1920;
+        sp.twopass.stage2_height = 1088;
+        sp.twopass.stage2_steps = 4;
+        sp.twopass.stage2_denoise = 0.50f;
+
+        H3ValidatedModePlan plan;
+        CHECK(validate_h3_full_mode_spec(sp, plan, &err));
+        CHECK(plan.twopass_plan.has_value());
+        const auto& tp = *plan.twopass_plan;
+        CHECK(tp.stage1_width == 1344 && tp.stage1_height == 768);
+        CHECK(tp.stage2_width == 1920 && tp.stage2_height == 1088);
+        CHECK(std::fabs(tp.scale_w - (1920.0 / 1344.0)) < 1e-9);
+        CHECK(std::fabs(tp.scale_h - (1088.0 / 768.0)) < 1e-9);
+        CHECK(std::fabs(tp.aspect_ratio_drift - (1.0 / 119.0)) < 1e-9);
+        CHECK(!tp.handoff_cfg.enforce_2x_spatial);
+        CHECK(std::fabs(tp.handoff_cfg.min_spatial_scale - 1.0f) < 1e-6f);
+        CHECK(std::fabs(tp.handoff_cfg.max_spatial_scale - 4.0f) < 1e-6f);
+        CHECK(std::fabs(tp.handoff_cfg.max_aspect_ratio_drift - 0.02f) < 1e-6f);
+        CHECK(!tp.handoff_cfg.allow_aspect_stretch);
+        CHECK(tp.max_peak_vram_mib < 29.5 * 1024.0);
+    }
+
+    // 8. Full plan rejects 1280x704 -> 1920x1088 by default, accepts when allow_aspect_stretch=true
+    {
+        H3FullModeSpec sp;
+        sp.mode = H3GenerationMode::T2VA;
+        sp.width = 1280; sp.height = 704; sp.length = 124;
+        sp.twopass.enabled = true;
+        sp.twopass.stage2_width = 1920;
+        sp.twopass.stage2_height = 1088;
+        H3ValidatedModePlan plan;
+        CHECK(!validate_h3_full_mode_spec(sp, plan, &err));
+        sp.twopass.allow_aspect_stretch = true;
+        CHECK(validate_h3_full_mode_spec(sp, plan, &err));
+        CHECK(plan.twopass_plan.has_value() && plan.twopass_plan->handoff_cfg.allow_aspect_stretch);
+    }
+
+    std::cout << "[PASS] Two-Pass arbitrary [1.0x, 4.0x] scale, Veto #8 AR drift guard & dynamic VRAM verified\n";
+}
+
+void test_twopass_handoff_arbitrary_scale(const std::string& scratch) {
+    using namespace r9700::app;
+    const fs::path dir = fs::path(scratch) / "handoff_arb";
+    fs::create_directories(dir);
+    const int32_t text_len = 4, text_dim = 64, t1 = 2, h1 = 6, w1 = 10, ta = 4;
+    std::vector<__hip_bfloat16> text_embeds(static_cast<size_t>(text_len * text_dim));
+    for (size_t i = 0; i < text_embeds.size(); ++i) text_embeds[i] = static_cast<__hip_bfloat16>(0.1f);
+
+    H3CondAssembleInput s1_in;
+    s1_in.seed = 123; s1_in.steps = 4; s1_in.denoise = 1.0f; s1_in.stage = "768p";
+    s1_in.orig_t = t1; s1_in.orig_h = h1; s1_in.orig_w = w1; s1_in.audio_t = ta;
+    s1_in.text_embeds = text_embeds.data(); s1_in.text_len = text_len; s1_in.text_dim = text_dim;
+
+    const std::string s1_cond = (dir / "s1_cond.safetensors").string();
+    const std::string s1_lat  = (dir / "s1_lat.safetensors").string();
+    std::string err;
+    CHECK(assemble_h3_cond_safetensors(s1_cond, s1_in, &err));
+    std::vector<float> v1(static_cast<size_t>(24 * t1 * h1 * w1), 0.25f);
+    std::vector<float> a1(static_cast<size_t>(32 * 2 * ta), -0.1f);
+    CHECK(H3CondIO::save_latent_out(s1_lat, v1.data(), {1, 24, t1, h1, w1}, a1.data(), {1, 32, 2, ta}, {}, &err));
+
+    // 1.5x exact (h2=9, w2=15, AR drift=0%) PASS with default cfg (enforce_2x_spatial=false)
+    {
+        const int32_t h2 = 9, w2 = 15;
+        std::vector<float> v2(static_cast<size_t>(24 * t1 * h2 * w2), 0.5f);
+        Stage2HandoffResult res{};
+        CHECK(build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2.data(), {1, 24, t1, h2, w2},
+            (dir / "s2_1p5x.safetensors").string(), &res, &err));
+        CHECK(res.stage2_video_shape[3] == h2 && res.stage2_video_shape[4] == w2);
+
+        // Same 1.5x shape MUST be rejected when enforce_2x_spatial=true
+        Stage2HandoffConfig strict_2x{};
+        strict_2x.enforce_2x_spatial = true;
+        CHECK(!build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2.data(), {1, 24, t1, h2, w2},
+            (dir / "s2_strict2x.safetensors").string(), nullptr, &err, strict_2x));
+    }
+
+    // Temporal mismatch T2 != T1 MUST be rejected
+    {
+        std::vector<float> v2_bad_t(static_cast<size_t>(24 * (t1 + 1) * (h1 * 2) * (w1 * 2)), 0.5f);
+        CHECK(!build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2_bad_t.data(), {1, 24, t1 + 1, h1 * 2, w1 * 2},
+            (dir / "s2_bad_t.safetensors").string(), nullptr, &err));
+    }
+
+    // Scale < 1.0 or > 4.0 MUST be rejected
+    {
+        std::vector<float> v2_small(static_cast<size_t>(24 * t1 * (h1 - 1) * w1), 0.5f);
+        CHECK(!build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2_small.data(), {1, 24, t1, h1 - 1, w1},
+            (dir / "s2_small.safetensors").string(), nullptr, &err));
+        std::vector<float> v2_huge(static_cast<size_t>(24 * t1 * (h1 * 5) * (w1 * 5)), 0.5f);
+        CHECK(!build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2_huge.data(), {1, 24, t1, h1 * 5, w1 * 5},
+            (dir / "s2_huge.safetensors").string(), nullptr, &err));
+    }
+
+    // AR drift > 2% (h1=6,w1=10 -> h2=9,w2=16 => AR2/AR1 = 1.0667 => +6.67%) rejected by default, passes with allow_aspect_stretch=true
+    {
+        const int32_t h2 = 9, w2 = 16;
+        std::vector<float> v2_stretch(static_cast<size_t>(24 * t1 * h2 * w2), 0.5f);
+        CHECK(!build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2_stretch.data(), {1, 24, t1, h2, w2},
+            (dir / "s2_stretch_rej.safetensors").string(), nullptr, &err));
+        Stage2HandoffConfig stretch_cfg{};
+        stretch_cfg.allow_aspect_stretch = true;
+        CHECK(build_stage2_cond_from_stage1(
+            s1_cond, s1_lat, v2_stretch.data(), {1, 24, t1, h2, w2},
+            (dir / "s2_stretch_ok.safetensors").string(), nullptr, &err, stretch_cfg));
+    }
+
+    std::cout << "[PASS] Stage2 handoff arbitrary spatial scale, T2==T1, enforce_2x_spatial & AR drift guard verified\n";
+}
+
 void test_probes_and_quant_redline(const std::string& scratch) {
     const std::string root = r9700::default_models_dir();
     const std::tuple<std::string, bool, bool> real_dits[] = {
@@ -289,6 +465,8 @@ int main() {
     test_ref2va_multimodal();
     test_fl2va_guides_and_reinject();
     test_multilora_cfg_and_twopass();
+    test_twopass_arbitrary_scale_and_ar_guard();
+    test_twopass_handoff_arbitrary_scale(scratch);
     test_probes_and_quant_redline(scratch);
     std::cout << "ALL P1_FULL_MODES_v3 CPU TESTS PASSED!\n";
     return 0;

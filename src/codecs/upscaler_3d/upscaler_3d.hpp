@@ -472,6 +472,23 @@ public:
         hipStream_t stream,
         std::string* err = nullptr);
 
+    // v0.5.0 Stage C segmented temporal halo upscaling (W_c=64, Halo=12) for >362f (up to 617f+).
+    // Automatically delegates to upscale_host_to_host when t <= window_t.
+    bool upscale_chunked_host_to_host(
+        VmmPool& pool,
+        const float* h_in_ncthw,
+        float* h_out_ncthw,
+        int32_t batch,
+        int32_t t,
+        int32_t in_h,
+        int32_t in_w,
+        int32_t out_h,
+        int32_t out_w,
+        hipStream_t stream,
+        int32_t window_t = 64,
+        int32_t halo_t = 12,
+        std::string* err = nullptr);
+
     // Release BlasLtContext handle and unmap VmmPool stage.
     void release_gpu(VmmPool* pool = nullptr);
 

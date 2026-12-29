@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -14,7 +15,50 @@
 
 namespace r9700::models::h3 {
 
+// Internal Wave32 helpers implemented in h3_controlnet_gpu.hip
+void launch_ctrl_gather_perm_patches_f32(
+    const float* d_ctrl_patches,
+    const uint8_t* d_row_kind,
+    const int32_t* d_perm_idx,
+    float* out_patches_f32,
+    int32_t c_len,
+    int32_t in_dim,
+    int32_t row_offset,
+    int32_t video_start,
+    int32_t n_vid_tokens,
+    hipStream_t stream);
+
+void launch_ctrl_interleave_scale_64_f32(
+    const float* src_scale,
+    float* dst_scale,
+    int32_t N,
+    hipStream_t stream);
+
 namespace {
+
+// Process-level B1->B2 pinned INT8 ControlNet weight cache (Red-Team Veto #9: MemAvailable >= 24 GiB).
+struct SharedPinnedCnCache {
+    std::mutex mu;
+    std::string path;
+    size_t total_bytes = 0;
+    size_t block_total_bytes = 0;
+    int32_t num_blocks = 0;
+    int32_t hidden = 0;
+    int32_t inner = 0;
+    int32_t ffn = 0;
+    bool fc1_interleaved = false;
+    bool weight_tiled = false;
+    bool weight_preswizzled = false;
+    uint8_t* ptr = nullptr;
+    bool in_use = false;
+};
+
+SharedPinnedCnCache& shared_pinned_cn_cache() {
+    static SharedPinnedCnCache cache;
+    return cache;
+}
+
+constexpr size_t kB1B2PinnedReuseMinMemAvailBytes = 24ULL << 30; // 24 GiB guardrail
 
 constexpr size_t align256(size_t x) noexcept {
     return (x + 255ULL) & ~255ULL;
@@ -146,7 +190,8 @@ bool quantize_bf16_weight_online_gpu(
     int8_t* d_out_q,
     float* d_out_scale,
     hipStream_t stream,
-    std::string* err)
+    std::string* err,
+    bool interleave_paired_64 = false)
 {
     const size_t bf16_bytes = static_cast<size_t>(N) * static_cast<size_t>(K) * sizeof(__hip_bfloat16);
     if (!swap_halves) {
@@ -165,15 +210,35 @@ bool quantize_bf16_weight_online_gpu(
             return false;
         }
     }
+    const bool do_interleave = tiled && interleave_paired_64 && ((N & 255) == 0);
     int8_t* q_target = tiled ? d_tmp_q_rm : d_out_q;
+    // When interleaving scale, write un-interleaved scale to d_out_scale first, then permute via dead d_tmp_bf16?
+    // Better: write un-interleaved scale directly to d_out_scale? No, launch_convrot_quant_i8 reads d_tmp_bf16,
+    // so write to d_out_scale first, then copy/interleave via scratch? Wait: d_tmp_bf16 is dead AFTER launch_convrot_quant_i8!
+    // Copy d_out_scale -> tmp_scale (inside dead d_tmp_bf16) -> interleave into d_out_scale (or write tmp_scale after quant).
+    // Even simpler: use d_out_scale in launch_convrot_quant_i8, then interleave d_out_scale -> tmp_scale, then copy? No:
+    // d_tmp_bf16 is live ONLY during launch_convrot_quant_i8, so after launch_convrot_quant_i8 finishes on the same stream,
+    // launch_ctrl_interleave_scale_64_f32(d_out_scale, tmp_scale, N, stream) + hipMemcpyAsync(d_out_scale, tmp_scale, N*4, D2D, stream)!
     kernels::launch_convrot_quant_i8(
         d_tmp_bf16, q_target, d_out_scale,
         N, K, convrot_group,
         /*apply_silu=*/false, /*tiled_a=*/false, stream,
         /*in_row_stride_elems=*/0, /*preswizzle_a=*/false);
     if (tiled) {
-        kernels::launch_repack_weight_i8_tiled(
-            d_tmp_q_rm, d_out_q, N, K, stream, preswizzle);
+        if (do_interleave) {
+            kernels::launch_repack_weight_i8_paired_interleaved(
+                d_tmp_q_rm, d_out_q, N, K, stream, preswizzle);
+            auto* d_tmp_scale = reinterpret_cast<float*>(d_tmp_bf16);
+            launch_ctrl_interleave_scale_64_f32(d_out_scale, d_tmp_scale, N, stream);
+            if (hipMemcpyAsync(d_out_scale, d_tmp_scale, static_cast<size_t>(N) * sizeof(float),
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                set_err(err, "hipMemcpyAsync failed copying interleaved fc1 scale");
+                return false;
+            }
+        } else {
+            kernels::launch_repack_weight_i8_tiled(
+                d_tmp_q_rm, d_out_q, N, K, stream, preswizzle);
+        }
     }
     return true;
 }
@@ -186,6 +251,7 @@ bool quantize_block_to_gpu_packet(
     int32_t inner,
     int32_t ffn,
     bool fc1_swiglu_swapped,
+    bool fc1_interleaved,
     const H3ControlNetBlockPacketLayout& layout,
     DoublePinnedStagingBuffer& stage,
     __hip_bfloat16* d_tmp_bf16,
@@ -238,7 +304,7 @@ bool quantize_block_to_gpu_packet(
             g_h, t_h, p_h, /*swap_halves=*/!fc1_swiglu_swapped,
             reinterpret_cast<int8_t*>(d_dst_packet + layout.fc1_off),
             reinterpret_cast<float*>(d_dst_packet + layout.fc1_scale_off),
-            stream, err) ||
+            stream, err, /*interleave_paired_64=*/fc1_interleaved) ||
         !quantize_bf16_weight_online_gpu(
             stage, d_tmp_bf16, d_tmp_q_rm, e_fc2->host_ptr, hidden, ffn,
             g_ffn, t_ffn, p_ffn, /*swap_halves=*/false,
@@ -510,6 +576,7 @@ void H3ControlNetGpu::release() noexcept {
     uncond_branch_.release();
 
     embed_arena_.release();
+    d_ctrl_patches_ = nullptr;
     d_ctrl_embed_ = nullptr;
     d_ctrl_zero_bias_ = nullptr;
 
@@ -517,10 +584,57 @@ void H3ControlNetGpu::release() noexcept {
     fallback_stage_.release();
     fallback_st_.close();
     if (h_blocks_pinned_) {
-        (void)hipHostFree(h_blocks_pinned_);
+        const size_t mem_avail = query_host_mem_available_bytes();
+        auto& cache = shared_pinned_cn_cache();
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (keep_pinned_cache_for_b2_ && mem_avail >= kB1B2PinnedReuseMinMemAvailBytes) {
+            if (borrowed_pinned_blocks_ && cache.ptr == h_blocks_pinned_) {
+                cache.in_use = false;
+            } else {
+                if (cache.ptr && !cache.in_use) {
+                    (void)hipHostFree(cache.ptr);
+                }
+                cache.ptr = h_blocks_pinned_;
+                cache.path = loaded_safetensors_path_;
+                cache.total_bytes = h_blocks_pinned_bytes_;
+                cache.block_total_bytes = block_layout_.total_bytes;
+                cache.num_blocks = num_blocks_;
+                cache.hidden = hidden_;
+                cache.inner = inner_;
+                cache.ffn = ffn_;
+                cache.fc1_interleaved = fc1_interleaved_;
+                cache.weight_tiled = block_layout_.weight_tiled;
+                cache.weight_preswizzled = block_layout_.weight_preswizzled;
+                cache.in_use = false;
+            }
+        } else {
+            if (borrowed_pinned_blocks_ && cache.ptr == h_blocks_pinned_) {
+                cache.in_use = false;
+                (void)hipHostFree(cache.ptr);
+                cache.ptr = nullptr;
+                cache.path.clear();
+                cache.total_bytes = 0;
+                cache.block_total_bytes = 0;
+                cache.num_blocks = 0;
+            } else {
+                (void)hipHostFree(h_blocks_pinned_);
+                if (!keep_pinned_cache_for_b2_ && cache.ptr && !cache.in_use) {
+                    (void)hipHostFree(cache.ptr);
+                    cache.ptr = nullptr;
+                    cache.path.clear();
+                    cache.total_bytes = 0;
+                    cache.block_total_bytes = 0;
+                    cache.num_blocks = 0;
+                }
+            }
+        }
         h_blocks_pinned_ = nullptr;
+    } else if (enabled_ && !keep_pinned_cache_for_b2_) {
+        release_shared_pinned_cache();
     }
     h_blocks_pinned_bytes_ = 0;
+    borrowed_pinned_blocks_ = false;
+    loaded_safetensors_path_.clear();
 
     slot_arena_.release();
     d_slot_[0] = nullptr;
@@ -551,6 +665,7 @@ void H3ControlNetGpu::release() noexcept {
     embed_ready_ = false;
     resident_blocks_mode_ = false;
     pinned_blocks_mode_ = false;
+    fc1_interleaved_ = false;
     block0_preloaded_ = false;
     dma_forked_in_step_ = false;
     last_prefetched_slot_ = 0;
@@ -571,6 +686,25 @@ void H3ControlNetGpu::release() noexcept {
     M_all_ = 0;
     M_ctrl_ = 0;
     n_vid_tokens_ = 0;
+}
+
+void H3ControlNetGpu::release_shared_pinned_cache() noexcept {
+    auto& cache = shared_pinned_cn_cache();
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (cache.ptr && !cache.in_use) {
+        (void)hipHostFree(cache.ptr);
+        cache.ptr = nullptr;
+        cache.path.clear();
+        cache.total_bytes = 0;
+        cache.block_total_bytes = 0;
+        cache.num_blocks = 0;
+        cache.hidden = 0;
+        cache.inner = 0;
+        cache.ffn = 0;
+        cache.fc1_interleaved = false;
+        cache.weight_tiled = false;
+        cache.weight_preswizzled = false;
+    }
 }
 
 bool H3ControlNetGpu::is_step_active(int32_t step) const noexcept {
@@ -672,7 +806,7 @@ bool H3ControlNetGpu::stage_block_to_slot_fallback(
     auto* d_tmp_q_rm = static_cast<int8_t*>(fallback_quant_arena_.alloc(q_bytes, 256));
     return quantize_block_to_gpu_packet(
         fallback_st_, ctrl_idx, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
-        block_layout_, fallback_stage_, d_tmp_bf16, d_tmp_q_rm,
+        fc1_interleaved_, block_layout_, fallback_stage_, d_tmp_bf16, d_tmp_q_rm,
         d_slot_[slot & 1], stream, err);
 }
 
@@ -769,6 +903,8 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     M_all_ = M_all;
     M_ctrl_ = static_cast<int32_t>(active_base_t_indices_.size());
     block_layout_ = compute_block_packet_layout(hidden_, inner_, ffn_);
+    fc1_interleaved_ = block_layout_.weight_tiled && ((hidden_ & 63) == 0) && ((ffn_ & 127) == 0);
+    loaded_safetensors_path_ = safetensors_path;
 
     stats_.active_step_count = active_count;
     stats_.unique_active_t_count = M_ctrl_;
@@ -1058,6 +1194,7 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     pinned_blocks_mode_ = false;
     stats_.convrot_i8_mode = true;
 
+    bool pinned_cache_hit = false;
     if (allow_full_resident && slot_arena_.init(full_10_cap)) {
         d_resident_blocks_.assign(static_cast<size_t>(num_blocks_), nullptr);
         bool all_ok = true;
@@ -1067,7 +1204,7 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
             if (!d_resident_blocks_[static_cast<size_t>(k)] ||
                 !quantize_block_to_gpu_packet(
                     st, k, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
-                    block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
+                    fc1_interleaved_, block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
                     d_resident_blocks_[static_cast<size_t>(k)], compute_stream, err)) {
                 all_ok = false;
                 break;
@@ -1094,24 +1231,60 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         const size_t total_host_bytes = static_cast<size_t>(num_blocks_) * block_layout_.total_bytes;
         const size_t mem_avail = query_host_mem_available_bytes();
         constexpr size_t kHostPinnedHeadroomBytes = 8ULL << 30; // Keep >= 8 GiB host RAM free (Swap = 0 B)
-        const bool try_full_pinned =
-            (mem_avail > 0) &&
-            (mem_avail >= total_host_bytes + kHostPinnedHeadroomBytes);
 
-        if (try_full_pinned) {
-            void* ptr = nullptr;
-            if (hipHostMalloc(&ptr, total_host_bytes, hipHostMallocDefault) == hipSuccess && ptr != nullptr) {
-                h_blocks_pinned_ = static_cast<uint8_t*>(ptr);
-                h_blocks_pinned_bytes_ = total_host_bytes;
-                pinned_blocks_mode_ = true;
+        // Red-Team Veto #9: controlled B1->B2 pinned INT8 reuse only when MemAvailable >= 24 GiB.
+        {
+            auto& cache = shared_pinned_cn_cache();
+            std::lock_guard<std::mutex> lk(cache.mu);
+            if (cache.ptr != nullptr && !cache.in_use &&
+                cache.path == safetensors_path &&
+                cache.total_bytes == total_host_bytes &&
+                cache.block_total_bytes == block_layout_.total_bytes &&
+                cache.num_blocks == num_blocks_ &&
+                cache.hidden == hidden_ &&
+                cache.inner == inner_ &&
+                cache.ffn == ffn_ &&
+                cache.fc1_interleaved == fc1_interleaved_ &&
+                cache.weight_tiled == block_layout_.weight_tiled &&
+                cache.weight_preswizzled == block_layout_.weight_preswizzled) {
+                if (mem_avail >= kB1B2PinnedReuseMinMemAvailBytes) {
+                    cache.in_use = true;
+                    h_blocks_pinned_ = cache.ptr;
+                    h_blocks_pinned_bytes_ = cache.total_bytes;
+                    pinned_blocks_mode_ = true;
+                    borrowed_pinned_blocks_ = true;
+                    pinned_cache_hit = true;
+                } else {
+                    (void)hipHostFree(cache.ptr);
+                    cache.ptr = nullptr;
+                    cache.path.clear();
+                    cache.total_bytes = 0;
+                    cache.block_total_bytes = 0;
+                    cache.num_blocks = 0;
+                }
             }
         }
 
-        if (!pinned_blocks_mode_) {
-            // In chunked fallback mode, qscratch is no longer needed after resident_arena_ upload.
-            // Sync compute_stream and free qscratch (441 MiB) BEFORE allocating slot_arena_ (790 MiB).
+        if (!pinned_cache_hit) {
+            const bool try_full_pinned =
+                (mem_avail > 0) &&
+                (mem_avail >= total_host_bytes + kHostPinnedHeadroomBytes);
+
+            if (try_full_pinned) {
+                void* ptr = nullptr;
+                if (hipHostMalloc(&ptr, total_host_bytes, hipHostMallocDefault) == hipSuccess && ptr != nullptr) {
+                    h_blocks_pinned_ = static_cast<uint8_t*>(ptr);
+                    h_blocks_pinned_bytes_ = total_host_bytes;
+                    pinned_blocks_mode_ = true;
+                    borrowed_pinned_blocks_ = false;
+                }
+            }
+        }
+
+        if (!pinned_blocks_mode_ || pinned_cache_hit) {
+            // Free qscratch (441 MiB) BEFORE allocating slot_arena_ (790 MiB) when no block quantization needed.
             if (hipStreamSynchronize(compute_stream) != hipSuccess) {
-                set_err(err, "hipStreamSynchronize failed before ControlNet fallback slot allocation");
+                set_err(err, "hipStreamSynchronize failed before ControlNet slot allocation");
                 release();
                 return false;
             }
@@ -1134,24 +1307,26 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         stats_.quant_vram_bytes = slot_arena_.used();
 
         if (pinned_blocks_mode_) {
-            for (int32_t k = 0; k < num_blocks_; ++k) {
-                if (!quantize_block_to_gpu_packet(
-                        st, k, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
-                        block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
-                        d_slot_[0], compute_stream, err)) {
-                    release();
-                    return false;
+            if (!pinned_cache_hit) {
+                for (int32_t k = 0; k < num_blocks_; ++k) {
+                    if (!quantize_block_to_gpu_packet(
+                            st, k, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
+                            fc1_interleaved_, block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
+                            d_slot_[0], compute_stream, err)) {
+                        release();
+                        return false;
+                    }
+                    uint8_t* dst_pkt = h_blocks_pinned_ + static_cast<size_t>(k) * block_layout_.total_bytes;
+                    if (hipMemcpyAsync(dst_pkt, d_slot_[0], block_layout_.total_bytes,
+                                       hipMemcpyDeviceToHost, compute_stream) != hipSuccess ||
+                        hipStreamSynchronize(compute_stream) != hipSuccess) {
+                        set_err(err, "D2H copy failed staging INT8 ControlNet block " + std::to_string(k));
+                        release();
+                        return false;
+                    }
                 }
-                uint8_t* dst_pkt = h_blocks_pinned_ + static_cast<size_t>(k) * block_layout_.total_bytes;
-                if (hipMemcpyAsync(dst_pkt, d_slot_[0], block_layout_.total_bytes,
-                                   hipMemcpyDeviceToHost, compute_stream) != hipSuccess ||
-                    hipStreamSynchronize(compute_stream) != hipSuccess) {
-                    set_err(err, "D2H copy failed staging INT8 ControlNet block " + std::to_string(k));
-                    release();
-                    return false;
-                }
+                qscratch.release();
             }
-            qscratch.release();
             stats_.pinned_host_bytes = h_blocks_pinned_bytes_;
             stats_.pinned_blocks_mode = true;
         } else {
@@ -1193,9 +1368,10 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         : (pinned_blocks_mode_ ? "pinned_host" : "chunked_stream");
     std::fprintf(
         stderr,
-        "[CTRL-VRAM] mode=%s host=%s force_streaming_slots=%d expected_branch_mib=%.1f "
+        "[CTRL-VRAM] mode=%s host=%s pinned_cache=%s fc1_interleaved=%d force_streaming_slots=%d expected_branch_mib=%.1f "
         "slot_vram_mib=%.1f resident_mib=%.1f pinned_mib=%.1f vram_free_mib=%.1f\n",
-        mode_str, host_str, force_streaming_slots ? 1 : 0,
+        mode_str, host_str, pinned_cache_hit ? "HIT" : "MISS", fc1_interleaved_ ? 1 : 0,
+        force_streaming_slots ? 1 : 0,
         static_cast<double>(expected_branch_vram_bytes) / (1024.0 * 1024.0),
         static_cast<double>(stats_.slot_vram_bytes) / (1024.0 * 1024.0),
         static_cast<double>(stats_.resident_weight_bytes + stats_.adaln_table_bytes) / (1024.0 * 1024.0),
@@ -1236,15 +1412,22 @@ bool H3ControlNetGpu::init_control_embed(
         return false;
     }
 
-    const size_t embed_bytes = static_cast<size_t>(n_vid) * static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16);
+    // Store compact F32 patches [N_vid, control_in_dim_ (196)] (~28-79 MiB) + d_ctrl_zero_bias_ [5376],
+    // eliminating full d_ctrl_embed_ [N_vid, 5376] BF16 VRAM residency (-0.67..-1.92 GiB).
+    embed_arena_.release();
+    d_ctrl_patches_ = nullptr;
+    d_ctrl_embed_ = nullptr;
+    d_ctrl_zero_bias_ = nullptr;
+
+    const size_t patch_bytes = static_cast<size_t>(n_vid) * static_cast<size_t>(control_in_dim_) * sizeof(float);
     const size_t zbias_bytes = static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16);
-    if (!embed_arena_.init(align256(embed_bytes) + align256(zbias_bytes) + 4096ULL)) {
-        set_err(err, "Failed allocating embed_arena_ for d_ctrl_embed_");
+    if (!embed_arena_.init(align256(patch_bytes) + align256(zbias_bytes) + 4096ULL)) {
+        set_err(err, "Failed allocating embed_arena_ for compact d_ctrl_patches_");
         return false;
     }
-    d_ctrl_embed_ = static_cast<__hip_bfloat16*>(embed_arena_.alloc(embed_bytes, 256));
+    d_ctrl_patches_ = static_cast<float*>(embed_arena_.alloc(patch_bytes, 256));
     d_ctrl_zero_bias_ = static_cast<__hip_bfloat16*>(embed_arena_.alloc(zbias_bytes, 256));
-    if (!d_ctrl_embed_ || !d_ctrl_zero_bias_) {
+    if (!d_ctrl_patches_ || !d_ctrl_zero_bias_) {
         set_err(err, "embed_arena_ alloc failed");
         return false;
     }
@@ -1253,21 +1436,15 @@ bool H3ControlNetGpu::init_control_embed(
         ScopedEmbedTemp tmp;
         const size_t lat_bytes = static_cast<size_t>(c_ctrl) * static_cast<size_t>(t_lat) *
                                  static_cast<size_t>(h_lat) * static_cast<size_t>(w_lat) * sizeof(float);
-        const size_t patch_bytes = static_cast<size_t>(n_vid) * static_cast<size_t>(control_in_dim_) * sizeof(float);
-        const int32_t proj_chunk = std::min<int32_t>(n_vid, 4096);
-        const size_t proj_bytes = static_cast<size_t>(proj_chunk) * static_cast<size_t>(hidden_) * sizeof(float);
-
         const size_t stage_bytes = std::min<size_t>(PinnedStagingBuffer::kDefaultChunkBytes,
                                                     std::max<size_t>(lat_bytes, 64ULL << 10));
         if (!tmp.stage.init(stage_bytes) ||
-            !tmp.dev_arena.init(align256(lat_bytes) + align256(patch_bytes) + align256(proj_bytes) + 4096ULL)) {
-            set_err(err, "Failed allocating temporary stem buffers in init_control_embed");
+            !tmp.dev_arena.init(align256(lat_bytes) + 4096ULL)) {
+            set_err(err, "Failed allocating temporary control_latent buffer in init_control_embed");
             return false;
         }
         tmp.d_ctrl_lat = static_cast<float*>(tmp.dev_arena.alloc(lat_bytes, 256));
-        tmp.d_patches = static_cast<float*>(tmp.dev_arena.alloc(patch_bytes, 256));
-        tmp.d_proj_chunk = static_cast<float*>(tmp.dev_arena.alloc(proj_bytes, 256));
-        if (!tmp.d_ctrl_lat || !tmp.d_patches || !tmp.d_proj_chunk) {
+        if (!tmp.d_ctrl_lat) {
             set_err(err, "ScopedEmbedTemp alloc failed");
             return false;
         }
@@ -1277,31 +1454,16 @@ bool H3ControlNetGpu::init_control_embed(
             return false;
         }
         launch_patchify_control_latent_f32(
-            tmp.d_ctrl_lat, tmp.d_patches,
+            tmp.d_ctrl_lat, d_ctrl_patches_,
             c_ctrl, t_lat, h_lat, w_lat, h_pad, w_pad,
             kPt, kPh, kPw, control_in_dim_, compute_stream);
-
-        for (int32_t r0 = 0; r0 < n_vid; r0 += proj_chunk) {
-            const int32_t c_len = std::min(proj_chunk, n_vid - r0);
-            if (!blas.linear_f32(
-                    tmp.d_patches + static_cast<int64_t>(r0) * control_in_dim_,
-                    d_control_proj_in_w_, d_control_proj_in_b_, tmp.d_proj_chunk,
-                    c_len, hidden_, control_in_dim_, compute_stream, err)) {
-                return false;
-            }
-            launch_f32_to_bf16(
-                tmp.d_proj_chunk,
-                d_ctrl_embed_ + static_cast<int64_t>(r0) * hidden_,
-                static_cast<int64_t>(c_len) * hidden_,
-                compute_stream);
-        }
         launch_f32_to_bf16(d_control_proj_in_b_, d_ctrl_zero_bias_, hidden_, compute_stream);
 
         if (hipStreamSynchronize(compute_stream) != hipSuccess) {
             set_err(err, "hipStreamSynchronize failed in init_control_embed");
             return false;
         }
-    } // Temporary control_latent + patch + FP32 projection buffers freed immediately.
+    } // Temporary control_latent buffer freed immediately.
 
     n_vid_tokens_ = n_vid;
     embed_ready_ = true;
@@ -1595,45 +1757,132 @@ bool H3ControlNetGpu::before_block0(
         return false;
     }
 
-    // Build c_init in slab1 (shared_block_ws.attn_out_bf16, strictly disjoint from slab0 act_q_i8):
-    //   text/audio -> d_h_work, cond/ref_img -> d_ctrl_zero_bias_, video -> d_ctrl_embed_.
-    // Then branch.d_ctrl_stream = BF16(before_proj(c_init)) + d_h_work via ConvRot(G=256) INT8.
-    (void)blas;
-    if (!shared_block_ws.chunked_attn) {
-        __hip_bfloat16* d_c_init = shared_block_ws.attn_out_bf16;
-        launch_ctrl_scatter_init_stream_bf16(
-            d_h_work, d_ctrl_embed_, d_ctrl_zero_bias_, branch.d_row_kind,
-            d_c_init, S, hidden_, /*row_offset=*/0, branch.video_start, compute_stream, d_perm_idx_opt);
+    // Lazy video patch projection (VR-03 Non-Overlap Law):
+    //   - c_init lives in slab1 (shared_block_ws.attn_out_bf16).
+    //   - act_q_i8 lives at shared_block_ws.act_q_i8 inside slab0.
+    //   - Project compact F32 patches d_ctrl_patches_ [N_vid, control_in_dim_] per chunk into a
+    //     STRICTLY DISJOINT region of slab0 (never overlapping [act_q_i8, act_q_i8 + act_q_bytes)).
+    if (!d_ctrl_patches_ || !d_ctrl_zero_bias_) {
+        set_err(err, "H3ControlNetGpu::before_block0 missing compact d_ctrl_patches_");
+        return false;
+    }
+    const int32_t ws_max_chunk = shared_block_ws.chunked_attn
+        ? ((shared_block_ws.attn_chunk_tokens > 0)
+               ? shared_block_ws.attn_chunk_tokens
+               : std::min(shared_block_ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows))
+        : shared_block_ws.max_s;
+    const int32_t hard_cap_chunk = std::min<int32_t>({S, ws_max_chunk, 8192});
+
+    auto* slab0_base = shared_block_ws.ho_slab0_base
+        ? shared_block_ws.ho_slab0_base
+        : (shared_block_ws.proj_out_bf16
+               ? reinterpret_cast<uint8_t*>(shared_block_ws.proj_out_bf16)
+               : reinterpret_cast<uint8_t*>(shared_block_ws.qkv_bf16));
+    auto* act_q_base = reinterpret_cast<uint8_t*>(shared_block_ws.act_q_i8);
+    const size_t slab0_total = shared_block_ws.ho_slab0_bytes;
+    const bool has_perm = (d_perm_idx_opt != nullptr);
+    const size_t per_row_bytes =
+        static_cast<size_t>(hidden_) * sizeof(float) +
+        static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16) +
+        (has_perm ? (static_cast<size_t>(control_in_dim_) * sizeof(float)) : 0ULL);
+
+    // Prefer slab0 prefix strictly before act_q_i8; if act_q_i8 sits at slab0 head, use slab0 tail after act_q_i8.
+    uint8_t* scratch_base = nullptr;
+    int32_t chunk = 0;
+    const size_t prefix_avail = (slab0_base != nullptr && act_q_base > slab0_base)
+        ? static_cast<size_t>(act_q_base - slab0_base)
+        : 0ULL;
+    if (prefix_avail >= per_row_bytes + 768ULL) {
+        scratch_base = slab0_base;
+        const int32_t fit = static_cast<int32_t>((prefix_avail - 768ULL) / per_row_bytes);
+        chunk = std::min<int32_t>(hard_cap_chunk, fit);
+        if (chunk >= 128) chunk &= ~127;
+    } else if (slab0_base != nullptr && slab0_total > 0ULL && act_q_base >= slab0_base) {
+        const size_t act_off = static_cast<size_t>(act_q_base - slab0_base);
+        for (int32_t cand = hard_cap_chunk; cand >= 1; ) {
+            const size_t act_q_b = align256(
+                static_cast<size_t>(kernels::tiled_a_padded_rows(cand)) *
+                static_cast<size_t>(std::max(hidden_, inner_)));
+            const size_t tail_off = act_off + act_q_b;
+            const size_t need_b =
+                align256(static_cast<size_t>(cand) * static_cast<size_t>(hidden_) * sizeof(float)) +
+                align256(static_cast<size_t>(cand) * static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16)) +
+                (has_perm ? align256(static_cast<size_t>(cand) * static_cast<size_t>(control_in_dim_) * sizeof(float)) : 0ULL);
+            if (tail_off + need_b <= slab0_total) {
+                scratch_base = slab0_base + tail_off;
+                chunk = cand;
+                break;
+            }
+            cand = (cand > 128) ? ((cand / 2) & ~127) : (cand / 2);
+        }
+    }
+    if (!scratch_base || chunk <= 0) {
+        set_err(err, "Insufficient disjoint slab0 scratch for lazy ControlNet patch projection (VR-03)");
+        return false;
+    }
+
+    const size_t proj_f32_bytes = align256(static_cast<size_t>(chunk) * static_cast<size_t>(hidden_) * sizeof(float));
+    const size_t embed_bf16_bytes = align256(static_cast<size_t>(chunk) * static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16));
+    auto* d_proj_f32 = reinterpret_cast<float*>(scratch_base);
+    auto* d_embed_bf16 = reinterpret_cast<__hip_bfloat16*>(scratch_base + proj_f32_bytes);
+    auto* d_perm_patch_f32 = has_perm
+        ? reinterpret_cast<float*>(scratch_base + proj_f32_bytes + embed_bf16_bytes)
+        : nullptr;
+    __hip_bfloat16* d_c_init = shared_block_ws.attn_out_bf16;
+
+    for (int32_t r0 = 0; r0 < S; r0 += chunk) {
+        const int32_t c_len = std::min(chunk, S - r0);
+        if (!has_perm) {
+            const int32_t v_start = std::max(r0, branch.video_start);
+            const int32_t v_stop = std::min(r0 + c_len, branch.video_stop);
+            const int32_t vid_len = (v_stop > v_start) ? (v_stop - v_start) : 0;
+            const int32_t vid_base = (vid_len > 0) ? (v_start - branch.video_start) : 0;
+            if (vid_len > 0) {
+                if (vid_base < 0 || vid_base + vid_len > n_vid_tokens_) {
+                    set_err(err, "Video slice out of bounds in H3ControlNetGpu::before_block0");
+                    return false;
+                }
+                if (!blas.linear_f32(
+                        d_ctrl_patches_ + static_cast<int64_t>(vid_base) * control_in_dim_,
+                        d_control_proj_in_w_, d_control_proj_in_b_, d_proj_f32,
+                        vid_len, hidden_, control_in_dim_, compute_stream, err)) {
+                    return false;
+                }
+                launch_f32_to_bf16(
+                    d_proj_f32, d_embed_bf16,
+                    static_cast<int64_t>(vid_len) * hidden_, compute_stream);
+            }
+            launch_ctrl_scatter_init_stream_bf16(
+                d_h_work, d_embed_bf16, d_ctrl_zero_bias_, branch.d_row_kind,
+                d_c_init, c_len, hidden_, r0, branch.video_start,
+                compute_stream, /*d_perm_idx=*/nullptr, /*embed_base_vid_row=*/vid_base);
+        } else {
+            launch_ctrl_gather_perm_patches_f32(
+                d_ctrl_patches_, branch.d_row_kind, d_perm_idx_opt, d_perm_patch_f32,
+                c_len, control_in_dim_, r0, branch.video_start, n_vid_tokens_, compute_stream);
+            if (!blas.linear_f32(
+                    d_perm_patch_f32, d_control_proj_in_w_, d_control_proj_in_b_, d_proj_f32,
+                    c_len, hidden_, control_in_dim_, compute_stream, err)) {
+                return false;
+            }
+            launch_f32_to_bf16(
+                d_proj_f32, d_embed_bf16,
+                static_cast<int64_t>(c_len) * hidden_, compute_stream);
+            launch_ctrl_scatter_init_stream_bf16(
+                d_h_work, d_embed_bf16, d_ctrl_zero_bias_, branch.d_row_kind,
+                d_c_init, c_len, hidden_, r0, /*video_start=*/r0,
+                compute_stream, /*d_perm_idx=*/nullptr, /*embed_base_vid_row=*/0);
+        }
         kernels::launch_convrot_quant_i8(
             d_c_init, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
-            S, hidden_, before_proj_w_.convrot_group,
+            c_len, hidden_, before_proj_w_.convrot_group,
             /*apply_silu=*/false, /*tiled_a=*/before_proj_w_.weight_tiled, compute_stream,
             /*in_row_stride_elems=*/0, /*preswizzle_a=*/before_proj_w_.weight_preswizzled);
         kernels::launch_gemm_i8_bf16(
             shared_block_ws.act_q_i8, before_proj_w_, shared_block_ws.act_scale_f32,
-            branch.d_ctrl_stream, S, /*a_tiled=*/before_proj_w_.weight_tiled, compute_stream,
+            branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_,
+            c_len, /*a_tiled=*/before_proj_w_.weight_tiled, compute_stream,
             nullptr, /*a_preswizzled=*/before_proj_w_.weight_preswizzled);
-    } else {
-        const int32_t chunk = (shared_block_ws.attn_chunk_tokens > 0)
-            ? shared_block_ws.attn_chunk_tokens
-            : std::min(shared_block_ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
-        __hip_bfloat16* d_c_init = shared_block_ws.attn_out_bf16;
-        for (int32_t r0 = 0; r0 < S; r0 += chunk) {
-            const int32_t c_len = std::min(chunk, S - r0);
-            launch_ctrl_scatter_init_stream_bf16(
-                d_h_work, d_ctrl_embed_, d_ctrl_zero_bias_, branch.d_row_kind,
-                d_c_init, c_len, hidden_, r0, branch.video_start, compute_stream, d_perm_idx_opt);
-            kernels::launch_convrot_quant_i8(
-                d_c_init, shared_block_ws.act_q_i8, shared_block_ws.act_scale_f32,
-                c_len, hidden_, before_proj_w_.convrot_group,
-                /*apply_silu=*/false, /*tiled_a=*/before_proj_w_.weight_tiled, compute_stream,
-                /*in_row_stride_elems=*/0, /*preswizzle_a=*/before_proj_w_.weight_preswizzled);
-            kernels::launch_gemm_i8_bf16(
-                shared_block_ws.act_q_i8, before_proj_w_, shared_block_ws.act_scale_f32,
-                branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_,
-                c_len, /*a_tiled=*/before_proj_w_.weight_tiled, compute_stream,
-                nullptr, /*a_preswizzled=*/before_proj_w_.weight_preswizzled);
-        }
     }
     launch_add_inplace_bf16(
         branch.d_ctrl_stream, d_h_work, static_cast<int64_t>(S) * hidden_, compute_stream);
@@ -1665,7 +1914,8 @@ bool H3ControlNetGpu::forward_block_body_standard(
     int32_t spark_sink_kv1,
     const float* d_topk_ratio,
     hipStream_t compute_stream,
-    std::string* err) const
+    std::string* err,
+    bool reuse_base_spark_mask) const
 {
     (void)err;
     const int32_t S = branch.seq_len;
@@ -1694,6 +1944,7 @@ bool H3ControlNetGpu::forward_block_body_standard(
     kernels::SparkExecOpts sopts{};
     sopts.d_topk_ratio = d_topk_ratio;
     sopts.exact_stride_cap = ws.exact_stride_cap;
+    sopts.reuse_exact_mask = (use_spark && reuse_base_spark_mask && ws.preserve_spark_mask);
     if (head_dim_ == 128) {
         kernels::launch_qk_rmsnorm_rope_quant_stats(
             ws.qkv_bf16, norms.q_norm_w, norms.k_norm_w, d_cos, d_sin,
@@ -1784,7 +2035,10 @@ bool H3ControlNetGpu::forward_block_body_standard(
                     mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
                     c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream,
                     /*a_preswizzled=*/bw.fc1.weight_preswizzled,
-                    /*out_row_stride_elems=*/mid_stride);
+                    /*out_row_stride_elems=*/mid_stride,
+                    /*interleaved_gate_up=*/fc1_interleaved_,
+                    /*d_runtime_m=*/nullptr,
+                    /*nt_store_out=*/(c_len >= 16384));
                 kernels::launch_convrot_quant_i8(
                     ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
                     c_len, ffn_, bw.fc2.convrot_group,
@@ -1797,6 +2051,10 @@ bool H3ControlNetGpu::forward_block_body_standard(
                     c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream, nullptr,
                     /*a_preswizzled=*/bw.fc1.weight_preswizzled,
                     /*out_row_stride_elems=*/fc1_stride);
+                if (fc1_interleaved_) {
+                    kernels::launch_deinterleave_bf16_rows_64_inplace(
+                        ws.fc1_bf16, c_len, ffn_, fc1_stride, compute_stream);
+                }
                 kernels::launch_fused_swiglu_convrot_quant_i8(
                     ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
                     c_len, ffn_, bw.fc2.convrot_group,
@@ -1836,7 +2094,8 @@ bool H3ControlNetGpu::forward_block_body_chunked(
     int32_t spark_sink_kv1,
     const float* d_topk_ratio,
     hipStream_t compute_stream,
-    std::string* err) const
+    std::string* err,
+    bool reuse_base_spark_mask) const
 {
     const int32_t S = branch.seq_len;
     const bool is_last_block = (ctrl_idx == num_blocks_ - 1);
@@ -2096,6 +2355,7 @@ bool H3ControlNetGpu::forward_block_body_chunked(
         kernels::SparkExecOpts chunk_opts{};
         chunk_opts.d_topk_ratio = d_topk_ratio;
         chunk_opts.exact_stride_cap = ws.exact_stride_cap;
+        chunk_opts.reuse_exact_mask = (use_spark && reuse_base_spark_mask && ws.preserve_spark_mask);
         if (head_dim_ == 128) {
             kernels::launch_single_q_rmsnorm_rope_quant(
                 ws.qkv_bf16, q_stride, norms.q_norm_w, cos_chunk, sin_chunk, q_workspace,
@@ -2162,7 +2422,10 @@ bool H3ControlNetGpu::forward_block_body_chunked(
                     mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
                     c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream,
                     /*a_preswizzled=*/bw.fc1.weight_preswizzled,
-                    /*out_row_stride_elems=*/mid_stride);
+                    /*out_row_stride_elems=*/mid_stride,
+                    /*interleaved_gate_up=*/fc1_interleaved_,
+                    /*d_runtime_m=*/nullptr,
+                    /*nt_store_out=*/(c_len >= 16384));
                 kernels::launch_convrot_quant_i8(
                     ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
                     c_len, ffn_, bw.fc2.convrot_group,
@@ -2175,6 +2438,314 @@ bool H3ControlNetGpu::forward_block_body_chunked(
                     c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream, nullptr,
                     /*a_preswizzled=*/bw.fc1.weight_preswizzled,
                     /*out_row_stride_elems=*/fc1_stride);
+                if (fc1_interleaved_) {
+                    kernels::launch_deinterleave_bf16_rows_64_inplace(
+                        ws.fc1_bf16, c_len, ffn_, fc1_stride, compute_stream);
+                }
+                kernels::launch_fused_swiglu_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
+                    c_len, ffn_, bw.fc2.convrot_group,
+                    /*tiled_a=*/bw.fc2.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/fc1_stride,
+                    /*preswizzle_a=*/bw.fc2.weight_preswizzled);
+            }
+            const kernels::GemmFusedGatedResidualDesc mlp_res{
+                x_chunk, adaln[5], branch.d_mod_segments, branch.num_mod_segments, /*row_offset=*/r0
+            };
+            kernels::launch_gemm_i8_bf16(
+                mlp_q_i8, bw.fc2, ws.act_scale_f32, nullptr,
+                c_len, /*a_tiled=*/bw.fc2.weight_tiled, compute_stream, &mlp_res,
+                /*a_preswizzled=*/bw.fc2.weight_preswizzled);
+        }
+    };
+    if (is_last_block) {
+        for (const auto& sp : branch.active_non_audio_spans) {
+            run_mlp_span(sp.start, sp.stop);
+        }
+    } else {
+        run_mlp_span(0, S);
+    }
+    return true;
+}
+
+bool H3ControlNetGpu::forward_block_body_head_outer(
+    int32_t ctrl_idx,
+    const StreamedBlockView& bw,
+    H3ControlNetBranchState& branch,
+    const float* d_cos,
+    const float* d_sin,
+    const H3BlockWorkspace& ws,
+    bool use_spark,
+    float spark_topk,
+    int32_t spark_sink_kv0,
+    int32_t spark_sink_kv1,
+    const float* d_topk_ratio,
+    hipStream_t compute_stream,
+    std::string* err,
+    bool reuse_base_spark_mask) const
+{
+    if (!ws.use_head_outer_1x || !ws.ho_slab0_base || !ws.ho_kv_stats_aux || !ws.ho_q_workspace ||
+        head_dim_ != 128 || (inner_ & 127) != 0) {
+        return forward_block_body_chunked(
+            ctrl_idx, bw, branch, d_cos, d_sin, ws,
+            use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+            d_topk_ratio, compute_stream, err, reuse_base_spark_mask);
+    }
+    const QuantWeightView w_q = slice_quant_weight_rows(bw.qkv, 0, inner_);
+    const QuantWeightView w_k = slice_quant_weight_rows(bw.qkv, inner_, inner_);
+    const QuantWeightView w_v = slice_quant_weight_rows(bw.qkv, 2 * inner_, inner_);
+    if (!w_q.qdata || !w_k.qdata || !w_v.qdata) {
+        return forward_block_body_chunked(
+            ctrl_idx, bw, branch, d_cos, d_sin, ws,
+            use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+            d_topk_ratio, compute_stream, err, reuse_base_spark_mask);
+    }
+
+    const int32_t S = branch.seq_len;
+    const bool is_last_block = (ctrl_idx == num_blocks_ - 1);
+    if (is_last_block && branch.active_non_audio_spans.empty()) {
+        return true;
+    }
+    const int32_t H = num_heads_;
+    const int32_t D = head_dim_;
+    const int32_t half_rot = rot_dim_ / 2;
+    const auto& norms = resident_norms_[static_cast<size_t>(ctrl_idx)];
+    const auto adaln = ctrl_adaln_table_.layer_ptrs(ctrl_idx);
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    const kernels::AttnKvWsOffsets ko = kernels::compute_attn_kv_ws_offsets(S, H, D);
+    const int32_t kv_micro = std::max<int32_t>(
+        256, (ws.ho_kv_micro_chunk > 0 ? (ws.ho_kv_micro_chunk & ~127) : 16512));
+    const int32_t q_super_cap = std::max<int32_t>(
+        256, (ws.ho_q_chunk_tokens > 0 ? (ws.ho_q_chunk_tokens & ~255) : std::min(S, 65536)));
+    const size_t q_super_bytes = align256(
+        static_cast<size_t>(std::min(S, q_super_cap)) * static_cast<size_t>(inner_) * sizeof(__hip_bfloat16));
+
+    uint8_t* slab0 = ws.ho_slab0_base;
+    void* kv_workspace = slab0;
+    __hip_bfloat16* q_super_bf16 = reinterpret_cast<__hip_bfloat16*>(slab0 + ko.kv_ws_false_end);
+    __hip_bfloat16* kv_row_buf = reinterpret_cast<__hip_bfloat16*>(ws.ho_q_workspace);
+
+    const bool cache_norm1_full = (ws.ho_norm1_q_i8 != nullptr && ws.ho_norm1_scale_f32 != nullptr);
+    const size_t ho_region0_end = ko.kv_ws_false_end + q_super_bytes;
+    const uintptr_t slab0_lo = reinterpret_cast<uintptr_t>(slab0);
+    const uintptr_t act_tail_lo = cache_norm1_full
+                                      ? reinterpret_cast<uintptr_t>(ws.ho_norm1_q_i8)
+                                      : reinterpret_cast<uintptr_t>(ws.act_q_i8);
+    if (act_tail_lo < slab0_lo + ho_region0_end) {
+        return forward_block_body_chunked(
+            ctrl_idx, bw, branch, d_cos, d_sin, ws,
+            use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+            d_topk_ratio, compute_stream, err, reuse_base_spark_mask);
+    }
+
+    // 1. Optional 1.00x Norm1+ConvRot+INT8 cache across [0, S) (eliminates 3x Norm1)
+    if (cache_norm1_full) {
+        kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+            branch.d_ctrl_stream, norms.norm1_w, adaln[0], adaln[1],
+            branch.d_mod_segments, branch.num_mod_segments,
+            ws.ho_norm1_q_i8, ws.ho_norm1_scale_f32,
+            S, hidden_, bw.qkv.convrot_group, norm_eps_,
+            /*tiled_a=*/bw.qkv.weight_tiled, compute_stream, /*row_offset=*/0,
+            /*preswizzle_a=*/bw.qkv.weight_preswizzled);
+    }
+
+    auto run_proj_slice = [&](const QuantWeightView& w_slice,
+                              int32_t r0, int32_t c_len,
+                              __hip_bfloat16* out_buf) {
+        const __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+        const int8_t* act_ptr = nullptr;
+        const float* scale_ptr = nullptr;
+        if (cache_norm1_full) {
+            act_ptr = ws.ho_norm1_q_i8 + static_cast<size_t>(r0) * static_cast<size_t>(hidden_);
+            scale_ptr = ws.ho_norm1_scale_f32 + r0;
+        } else {
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm1_w, adaln[0], adaln[1],
+                branch.d_mod_segments, branch.num_mod_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden_, w_slice.convrot_group, norm_eps_,
+                /*tiled_a=*/w_slice.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/w_slice.weight_preswizzled);
+            act_ptr = ws.act_q_i8;
+            scale_ptr = ws.act_scale_f32;
+        }
+        kernels::launch_gemm_i8_bf16(
+            act_ptr, w_slice, scale_ptr, out_buf,
+            c_len, /*a_tiled=*/w_slice.weight_tiled, compute_stream, nullptr,
+            /*a_preswizzled=*/w_slice.weight_preswizzled);
+    };
+
+    // 2. Pass K (1.00x w_k, K3 Zero-HM-Staging direct micro-chunk quant -> preswizzled ws.k_i8)
+    const int32_t n_kv_chunks = (S + kv_micro - 1) / kv_micro;
+    for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+        const int32_t r0 = ci * kv_micro;
+        const int32_t c_len = std::min(kv_micro, S - r0);
+        const float* cos_chunk = d_cos + static_cast<int64_t>(r0) * half_rot;
+        const float* sin_chunk = d_sin + static_cast<int64_t>(r0) * half_rot;
+        run_proj_slice(w_k, r0, c_len, kv_row_buf);
+        kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+            kv_row_buf, static_cast<int64_t>(inner_),
+            norms.k_norm_w, cos_chunk, sin_chunk,
+            r0, c_len, S, kv_workspace, ws.ho_kv_stats_aux,
+            H, D, rot_dim_, qk_norm_eps_,
+            /*write_k_blk_mean=*/use_spark,
+            /*is_first_chunk=*/(ci == 0),
+            compute_stream);
+    }
+
+    // 3. Pass V (1.00x w_v, K3 Zero-HM-Staging direct micro-chunk quant -> preswizzled ws.v_t_fp8)
+    for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+        const int32_t r0 = ci * kv_micro;
+        const int32_t c_len = std::min(kv_micro, S - r0);
+        run_proj_slice(w_v, r0, c_len, kv_row_buf);
+        kernels::launch_v_direct_quant_chunk(
+            kv_row_buf, static_cast<int64_t>(inner_),
+            r0, c_len, S, kv_workspace, ws.ho_kv_stats_aux,
+            H, D,
+            /*write_v_blk_sum=*/use_spark,
+            /*is_first_chunk=*/(ci == 0),
+            /*smooth_v=*/true,
+            compute_stream);
+    }
+
+    auto chunk_overlaps_non_audio = [&](int32_t c_start, int32_t c_stop) -> bool {
+        for (const auto& sp : branch.active_non_audio_spans) {
+            if (sp.start < c_stop && sp.stop > c_start) return true;
+        }
+        return false;
+    };
+
+    // 4. Pass Q super-chunks -> L3-locked H=1 Head-Outer Attn IN-PLACE -> OutProj + Fused Residual 1
+    for (int32_t q0 = 0; q0 < S; q0 += q_super_cap) {
+        const int32_t q_len = std::min(q_super_cap, S - q0);
+        if (is_last_block && !chunk_overlaps_non_audio(q0, q0 + q_len)) {
+            continue;
+        }
+        for (int32_t off = 0; off < q_len; off += kv_micro) {
+            const int32_t c_len = std::min(kv_micro, q_len - off);
+            run_proj_slice(w_q, q0 + off, c_len, q_super_bf16 + static_cast<int64_t>(off) * inner_);
+        }
+
+        const float* cos_chunk = d_cos + static_cast<int64_t>(q0) * half_rot;
+        const float* sin_chunk = d_sin + static_cast<int64_t>(q0) * half_rot;
+        kernels::SparkExecOpts chunk_opts{};
+        chunk_opts.d_topk_ratio = d_topk_ratio;
+        chunk_opts.exact_stride_cap = ws.exact_stride_cap;
+        chunk_opts.kv_stats_aux_override = ws.ho_kv_stats_aux;
+        chunk_opts.ho_head_batch = 1;
+        chunk_opts.smooth_v = true;
+        if (use_spark) {
+            kernels::launch_attn_spark_wmma_qchunk_head_outer(
+                q_super_bf16, static_cast<int64_t>(inner_),
+                norms.q_norm_w, cos_chunk, sin_chunk, rot_dim_, qk_norm_eps_,
+                kv_workspace, ws.ho_q_workspace, q_super_bf16,
+                q_len, S, H, D, attn_scale, spark_topk,
+                spark_sink_kv0, spark_sink_kv1,
+                /*include_tail=*/true, /*qb_diag_offset=*/q0 / 64,
+                compute_stream, &chunk_opts);
+        } else {
+            kernels::launch_attn_dense_wmma_qchunk_head_outer(
+                q_super_bf16, static_cast<int64_t>(inner_),
+                norms.q_norm_w, cos_chunk, sin_chunk, rot_dim_, qk_norm_eps_,
+                kv_workspace, ws.ho_q_workspace, q_super_bf16,
+                q_len, S, H, D, attn_scale,
+                compute_stream, &chunk_opts);
+        }
+
+        // OutProj + Fused Segmented Gated Residual 1 (preserve remaining cached Norm1 rows if more Q chunks follow)
+        int8_t* out_act_q = ws.act_q_i8;
+        int32_t out_micro = std::max<int32_t>(
+            kv_micro, ws.attn_chunk_tokens > 0 ? (ws.attn_chunk_tokens & ~127) : kv_micro);
+        if (cache_norm1_full) {
+            out_act_q = ws.ho_norm1_q_i8;
+            const size_t ho_norm1_avail =
+                (ws.ho_slab0_bytes > static_cast<size_t>(reinterpret_cast<uintptr_t>(ws.ho_norm1_q_i8) - slab0_lo))
+                    ? (ws.ho_slab0_bytes - static_cast<size_t>(reinterpret_cast<uintptr_t>(ws.ho_norm1_q_i8) - slab0_lo))
+                    : 0ULL;
+            const bool more_q_chunks = (q0 + q_len < S);
+            const size_t avail_bytes = more_q_chunks
+                ? std::min<size_t>(ho_norm1_avail, static_cast<size_t>(q0 + q_len) * static_cast<size_t>(hidden_))
+                : ho_norm1_avail;
+            const int32_t max_rows_fit = static_cast<int32_t>(
+                (avail_bytes / static_cast<size_t>(inner_)) & ~size_t(127u));
+            if (max_rows_fit >= 128) {
+                out_micro = std::min<int32_t>(out_micro, max_rows_fit);
+            } else {
+                out_micro = std::min<int32_t>(
+                    out_micro, std::max<int32_t>(128, static_cast<int32_t>(avail_bytes / static_cast<size_t>(inner_))));
+            }
+        }
+        for (int32_t off = 0; off < q_len; off += out_micro) {
+            const int32_t c_len = std::min(out_micro, q_len - off);
+            const __hip_bfloat16* ao_ptr = q_super_bf16 + static_cast<int64_t>(off) * inner_;
+            __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(q0 + off) * hidden_;
+            kernels::launch_convrot_quant_i8(
+                ao_ptr, out_act_q, ws.act_scale_f32,
+                c_len, inner_, bw.out.convrot_group,
+                /*apply_silu=*/false, /*tiled_a=*/bw.out.weight_tiled, compute_stream,
+                /*in_row_stride_elems=*/0, /*preswizzle_a=*/bw.out.weight_preswizzled);
+            const kernels::GemmFusedGatedResidualDesc out_res{
+                x_chunk, adaln[2], branch.d_mod_segments, branch.num_mod_segments, /*row_offset=*/q0 + off
+            };
+            kernels::launch_gemm_i8_bf16(
+                out_act_q, bw.out, ws.act_scale_f32, nullptr,
+                c_len, /*a_tiled=*/bw.out.weight_tiled, compute_stream, &out_res,
+                /*a_preswizzled=*/bw.out.weight_preswizzled);
+        }
+    }
+
+    // 5. Chunked INT8 PairedSwiGLU MLP + Fused Residual 2 (kv_workspace no longer live)
+    const int32_t attn_chunk = (ws.attn_chunk_tokens > 0)
+        ? ws.attn_chunk_tokens
+        : std::min(ws.max_s, H3DiTBlock::kLongSeqAttnChunkRows);
+    const int32_t mlp_chunk = (ws.mlp_chunk_tokens > 0 && ws.mlp_chunk_tokens < S)
+                                  ? ws.mlp_chunk_tokens
+                                  : attn_chunk;
+    const bool run_paired = ws.use_paired_swiglu && ((ffn_ & 127) == 0) && ((hidden_ & 63) == 0);
+    const int64_t fc1_stride = (ws.fc1_row_stride >= 2 * ffn_)
+                                   ? static_cast<int64_t>(ws.fc1_row_stride)
+                                   : (2LL * static_cast<int64_t>(ffn_));
+    const int64_t mid_stride = ((ffn_ % 4096) == 0)
+                                   ? static_cast<int64_t>(ffn_ + 128)
+                                   : static_cast<int64_t>(ffn_);
+    int8_t* mlp_q_i8 = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
+    auto run_mlp_span = [&](int32_t span_start, int32_t span_stop) {
+        for (int32_t r0 = span_start; r0 < span_stop; r0 += mlp_chunk) {
+            const int32_t c_len = std::min(mlp_chunk, span_stop - r0);
+            __hip_bfloat16* x_chunk = branch.d_ctrl_stream + static_cast<int64_t>(r0) * hidden_;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norms.norm2_w, adaln[3], adaln[4],
+                branch.d_mod_segments, branch.num_mod_segments,
+                mlp_q_i8, ws.act_scale_f32,
+                c_len, hidden_, bw.fc1.convrot_group, norm_eps_,
+                /*tiled_a=*/bw.fc1.weight_tiled, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/bw.fc1.weight_preswizzled);
+            if (run_paired) {
+                kernels::launch_gemm_i8_paired_swiglu_bf16(
+                    mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream,
+                    /*a_preswizzled=*/bw.fc1.weight_preswizzled,
+                    /*out_row_stride_elems=*/mid_stride,
+                    /*interleaved_gate_up=*/fc1_interleaved_,
+                    /*d_runtime_m=*/nullptr,
+                    /*nt_store_out=*/(c_len >= 16384));
+                kernels::launch_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
+                    c_len, ffn_, bw.fc2.convrot_group,
+                    /*apply_silu=*/false, /*tiled_a=*/bw.fc2.weight_tiled, compute_stream,
+                    /*in_row_stride_elems=*/mid_stride,
+                    /*preswizzle_a=*/bw.fc2.weight_preswizzled);
+            } else {
+                kernels::launch_gemm_i8_bf16(
+                    mlp_q_i8, bw.fc1, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/bw.fc1.weight_tiled, compute_stream, nullptr,
+                    /*a_preswizzled=*/bw.fc1.weight_preswizzled,
+                    /*out_row_stride_elems=*/fc1_stride);
+                if (fc1_interleaved_) {
+                    kernels::launch_deinterleave_bf16_rows_64_inplace(
+                        ws.fc1_bf16, c_len, ffn_, fc1_stride, compute_stream);
+                }
                 kernels::launch_fused_swiglu_convrot_quant_i8(
                     ws.fc1_bf16, mlp_q_i8, ws.act_scale_f32,
                     c_len, ffn_, bw.fc2.convrot_group,
@@ -2215,7 +2786,8 @@ bool H3ControlNetGpu::after_block(
     int32_t spark_sink_kv1,
     hipStream_t compute_stream,
     std::string* err,
-    const float* d_topk_ratio)
+    const float* d_topk_ratio,
+    bool reuse_base_spark_mask)
 {
     (void)blas;
     if (!enabled_) return true;
@@ -2276,15 +2848,20 @@ bool H3ControlNetGpu::after_block(
         bw = slot_view(slot);
     }
 
-    const bool ok = shared_block_ws.chunked_attn
-        ? forward_block_body_chunked(
+    const bool ok = shared_block_ws.use_head_outer_1x
+        ? forward_block_body_head_outer(
               ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws,
               use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
-              d_topk_ratio, compute_stream, err)
-        : forward_block_body_standard(
-              ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws,
-              use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
-              d_topk_ratio, compute_stream, err);
+              d_topk_ratio, compute_stream, err, reuse_base_spark_mask)
+        : (shared_block_ws.chunked_attn
+              ? forward_block_body_chunked(
+                    ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws,
+                    use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+                    d_topk_ratio, compute_stream, err, reuse_base_spark_mask)
+              : forward_block_body_standard(
+                    ctrl_idx, bw, branch, d_cos, d_sin, shared_block_ws,
+                    use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1,
+                    d_topk_ratio, compute_stream, err, reuse_base_spark_mask));
     if (!ok) return false;
 
     // Fused after_proj + strength * non_audio_mask residual injection:
@@ -2358,11 +2935,13 @@ bool H3ControlNetGpu::after_block(
     int32_t spark_sink_kv1,
     hipStream_t compute_stream,
     std::string* err,
-    const float* d_topk_ratio)
+    const float* d_topk_ratio,
+    bool reuse_base_spark_mask)
 {
     return after_block(
         ctrl_idx, branch(is_uncond), d_h_work, d_cos, d_sin, shared_block_ws, blas,
-        use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1, compute_stream, err, d_topk_ratio);
+        use_spark, spark_topk, spark_sink_kv0, spark_sink_kv1, compute_stream, err,
+        d_topk_ratio, reuse_base_spark_mask);
 }
 
 bool H3ControlNetGpu::join_dma_on_compute_stream(

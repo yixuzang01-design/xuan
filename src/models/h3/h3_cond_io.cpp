@@ -555,12 +555,16 @@ bool parse_twopass_meta_from_mmap(
     };
 
     auto fv_it = md.find("format_version");
-    if (fv_it == md.end() || fv_it->second != "h3_twopass_latent_v1") {
+    if (fv_it == md.end() ||
+        (fv_it->second != "h3_twopass_latent_v1" &&
+         fv_it->second != "h3_cond_v1" &&
+         fv_it->second != "h3_b1_delta_v1")) {
         if (err) *err = "Unsupported or missing twopass latent bundle format_version";
         return false;
     }
     out_meta.format_version = fv_it->second;
     get_str("mode", out_meta.mode);
+    get_str("cond_ref_path", out_meta.cond_ref_path);
     if (!get_i32("width", out_meta.width) ||
         !get_i32("height", out_meta.height) ||
         !get_i32("frames", out_meta.frames) ||
@@ -676,30 +680,12 @@ bool parse_twopass_meta_from_mmap(
     return true;
 }
 
-} // namespace
-
-bool H3CondIO::save_twopass_latent_bundle(
-    const std::string& path,
+bool add_stage_a_metadata_and_tensors(
+    SafetensorsWriter& writer,
     const H3TwoPassLatentBundle& bundle,
+    bool include_stage2_control,
     std::string* err) {
-    if (path.empty()) {
-        if (err) *err = "save_twopass_latent_bundle: empty path";
-        return false;
-    }
     const auto& m = bundle.meta;
-    const size_t expected_v = shape_numel(std::vector<int64_t>(m.b1_video_shape.begin(), m.b1_video_shape.end()));
-    if (expected_v == 0 || bundle.b1_video_latent.size() != expected_v) {
-        if (err) *err = "save_twopass_latent_bundle: b1_video_latent size mismatch vs b1_video_shape";
-        return false;
-    }
-    const size_t expected_a = shape_numel(std::vector<int64_t>(m.b1_audio_shape.begin(), m.b1_audio_shape.end()));
-    if (expected_a > 0 && bundle.b1_audio_latent.size() != expected_a) {
-        if (err) *err = "save_twopass_latent_bundle: b1_audio_latent size mismatch vs b1_audio_shape";
-        return false;
-    }
-
-    SafetensorsWriter writer;
-    writer.add_metadata("format_version", "h3_twopass_latent_v1");
     writer.add_metadata("mode", m.mode);
     writer.add_metadata("width", std::to_string(m.width));
     writer.add_metadata("height", std::to_string(m.height));
@@ -801,22 +787,15 @@ bool H3CondIO::save_twopass_latent_bundle(
     if (bundle.has_control_latent) {
         writer.add_metadata("control_latent_shape", format_shape_csv(bundle.control_latent_shape));
     }
-    writer.add_metadata("has_stage2_control_latent", bundle.has_stage2_control_latent ? "1" : "0");
-    if (bundle.has_stage2_control_latent) {
-        writer.add_metadata("stage2_control_latent_shape", format_shape_csv(bundle.stage2_control_latent_shape));
+    if (include_stage2_control) {
+        writer.add_metadata("has_stage2_control_latent", bundle.has_stage2_control_latent ? "1" : "0");
+        if (bundle.has_stage2_control_latent) {
+            writer.add_metadata("stage2_control_latent_shape", format_shape_csv(bundle.stage2_control_latent_shape));
+        }
+    } else {
+        writer.add_metadata("has_stage2_control_latent", "0");
     }
 
-    // Tensors
-    const std::vector<int64_t> bv_shape(m.b1_video_shape.begin(), m.b1_video_shape.end());
-    if (!writer.add_tensor("b1_video_latent", DType::F32, bv_shape, bundle.b1_video_latent.data(), false, err)) {
-        return false;
-    }
-    if (expected_a > 0) {
-        const std::vector<int64_t> ba_shape(m.b1_audio_shape.begin(), m.b1_audio_shape.end());
-        if (!writer.add_tensor("b1_audio_latent", DType::F32, ba_shape, bundle.b1_audio_latent.data(), false, err)) {
-            return false;
-        }
-    }
     if (!bundle.text_embed.empty()) {
         if (!writer.add_tensor("text_embed", DType::F32, {static_cast<int64_t>(bundle.text_embed.size())}, bundle.text_embed.data(), false, err)) return false;
     }
@@ -894,7 +873,7 @@ bool H3CondIO::save_twopass_latent_bundle(
             : std::vector<int64_t>{static_cast<int64_t>(bundle.control_latent.size())};
         if (!writer.add_tensor("control_latent", DType::F32, use_sh, bundle.control_latent.data(), false, err)) return false;
     }
-    if (bundle.has_stage2_control_latent && !bundle.stage2_control_latent.empty()) {
+    if (include_stage2_control && bundle.has_stage2_control_latent && !bundle.stage2_control_latent.empty()) {
         const std::vector<int64_t> csh(bundle.stage2_control_latent_shape.begin(), bundle.stage2_control_latent_shape.end());
         const size_t cnum = shape_numel(csh);
         const std::vector<int64_t> use_sh = (cnum == bundle.stage2_control_latent.size())
@@ -902,13 +881,21 @@ bool H3CondIO::save_twopass_latent_bundle(
             : std::vector<int64_t>{static_cast<int64_t>(bundle.stage2_control_latent.size())};
         if (!writer.add_tensor("stage2_control_latent", DType::F32, use_sh, bundle.stage2_control_latent.data(), false, err)) return false;
     }
+    return true;
+}
 
+bool write_safetensors_atomic(
+    const SafetensorsWriter& writer,
+    const std::string& path,
+    size_t salt,
+    std::string* err) {
     std::error_code ec;
     const std::filesystem::path dst(path);
     if (dst.has_parent_path()) {
         std::filesystem::create_directories(dst.parent_path(), ec);
     }
-    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<unsigned long long>(std::hash<std::string>{}(path) ^ static_cast<size_t>(bundle.b1_video_latent.size())));
+    const std::string tmp_path = path + ".tmp." + std::to_string(
+        static_cast<unsigned long long>(std::hash<std::string>{}(path) ^ salt));
     if (!writer.write_to_file(tmp_path, err)) {
         std::filesystem::remove(tmp_path, ec);
         return false;
@@ -916,30 +903,17 @@ bool H3CondIO::save_twopass_latent_bundle(
     std::filesystem::rename(tmp_path, dst, ec);
     if (ec) {
         std::filesystem::remove(tmp_path, ec);
-        if (err) *err = "Failed to atomically rename latent bundle to " + path;
+        if (err) *err = "Failed to atomically rename safetensors artifact to " + path;
         return false;
     }
     return true;
 }
 
-bool H3CondIO::probe_twopass_latent_bundle_meta(
-    const std::string& path,
-    H3TwoPassLatentMetadata& out_meta,
-    std::string* err) {
-    SafetensorsMmap st;
-    if (!st.open(path, err)) return false;
-    return parse_twopass_meta_from_mmap(st, out_meta, err);
-}
-
-bool H3CondIO::load_twopass_latent_bundle(
-    const std::string& path,
+bool load_stage_a_payload_from_mmap(
+    const SafetensorsMmap& st,
     H3TwoPassLatentBundle& out_bundle,
+    bool load_stage2_control,
     std::string* err) {
-    out_bundle = H3TwoPassLatentBundle{};
-    SafetensorsMmap st;
-    if (!st.open(path, err)) return false;
-    if (!parse_twopass_meta_from_mmap(st, out_bundle.meta, err)) return false;
-
     const auto& md = st.metadata();
     auto copy_f32 = [&](const std::string& name, std::vector<float>& dst, bool required) -> bool {
         if (!st.has(name)) {
@@ -993,8 +967,6 @@ bool H3CondIO::load_twopass_latent_bundle(
         return true;
     };
 
-    if (!copy_f32("b1_video_latent", out_bundle.b1_video_latent, true)) return false;
-    if (!copy_f32("b1_audio_latent", out_bundle.b1_audio_latent, false)) return false;
     if (!copy_f32("text_embed", out_bundle.text_embed, false)) return false;
     if (!copy_f32("neg_text_embed", out_bundle.neg_text_embed, false)) return false;
     if (!copy_bf16("text_embed_bf16", out_bundle.text_embed_bf16)) return false;
@@ -1114,23 +1086,306 @@ bool H3CondIO::load_twopass_latent_bundle(
     out_bundle.has_stage2_control_latent = false;
     out_bundle.stage2_control_latent_shape = {1, 0, 0, 0, 0};
     out_bundle.stage2_control_latent.clear();
-    if (auto it_s2 = md.find("has_stage2_control_latent"); it_s2 != md.end()) {
-        bool has_s2 = false;
-        if (!parse_bool_str(it_s2->second, has_s2)) {
-            if (err) *err = "Invalid has_stage2_control_latent metadata";
-            return false;
-        }
-        out_bundle.has_stage2_control_latent = has_s2;
-        if (out_bundle.has_stage2_control_latent) {
-            if (auto it_sh = md.find("stage2_control_latent_shape"); it_sh != md.end()) {
-                if (!parse_shape_csv(it_sh->second, out_bundle.stage2_control_latent_shape)) {
-                    if (err) *err = "Invalid stage2_control_latent_shape metadata";
-                    return false;
-                }
+    if (load_stage2_control) {
+        if (auto it_s2 = md.find("has_stage2_control_latent"); it_s2 != md.end()) {
+            bool has_s2 = false;
+            if (!parse_bool_str(it_s2->second, has_s2)) {
+                if (err) *err = "Invalid has_stage2_control_latent metadata";
+                return false;
             }
-            if (!copy_f32("stage2_control_latent", out_bundle.stage2_control_latent, true)) return false;
+            out_bundle.has_stage2_control_latent = has_s2;
+            if (out_bundle.has_stage2_control_latent) {
+                if (auto it_sh = md.find("stage2_control_latent_shape"); it_sh != md.end()) {
+                    if (!parse_shape_csv(it_sh->second, out_bundle.stage2_control_latent_shape)) {
+                        if (err) *err = "Invalid stage2_control_latent_shape metadata";
+                        return false;
+                    }
+                }
+                if (!copy_f32("stage2_control_latent", out_bundle.stage2_control_latent, true)) return false;
+            }
         }
     }
+    return true;
+}
+
+bool copy_f32_tensor_from_mmap(
+    const SafetensorsMmap& st,
+    const std::string& name,
+    std::vector<float>& dst,
+    bool required,
+    std::string* err) {
+    if (!st.has(name)) {
+        if (required && err) *err = "Missing required F32 tensor '" + name + "'";
+        return !required;
+    }
+    const auto& e = st.at(name);
+    if (e.dtype != DType::F32) {
+        if (err) *err = "Tensor '" + name + "' must be F32";
+        return false;
+    }
+    const size_t n = shape_numel(e.shape);
+    if (n * sizeof(float) != e.nbytes()) {
+        if (err) *err = "Tensor '" + name + "' byte size mismatch";
+        return false;
+    }
+    dst.resize(n);
+    if (n > 0) std::memcpy(dst.data(), e.host_ptr, e.nbytes());
+    return true;
+}
+
+std::string resolve_cond_ref_path(const std::string& b1_path, const std::string& cond_ref_path) {
+    if (cond_ref_path.empty()) return {};
+    std::error_code ec;
+    const std::filesystem::path ref_p(cond_ref_path);
+    if (ref_p.is_absolute() || std::filesystem::exists(ref_p, ec)) {
+        return cond_ref_path;
+    }
+    const std::filesystem::path b1_p(b1_path);
+    if (b1_p.has_parent_path()) {
+        const std::filesystem::path rel = b1_p.parent_path() / ref_p;
+        if (std::filesystem::exists(rel, ec)) {
+            return rel.string();
+        }
+    }
+    return cond_ref_path;
+}
+
+} // namespace
+
+bool H3CondIO::save_twopass_latent_bundle(
+    const std::string& path,
+    const H3TwoPassLatentBundle& bundle,
+    std::string* err) {
+    if (path.empty()) {
+        if (err) *err = "save_twopass_latent_bundle: empty path";
+        return false;
+    }
+    const auto& m = bundle.meta;
+    const size_t expected_v = shape_numel(std::vector<int64_t>(m.b1_video_shape.begin(), m.b1_video_shape.end()));
+    if (expected_v == 0 || bundle.b1_video_latent.size() != expected_v) {
+        if (err) *err = "save_twopass_latent_bundle: b1_video_latent size mismatch vs b1_video_shape";
+        return false;
+    }
+    const size_t expected_a = shape_numel(std::vector<int64_t>(m.b1_audio_shape.begin(), m.b1_audio_shape.end()));
+    if (expected_a > 0 && bundle.b1_audio_latent.size() != expected_a) {
+        if (err) *err = "save_twopass_latent_bundle: b1_audio_latent size mismatch vs b1_audio_shape";
+        return false;
+    }
+
+    SafetensorsWriter writer;
+    writer.add_metadata("format_version", "h3_twopass_latent_v1");
+    const std::vector<int64_t> bv_shape(m.b1_video_shape.begin(), m.b1_video_shape.end());
+    if (!writer.add_tensor("b1_video_latent", DType::F32, bv_shape, bundle.b1_video_latent.data(), false, err)) {
+        return false;
+    }
+    if (expected_a > 0) {
+        const std::vector<int64_t> ba_shape(m.b1_audio_shape.begin(), m.b1_audio_shape.end());
+        if (!writer.add_tensor("b1_audio_latent", DType::F32, ba_shape, bundle.b1_audio_latent.data(), false, err)) {
+            return false;
+        }
+    }
+    if (!add_stage_a_metadata_and_tensors(writer, bundle, /*include_stage2_control=*/true, err)) {
+        return false;
+    }
+    return write_safetensors_atomic(writer, path, bundle.b1_video_latent.size(), err);
+}
+
+bool H3CondIO::probe_twopass_latent_bundle_meta(
+    const std::string& path,
+    H3TwoPassLatentMetadata& out_meta,
+    std::string* err) {
+    SafetensorsMmap st;
+    if (!st.open(path, err)) return false;
+    return parse_twopass_meta_from_mmap(st, out_meta, err);
+}
+
+bool H3CondIO::load_twopass_latent_bundle(
+    const std::string& path,
+    H3TwoPassLatentBundle& out_bundle,
+    std::string* err) {
+    out_bundle = H3TwoPassLatentBundle{};
+    SafetensorsMmap st;
+    if (!st.open(path, err)) return false;
+    const auto& md = st.metadata();
+    auto kind_it = md.find("bundle_kind");
+    auto fv_it = md.find("format_version");
+    const bool is_b1_delta =
+        (kind_it != md.end() && kind_it->second == "h3_b1_delta_v1") ||
+        (fv_it != md.end() && fv_it->second == "h3_b1_delta_v1");
+    if (is_b1_delta) {
+        return load_b1_latent_delta(path, out_bundle, err);
+    }
+    const bool is_cond_only =
+        (kind_it != md.end() && kind_it->second == "h3_cond_v1") ||
+        (fv_it != md.end() && fv_it->second == "h3_cond_v1");
+    if (is_cond_only && !st.has("b1_video_latent")) {
+        if (err) *err = "load_twopass_latent_bundle: file is Stage A condition artifact (h3_cond_v1) without b1_video_latent";
+        return false;
+    }
+
+    if (!parse_twopass_meta_from_mmap(st, out_bundle.meta, err)) return false;
+    if (!copy_f32_tensor_from_mmap(st, "b1_video_latent", out_bundle.b1_video_latent, true, err)) return false;
+    if (!copy_f32_tensor_from_mmap(st, "b1_audio_latent", out_bundle.b1_audio_latent, false, err)) return false;
+    return load_stage_a_payload_from_mmap(st, out_bundle, /*load_stage2_control=*/true, err);
+}
+
+bool H3CondIO::save_cond_artifact(
+    const std::string& cond_path,
+    const H3TwoPassLatentBundle& bundle,
+    std::string* err) {
+    if (cond_path.empty()) {
+        if (err) *err = "save_cond_artifact: empty path";
+        return false;
+    }
+    SafetensorsWriter writer;
+    writer.add_metadata("format_version", "h3_twopass_latent_v1");
+    writer.add_metadata("bundle_kind", "h3_cond_v1");
+    if (!add_stage_a_metadata_and_tensors(writer, bundle, /*include_stage2_control=*/false, err)) {
+        return false;
+    }
+    return write_safetensors_atomic(writer, cond_path, bundle.text_embed_bf16.size() ^ bundle.text_embed.size(), err);
+}
+
+bool H3CondIO::load_cond_artifact(
+    const std::string& cond_path,
+    H3TwoPassLatentBundle& out_bundle,
+    std::string* err) {
+    out_bundle = H3TwoPassLatentBundle{};
+    SafetensorsMmap st;
+    if (!st.open(cond_path, err)) return false;
+    const auto& md = st.metadata();
+    if (auto kind_it = md.find("bundle_kind"); kind_it != md.end() && kind_it->second == "h3_b1_delta_v1") {
+        if (err) *err = "load_cond_artifact: expected h3_cond_v1 artifact, got h3_b1_delta_v1";
+        return false;
+    }
+    if (auto fv_it = md.find("format_version"); fv_it != md.end() && fv_it->second == "h3_b1_delta_v1") {
+        if (err) *err = "load_cond_artifact: expected h3_cond_v1 artifact, got h3_b1_delta_v1";
+        return false;
+    }
+    if (!parse_twopass_meta_from_mmap(st, out_bundle.meta, err)) return false;
+    if (!load_stage_a_payload_from_mmap(st, out_bundle, /*load_stage2_control=*/false, err)) return false;
+    out_bundle.b1_video_latent.clear();
+    out_bundle.b1_audio_latent.clear();
+    out_bundle.has_stage2_control_latent = false;
+    out_bundle.stage2_control_latent_shape = {1, 0, 0, 0, 0};
+    out_bundle.stage2_control_latent.clear();
+    return true;
+}
+
+bool H3CondIO::save_b1_latent_delta(
+    const std::string& b1_path,
+    const std::string& cond_ref_path,
+    const H3TwoPassLatentBundle& bundle,
+    std::string* err) {
+    if (b1_path.empty()) {
+        if (err) *err = "save_b1_latent_delta: empty b1_path";
+        return false;
+    }
+    if (cond_ref_path.empty()) {
+        if (err) *err = "save_b1_latent_delta: empty cond_ref_path";
+        return false;
+    }
+    const auto& m = bundle.meta;
+    const size_t expected_v = shape_numel(std::vector<int64_t>(m.b1_video_shape.begin(), m.b1_video_shape.end()));
+    if (expected_v == 0 || bundle.b1_video_latent.size() != expected_v) {
+        if (err) *err = "save_b1_latent_delta: b1_video_latent size mismatch vs b1_video_shape";
+        return false;
+    }
+    const size_t expected_a = shape_numel(std::vector<int64_t>(m.b1_audio_shape.begin(), m.b1_audio_shape.end()));
+    if (expected_a > 0 && bundle.b1_audio_latent.size() != expected_a) {
+        if (err) *err = "save_b1_latent_delta: b1_audio_latent size mismatch vs b1_audio_shape";
+        return false;
+    }
+
+    SafetensorsWriter writer;
+    writer.add_metadata("format_version", "h3_twopass_latent_v1");
+    writer.add_metadata("bundle_kind", "h3_b1_delta_v1");
+    writer.add_metadata("cond_ref_path", cond_ref_path);
+    writer.add_metadata("mode", m.mode);
+    writer.add_metadata("width", std::to_string(m.width));
+    writer.add_metadata("height", std::to_string(m.height));
+    writer.add_metadata("frames", std::to_string(m.frames));
+    writer.add_metadata("seed", std::to_string(m.seed));
+    writer.add_metadata("steps", std::to_string(m.steps));
+    writer.add_metadata("dense_steps", std::to_string(m.dense_steps));
+    writer.add_metadata("denoise", format_f32_exact(m.denoise));
+    writer.add_metadata("cfg", format_f32_exact(m.cfg));
+    writer.add_metadata("shift_v", format_f32_exact(m.shift_v));
+    writer.add_metadata("shift_a", format_f32_exact(m.shift_a));
+    writer.add_metadata("spark_topk", format_f32_exact(m.spark_topk));
+    writer.add_metadata("lock_audio", m.lock_audio ? "1" : "0");
+    writer.add_metadata("prompt", m.prompt);
+    writer.add_metadata("negative_prompt", m.negative_prompt);
+    writer.add_metadata("text_tokens", std::to_string(m.text_tokens));
+    writer.add_metadata("text_dim", std::to_string(m.text_dim));
+    writer.add_metadata("neg_text_tokens", std::to_string(m.neg_text_tokens));
+    writer.add_metadata("neg_text_dim", std::to_string(m.neg_text_dim));
+    writer.add_metadata("b1_video_shape", format_shape_csv(m.b1_video_shape));
+    writer.add_metadata("b1_audio_shape", format_shape_csv(m.b1_audio_shape));
+
+    const std::vector<int64_t> bv_shape(m.b1_video_shape.begin(), m.b1_video_shape.end());
+    if (!writer.add_tensor("b1_video_latent", DType::F32, bv_shape, bundle.b1_video_latent.data(), false, err)) {
+        return false;
+    }
+    if (expected_a > 0) {
+        const std::vector<int64_t> ba_shape(m.b1_audio_shape.begin(), m.b1_audio_shape.end());
+        if (!writer.add_tensor("b1_audio_latent", DType::F32, ba_shape, bundle.b1_audio_latent.data(), false, err)) {
+            return false;
+        }
+    }
+    return write_safetensors_atomic(writer, b1_path, bundle.b1_video_latent.size() ^ std::hash<std::string>{}(cond_ref_path), err);
+}
+
+bool H3CondIO::load_b1_latent_delta(
+    const std::string& b1_path,
+    H3TwoPassLatentBundle& out_bundle,
+    std::string* err) {
+    out_bundle = H3TwoPassLatentBundle{};
+    SafetensorsMmap st;
+    if (!st.open(b1_path, err)) return false;
+
+    H3TwoPassLatentMetadata b1_meta{};
+    if (!parse_twopass_meta_from_mmap(st, b1_meta, err)) return false;
+    if (b1_meta.cond_ref_path.empty()) {
+        if (err) *err = "load_b1_latent_delta: missing cond_ref_path metadata in " + b1_path;
+        return false;
+    }
+
+    std::vector<float> b1_video;
+    std::vector<float> b1_audio;
+    if (!copy_f32_tensor_from_mmap(st, "b1_video_latent", b1_video, true, err)) return false;
+    if (!copy_f32_tensor_from_mmap(st, "b1_audio_latent", b1_audio, false, err)) return false;
+
+    const std::string resolved_cond = resolve_cond_ref_path(b1_path, b1_meta.cond_ref_path);
+    H3TwoPassLatentBundle cond_bundle{};
+    if (!load_cond_artifact(resolved_cond, cond_bundle, err)) {
+        if (err) {
+            *err = "load_b1_latent_delta: failed loading cond_ref_path '" + resolved_cond + "': " + *err;
+        }
+        return false;
+    }
+
+    out_bundle = std::move(cond_bundle);
+    out_bundle.b1_video_latent = std::move(b1_video);
+    out_bundle.b1_audio_latent = std::move(b1_audio);
+    out_bundle.meta.cond_ref_path = b1_meta.cond_ref_path;
+    out_bundle.meta.b1_video_shape = b1_meta.b1_video_shape;
+    out_bundle.meta.b1_audio_shape = b1_meta.b1_audio_shape;
+    if (!b1_meta.mode.empty()) out_bundle.meta.mode = b1_meta.mode;
+    if (b1_meta.width > 0) out_bundle.meta.width = b1_meta.width;
+    if (b1_meta.height > 0) out_bundle.meta.height = b1_meta.height;
+    if (b1_meta.frames > 0) out_bundle.meta.frames = b1_meta.frames;
+    out_bundle.meta.seed = b1_meta.seed;
+    out_bundle.meta.steps = b1_meta.steps;
+    out_bundle.meta.dense_steps = b1_meta.dense_steps;
+    out_bundle.meta.denoise = b1_meta.denoise;
+    out_bundle.meta.cfg = b1_meta.cfg;
+    out_bundle.meta.shift_v = b1_meta.shift_v;
+    out_bundle.meta.shift_a = b1_meta.shift_a;
+    out_bundle.meta.spark_topk = b1_meta.spark_topk;
+    out_bundle.meta.lock_audio = b1_meta.lock_audio;
+    if (!b1_meta.prompt.empty() && out_bundle.meta.prompt.empty()) out_bundle.meta.prompt = b1_meta.prompt;
+    if (!b1_meta.negative_prompt.empty() && out_bundle.meta.negative_prompt.empty()) out_bundle.meta.negative_prompt = b1_meta.negative_prompt;
     return true;
 }
 
