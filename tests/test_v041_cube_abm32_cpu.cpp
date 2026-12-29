@@ -1,6 +1,7 @@
 #include "app/h3_parity_cli_args.hpp"
 #include "models/h3/h3_cond_builder.hpp"
 #include "models/h3/h3_full_modes.hpp"
+#include "models/h3/h3_lora_fold.hpp"
 #include "models/h3/h3_modules.hpp"
 #include "models/h3/h3_sampler.hpp"
 
@@ -742,6 +743,255 @@ bool test_cube_keep_v042_defaults_and_override() {
     return true;
 }
 
+// ============================================================================
+// Test 6: v0.5.0 Sampler (abm32_step_host_ex, end=0.85 fix, Curvature Grid,
+//         Dual-Clock UniPC-bh2+, True-Node Reintegration) & LoRA Compat MMSE
+// ============================================================================
+bool test_v050_sampler_unipc_curvature_and_lora_compat() {
+    std::string err;
+
+    // 6a. abm32_step_host_ex(update_history=false) must NOT shift v_prev1/v_prev2
+    {
+        std::vector<float> x = {1.0f, -2.0f, 0.5f, 3.0f};
+        const std::vector<float> x0 = x;
+        const std::vector<float> vc = {0.2f, -0.4f, 0.6f, -0.8f};
+        std::vector<float> vp1 = {0.1f, 0.2f, -0.3f, 0.4f};
+        std::vector<float> vp2 = {-0.05f, 0.15f, -0.25f, 0.35f};
+        const std::vector<float> vp1_orig = vp1;
+        const std::vector<float> vp2_orig = vp2;
+
+        StepAbmCoeffs c{};
+        c.c0 = -0.25f; c.c1 = 0.08f; c.c2 = -0.02f; c.dt_euler = -0.19f;
+        c.reset_history = false;
+        abm32_step_host_ex(x.data(), vc.data(), vp1.data(), vp2.data(), x.size(), c, nullptr, false);
+        for (size_t i = 0; i < x.size(); ++i) {
+            const float exp_x = x0[i] + c.c0 * vc[i] + c.c1 * vp1_orig[i] + c.c2 * vp2_orig[i];
+            CHECK_NEAR(x[i], exp_x, 1e-6, "abm32_step_host_ex(false) state update mismatch");
+            CHECK(std::memcmp(&vp1[i], &vp1_orig[i], sizeof(float)) == 0, "update_history=false mutated v_prev1");
+            CHECK(std::memcmp(&vp2[i], &vp2_orig[i], sizeof(float)) == 0, "update_history=false mutated v_prev2");
+        }
+        // Verify update_history=true shifts ring identically to abm32_step_host
+        std::vector<float> x_a = x0, vp1_a = vp1_orig, vp2_a = vp2_orig;
+        std::vector<float> x_b = x0, vp1_b = vp1_orig, vp2_b = vp2_orig;
+        abm32_step_host(x_a.data(), vc.data(), vp1_a.data(), vp2_a.data(), x_a.size(), c, nullptr);
+        abm32_step_host_ex(x_b.data(), vc.data(), vp1_b.data(), vp2_b.data(), x_b.size(), c, nullptr, true);
+        CHECK(std::memcmp(x_a.data(), x_b.data(), x_a.size() * sizeof(float)) == 0, "abm32_step_host != ex(true) x");
+        CHECK(std::memcmp(vp1_a.data(), vp1_b.data(), vp1_a.size() * sizeof(float)) == 0, "abm32_step_host != ex(true) vp1");
+        CHECK(std::memcmp(vp2_a.data(), vp2_b.data(), vp2_a.size() * sizeof(float)) == 0, "abm32_step_host != ex(true) vp2");
+    }
+
+    // 6b. end=0.85 (b_pin = 0.15) terminal knot-pinning fix on 3-step Pass-2 (gamma=1.25 and gamma=1.0)
+    for (float gamma_val : {1.25f, 1.0f}) {
+        H3Abm32ScheduleConfig cfg{};
+        cfg.steps = 3;
+        cfg.denoise = 0.50f;
+        cfg.shift_v = 12.0f;
+        cfg.shift_a = 3.0f;
+        cfg.gamma = gamma_val;
+        cfg.lock_audio = true;
+        cfg.knot_pin_b_values = {0.15f}; // end=0.85 -> b_end = 0.15
+        cfg.max_order = 3;
+        cfg.final_kp = 2;
+
+        H3Abm32Schedule sched{};
+        CHECK(build_abm32_schedule(cfg, sched, &err), ("build_abm32_schedule(3, end=0.85) failed: " + err).c_str());
+        CHECK(sched.base_clock_b.size() == 4u && sched.steps.size() == 3u, "3-step schedule size mismatch");
+        for (size_t k = 0; k < 3; ++k) {
+            CHECK(sched.base_clock_b[k] > sched.base_clock_b[k + 1], "end=0.85 grid not strictly decreasing");
+        }
+        // Final step must NOT reset history or drop to 1st-order Euler
+        CHECK(!sched.steps[2].is_pinned_knot, "end=0.85 must not mark final step as pinned knot");
+        CHECK(!sched.steps[2].video.reset_history, "end=0.85 must not reset history at final step");
+        CHECK(sched.steps[2].video.k_p >= 2, "end=0.85 must keep final step k_p >= 2 (no Euler fallback)");
+        // Final step must exit CN window (sigma_v[2] < percent_to_h3_sigma(0.85, 12.0)) -> NOT 3/3 CN steps
+        const auto cn_mask = compute_controlnet_active_steps(sched.sigmas_v, 12.0f, 0.0f, 0.85f, 0.70f);
+        CHECK(cn_mask.size() == 3u, "cn_mask size != 3");
+        CHECK(cn_mask[2] == 0u, "end=0.85 fix failed: final step still triggers 3/3 ControlNet!");
+    }
+
+    // 6c. build_pass2_curvature_grid exact tables + generalized power grid + knot pinning
+    {
+        const auto g3 = build_pass2_curvature_grid(3, 0.50f);
+        CHECK(g3.size() == 4u, "curvature grid(3, 0.50) size != 4");
+        CHECK_NEAR(g3[0], 0.5000, 1e-9, "g3[0]");
+        CHECK_NEAR(g3[1], 0.1321, 1e-9, "g3[1]");
+        CHECK_NEAR(g3[2], 0.0367, 1e-9, "g3[2]");
+        CHECK_NEAR(g3[3], 0.0000, 1e-9, "g3[3]");
+
+        const auto g2 = build_pass2_curvature_grid(2, 0.50f);
+        CHECK(g2.size() == 3u, "curvature grid(2, 0.50) size != 3");
+        CHECK_NEAR(g2[0], 0.5000, 1e-9, "g2[0]");
+        CHECK_NEAR(g2[1], 0.0740, 1e-9, "g2[1]");
+        CHECK_NEAR(g2[2], 0.0000, 1e-9, "g2[2]");
+
+        std::vector<bool> pinned;
+        const auto g5 = build_pass2_curvature_grid(5, 0.65f, {0.20f}, &pinned);
+        CHECK(g5.size() == 6u && pinned.size() == 6u, "curvature grid(5, 0.65) size mismatch");
+        CHECK_NEAR(g5.front(), 0.65, 1e-6, "g5 front != 0.65");
+        CHECK_NEAR(g5.back(), 0.0, 1e-9, "g5 back != 0.0");
+        bool found_pin = false;
+        for (size_t k = 0; k + 1 < g5.size(); ++k) {
+            CHECK(g5[k] > g5[k + 1], "g5 not strictly decreasing");
+            if (k > 0 && k < 4 && pinned[k] && std::fabs(g5[k] - 0.20) < 1e-6) {
+                found_pin = true;
+            }
+        }
+        CHECK(found_pin, "g5 failed to pin interior knot 0.20");
+    }
+
+    // 6d. Dual-Clock UniPC-bh2+: shift-invariant delta_lambda, constant-velocity exactness, final closure no overshoot, 2nd-order convergence
+    {
+        H3UniPcScheduleConfig ucfg{};
+        ucfg.steps = 14;
+        ucfg.denoise = 1.0f;
+        ucfg.shift_v = 12.0f;
+        ucfg.shift_a = 3.0f;
+        ucfg.lock_audio = false;
+        ucfg.knot_pin_b_values = {0.60f};
+        H3UniPcSchedule usched{};
+        CHECK(build_unipc_schedule(ucfg, usched, &err), ("build_unipc_schedule(14) failed: " + err).c_str());
+        CHECK(usched.steps.size() == 14u, "UniPC 14-step size mismatch");
+        for (int32_t n = 0; n < 14; ++n) {
+            const auto& st = usched.steps[static_cast<size_t>(n)];
+            // Constant-velocity consistency: c0 + c1 + c2 == dt_euler
+            const float sum_v = st.video.c0 + st.video.c1 + st.video.c2;
+            const float sum_a = st.audio.c0 + st.audio.c1 + st.audio.c2;
+            CHECK_NEAR(sum_v, st.video.dt_euler, 1e-5, "UniPC video coeff sum != dt_euler");
+            CHECK_NEAR(sum_a, st.audio.dt_euler, 1e-5, "UniPC audio coeff sum != dt_euler");
+            // Shift-invariant delta_lambda_v == delta_lambda_a on all interior steps
+            if (n > 0 && n < 13) {
+                const double expected_dl = std::log(((1.0 - st.b_next) * st.b) / (st.b_next * (1.0 - st.b)));
+                CHECK_NEAR(st.video.delta_lambda, expected_dl, 1e-5, "video delta_lambda formula mismatch");
+                CHECK_NEAR(st.audio.delta_lambda, expected_dl, 1e-5, "audio delta_lambda formula mismatch");
+                CHECK(std::fabs(st.video.delta_lambda - st.audio.delta_lambda) <= 1e-6f,
+                      "delta_lambda_v != delta_lambda_a on interior step");
+            }
+        }
+        // Final step regularized closure must NOT overshoot (+70.1% Mobius overshoot eliminated)
+        const auto& last = usched.steps.back();
+        CHECK(last.video.is_final_closure && last.audio.is_final_closure, "final step is_final_closure not set");
+        CHECK(last.video.order == 2 && last.audio.order == 2, "final step must remain order 2");
+        CHECK(std::fabs(last.video.c0 / last.video.dt_euler) < 1.65f, "UniPC final closure overshot Mobius bound");
+
+        // Verify UniPC Pass-2 3-step curvature grid integration + 2nd-order convergence vs Euler on nonlinear ODE
+        auto run_ode_err = [&](int32_t steps, int32_t max_order) -> double {
+            H3UniPcScheduleConfig scfg{};
+            scfg.steps = steps;
+            scfg.denoise = 0.80f;
+            scfg.shift_v = 12.0f;
+            scfg.shift_a = 3.0f;
+            scfg.lock_audio = true;
+            scfg.max_order = max_order;
+            H3UniPcSchedule s{};
+            if (!build_unipc_schedule(scfg, s, &err)) return 1e9;
+            // Exact ODE: x(sigma) = exp(0.8 * sigma) => v(sigma) = 0.8 * exp(0.8 * sigma)
+            const double sig0 = sigma_from_base_clock(0.80, 12.0);
+            float x = static_cast<float>(std::exp(0.8 * sig0));
+            float vp1 = 0.0f, vp2 = 0.0f;
+            for (const auto& step : s.steps) {
+                const float vc = static_cast<float>(0.8 * std::exp(0.8 * static_cast<double>(step.sigma_v)));
+                unipc_step_host(&x, &vc, &vp1, &vp2, 1, step.video, nullptr, true);
+            }
+            return std::fabs(static_cast<double>(x) - 1.0); // exact x(0) = exp(0) = 1.0
+        };
+        const double err_euler_16 = run_ode_err(16, 1);
+        const double err_euler_32 = run_ode_err(32, 1);
+        const double err_unipc_16 = run_ode_err(16, 2);
+        const double err_unipc_32 = run_ode_err(32, 2);
+        CHECK(err_unipc_16 < err_euler_16 * 0.40, "UniPC-bh2+ (16) must strongly beat 1st-order Euler on smooth ODE");
+        CHECK(err_unipc_32 < err_euler_32 * 0.20, "UniPC-bh2+ (32) must beat 1st-order Euler by >5x on smooth ODE");
+        CHECK(err_unipc_32 < err_unipc_16 * 0.30, "UniPC-bh2+ must show ~2nd-order convergence on grid refinement");
+
+        // Verify UniPC with use_pass2_curvature_grid=true on 3-step Pass-2 (denoise=0.50)
+        {
+            H3UniPcScheduleConfig p2cfg{};
+            p2cfg.steps = 3;
+            p2cfg.denoise = 0.50f;
+            p2cfg.shift_v = 12.0f;
+            p2cfg.shift_a = 3.0f;
+            p2cfg.lock_audio = true;
+            p2cfg.use_pass2_curvature_grid = true;
+            H3UniPcSchedule p2s{};
+            CHECK(build_unipc_schedule(p2cfg, p2s, &err), "UniPC Pass-2 curvature schedule failed");
+            CHECK(p2s.base_clock_b.size() == 4u && p2s.steps.size() == 3u, "UniPC Pass-2 size mismatch");
+            CHECK_NEAR(p2s.base_clock_b[1], 0.1321, 1e-9, "UniPC Pass-2 b[1]");
+            CHECK_NEAR(p2s.base_clock_b[2], 0.0367, 1e-9, "UniPC Pass-2 b[2]");
+            CHECK(p2s.steps[2].video.is_final_closure && p2s.steps[2].video.order == 2, "UniPC Pass-2 final closure");
+        }
+    }
+
+    // 6e. reintegrate_unipc_true_nodes (DC-FBCache skipped-step true-node reintegration) + unipc_step_host(update_history=false)
+    {
+        const StepUniPcCoeffs c_adj = reintegrate_unipc_true_nodes(0.40, 0.30, 0.50, 0.60, 12.0f, 2, false);
+        const StepUniPcCoeffs c_skip = reintegrate_unipc_true_nodes(0.40, 0.30, 0.60, 0.70, 12.0f, 2, false);
+        CHECK(c_adj.order == 2 && c_skip.order == 2, "reintegrate_unipc_true_nodes order != 2");
+        CHECK_NEAR(c_adj.c0 + c_adj.c1 + c_adj.c2, c_adj.dt_euler, 1e-5, "c_adj sum != dt_euler");
+        CHECK_NEAR(c_skip.c0 + c_skip.c1 + c_skip.c2, c_skip.dt_euler, 1e-5, "c_skip sum != dt_euler");
+        // Larger true-node spacing (skip) must reduce extrapolation weight |c1| to prevent fake-derivative blow-up
+        CHECK(std::fabs(c_skip.c1) < std::fabs(c_adj.c1), "skipped true-node spacing did not damp extrapolation");
+
+        const StepUniPcCoeffs c_fin = reintegrate_unipc_true_nodes(0.0367, 0.0, 0.1321, 0.5000, 12.0f, 2, true);
+        CHECK(c_fin.is_final_closure && c_fin.order == 2, "reintegrate final closure flags mismatch");
+        CHECK_NEAR(c_fin.c0 + c_fin.c1 + c_fin.c2, c_fin.dt_euler, 1e-5, "reintegrate final sum != dt_euler");
+        CHECK(std::fabs(c_fin.c0 / c_fin.dt_euler) <= 1.5001f, "reintegrate final closure exceeded 1.5x bound");
+
+        // Verify unipc_step_host(update_history=false) preserves v_prev1/v_prev2 and m_t>0 Euler guardrail
+        float x[2] = {1.0f, 2.0f};
+        const float vc[2] = {0.5f, -0.5f};
+        float vp1[2] = {0.25f, -0.25f};
+        float vp2[2] = {0.1f, -0.1f};
+        const float mask[2] = {0.0f, 0.5f};
+        unipc_step_host(x, vc, vp1, vp2, 2, c_skip, mask, false);
+        CHECK_NEAR(x[0], 1.0f + c_skip.c0 * 0.5f + c_skip.c1 * 0.25f + c_skip.c2 * 0.1f, 1e-6, "unipc unmasked update");
+        CHECK_NEAR(x[1], 2.0f + c_skip.dt_euler * (-0.5f), 1e-6, "unipc m_t>0 Euler fallback");
+        CHECK(vp1[0] == 0.25f && vp1[1] == -0.25f && vp2[0] == 0.1f && vp2[1] == -0.1f,
+              "unipc_step_host(update_history=false) mutated history buffers");
+    }
+
+    // 6f. H3LoraCompatMode string/parse roundtrip & compute_bf16_rne_mmse_gain_host
+    {
+        CHECK(std::string(to_string(H3LoraCompatMode::Exact)) == "exact", "to_string Exact");
+        CHECK(std::string(to_string(H3LoraCompatMode::ComfyHalf)) == "comfy-half", "to_string ComfyHalf");
+        CHECK(std::string(to_string(H3LoraCompatMode::ComfyMmse)) == "comfy-mmse", "to_string ComfyMmse");
+
+        H3LoraCompatMode m = H3LoraCompatMode::Exact;
+        CHECK(parse_h3_lora_compat_mode("exact", m, &err) && m == H3LoraCompatMode::Exact, "parse exact");
+        CHECK(parse_h3_lora_compat_mode(" COMFY-HALF ", m, &err) && m == H3LoraCompatMode::ComfyHalf, "parse comfy-half");
+        CHECK(parse_h3_lora_compat_mode("comfy-mmse", m, &err) && m == H3LoraCompatMode::ComfyMmse, "parse comfy-mmse");
+        CHECK(!parse_h3_lora_compat_mode("tanh-magic", m, &err), "invalid mode must fail");
+
+        // Degenerate zero-denominator (dead-zone swallowed delta & empty input) -> 1.0f
+        CHECK_NEAR(compute_bf16_rne_mmse_gain_host(nullptr, nullptr, 0), 1.0f, 1e-6, "null MMSE gain != 1.0");
+        const std::vector<float> base_one(64, 1.0f);
+        const std::vector<float> tiny_delta(64, 1e-5f); // well below BF16 half-ULP (0.00390625) at 1.0
+        CHECK_NEAR(compute_bf16_rne_mmse_gain_host(base_one.data(), tiny_delta.data(), base_one.size()),
+                   1.0f, 1e-6, "zero-denominator dead-zone MMSE gain must return 1.0f");
+
+        // Exact BF16-representable large delta (d = 0.25f) -> d_rne == d_exact -> gain == 1.0f
+        const std::vector<float> exact_delta(64, 0.25f);
+        CHECK_NEAR(compute_bf16_rne_mmse_gain_host(base_one.data(), exact_delta.data(), base_one.size()),
+                   1.0f, 1e-6, "exact BF16 delta MMSE gain != 1.0");
+
+        // Sub-ULP rounding down (d = 0.010f at base=1.0 -> d_rne = 1/128 = 0.0078125 => alpha = 0.010 / 0.0078125 = 1.28)
+        const std::vector<float> down_delta(64, 0.010f);
+        CHECK_NEAR(compute_bf16_rne_mmse_gain_host(base_one.data(), down_delta.data(), base_one.size()),
+                   1.28f, 1e-4, "sub-ULP rounding down MMSE gain != 1.28");
+
+        // Clamp upper bound 1.35 (d = 0.0115f -> d_rne = 0.0078125 => raw 1.472 -> clamped 1.35)
+        const std::vector<float> hi_delta(64, 0.0115f);
+        CHECK_NEAR(compute_bf16_rne_mmse_gain_host(base_one.data(), hi_delta.data(), base_one.size()),
+                   1.35f, 1e-6, "upper clamp MMSE gain != 1.35");
+
+        // Clamp lower bound 0.80 (d = 0.005f -> d_rne = 0.0078125 => raw 0.64 -> clamped 0.80)
+        const std::vector<float> lo_delta(64, 0.005f);
+        CHECK_NEAR(compute_bf16_rne_mmse_gain_host(base_one.data(), lo_delta.data(), base_one.size()),
+                   0.80f, 1e-6, "lower clamp MMSE gain != 0.80");
+    }
+
+    std::printf("[PASS] Test 6: v0.5.0 UniPC-bh2+, Pass-2 curvature grid, end=0.85 fix, true-node reint & LoRA MMSE compat\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -751,6 +1001,7 @@ int main() {
     if (!test_abm32_redteam_guardrails()) return 1;
     if (!test_5batch_forward_compaction_non_overlap()) return 1;
     if (!test_cube_keep_v042_defaults_and_override()) return 1;
-    std::printf("ALL v0.4.2 CPU GATE 2 TESTS PASSED!\n");
+    if (!test_v050_sampler_unipc_curvature_and_lora_compat()) return 1;
+    std::printf("ALL v0.5.0 CPU GATE 2 TESTS PASSED!\n");
     return 0;
 }
