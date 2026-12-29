@@ -993,6 +993,12 @@ bool stitch_latent_segments_pread(
                 << " mismatches segment[0] fps=" << fps;
             return set_fail(kLatentCompatMismatchExitCode, out_exit_code, err, oss.str());
         }
+        if (h.aud_hz != aud_hz) {
+            std::ostringstream oss;
+            oss << "segment[" << i << "] (" << infos[i].path << ") aud_hz=" << h.aud_hz
+                << " mismatches segment[0] aud_hz=" << aud_hz;
+            return set_fail(kLatentCompatMismatchExitCode, out_exit_code, err, oss.str());
+        }
         const bool seg_has_audio = (h.aud_t > 0);
         if (seg_has_audio != has_audio) {
             return set_fail(kLatentCompatMismatchExitCode, out_exit_code, err,
@@ -1243,6 +1249,13 @@ int execute_multi_segment_decode(
     if (total_aud_t > 0 && aud_hz > 0) {
         const double audio_span_ms = 1000.0 * static_cast<double>(total_aud_t) / static_cast<double>(aud_hz);
         res.av_drift_ms = std::abs(audio_span_ms - video_span_ms);
+        if (req.max_av_drift_ms >= 0.0 && res.av_drift_ms > req.max_av_drift_ms) {
+            std::ostringstream oss;
+            oss << "multi_decode: latent audio-video duration drift " << res.av_drift_ms
+                << " ms exceeds gate " << req.max_av_drift_ms << " ms (video=" << video_span_ms
+                << " ms, audio=" << audio_span_ms << " ms)";
+            return finish_with(kLatentCompatMismatchExitCode, oss.str());
+        }
     } else {
         res.av_drift_ms = 0.0;
     }
@@ -1272,6 +1285,13 @@ int execute_multi_segment_decode(
             const double pcm_ms = 1000.0 * static_cast<double>(audio_pcm.samples_per_channel) /
                                   static_cast<double>(audio_pcm.sample_rate);
             res.av_drift_ms = std::abs(pcm_ms - video_span_ms);
+            if (req.max_av_drift_ms >= 0.0 && res.av_drift_ms > req.max_av_drift_ms) {
+                std::ostringstream oss;
+                oss << "multi_decode: decoded PCM audio-video drift " << res.av_drift_ms
+                    << " ms exceeds gate " << req.max_av_drift_ms << " ms (video=" << video_span_ms
+                    << " ms, pcm=" << pcm_ms << " ms)";
+                return finish_with(1, oss.str());
+            }
         }
         audio_pcm_ptr = &audio_pcm;
     }
@@ -1349,6 +1369,14 @@ int execute_multi_segment_decode(
         emitted_px += emit_px;
         ++chunk_idx;
         res.chunks_decoded = chunk_idx;
+    }
+
+    if (emitted_px != total_pixel_frames) {
+        if (session_open && hooks.abort_session) hooks.abort_session();
+        return finish_with(
+            1,
+            "multi_decode: emitted pixel frames " + std::to_string(emitted_px) +
+            " != expected " + std::to_string(total_pixel_frames));
     }
 
     // 6. Finalize MP4 muxer & VMM release.

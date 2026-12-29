@@ -62,6 +62,8 @@ public:
     uint64_t total_transitions() const;
     uint64_t resident_hits() const;
     StageTransitionRecord last_transition() const;
+    std::vector<StageTransitionRecord> history() const;
+    void clear_history();
 
     // Serializes current residency state, LRU stats, policy, and last transition
     // for h3_server /health or /v1/status exposure.
@@ -80,6 +82,7 @@ private:
     uint64_t total_transitions_ = 0;
     uint64_t resident_hits_ = 0;
     StageTransitionRecord last_transition_{};
+    std::vector<StageTransitionRecord> history_;
 
     std::list<std::string> cond_lru_order_;
     std::unordered_map<std::string, std::list<std::string>::iterator> cond_lru_index_;

@@ -127,6 +127,7 @@ bool H3StageManager::transition_to(
         ++total_transitions_;
         ++resident_hits_;
         last_transition_ = rec;
+        history_.push_back(rec);
         if (out_rec) {
             *out_rec = rec;
         }
@@ -144,6 +145,7 @@ bool H3StageManager::transition_to(
                 rec.transition_ms = elapsed_ms_since(t0);
                 rec.active_model_key = active_model_key_;
                 last_transition_ = rec;
+                history_.push_back(rec);
                 if (out_rec) {
                     *out_rec = rec;
                 }
@@ -176,6 +178,7 @@ bool H3StageManager::transition_to(
         if (rec.vmm_post_free_mib > policy_.max_post_free_leak_mib) {
             rec.transition_ms = elapsed_ms_since(t0);
             last_transition_ = rec;
+            history_.push_back(rec);
             if (out_rec) {
                 *out_rec = rec;
             }
@@ -191,9 +194,27 @@ bool H3StageManager::transition_to(
             return false;
         }
 
+        if (rec.pf_delta != 0) {
+            rec.transition_ms = elapsed_ms_since(t0);
+            last_transition_ = rec;
+            history_.push_back(rec);
+            if (out_rec) {
+                *out_rec = rec;
+            }
+            if (err) {
+                std::ostringstream oss;
+                oss << "H3StageManager: GPU page fault gate failed ("
+                    << to_string(rec.from_stage) << " -> " << to_string(target)
+                    << "): pf_delta=" << rec.pf_delta << " != 0";
+                *err = oss.str();
+            }
+            return false;
+        }
+
         if (policy_.hard_vram_ceiling_bytes > 0 && vram_after > policy_.hard_vram_ceiling_bytes) {
             rec.transition_ms = elapsed_ms_since(t0);
             last_transition_ = rec;
+            history_.push_back(rec);
             if (out_rec) {
                 *out_rec = rec;
             }
@@ -221,6 +242,7 @@ bool H3StageManager::transition_to(
 
     ++total_transitions_;
     last_transition_ = rec;
+    history_.push_back(rec);
     if (out_rec) {
         *out_rec = rec;
     }
@@ -304,6 +326,16 @@ uint64_t H3StageManager::resident_hits() const {
 StageTransitionRecord H3StageManager::last_transition() const {
     std::lock_guard<std::mutex> lk(mu_);
     return last_transition_;
+}
+
+std::vector<StageTransitionRecord> H3StageManager::history() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return history_;
+}
+
+void H3StageManager::clear_history() {
+    std::lock_guard<std::mutex> lk(mu_);
+    history_.clear();
 }
 
 std::string H3StageManager::status_json() const {

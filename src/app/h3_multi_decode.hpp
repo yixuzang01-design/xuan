@@ -25,6 +25,8 @@ struct MultiDecodeRequest {
     int32_t temporal_chunk_latents = kMultiDecodeMaxTemporalChunkLatents;
     std::string video_vae_mode = "int8";
     bool verify_crc32c = true;
+    // Maximum allowed audio-video duration drift in ms (0.5 ms nominal; < 0 disables check).
+    double max_av_drift_ms = 0.5;
 };
 
 struct MultiDecodeResult {
@@ -72,14 +74,20 @@ struct MultiDecodeAudioPcm {
     int32_t sample_rate = 32000;
 };
 
+using AudioDecodeFn = std::function<bool(
+    const MultiDecodeAudioInput& audio_in,
+    MultiDecodeAudioPcm& out_pcm,
+    std::string* err)>;
+using VideoChunkDecodeFn = std::function<bool(
+    const MultiDecodeVideoChunk& chunk,
+    std::string* err)>;
+using MuxMp4Fn = std::function<bool(std::string* err)>;
+
 // Decoupled GPU/Audio/Mux callbacks so h3_multi_decode works both with live R9700
 // VideoVAE Causal Temporal Tiling + AudioVAE + StreamingMp4Muxer and pure-CPU unit tests.
 struct MultiDecodeHooks {
     // Optional AudioVAE decode hook (invoked once before begin_session if stitched audio exists).
-    std::function<bool(
-        const MultiDecodeAudioInput& audio_in,
-        MultiDecodeAudioPcm& out_pcm,
-        std::string* err)> decode_audio_vae;
+    AudioDecodeFn decode_audio_vae;
 
     // Optional VideoVAE + StreamingMp4Muxer session open hook.
     std::function<bool(
@@ -95,10 +103,10 @@ struct MultiDecodeHooks {
         std::string* err)> begin_session;
 
     // Required chunk decode callback (always called with chunk.chunk_t <= 17).
-    std::function<bool(const MultiDecodeVideoChunk& chunk, std::string* err)> decode_video_chunk;
+    VideoChunkDecodeFn decode_video_chunk;
 
     // Optional session finalize hook (e.g., StreamingMp4Muxer::finish + VMM release).
-    std::function<bool(std::string* err)> finish_session;
+    MuxMp4Fn finish_session;
 
     // Optional abort cleanup hook called on any mid-stream error.
     std::function<void()> abort_session;
@@ -147,5 +155,60 @@ int execute_multi_segment_decode(
     const MultiDecodeRequest& req,
     const MultiDecodeHooks& hooks,
     MultiDecodeResult* out_result = nullptr);
+
+// Object-oriented facade over the Route B multi-segment streaming decoder.
+class H3MultiSegmentDecoder {
+public:
+    H3MultiSegmentDecoder() = default;
+    explicit H3MultiSegmentDecoder(MultiDecodeHooks hooks) : hooks_(std::move(hooks)) {}
+
+    void set_hooks(MultiDecodeHooks hooks) { hooks_ = std::move(hooks); }
+    const MultiDecodeHooks& hooks() const noexcept { return hooks_; }
+
+    static bool probe_segment(
+        const std::string& path,
+        r9700::models::h3::H3LatentSegmentInfo& out_info,
+        bool verify_crc32c = true,
+        int* out_exit_code = nullptr,
+        std::string* err = nullptr)
+    {
+        return probe_latent_segment_pread(path, out_info, verify_crc32c, out_exit_code, err);
+    }
+
+    static bool stitch_segments(
+        const std::vector<std::string>& segment_paths,
+        bool verify_crc32c,
+        std::vector<float>& out_video_cthw_f32,
+        std::array<int32_t, 4>& out_vid_shape,
+        std::vector<float>& out_audio_cst_f32,
+        std::array<int32_t, 3>& out_aud_shape,
+        uint32_t& out_fps,
+        uint32_t& out_aud_hz,
+        int* out_exit_code = nullptr,
+        std::string* err = nullptr)
+    {
+        return stitch_latent_segments_pread(
+            segment_paths, verify_crc32c, out_video_cthw_f32, out_vid_shape,
+            out_audio_cst_f32, out_aud_shape, out_fps, out_aud_hz, out_exit_code, err);
+    }
+
+    int decode(
+        const MultiDecodeRequest& req,
+        MultiDecodeResult* out_result = nullptr) const
+    {
+        return execute_multi_segment_decode(req, hooks_, out_result);
+    }
+
+    static int decode(
+        const MultiDecodeRequest& req,
+        const MultiDecodeHooks& hooks,
+        MultiDecodeResult* out_result = nullptr)
+    {
+        return execute_multi_segment_decode(req, hooks, out_result);
+    }
+
+private:
+    MultiDecodeHooks hooks_{};
+};
 
 } // namespace r9700::app
