@@ -1012,8 +1012,13 @@ void video_patch_embed_fused_permuted_ozaki_wmma_kernel(
                     const int32_t w_src = (wt_l * pw + q) % W;
                     const int64_t src_idx = (((static_cast<int64_t>(c) * T + t_src) * H + h_src) * W) + w_src;
                     const float av = video_ncthw_f32[src_idx];
-                    const __hip_bfloat16 ah = __float2bfloat16(av);
-                    const __hip_bfloat16 al = __float2bfloat16(av - __bfloat162float(ah));
+                    __hip_bfloat16 ah;
+                    __hip_bfloat16 al;
+                    {
+                        #pragma clang fp contract(off)
+                        ah = __float2bfloat16(av);
+                        al = __float2bfloat16(av - __bfloat162float(ah));
+                    }
                     ah_v[j] = hip_bf16_to_raw(ah);
                     al_v[j] = hip_bf16_to_raw(al);
                 }
@@ -1801,6 +1806,7 @@ void final_modulate_linear_unpatchify_video_wmma_ozaki_kernel(
                     const float wv[4] = {wf4.x, wf4.y, wf4.z, wf4.w};
                     #pragma unroll
                     for (int32_t j = 0; j < 4; ++j) {
+                        #pragma clang fp contract(off)
                         const __hip_bfloat16 wh = __float2bfloat16(wv[j]);
                         const __hip_bfloat16 wl = __float2bfloat16(wv[j] - __bfloat162float(wh));
                         s_w_hi[wn_local][w_c + j] = hip_bf16_to_raw(wh);
@@ -1809,6 +1815,7 @@ void final_modulate_linear_unpatchify_video_wmma_ozaki_kernel(
                 } else {
                     #pragma unroll
                     for (int32_t j = 0; j < 4; ++j) {
+                        #pragma clang fp contract(off)
                         const int32_t gk = kb + w_c + j;
                         if (gk < hidden) {
                             const float wv = w_row[gk];
@@ -2109,6 +2116,7 @@ void final_modulate_linear_unpack_audio_wmma_ozaki_kernel(
                 const float wv[4] = {wf4.x, wf4.y, wf4.z, wf4.w};
                 #pragma unroll
                 for (int32_t j = 0; j < 4; ++j) {
+                    #pragma clang fp contract(off)
                     const __hip_bfloat16 wh = __float2bfloat16(wv[j]);
                     const __hip_bfloat16 wl = __float2bfloat16(wv[j] - __bfloat162float(wh));
                     s_w_hi[w_r][w_c + j] = hip_bf16_to_raw(wh);
@@ -2117,6 +2125,7 @@ void final_modulate_linear_unpack_audio_wmma_ozaki_kernel(
             } else {
                 #pragma unroll
                 for (int32_t j = 0; j < 4; ++j) {
+                    #pragma clang fp contract(off)
                     const int32_t gk = kb + w_c + j;
                     if (gk < hidden) {
                         const float wv = w_row[gk];
@@ -4789,6 +4798,90 @@ void launch_restore_static_segments_bf16(
     if (s2 > 0 && (span2_src_offset < 0 || span2_dst_offset < 0)) return;
     restore_static_segments_bf16_kernel<<<static_cast<uint32_t>(total), 256, 0, stream>>>(
         src_static_bf16, dst_work_bf16, s1, span2_src_offset, span2_dst_offset, s2, hidden);
+}
+
+namespace {
+
+// v0.6.0 Wave 0: GPU-side PDD multi-head blend + exact 2-Term Ozaki BF16 split.
+__global__ __launch_bounds__(256)
+void blend_pdd_video_head_f32_and_bf16split_kernel(
+    const float* __restrict__ w_bank_f32,
+    const float* __restrict__ b_bank_f32,
+    const float* __restrict__ block_weights_dev,
+    float* __restrict__ out_w_f32,
+    float* __restrict__ out_b_f32,
+    __hip_bfloat16* __restrict__ out_w_hi_bf16,
+    __hip_bfloat16* __restrict__ out_w_lo_bf16,
+    int32_t pdd_steps,
+    int64_t head_w_elems,
+    int64_t head_b_elems)
+{
+    #pragma clang fp contract(off)
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + static_cast<int64_t>(threadIdx.x);
+    if (idx < head_w_elems) {
+        const float bw0 = block_weights_dev[0];
+        float acc = bw0 * w_bank_f32[idx];
+        for (int32_t k = 1; k < pdd_steps; ++k) {
+            const float wk = block_weights_dev[k];
+            if (wk != 0.0f) {
+                acc += wk * w_bank_f32[static_cast<int64_t>(k) * head_w_elems + idx];
+            }
+        }
+        out_w_f32[idx] = acc;
+        if (out_w_hi_bf16 && out_w_lo_bf16) {
+            const __hip_bfloat16 wh = __float2bfloat16(acc);
+            const __hip_bfloat16 wl = __float2bfloat16(acc - __bfloat162float(wh));
+            out_w_hi_bf16[idx] = wh;
+            out_w_lo_bf16[idx] = wl;
+        }
+    }
+    if (idx < head_b_elems && b_bank_f32 && out_b_f32) {
+        const float bw0 = block_weights_dev[0];
+        float b_acc = bw0 * b_bank_f32[idx];
+        for (int32_t k = 1; k < pdd_steps; ++k) {
+            const float wk = block_weights_dev[k];
+            if (wk != 0.0f) {
+                b_acc += wk * b_bank_f32[static_cast<int64_t>(k) * head_b_elems + idx];
+            }
+        }
+        out_b_f32[idx] = b_acc;
+    }
+}
+
+} // namespace
+
+void launch_blend_pdd_video_head_f32_and_bf16split(
+    const float* w_bank_f32,
+    const float* b_bank_f32,
+    const float* block_weights_dev,
+    float* out_w_f32,
+    float* out_b_f32,
+    __hip_bfloat16* out_w_hi_bf16,
+    __hip_bfloat16* out_w_lo_bf16,
+    int32_t pdd_steps,
+    int32_t out_dim,
+    int32_t in_dim,
+    hipStream_t stream)
+{
+    if (!w_bank_f32 || !block_weights_dev || !out_w_f32 ||
+        pdd_steps <= 0 || out_dim <= 0 || in_dim <= 0) {
+        return;
+    }
+    const int64_t head_w_elems = static_cast<int64_t>(out_dim) * static_cast<int64_t>(in_dim);
+    const int64_t head_b_elems = static_cast<int64_t>(out_dim);
+    const int64_t total_elems = (head_w_elems > head_b_elems) ? head_w_elems : head_b_elems;
+    const uint32_t grid = static_cast<uint32_t>((total_elems + 255) / 256);
+    blend_pdd_video_head_f32_and_bf16split_kernel<<<grid, 256, 0, stream>>>(
+        w_bank_f32,
+        b_bank_f32,
+        block_weights_dev,
+        out_w_f32,
+        out_b_f32,
+        out_w_hi_bf16,
+        out_w_lo_bf16,
+        pdd_steps,
+        head_w_elems,
+        head_b_elems);
 }
 
 } // namespace r9700::models::h3
