@@ -692,6 +692,10 @@ bool H3Model::sample_mode_runtime(
                                            !has_aud_reinject;
     const bool cfg_active = (sample_cfg.cfg_scale > 1.0f);
 
+    // P0-4: Declare sample_arena BEFORE scope_guard so ~SamplingScopeGuard() syncs streams
+    // BEFORE ~StaticArena() frees device memory on any early error return.
+    StaticArena sample_arena;
+
     // RAII guard ensures locked_audio_embedded_, spark_layer_mask_reuse_, and temporary
     // sample_arena pointers on H3Model are cleanly restored/cleared on every exit path.
     struct SamplingScopeGuard {
@@ -699,6 +703,12 @@ bool H3Model::sample_mode_runtime(
         int32_t saved_mask_reuse;
         bool changed_locked_audio = false;
         ~SamplingScopeGuard() {
+            if (self.stream_ != nullptr) {
+                (void)hipStreamSynchronize(self.stream_);
+            }
+            if (self.kv_dma_stream_ != nullptr) {
+                (void)hipStreamSynchronize(self.kv_dma_stream_);
+            }
             self.d_fbcache_dyn_[0] = nullptr;
             self.d_fbcache_dyn_[1] = nullptr;
             self.d_fbcache_metrics_ = nullptr;
@@ -817,7 +827,6 @@ bool H3Model::sample_mode_runtime(
     }
     sample_arena_cap += 4096ull;
 
-    StaticArena sample_arena;
     if (!sample_arena.init(sample_arena_cap)) {
         if (err) *err = "Failed allocating device-resident sample_arena";
         return false;
