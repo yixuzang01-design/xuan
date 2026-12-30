@@ -1132,7 +1132,11 @@ __device__ __forceinline__ void store_q_i8_vec8(
         const int32_t m_in  = row & 127;
         const int32_t k_blk = col >> 6;
         const int32_t logical_k8 = (col & 63) >> 3;
+#if defined(__gfx1100__)
+        const int32_t phys_k8 = preswizzle_a ? (logical_k8 ^ (m_in & 6)) : logical_k8;
+#else
         const int32_t phys_k8 = preswizzle_a ? (logical_k8 ^ ((m_in >> 1) & 7)) : logical_k8;
+#endif
         const int32_t num_k_tiles = K >> 6;
         const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
         *reinterpret_cast<I8Pack8*>(out_q_i8 + tile_base + (m_in << 6) + (phys_k8 << 3)) = pack;

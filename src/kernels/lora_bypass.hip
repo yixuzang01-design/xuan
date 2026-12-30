@@ -76,10 +76,15 @@ __device__ __forceinline__ void smem_store_i8_tile16(
     int32_t c16,
     ulong2 val)
 {
+#if defined(__gfx1100__)
+    const int32_t phys_c16 = c16 ^ ((row >> 1) & 3);
+    *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = val;
+#else
     const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
     const int32_t swap_lo  = (row >> 1) & 1;
     const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
     *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+#endif
 }
 #endif
 
@@ -341,10 +346,8 @@ void lora_stage1_rot_i8_wmma_kernel(
     const int32_t half    = lane >> 4;
     const int32_t idx16   = lane & 15;
     const int32_t rAct0   = wave_id * 16 + idx16;
-    const bool swap_act   = ((rAct0 >> 1) & 1) != 0;
-    const bool swap_arot  = ((idx16 >> 1) & 1) != 0;
-    const uint32_t sAct_base16  = static_cast<uint32_t>(rAct0 * 64 + (((rAct0 >> 2) & 3) << 4));
-    const uint32_t sArot_base16 = static_cast<uint32_t>(idx16 * 64 + (((idx16 >> 2) & 3) << 4));
+    const uint32_t sAct_base16  = static_cast<uint32_t>(rAct0 * 64 + (((rAct0 >> 1) & 3) << 4));
+    const uint32_t sArot_base16 = static_cast<uint32_t>(idx16 * 64 + (((idx16 >> 1) & 3) << 4));
 
     const bool has_wr1 = (r_base + 16 < R_pad);
     r9700::arch::i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -376,17 +379,11 @@ void lora_stage1_rot_i8_wmma_kernel(
         for (uint32_t kk = 0u; kk < 4u; ++kk) {
             const uint32_t offAct  = sAct_base16  ^ (kk << 4);
             const uint32_t offArot = sArot_base16 ^ (kk << 4);
-            ulong2 raw_act = *reinterpret_cast<const ulong2*>(smemAct + offAct);
-            if (swap_act) raw_act = ulong2{raw_act.y, raw_act.x};
-            ulong2 raw_a0 = *reinterpret_cast<const ulong2*>(smemArot + offArot);
-            if (swap_arot) raw_a0 = ulong2{raw_a0.y, raw_a0.x};
-            const r9700::arch::i32x4 act_f = __builtin_bit_cast(r9700::arch::i32x4, raw_act);
-            const r9700::arch::i32x4 a_f0  = __builtin_bit_cast(r9700::arch::i32x4, raw_a0);
+            const r9700::arch::i32x4 act_f = *reinterpret_cast<const r9700::arch::i32x4*>(smemAct + offAct);
+            const r9700::arch::i32x4 a_f0  = *reinterpret_cast<const r9700::arch::i32x4*>(smemArot + offArot);
             acc0 = r9700::arch::wmma_i32_16x16x16_iu8(a_f0, act_f, acc0);
             if (has_wr1) {
-                ulong2 raw_a1 = *reinterpret_cast<const ulong2*>(smemArot + offArot + 1024u);
-                if (swap_arot) raw_a1 = ulong2{raw_a1.y, raw_a1.x};
-                const r9700::arch::i32x4 a_f1 = __builtin_bit_cast(r9700::arch::i32x4, raw_a1);
+                const r9700::arch::i32x4 a_f1 = *reinterpret_cast<const r9700::arch::i32x4*>(smemArot + offArot + 1024u);
                 acc1 = r9700::arch::wmma_i32_16x16x16_iu8(a_f1, act_f, acc1);
             }
         }

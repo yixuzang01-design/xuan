@@ -478,6 +478,9 @@ void H3Model::release() {
     ctrl_ = nullptr;
     io_stage_.release();
     lora_bypass_arena_.release();
+#if defined(XUAN_ARCH_GFX1100)
+    block_streamer_.release();
+#endif
     weight_arena_.release();
     blas_.release();
 
@@ -981,6 +984,78 @@ bool H3Model::load_persistent_weights(
     if (weight_cap == 0) {
         return false;
     }
+
+#if defined(XUAN_ARCH_GFX1100)
+    bool use_hybrid_streaming = false;
+    size_t non_block_cap = 0;
+    size_t per_block_stride = 0;
+    HybridBlockPlan hybrid_plan{};
+    {
+        size_t free_b = 0, total_b = 0;
+        const size_t max_raw_b = compute_max_raw_linear_bytes(model_mmap_, cfg_);
+        const size_t scratch_b = 2ull * max_raw_b + (4ull * 1024ull * 1024ull);
+        // Reserve 7.0 GiB headroom so Stage B2 1088p 243f act_arena + AdaLN table fit cleanly on 24 GiB.
+        constexpr size_t kActHeadroomBytes = 7168ULL << 20;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            weight_cap + scratch_b + kActHeadroomBytes > free_b) {
+            size_t nb_total = 0;
+            for (const auto& name : model_mmap_.keys()) {
+                if (name.rfind("blocks.", 0) == 0) continue;
+                nb_total += align256(model_mmap_.at(name).nbytes());
+            }
+            non_block_cap = align256(nb_total + (16ULL << 20));
+
+            size_t max_blk_b = 0;
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const auto keys = block_keys(l);
+                size_t lb = 0;
+                for (const auto& nk : {keys.norm1_weight, keys.norm2_weight, keys.q_norm_weight, keys.k_norm_weight}) {
+                    lb += align256(model_mmap_.at(nk).nbytes());
+                }
+                struct LinSpec { std::string w, s, b; };
+                const LinSpec lins[4] = {
+                    {keys.qkv_weight, keys.qkv_scale, keys.qkv_bias},
+                    {keys.out_weight, keys.out_scale, keys.out_bias},
+                    {keys.fc1_weight, keys.fc1_scale, keys.fc1_bias},
+                    {keys.fc2_weight, keys.fc2_scale, keys.fc2_bias},
+                };
+                for (const auto& ls : lins) {
+                    const auto& ew = model_mmap_.at(ls.w);
+                    lb += align256(kernels::tiled_weight_i8_bytes(static_cast<int32_t>(ew.shape[0]), static_cast<int32_t>(ew.shape[1])));
+                    lb += align256(model_mmap_.at(ls.s).nbytes());
+                    if (!ls.b.empty() && model_mmap_.has(ls.b)) lb += align256(model_mmap_.at(ls.b).nbytes());
+                }
+                max_blk_b = std::max(max_blk_b, lb);
+            }
+            per_block_stride = align256(max_blk_b + (64ULL << 10));
+            const size_t vram_budget = (free_b > (768ULL << 20)) ? (free_b - (768ULL << 20)) : 0;
+            hybrid_plan = plan_hybrid_blocks(
+                static_cast<uint32_t>(cfg_.num_layers),
+                per_block_stride, vram_budget,
+                non_block_cap + kActHeadroomBytes, scratch_b,
+                /*avail_host=*/0, /*ring_slots=*/2);
+            if (!hybrid_plan.valid) {
+                if (err) *err = "H3 BlockStreamer plan failed: " + hybrid_plan.note;
+                return false;
+            }
+            use_hybrid_streaming = (hybrid_plan.streamed_blocks > 0);
+        }
+    }
+    if (use_hybrid_streaming) {
+        if (!weight_arena_.init(non_block_cap)) {
+            if (err) *err = "Failed allocating non-block weight_arena for H3 BlockStreamer";
+            return false;
+        }
+        if (!block_streamer_.init_unpopulated(hybrid_plan, err)) {
+            return false;
+        }
+        std::fprintf(stderr,
+                     "[H3-BlockStreamer] K=%u resident + %u streamed (%zu MiB/blk, BlockVRAM=%zu MiB, NonBlock=%zu MiB, Pinned=%zu MiB)\n",
+                     hybrid_plan.resident_blocks, hybrid_plan.streamed_blocks,
+                     hybrid_plan.block_stride_bytes >> 20, hybrid_plan.total_vram_bytes >> 20,
+                     non_block_cap >> 20, hybrid_plan.host_pinned_bytes >> 20);
+    } else
+#endif
     if (!weight_arena_.init(weight_cap)) {
         if (err) {
             *err = "Failed allocating weight_arena (" +
@@ -1028,6 +1103,75 @@ bool H3Model::load_persistent_weights(
         } cleanup{streamer, dma_stream};
 
         blocks_.resize(static_cast<size_t>(cfg_.num_layers));
+#if defined(XUAN_ARCH_GFX1100)
+        if (use_hybrid_streaming) {
+            if (streamer_ok) {
+                if (!non_block_.load_weights(model_mmap_, cfg_, weight_arena_, stream_, err, nullptr, &streamer)) {
+                    return false;
+                }
+            } else {
+                repack_scratch.reset(0);
+                if (!non_block_.load_weights(model_mmap_, cfg_, weight_arena_, stream_, err, &io_stage_, nullptr)) {
+                    return false;
+                }
+            }
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const bool is_res = (static_cast<uint32_t>(l) < hybrid_plan.resident_blocks);
+                void* blk_dst = is_res
+                    ? block_streamer_.resident_block_dev_ptr(static_cast<uint32_t>(l))
+                    : block_streamer_.slot_dev_ptr(0);
+                StaticArena blk_arena;
+                if (!blk_arena.attach_external(blk_dst, per_block_stride)) {
+                    if (err) *err = "attach_external failed for H3 BlockStreamer block " + std::to_string(l);
+                    return false;
+                }
+                blocks_[static_cast<size_t>(l)].set_weight_base(blk_dst);
+                if (streamer_ok) {
+                    if (!blocks_[static_cast<size_t>(l)].load_weights(
+                            model_mmap_, cfg_, l, blk_arena, repack_scratch, stream_, err,
+                            /*alloc_adaln_slots=*/false, nullptr, &streamer, /*preswizzle=*/true)) {
+                        return false;
+                    }
+                    if (!is_res) {
+                        if (!streamer.flush(err)) return false;
+                        if (hipStreamSynchronize(stream_) != hipSuccess) {
+                            if (err) *err = "hipStreamSynchronize failed after H3 overflow block " + std::to_string(l);
+                            return false;
+                        }
+                        if (hipMemcpy(block_streamer_.overflow_block_host_ptr(static_cast<uint32_t>(l)),
+                                      blk_dst, per_block_stride, hipMemcpyDeviceToHost) != hipSuccess) {
+                            if (err) *err = "D2H failed for H3 overflow block " + std::to_string(l);
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!blocks_[static_cast<size_t>(l)].load_weights(
+                            model_mmap_, cfg_, l, blk_arena, repack_scratch, stream_, err,
+                            /*alloc_adaln_slots=*/false, &io_stage_, nullptr, /*preswizzle=*/true)) {
+                        return false;
+                    }
+                    if (!is_res) {
+                        if (hipStreamSynchronize(stream_) != hipSuccess) {
+                            if (err) *err = "hipStreamSynchronize failed after H3 overflow block (fallback) " + std::to_string(l);
+                            return false;
+                        }
+                        if (hipMemcpy(block_streamer_.overflow_block_host_ptr(static_cast<uint32_t>(l)),
+                                      blk_dst, per_block_stride, hipMemcpyDeviceToHost) != hipSuccess) {
+                            if (err) *err = "D2H failed for H3 overflow block (fallback) " + std::to_string(l);
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (streamer_ok && !streamer.flush(err)) {
+                return false;
+            }
+            if (hipStreamSynchronize(stream_) != hipSuccess) {
+                if (err) *err = "hipStreamSynchronize failed after H3 BlockStreamer load";
+                return false;
+            }
+        } else
+#endif
         if (streamer_ok) {
             if (!non_block_.load_weights(model_mmap_, cfg_, weight_arena_, stream_, err, nullptr, &streamer)) {
                 return false;
@@ -2257,7 +2401,12 @@ bool H3Model::run_step_branch_device(
     // Path 1: Full-step HIP Graph (S <= 96k, no KV reuse, ControlNet graph-safe)
     // Captures: static D2D + PatchEmbed + [ControlNet] + 50L DiT + FinalLayer.
     // -------------------------------------------------------------------------
-    const bool can_use_full_graph = !use_chunked_attn && !kv_reuse_session &&
+#if defined(XUAN_ARCH_GFX1100)
+    const bool use_block_streaming = block_streamer_.initialized() && block_streamer_.plan().streamed_blocks > 0;
+#else
+    const bool use_block_streaming = false;
+#endif
+    const bool can_use_full_graph = !use_block_streaming && !use_chunked_attn && !kv_reuse_session &&
                                     (!ctrl_active || ctrl_->supports_graph_capture());
     if (can_use_full_graph) {
         if (d_video_x != d_video_in_ && video_numel_ > 0) {
@@ -2873,7 +3022,7 @@ bool H3Model::run_step_branch_device(
                 return false;
             }
         }
-    } else if (use_chunked_attn && !ctrl_active) {
+    } else if (use_chunked_attn && !ctrl_active && !use_block_streaming) {
         int32_t& cap_mr = is_uncond ? uncond_.captured_spark_mask_reuse : captured_spark_mask_reuse_;
         auto& runners = is_uncond
                             ? (ctx.use_spark ? uncond_.chunked_graphs_spark : uncond_.chunked_graphs_dense)
@@ -2904,7 +3053,18 @@ bool H3Model::run_step_branch_device(
                 return false;
             }
         }
+#if defined(XUAN_ARCH_GFX1100)
+        if (use_block_streaming) {
+            block_streamer_.begin_pass(stream_);
+        }
+#endif
         for (int l = 0; l < cfg_.num_layers; ++l) {
+#if defined(XUAN_ARCH_GFX1100)
+            if (use_block_streaming && static_cast<uint32_t>(l) >= block_streamer_.plan().resident_blocks) {
+                void* slot_base = block_streamer_.acquire_block(static_cast<uint32_t>(l), stream_);
+                blocks_[static_cast<size_t>(l)].rebind_weight_base(slot_base);
+            }
+#endif
             const H3BlockWorkspace lws = get_layer_ws(l);
             bool layer_use_spark = ctx.use_spark;
             float layer_topk = effective_topk;
@@ -2919,6 +3079,11 @@ bool H3Model::run_step_branch_device(
                 if (err) *err = "forward_body failed at layer " + std::to_string(l);
                 return false;
             }
+#if defined(XUAN_ARCH_GFX1100)
+            if (use_block_streaming && static_cast<uint32_t>(l) >= block_streamer_.plan().resident_blocks) {
+                block_streamer_.release_block(static_cast<uint32_t>(l), stream_);
+            }
+#endif
             if (ctrl_active) {
                 const int32_t ci = ctrl_->control_index_for_base_layer(l);
                 if (ci >= 0) {
@@ -2933,6 +3098,11 @@ bool H3Model::run_step_branch_device(
                 }
             }
         }
+#if defined(XUAN_ARCH_GFX1100)
+        if (use_block_streaming) {
+            block_streamer_.end_pass(stream_);
+        }
+#endif
         if (ctrl_active) {
             if (!ctrl_->join_dma_on_compute_stream(stream_, err)) {
                 return false;

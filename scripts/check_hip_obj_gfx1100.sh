@@ -6,9 +6,10 @@
 # Usage: scripts/check_hip_obj_gfx1100.sh <src.hip> [--repo <worktree_dir>] [--tag <label>]
 set -euo pipefail
 
-HIPCC="${HIPCC:-/opt/rocm/bin/hipcc}"
-OBJDUMP="${LLVM_OBJDUMP:-/opt/rocm/llvm/bin/llvm-objdump}"
-READELF="${LLVM_READOBJ:-/opt/rocm/llvm/bin/llvm-readobj}"
+ROCM_PATH="${ROCM_PATH:-/opt/rocm}"
+HIPCC="${HIPCC:-${ROCM_PATH}/bin/hipcc}"
+OBJDUMP="${LLVM_OBJDUMP:-${ROCM_PATH}/llvm/bin/llvm-objdump}"
+READELF="${LLVM_READOBJ:-${ROCM_PATH}/llvm/bin/llvm-readobj}"
 OUT_BASE="${XUAN_GFX1100_CHECK_DIR:-${HOME}/.hermes/cache/scratch/hip_check_gfx1100}"
 
 SRC=""
@@ -48,7 +49,7 @@ echo "[check_hip_obj_gfx1100] compiling $SRC -> $CO_OUT (gfx1100, wave32)"
     -Wall -Wextra -Wno-unused-parameter \
     "${EXTRA_FLAGS[@]}" \
     --cuda-device-only --no-gpu-bundle-output \
-    "-I${REPO}/include" "-I${REPO}/src" -I/opt/rocm/include \
+    "-I${REPO}/include" "-I${REPO}/src" "-I${ROCM_PATH}/include" \
     -c "$SRC" -o "$CO_OUT"
 
 "$OBJDUMP" -d --mcpu=gfx1100 "$CO_OUT" > "$DIS_OUT"

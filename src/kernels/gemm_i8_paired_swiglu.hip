@@ -100,10 +100,15 @@ __device__ __forceinline__ void smem_store_tile16(
     if constexpr (PRE_SWIZZLED) {
         *reinterpret_cast<ulong2*>(&smem[row][c16 * 2]) = val;
     } else {
+#if defined(__gfx1100__)
+        const int32_t phys_c16 = c16 ^ ((row >> 1) & 3);
+        *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = val;
+#else
         const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
         const int32_t swap_lo  = (row >> 1) & 1;
         const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
         *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+#endif
     }
 }
 
@@ -118,10 +123,15 @@ __device__ __forceinline__ void smem_store_tile16_rt(
     if (preswizzled) {
         *reinterpret_cast<ulong2*>(&smem[row][c16 * 2]) = val;
     } else {
+#if defined(__gfx1100__)
+        const int32_t phys_c16 = c16 ^ ((row >> 1) & 3);
+        *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = val;
+#else
         const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
         const int32_t swap_lo  = (row >> 1) & 1;
         const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
         *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+#endif
     }
 }
 
@@ -297,43 +307,44 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
 
     // Keep only 2 persistent LDS read base offsets (sA_base, sB_base) across K-loop.
 #if defined(__gfx1100__)
+    struct Frag6Gfx11 {
+        r9700::arch::i32x4 a0, a1;
+        r9700::arch::i32x4 bg0, bg1;
+        r9700::arch::i32x4 bu0, bu1;
+    };
+
     uint32_t sA_base, sB_base;
-    bool swap_a, swap_b;
     {
         const int32_t k_wave  = tid >> 5;
         const int32_t k_idx16 = tid & 15;
         const int32_t rA0 = (k_wave >> 1) * 32 + k_idx16;
         const int32_t rB0 = (k_wave & 1) * 32 + k_idx16;
-        swap_a = ((rA0 >> 1) & 1) != 0;
-        swap_b = ((rB0 >> 1) & 1) != 0;
-        sA_base = static_cast<uint32_t>(rA0 * 64 + (((rA0 >> 2) & 3) << 4));
-        sB_base = static_cast<uint32_t>(rB0 * 64 + (((rB0 >> 2) & 3) << 4));
+        sA_base = static_cast<uint32_t>(rA0 * 64 + (((rA0 >> 1) & 3) << 4));
+        sB_base = static_cast<uint32_t>(rB0 * 64 + (((rB0 >> 1) & 3) << 4));
     }
 
-    auto mma_step_kk = [&](uint32_t kk) __attribute__((always_inline)) {
+    auto load_frag = [&](uint32_t kk, Frag6Gfx11& f) __attribute__((always_inline)) {
         const uint8_t* smemA  = reinterpret_cast<const uint8_t*>(sh.main.sA);
         const uint8_t* smemBg = reinterpret_cast<const uint8_t*>(sh.main.sBg);
         const uint32_t offA = sA_base ^ (kk << 4);
         const uint32_t offB = sB_base ^ (kk << 4);
-        auto ld_i8x16 = [](const uint8_t* p, bool sw) __attribute__((always_inline)) -> r9700::arch::i32x4 {
-            ulong2 raw = *reinterpret_cast<const ulong2*>(p);
-            if (sw) raw = ulong2{raw.y, raw.x};
-            return __builtin_bit_cast(r9700::arch::i32x4, raw);
-        };
-        const r9700::arch::i32x4 a0  = ld_i8x16(smemA  + offA, swap_a);
-        const r9700::arch::i32x4 a1  = ld_i8x16(smemA  + offA + 1024u, swap_a);
-        const r9700::arch::i32x4 bg0 = ld_i8x16(smemBg + offB, swap_b);
-        const r9700::arch::i32x4 bg1 = ld_i8x16(smemBg + offB + 1024u, swap_b);
-        acc_g[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bg0, acc_g[0][0]);
-        acc_g[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bg1, acc_g[0][1]);
-        acc_g[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bg0, acc_g[1][0]);
-        acc_g[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bg1, acc_g[1][1]);
-        const r9700::arch::i32x4 bu0 = ld_i8x16(smemBg + offB + 4096u, swap_b);
-        const r9700::arch::i32x4 bu1 = ld_i8x16(smemBg + offB + 5120u, swap_b);
-        acc_u[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bu0, acc_u[0][0]);
-        acc_u[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bu1, acc_u[0][1]);
-        acc_u[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bu0, acc_u[1][0]);
-        acc_u[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bu1, acc_u[1][1]);
+        f.a0  = *reinterpret_cast<const r9700::arch::i32x4*>(smemA  + offA);
+        f.a1  = *reinterpret_cast<const r9700::arch::i32x4*>(smemA  + offA + 1024u);
+        f.bg0 = *reinterpret_cast<const r9700::arch::i32x4*>(smemBg + offB);
+        f.bg1 = *reinterpret_cast<const r9700::arch::i32x4*>(smemBg + offB + 1024u);
+        f.bu0 = *reinterpret_cast<const r9700::arch::i32x4*>(smemBg + offB + 4096u);
+        f.bu1 = *reinterpret_cast<const r9700::arch::i32x4*>(smemBg + offB + 5120u);
+    };
+
+    auto mma_step = [&](const Frag6Gfx11& f) __attribute__((always_inline)) {
+        acc_g[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(f.a0, f.bg0, acc_g[0][0]);
+        acc_g[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(f.a0, f.bg1, acc_g[0][1]);
+        acc_g[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(f.a1, f.bg0, acc_g[1][0]);
+        acc_g[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(f.a1, f.bg1, acc_g[1][1]);
+        acc_u[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(f.a0, f.bu0, acc_u[0][0]);
+        acc_u[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(f.a0, f.bu1, acc_u[0][1]);
+        acc_u[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(f.a1, f.bu0, acc_u[1][0]);
+        acc_u[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(f.a1, f.bu1, acc_u[1][1]);
     };
 
     for (int32_t kt = 0; kt + 1 < num_k_tiles; ++kt) {
@@ -350,20 +361,50 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
         fetch_b_gu(kt + 1, bg_tile_kt, bu_tile_kt, gbg, gbu);
         __builtin_amdgcn_sched_barrier(0);
 
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 4u; ++kk) {
-            mma_step_kk(kk);
-        }
+        Frag6Gfx11 f0, f1;
+        load_frag(0u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+
+        load_frag(1u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+
+        load_frag(2u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
+        __builtin_amdgcn_sched_barrier(0);
+
+        load_frag(3u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+
         r9700::arch::lds_barrier();
         store_ab_to_lds(ga0, ga1, gbg, gbu);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
+        __builtin_amdgcn_sched_barrier(0);
         r9700::arch::lds_barrier();
     }
 
     if (num_k_tiles > 0) {
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 4u; ++kk) {
-            mma_step_kk(kk);
-        }
+        Frag6Gfx11 f0, f1;
+        load_frag(0u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(1u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(2u, f0);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
+        __builtin_amdgcn_sched_barrier(0);
+        load_frag(3u, f1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f0);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step(f1);
     }
 #else
     uint32_t sA_base, sB_base;
@@ -646,6 +687,13 @@ __device__ __forceinline__ ulong2 load_tiled_logical16(
     const int32_t r_in  = row & 127;
     const int32_t kb    = k >> 6;
     const int32_t c16   = (k & 63) >> 4;
+#if defined(__gfx1100__)
+    const int32_t phys_c16 = preswizzled ? (c16 ^ ((r_in >> 1) & 3)) : c16;
+    const int64_t off =
+        (static_cast<int64_t>(r_blk) * num_k_tiles + kb) * (128LL * 64LL) +
+        r_in * 64 + (phys_c16 << 4);
+    return *reinterpret_cast<const ulong2*>(base + off);
+#else
     const int32_t phys_c16 = preswizzled ? (c16 ^ ((r_in >> 2) & 3)) : c16;
     const int64_t off =
         (static_cast<int64_t>(r_blk) * num_k_tiles + kb) * (128LL * 64LL) +
@@ -655,6 +703,7 @@ __device__ __forceinline__ ulong2 load_tiled_logical16(
         return ulong2{raw.y, raw.x};
     }
     return raw;
+#endif
 }
 
 __device__ __forceinline__ int8_t load_i8_elem(
@@ -672,7 +721,11 @@ __device__ __forceinline__ int8_t load_i8_elem(
         const int32_t k_blk = col >> 6;
         const int32_t k_in  = col & 63;
         const int32_t logical_k8 = k_in >> 3;
+#if defined(__gfx1100__)
+        const int32_t phys_k8 = preswizzled ? (logical_k8 ^ (r_in & 6)) : logical_k8;
+#else
         const int32_t phys_k8 = preswizzled ? (logical_k8 ^ ((r_in >> 1) & 7)) : logical_k8;
+#endif
         const int64_t off =
             (static_cast<int64_t>(r_blk) * num_k_tiles + k_blk) * (128LL * 64LL) +
             r_in * 64 + (phys_k8 << 3) + (k_in & 7);
@@ -819,10 +872,15 @@ void repack_weight_i8_paired_interleaved_kernel(
             val = *reinterpret_cast<const ulong2*>(tmp);
         }
         if constexpr (PRESWIZZLE) {
+#if defined(__gfx1100__)
+            const int32_t phys_c16 = c16 ^ ((r >> 1) & 3);
+            dst16[r * 4 + phys_c16] = val;
+#else
             const int32_t phys_c16 = c16 ^ ((r >> 2) & 3);
             const int32_t swap_lo = (r >> 1) & 1;
             const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
             dst16[r * 4 + phys_c16] = sv;
+#endif
         } else {
             dst16[lin16] = val;
         }

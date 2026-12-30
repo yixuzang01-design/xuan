@@ -140,9 +140,15 @@ __device__ __forceinline__ int64_t btiled_offset(
     const int32_t n_in  = row % kTileN;
     const int32_t k_blk = col / kTileK;
     const int32_t k_in  = col & 63;
+#if defined(__gfx1100__)
+    const int32_t phys_k_in = preswizzled
+        ? ((((k_in >> 3) ^ (row & 6)) << 3) | (k_in & 7))
+        : k_in;
+#else
     const int32_t phys_k_in = preswizzled
         ? ((((k_in >> 3) ^ ((row >> 1) & 7)) << 3) | (k_in & 7))
         : k_in;
+#endif
     return (static_cast<int64_t>(n_blk) * num_k_tiles + k_blk) * (kTileN * kTileK) +
            n_in * kTileK + phys_k_in;
 }

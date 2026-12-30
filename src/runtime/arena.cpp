@@ -87,13 +87,15 @@ StaticArena::StaticArena(StaticArena&& other) noexcept
       offset_(other.offset_),
       large_alloc_color_(other.large_alloc_color_),
       coloring_overhead_bytes_(other.coloring_overhead_bytes_),
-      cache_coloring_enabled_(other.cache_coloring_enabled_) {
+      cache_coloring_enabled_(other.cache_coloring_enabled_),
+      owns_memory_(other.owns_memory_) {
     other.base_ = nullptr;
     other.capacity_ = 0;
     other.offset_ = 0;
     other.large_alloc_color_ = 0;
     other.coloring_overhead_bytes_ = 0;
     other.cache_coloring_enabled_ = false;
+    other.owns_memory_ = true;
 }
 
 StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
@@ -105,12 +107,14 @@ StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
         large_alloc_color_ = other.large_alloc_color_;
         coloring_overhead_bytes_ = other.coloring_overhead_bytes_;
         cache_coloring_enabled_ = other.cache_coloring_enabled_;
+        owns_memory_ = other.owns_memory_;
         other.base_ = nullptr;
         other.capacity_ = 0;
         other.offset_ = 0;
         other.large_alloc_color_ = 0;
         other.coloring_overhead_bytes_ = 0;
         other.cache_coloring_enabled_ = false;
+        other.owns_memory_ = true;
     }
     return *this;
 }
@@ -118,6 +122,7 @@ StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
 bool StaticArena::init(size_t capacity_bytes, bool enable_cache_coloring) {
     release();
     cache_coloring_enabled_ = enable_cache_coloring;
+    owns_memory_ = true;
     if (capacity_bytes == 0) {
         return true;
     }
@@ -133,15 +138,33 @@ bool StaticArena::init(size_t capacity_bytes, bool enable_cache_coloring) {
     return true;
 }
 
+bool StaticArena::attach_external(void* external_base, size_t capacity_bytes, bool enable_cache_coloring) {
+    release();
+    cache_coloring_enabled_ = enable_cache_coloring;
+    owns_memory_ = false;
+    if (external_base == nullptr || capacity_bytes == 0) {
+        return false;
+    }
+    base_ = static_cast<uint8_t*>(external_base);
+    capacity_ = capacity_bytes;
+    offset_ = 0;
+    large_alloc_color_ = 0;
+    coloring_overhead_bytes_ = 0;
+    return true;
+}
+
 void StaticArena::release() {
     if (base_ != nullptr) {
-        (void)hipFree(base_);
+        if (owns_memory_) {
+            (void)hipFree(base_);
+        }
         base_ = nullptr;
     }
     capacity_ = 0;
     offset_ = 0;
     large_alloc_color_ = 0;
     coloring_overhead_bytes_ = 0;
+    owns_memory_ = true;
 }
 
 void* StaticArena::alloc(size_t bytes, size_t alignment) {

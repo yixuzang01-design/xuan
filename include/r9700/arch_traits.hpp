@@ -98,7 +98,7 @@ R9700_ARCH_DEVICE uint32_t v_perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
     const uint64_t combined = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
     uint32_t out = 0;
     for (int i = 0; i < 4; ++i) {
-        const uint32_t idx = (sel >> (i * 4)) & 0xFu;
+        const uint32_t idx = (sel >> (i * 8)) & 0xFFu;
         uint32_t b = 0;
         if (idx < 8u) {
             b = static_cast<uint32_t>((combined >> (idx * 8u)) & 0xFFu);
@@ -131,8 +131,8 @@ R9700_ARCH_DEVICE constexpr int wmma_acc_row(int half, int r) {
 //   (1024.0 + x + 128.0) - 1152.0 = x (0-ULP exact)
 R9700_ARCH_DEVICE f16x4 unpack_i8x4_to_f16x4(uint32_t packed_i8x4) {
     const uint32_t ux4 = packed_i8x4 ^ 0x80808080u;
-    const uint32_t lo_bits = v_perm_b32(0x64646464u, ux4, 0x4140u);
-    const uint32_t hi_bits = v_perm_b32(0x64646464u, ux4, 0x4342u);
+    const uint32_t lo_bits = v_perm_b32(0x64646464u, ux4, 0x04010400u);
+    const uint32_t hi_bits = v_perm_b32(0x64646464u, ux4, 0x04030402u);
     const f16x2 bias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
     f16x2 lo_v;
     f16x2 hi_v;
@@ -161,9 +161,31 @@ R9700_ARCH_DEVICE f16x16 unpack_i8x16_to_f16x16(uint32_t w0, uint32_t w1, uint32
     return out;
 }
 
+// Fast 0-ULP biased unpack of 16 pre-biased unsigned bytes u = (i8 + 128) in [1, 255] -> FP16 (i8 + 1152.0).
+// Uses ONLY 8x v_perm_b32 (0 v_xor_b32, 0 v_pk_add_f16); the exact +1152.0*l_exact bias is subtracted once in epilogue.
+R9700_ARCH_DEVICE f16x16 unpack_u8x16_to_f16x16_biased(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    uint32_t words[8];
+    words[0] = v_perm_b32(0x64646464u, w0, 0x04010400u);
+    words[1] = v_perm_b32(0x64646464u, w0, 0x04030402u);
+    words[2] = v_perm_b32(0x64646464u, w1, 0x04010400u);
+    words[3] = v_perm_b32(0x64646464u, w1, 0x04030402u);
+    words[4] = v_perm_b32(0x64646464u, w2, 0x04010400u);
+    words[5] = v_perm_b32(0x64646464u, w2, 0x04030402u);
+    words[6] = v_perm_b32(0x64646464u, w3, 0x04010400u);
+    words[7] = v_perm_b32(0x64646464u, w3, 0x04030402u);
+    f16x16 out;
+    __builtin_memcpy(&out, words, sizeof(out));
+    return out;
+}
+
 #if defined(__HIP_DEVICE_COMPILE__) && R9700_DEVICE_RDNA3
 R9700_ARCH_DEVICE i32x8 wmma_i32_16x16x16_iu8(i32x4 a, i32x4 b, i32x8 c) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, c, false);
+}
+
+// Mixed-sign INT8 (A, signed) x UINT8 (B, unsigned) -> INT32 WMMA for zero-unpack RDNA3 PV.
+R9700_ARCH_DEVICE i32x8 wmma_i32_16x16x16_i8_u8(i32x4 a_i8, i32x4 b_u8, i32x8 c) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_i8, false, b_u8, c, false);
 }
 
 R9700_ARCH_DEVICE f32x8 wmma_f32_16x16x16_f16(f16x16 a, f16x16 b, f32x8 c) {

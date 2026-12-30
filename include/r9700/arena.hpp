@@ -37,6 +37,7 @@ public:
     StaticArena& operator=(StaticArena&& other) noexcept;
 
     bool init(size_t capacity_bytes, bool enable_cache_coloring = false);
+    bool attach_external(void* external_base, size_t capacity_bytes, bool enable_cache_coloring = false);
     void release();
     void set_cache_coloring(bool enable) noexcept { cache_coloring_enabled_ = enable; }
     bool cache_coloring_enabled() const noexcept { return cache_coloring_enabled_; }
@@ -61,6 +62,7 @@ private:
     uint32_t large_alloc_color_ = 0;
     size_t coloring_overhead_bytes_ = 0;
     bool cache_coloring_enabled_ = false;
+    bool owns_memory_ = true;
 };
 
 class GraphRunner {
