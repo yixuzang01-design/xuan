@@ -1011,6 +1011,12 @@ bool build_h3_pdd_schedule(
         set_err(err, "latent_h and latent_w must be positive");
         return false;
     }
+    if ((latent_h % kH3ImageSpatialPatch) != 0 || (latent_w % kH3ImageSpatialPatch) != 0) {
+        set_err(err,
+                "H3-Image target latent dimensions (" + std::to_string(latent_h) + "x" +
+                std::to_string(latent_w) + ") must be even (pixel width % 32 == 0 && height % 32 == 0)");
+        return false;
+    }
     if (cfg.steps <= 0) {
         set_err(err, "steps must be positive");
         return false;
@@ -1193,6 +1199,12 @@ bool build_h3_image_ref_layout(
         set_err(err, "target_lat_h and target_lat_w must be positive");
         return false;
     }
+    if ((target_lat_h % kH3ImageSpatialPatch) != 0 || (target_lat_w % kH3ImageSpatialPatch) != 0) {
+        set_err(err,
+                "H3-Image target latent dimensions (" + std::to_string(target_lat_h) + "x" +
+                std::to_string(target_lat_w) + ") must be even (pixel width % 32 == 0 && height % 32 == 0)");
+        return false;
+    }
     if (static_cast<int32_t>(ref_latent_shapes.size()) > H3ImageRequest::kMaxRefImages) {
         set_err(err,
                 "Too many reference images: " + std::to_string(ref_latent_shapes.size()) +
@@ -1373,6 +1385,18 @@ bool H3LatentMaskInpainter::downsample_mask_area_soft_dilate(
     }
     if (px_h <= 0 || px_w <= 0 || lat_h <= 0 || lat_w <= 0) {
         set_err(err, "Pixel and latent dimensions must be positive");
+        return false;
+    }
+    if ((px_h % 32) != 0 || (px_w % 32) != 0) {
+        set_err(err,
+                "H3-Image mask pixel dimensions (" + std::to_string(px_w) + "x" +
+                std::to_string(px_h) + ") must satisfy width % 32 == 0 && height % 32 == 0");
+        return false;
+    }
+    if ((lat_h % kH3ImageSpatialPatch) != 0 || (lat_w % kH3ImageSpatialPatch) != 0) {
+        set_err(err,
+                "H3-Image latent mask dimensions (" + std::to_string(lat_w) + "x" +
+                std::to_string(lat_h) + ") must be even (pixel width % 32 == 0 && height % 32 == 0)");
         return false;
     }
     if (latent_soft_dilate_cells < 0) {

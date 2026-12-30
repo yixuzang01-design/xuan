@@ -1,3 +1,4 @@
+#include "codecs/qwen3vl/h3_ref_image_packer.hpp"
 #include "models/h3/h3_image_pipeline.hpp"
 
 #include <cmath>
@@ -335,6 +336,10 @@ void test_pdd_schedule_and_head_blend() {
         CHECK(!build_h3_pdd_schedule(cfg, 64, 64, sig_frac, sp_frac, &err));
         cfg.denoise = 1.25f;
         CHECK(!build_h3_pdd_schedule(cfg, 64, 64, sig_frac, sp_frac, &err));
+        // Non-32px-aligned target latent dims (odd latent_h or latent_w) rejected
+        cfg.denoise = 1.0f;
+        CHECK(!build_h3_pdd_schedule(cfg, 67, 64, sig_frac, sp_frac, &err));
+        CHECK(!build_h3_pdd_schedule(cfg, 64, 65, sig_frac, sp_frac, &err));
     }
 
     std::cout << "[PASS] 6-step PDD schedule, _pdd_head blending, dynamic shift, and --denoise truncation\n";
@@ -436,12 +441,14 @@ void test_ref_packed_layout() {
         CHECK(ts_late.unique_t.size() == 1);
     }
 
-    // Reject 4 reference images
+    // Reject 4 reference images and non-32px-aligned target latent dims
     {
         H3ImageRefLayout layout{};
         std::string err;
         std::vector<std::pair<int32_t, int32_t>> four_refs = {{16, 16}, {16, 16}, {16, 16}, {16, 16}};
         CHECK(!build_h3_image_ref_layout(16, 32, 32, four_refs, layout, &err));
+        CHECK(!build_h3_image_ref_layout(16, 33, 60, {}, layout, &err));
+        CHECK(!build_h3_image_ref_layout(16, 34, 61, {}, layout, &err));
     }
 
     std::cout << "[PASS] 0..3 --ref PackedLayout offsets, 3D RoPE position IDs, and t_ref=max(t, 0.999) anchoring\n";
@@ -536,7 +543,40 @@ void test_latent_mask_inpainter() {
     CHECK(H3LatentMaskInpainter::apply_latent_mask_step(z_pred, z_clean, eps_0, m_dil, 0.25f, z_vec_out, &err));
     CHECK(z_vec_out.size() == total);
 
+    // Reject non-32px-aligned pixel mask dimensions (e.g., 1080x1920)
+    {
+        std::vector<float> bad_m_px(static_cast<size_t>(36 * 64), 0.0f);
+        std::vector<float> bad_out;
+        CHECK(!H3LatentMaskInpainter::downsample_mask_area_soft_dilate(bad_m_px.data(), 36, 64, 2, 4, 1, bad_out, &err));
+    }
+
     std::cout << "[PASS] H3LatentMaskInpainter area downsample, 1-cell soft dilation, and homologous-noise trajectory\n";
+}
+
+void test_ref_image_packer_grid32() {
+    using namespace r9700::codecs::qwen3vl;
+    std::vector<uint8_t> rgb(static_cast<size_t>(100 * 150 * 3), 128u);
+    H3RefImageRawInput in{};
+    in.rgb24_hwc = rgb.data();
+    in.height = 100;
+    in.width = 150;
+    // Default spec must use qwen_patch_grid=32 (patch_size=16 * spatial_merge_size=2)
+    CHECK(in.spec.qwen_patch_grid == 32);
+    PackedRefImages packed{};
+    std::string err;
+    CHECK(H3RefImagePacker::pack("a photo of <Picture 1>", {in}, packed, H3RefPackOptions{}, &err));
+    CHECK(packed.qwen_refs.size() == 1);
+    CHECK(packed.qwen_refs[0].qwen_patch_grid == 32);
+    CHECK(packed.qwen_refs[0].patch_size == 16);
+    CHECK(packed.qwen_refs[0].spatial_merge_size == 2);
+    CHECK((packed.qwen_refs[0].resized_h % 32) == 0 && (packed.qwen_refs[0].resized_w % 32) == 0);
+
+    // Explicit <= 0 grid must fall back to 32 (patch_size=16)
+    in.spec.qwen_patch_grid = 0;
+    CHECK(H3RefImagePacker::pack("a photo of <Picture 1>", {in}, packed, H3RefPackOptions{}, &err));
+    CHECK(packed.qwen_refs[0].qwen_patch_grid == 32);
+    CHECK(packed.qwen_refs[0].patch_size == 16);
+    std::cout << "[PASS] H3RefImagePacker default 32px grid (patch=16, merge=2) verified\n";
 }
 
 } // namespace
@@ -546,6 +586,7 @@ int main() {
     test_pdd_schedule_and_head_blend();
     test_ref_packed_layout();
     test_latent_mask_inpainter();
+    test_ref_image_packer_grid32();
     if (g_failures != 0) {
         std::cerr << "[FAILED] total failures = " << g_failures << "\n";
         return 1;

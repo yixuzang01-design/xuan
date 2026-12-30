@@ -464,7 +464,8 @@ bool mux_rgb24_and_planar_f32_audio_mp4(
         "-colorspace", "bt709",
         "-color_primaries", "bt709",
         "-color_trc", "bt709",
-        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off",
+        "-chroma_sample_location", "left",
+        "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off:chromaloc=0",
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", ar_arg,
@@ -1121,7 +1122,8 @@ bool StreamingMp4Muxer::open(
             "-colorspace", "bt709",
             "-color_primaries", "bt709",
             "-color_trc", "bt709",
-            "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off"
+            "-chroma_sample_location", "left",
+            "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off:chromaloc=0"
         });
     }
     if (has_audio) {
