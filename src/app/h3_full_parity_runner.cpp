@@ -22,6 +22,7 @@
 #include "models/h3/h3_latent_relay.hpp"
 #include "models/h3/h3_model.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "r9700/pinned_copy.hpp"
 
 #include <algorithm>
@@ -73,12 +74,12 @@ std::string resolve_tokenizer_dir(const ParityCliRequest& req, const std::string
     for (const auto& cand : candidates) {
         if (fs::is_directory(cand, ec)) return cand.string();
     }
-    return r9700::default_tokenizer_dir();
+    return r9700::models::h3::default_tokenizer_dir();
 }
 
 ResolvedParityPaths resolve_live_paths(const ParityCliRequest& req) {
     ResolvedParityPaths p;
-    p.models_dir = req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir;
+    p.models_dir = req.models_dir.empty() ? r9700::models::h3::default_models_dir() : req.models_dir;
     p.tokenizer_dir = resolve_tokenizer_dir(req, p.models_dir);
     const fs::path base(p.models_dir);
     p.qwen_path = !req.qwen_model_path.empty()
@@ -134,7 +135,7 @@ std::string resolve_prompt_cache_dir_path(const ParityCliRequest& req, const Par
     if (const char* env = std::getenv("H3_PROMPT_CACHE_DIR"); env && env[0] != '\0') {
         return std::string(env);
     }
-    return r9700::default_cache_dir("prompt_cache").string();
+    return r9700::models::h3::default_cache_dir("prompt_cache").string();
 }
 
 std::string resolve_default_turbo_lora(const std::string& models_dir, H3GenerationMode mode) {
@@ -264,14 +265,14 @@ struct ParityWarmContext::Impl {
 
 ParityWarmContext::ParityWarmContext(Options opts) : impl_(std::make_unique<Impl>()) {
     impl_->opts = std::move(opts);
-    if (impl_->opts.models_dir.empty()) impl_->opts.models_dir = r9700::default_models_dir();
+    if (impl_->opts.models_dir.empty()) impl_->opts.models_dir = r9700::models::h3::default_models_dir();
     if (!impl_->opts.no_prompt_cache) {
         if (!impl_->opts.prompt_cache_dir.empty()) {
             impl_->resolved_cache_dir = impl_->opts.prompt_cache_dir;
         } else if (const char* env = std::getenv("H3_PROMPT_CACHE_DIR"); env && env[0] != '\0') {
             impl_->resolved_cache_dir = env;
         } else {
-            impl_->resolved_cache_dir = r9700::default_cache_dir("prompt_cache").string();
+            impl_->resolved_cache_dir = r9700::models::h3::default_cache_dir("prompt_cache").string();
         }
     }
     StageResidencyPolicy sp{};
@@ -4884,7 +4885,7 @@ int execute_multi_segment_decode_gpu(
         peak_vram_mib = std::max({peak_vram_mib, used_mib, mapped_mib});
     };
 
-    const fs::path base(req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir);
+    const fs::path base(req.models_dir.empty() ? r9700::models::h3::default_models_dir() : req.models_dir);
     const std::string video_vae_path = !req.video_vae_path.empty()
         ? req.video_vae_path
         : (base / (req.video_vae_mode == "int8" ? "vae/minimax_h3_video_vae_int8_convrot.safetensors"

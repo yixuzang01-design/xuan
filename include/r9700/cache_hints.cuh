@@ -7,16 +7,22 @@
 #include <hip/hip_runtime.h>
 #endif
 
-// Standard GFX12 Wave32 launch bounds helpers (256 threads = 8 waves/WG).
-#if defined(__HIP_DEVICE_COMPILE__)
+// Standard GFX12 Wave32 launch bounds helpers (guarded by __gfx1201__ for cross-gen portability).
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+#define R9700_LAUNCH_BOUNDS_W16 \
+    __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(16, 16)))
 #define R9700_LAUNCH_BOUNDS_W12 \
     __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
+#define R9700_LAUNCH_BOUNDS_W12_512 \
+    __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(12, 12)))
 #define R9700_LAUNCH_BOUNDS_W10 \
     __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 10)))
 #define R9700_LAUNCH_BOUNDS_W8 \
     __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 8)))
 #else
+#define R9700_LAUNCH_BOUNDS_W16
 #define R9700_LAUNCH_BOUNDS_W12
+#define R9700_LAUNCH_BOUNDS_W12_512
 #define R9700_LAUNCH_BOUNDS_W10
 #define R9700_LAUNCH_BOUNDS_W8
 #endif
@@ -38,6 +44,40 @@ R9700_CACHE_DEVICE void wait_loadcnt() {
 #if defined(__gfx1201__)
     static_assert(Count <= 63, "GFX12 s_wait_loadcnt immediate must be in [0, 63]");
     asm volatile("s_wait_loadcnt %0\n" : : "i"(Count) : "memory");
+#endif
+}
+
+// Wait until at most `Count` LDS operations remain outstanding (GFX12 s_wait_dscnt;
+// note: __builtin_amdgcn_s_wait_dscnt is NOT registered in AMD Clang 24).
+template <unsigned Count = 0>
+R9700_CACHE_DEVICE void wait_dscnt() {
+#if defined(__gfx1201__)
+    static_assert(Count <= 63, "GFX12 s_wait_dscnt immediate must be in [0, 63]");
+    asm volatile("s_wait_dscnt %0\n" : : "i"(Count) : "memory");
+#endif
+}
+
+// GFX12 split barrier signal/wait & wave priority hints.
+R9700_CACHE_DEVICE void barrier_signal_lds() {
+#if defined(__gfx1201__)
+    asm volatile("s_wait_dscnt 0x0\n" ::: "memory");
+    __builtin_amdgcn_s_barrier_signal(-1);
+#else
+    __syncthreads();
+#endif
+}
+
+R9700_CACHE_DEVICE void barrier_wait_lds() {
+#if defined(__gfx1201__)
+    __builtin_amdgcn_s_barrier_wait(-1);
+#endif
+}
+
+template <int Prio>
+R9700_CACHE_DEVICE void set_wave_prio() {
+#if defined(__gfx1201__)
+    static_assert(Prio >= 0 && Prio <= 3, "GFX12 s_setprio must be in [0, 3]");
+    __builtin_amdgcn_s_setprio(Prio);
 #endif
 }
 

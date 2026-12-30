@@ -84,7 +84,7 @@ void launch_lora_bypass_plain_bf16(
     int64_t out_row_stride_elems = 0,
     const GemmFusedGatedResidualDesc* gated_res = nullptr);
 
-// Fused RMSNorm + Segmented AdaLN Modulation input -> y_inout += delta.
+// Fused RMSNorm + Segmented Modulation input -> y_inout += delta.
 // inv_rms_f32 must have at least M floats; tmp_bf16 must have at least M * w.R BF16 elements.
 void launch_lora_bypass_rmsnorm_mod_bf16(
     const __hip_bfloat16* x_bf16,

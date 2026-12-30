@@ -28,6 +28,10 @@ public:
     // Explicitly evict OS page cache via posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED)
     // (glibc posix_madvise(POSIX_MADV_DONTNEED) is a no-op on Linux).
     void advise_file_dontneed() const noexcept;
+    // Mechanism primitive: evict a byte range [offset, offset + len) of the backing file
+    // from OS page cache via posix_fadvise(..., POSIX_FADV_DONTNEED). Policy stays in app layer.
+    void advise_range_dontneed(size_t offset, size_t len) const noexcept;
+    size_t file_size_bytes() const noexcept { return map_size_; }
 
     bool has(const std::string& key) const;
     const SafetensorEntry& at(const std::string& key) const;

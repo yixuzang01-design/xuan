@@ -1,4 +1,5 @@
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "codecs/qwen3vl/qwen3vl_encoder.hpp"
 
 #include <cmath>
@@ -241,7 +242,7 @@ void test_real_layer0_cpu(const Qwen3VLEncoder& enc, bool model_loaded) {
     QwenBPETokenizer tok;
     std::string err;
     std::vector<int32_t> tids = {kImStartTokenId, 785, 4256, 198, kImEndTokenId};
-    if (tok.load(r9700::default_tokenizer_dir(), true, &err)) {
+    if (tok.load(r9700::models::h3::default_tokenizer_dir(), true, &err)) {
         auto enc_p = tok.encode_h3("A cinematic sunset over ocean waves.");
         if (!enc_p.expanded_token_ids.empty()) {
             tids = enc_p.expanded_token_ids;

@@ -2,6 +2,7 @@
 
 #include "models/h3/h3_full_modes.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #include <cstdint>
 #include <span>
@@ -91,7 +92,7 @@ struct ParityCliRequest {
     std::vector<ParityRefVideoItem> ref_videos;
     std::vector<ParityRefAudioItem> ref_audios;
 
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     std::string tokenizer_dir;
     std::string dit_model_path;
     std::string qwen_model_path;

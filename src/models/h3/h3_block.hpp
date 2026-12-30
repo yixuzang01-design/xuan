@@ -39,6 +39,7 @@ struct H3BlockWorkspace {
     bool    use_paired_swiglu = true;     // R1-3b/W0-A paired Gate+Up WMMA SwiGLU (default enabled)
     bool    use_head_outer_1x = false;    // Wave 2-A: 1.00x Norm1 + 1.00x QKV + L3-locked Head-Outer Attn
     int32_t ho_q_chunk_tokens = 0;        // Wave 2-A Q super-chunk rows (e.g. 2 balanced chunks for 243f/362f)
+    int32_t ho_q_sub_chunk_tokens = 0;    // v0.6.0 Wave 0 intra-head Q sub-chunk to lock 64 MiB MALL (e.g. 36864 at 362f)
     int32_t ho_kv_micro_chunk = 0;        // Wave 2-A micro-chunk rows for K/V GEMM output staging
     int32_t ho_hm_stride_rows = 0;        // Wave 2-A head-major K/V staging head stride in rows (align64(max_s))
 
@@ -112,6 +113,21 @@ void launch_unpack_kv_prefix_bf16(
     int32_t inner,
     hipStream_t stream);
 
+// Pure-CPU inspection summary for Gate 2 workspace & MALL layout verification.
+struct H3BlockWsPlanSummary {
+    bool    chunked_attn = false;
+    bool    use_head_outer_1x = false;
+    bool    ho_cache_norm1_full = false;
+    int32_t mlp_chunk_tokens = 0;
+    int32_t attn_chunk_tokens = 0;
+    int32_t ho_q_chunk_tokens = 0;
+    int32_t ho_q_sub_chunk_tokens = 0;
+    int32_t ho_kv_micro_chunk = 0;
+    size_t  slab0_bytes = 0;
+    size_t  slab1_bytes = 0;
+    size_t  total_bytes = 0;
+};
+
 class H3DiTBlock {
 public:
     static constexpr int32_t kLongSeqAttnThreshold = 48000;
@@ -123,6 +139,18 @@ public:
     static int32_t resolve_mlp_chunk_tokens(int32_t max_s, int32_t mlp_chunk_tokens) noexcept;
     static int32_t resolve_attn_chunk_tokens(int32_t seq_len) noexcept;
     static int32_t resolve_ho_q_chunk_tokens(int32_t seq_len, bool ctrl_active = false) noexcept;
+    static int32_t resolve_ho_q_sub_chunk_tokens(int32_t seq_len, int32_t q_chunk_tokens) noexcept;
+
+    static H3BlockWsPlanSummary plan_workspace_summary(
+        const H3Config& cfg,
+        int32_t max_s,
+        int32_t max_m,
+        int32_t mlp_chunk_tokens = 0,
+        bool alloc_adaln_ws = true,
+        int32_t n_modalities = 3,
+        int32_t exact_stride_cap = 0,
+        bool preserve_spark_mask = false,
+        bool ctrl_active = false) noexcept;
 
     static size_t workspace_bytes(
         const H3Config& cfg,
@@ -310,6 +338,9 @@ public:
 
     // Stage 2: Main DiTBlock body (Norm1 -> QKV -> QK-RoPE -> Dense/Spark Attn -> Out -> Res1 -> Norm2 -> FC1 -> SwiGLU -> FC2 -> Res2).
     // Consumes ws modulation tables; independent of adaln_slots_.
+    // q_row_end < 0 means full [q_row_start, S). When q_row_start > 0 or q_row_end < S (e.g. L49 dead-row
+    // stripping for lock_audio or Image prefix), KV is still computed on full [0, S) while Q/Out/MLP only
+    // compute active rows [q_row_start, q_row_end) (0-ULP bit-exact on active rows).
     bool forward_body(
         __hip_bfloat16* x_inout_bf16,
         const ModSegment* segments_dev,
@@ -324,7 +355,8 @@ public:
         int32_t q_row_start = 0,
         int32_t spark_sink_kv0 = 0,
         int32_t spark_sink_kv1 = 0,
-        const kernels::SparkExecOpts* spark_opts = nullptr) const;
+        const kernels::SparkExecOpts* spark_opts = nullptr,
+        int32_t q_row_end = -1) const;
 
     // Execute full unpruned DiTBlock forward in-place on x_inout_bf16 [S, hidden].
     // Zero allocations and zero host synchronizations (100% HIP-Graph-capturable).
@@ -358,7 +390,8 @@ private:
         int32_t q_row_start,
         int32_t spark_sink_kv0,
         int32_t spark_sink_kv1,
-        const kernels::SparkExecOpts* spark_opts) const;
+        const kernels::SparkExecOpts* spark_opts,
+        int32_t q_row_end = -1) const;
 
     bool forward_body_chunked_head_outer(
         __hip_bfloat16* x_inout_bf16,
@@ -374,7 +407,8 @@ private:
         int32_t q_row_start,
         int32_t spark_sink_kv0,
         int32_t spark_sink_kv1,
-        const kernels::SparkExecOpts* spark_opts) const;
+        const kernels::SparkExecOpts* spark_opts,
+        int32_t q_row_end = -1) const;
 
     H3Config cfg_{};
     int layer_idx_ = 0;

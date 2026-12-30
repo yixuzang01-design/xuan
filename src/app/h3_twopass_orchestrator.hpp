@@ -6,6 +6,7 @@
 #include "models/h3/h3_cond_io.hpp"
 #include "models/h3/h3_mode_runtime.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #include <array>
 #include <cstddef>
@@ -264,7 +265,7 @@ void apply_cross_shot_latent_color_anchor(
 float compute_long_take_attn_temp(int32_t seq_len, int32_t ref_seq_362) noexcept;
 
 // Controlled disk deduplication cache for VAE-encoded reference / ControlNet media latents.
-// Stored under r9700::default_cache_dir("latent_media") and bounded by 8 GiB LRU.
+// Stored under r9700::models::h3::default_cache_dir("latent_media") and bounded by 8 GiB LRU.
 struct LatentMediaCacheKeyInput {
     std::string media_kind; // "ref_image", "ref_video", "control_video", "ref_audio"
     std::string media_path;

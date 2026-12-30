@@ -77,7 +77,7 @@ void launch_fused_swiglu_convrot_quant_i8(
     int64_t in_row_stride_elems = 0,
     bool preswizzle_a = false);
 
-// General ConvRot + Rowwise INT8 quantization (optional fused SiLU, used by adaln_proj and out_proj)
+// General ConvRot + Rowwise INT8 quantization (optional fused SiLU, used by modulation and output projections)
 void launch_convrot_quant_i8(
     const __hip_bfloat16* x,
     int8_t* out_q_i8,
@@ -244,6 +244,7 @@ struct SparkExecOpts {
     void* kv_stats_aux_override = nullptr; // external [k_blk_mean, v_blk_sum] buffer outside kv_workspace
     int32_t ho_head_batch     = 1;         // Wave 2-A Head-Outer Q/Spark batch heads (1..H; WMMA main stays H=1 L3-locked)
     bool smooth_v             = true;      // Track A Smooth-V channel demeaning + exact row-sum compensation
+    int32_t ho_q_sub_chunk    = 0;         // Optional intra-head Q sub-chunk (0 = full S_q; e.g. 36864 to lock 64 MiB MALL)
 };
 
 size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
@@ -390,7 +391,7 @@ void launch_quant_v_hm_to_kv_ws(
     hipStream_t stream);
 
 // Shared pure-C++ byte-offset layout for Attn KV workspace (sparse=false base).
-// Guaranteed identical across attn_common.hpp, h3_block.cpp, and h3_controlnet_gpu.cpp.
+// Guaranteed identical across attention kernel internals and caller workspaces.
 struct AttnKvWsOffsets {
     size_t partial_ksum_off = 0;
     size_t partial_vsum_off = 0;

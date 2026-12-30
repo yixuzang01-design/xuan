@@ -1,4 +1,5 @@
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "app/h3_stage_a_frontend.hpp"
 #include "models/h3/h3_cond_builder.hpp"
 #include "models/h3/h3_cond_io.hpp"
@@ -80,7 +81,7 @@ std::string read_text_file(const std::string& p) {
 } // namespace
 
 int main() {
-    const std::string tok_dir = r9700::default_tokenizer_dir();
+    const std::string tok_dir = r9700::models::h3::default_tokenizer_dir();
     if (!fs::exists(fs::path(tok_dir) / "vocab.json") && !require_real_models()) {
         std::cout << "[SKIP] Qwen2.5 tokenizer absent: " << tok_dir << "\n";
         return 0;

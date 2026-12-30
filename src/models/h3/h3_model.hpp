@@ -149,6 +149,10 @@ public:
     // Release ControlNet-specific captured HIP graphs (e.g. when ControlNet arena reallocates).
     void release_controlnet_graphs() noexcept;
 
+    // Explicit pagecache eviction hook (called after AdaLN precomputation / by stage manager policy
+    // rather than prematurely inside load_persistent_weights before AdaLN weights are read).
+    void evict_model_pagecache() const noexcept { model_mmap_.advise_file_dontneed(); }
+
     // Optional Fun-ControlNet Union 2.0 GPU hook (non-owning pointer; zero overhead when null/inactive).
     void attach_controlnet(H3ControlNetGpu* ctrl) noexcept;
     void detach_controlnet() noexcept;

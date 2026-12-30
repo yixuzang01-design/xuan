@@ -1,4 +1,5 @@
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "r9700/safetensors.hpp"
 #include "models/h3/h3_config.hpp"
 #include "codecs/qwen3vl/qwen3vl_config.hpp"
@@ -434,14 +435,14 @@ fs::path resolve_tokenizer_dir_doctor(const fs::path& models_dir, const std::str
         const fs::path cand = models_dir / sub;
         if (fs::exists(cand / "vocab.json", ec) && fs::exists(cand / "merges.txt", ec)) return cand;
     }
-    return fs::path(r9700::default_tokenizer_dir());
+    return fs::path(r9700::models::h3::default_tokenizer_dir());
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
     bool json_mode = false;
-    fs::path models_dir = r9700::default_models_dir();
+    fs::path models_dir = r9700::models::h3::default_models_dir();
     std::string explicit_tok_dir;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];

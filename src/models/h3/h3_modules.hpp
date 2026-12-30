@@ -691,6 +691,20 @@ void launch_restore_static_segments_bf16(
     int32_t hidden,
     hipStream_t stream);
 
+// v0.6.0 Wave 0: GPU-side PDD multi-head blend kernel over resident device [w_hi, w_lo, bias] bank.
+void launch_blend_pdd_video_head_f32_and_bf16split(
+    const float* w_bank_f32,
+    const float* b_bank_f32,
+    const float* block_weights_dev,
+    float* out_w_f32,
+    float* out_b_f32,
+    __hip_bfloat16* out_w_hi_bf16,
+    __hip_bfloat16* out_w_lo_bf16,
+    int32_t pdd_steps,
+    int32_t out_dim,
+    int32_t in_dim,
+    hipStream_t stream);
+
 class H3NonBlockModules {
 public:
     // Chunk size for F32 patch projection / FinalLayer modulation to bound proj_f32 VRAM (~336 MiB max)
@@ -842,6 +856,7 @@ public:
 
     // 5b-fused. Wave32 0-spill fused FinalLayer v2 (offline pre-split [w_hi, w_lo], BM=64) modulate + linear + unpatchify.
     // Optional GPU mod_row pointers enable zero-recapture full-step HIP Graph capture.
+    // Optional audio_stream_opt enables concurrent Video/Audio FinalLayer execution (synchronized via events).
     bool forward_final_layer_fused_unpatchify(
         const __hip_bfloat16* x_bf16,
         const __hip_bfloat16* precomp_final_adaln_bf16,
@@ -858,7 +873,15 @@ public:
         hipStream_t stream,
         std::string* err = nullptr,
         const int32_t* d_vid_mod_row_opt = nullptr,
-        const int32_t* d_aud_mod_row_opt = nullptr) const;
+        const int32_t* d_aud_mod_row_opt = nullptr,
+        hipStream_t audio_stream_opt = nullptr) const;
+
+    // v0.6.0 Wave 0 GPU-side PDD 6-head blend kernel over resident device [w_hi, w_lo, bias] bank.
+    bool update_pdd_video_head_gpu(
+        const float* block_weights_host,
+        int32_t num_weights,
+        hipStream_t stream,
+        std::string* err = nullptr);
 
     // v0.5.1 PDD 6-head video_out bank dynamic per-step blend (fixed device pointers -> HIP Graph safe).
     // block_weights must have length == dims_.pdd_steps (block_weights[0] == 1.0f; delta weights 1..pdd_steps-1).
@@ -919,11 +942,16 @@ private:
     const float* final_video_b_ = nullptr;
     const __hip_bfloat16* final_video_w_hi_ = nullptr;
     const __hip_bfloat16* final_video_w_lo_ = nullptr;
-    // Mutable active 1-head device slot & host F32 bank for PDD multi-head checkpoints (pdd_steps > 1)
+    // Mutable active 1-head device slot & resident GPU PDD multi-head bank (pdd_steps > 1)
     float* final_video_w_mut_ = nullptr;
     float* final_video_b_mut_ = nullptr;
     __hip_bfloat16* final_video_w_hi_mut_ = nullptr;
     __hip_bfloat16* final_video_w_lo_mut_ = nullptr;
+    const float* pdd_video_w_bank_dev_ = nullptr;
+    const float* pdd_video_b_bank_dev_ = nullptr;
+    const __hip_bfloat16* pdd_video_w_hi_bank_dev_ = nullptr;
+    const __hip_bfloat16* pdd_video_w_lo_bank_dev_ = nullptr;
+    float* pdd_block_weights_dev_ = nullptr;
     std::vector<float> pdd_video_w_bank_host_;
     std::vector<float> pdd_video_b_bank_host_;
     const float* final_audio_w_ = nullptr;

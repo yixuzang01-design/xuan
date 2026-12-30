@@ -4,6 +4,7 @@
 #include "app/h3_release_manifest.hpp"
 #include "app/h3_tier1_parity_bridge.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #include <cstdint>
 #include <deque>
@@ -25,7 +26,7 @@ struct ServerParityModelAssetStatus {
 
 struct ServerParityCapabilities {
     std::string schema_version = "h3.server.capabilities.v1";
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     bool models_dir_exists = false;
     bool lossless_only = true;
     bool reject_int4 = true;
@@ -44,7 +45,7 @@ struct ServerParityCapabilities {
 };
 
 struct ServerParityApiConfig {
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     std::string tokenizer_dir;
     std::string out_dir;
     std::string input_dir;

@@ -451,7 +451,9 @@ void launch_attn_dense_wmma_main(
     int32_t S, int32_t H, float scale,
     hipStream_t stream,
     int32_t q_row_start = 0,
-    int32_t S_kv_override = 0);
+    int32_t S_kv_override = 0,
+    int32_t out_head_offset = 0,
+    int32_t out_total_heads = 0);
 
 void launch_attn_spark_proxy(
     const AttnWorkspacePtrs& ws,

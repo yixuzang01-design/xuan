@@ -28,7 +28,7 @@ bool vmm_validate_ranges(const std::vector<VmmSubRange>& ranges,
 // Model-agnostic ROCm Virtual Memory Management (VMM) stage pool.
 // Uses hipMemCreate / hipMemAddressReserve / hipMemMap / hipMemSetAccess /
 // hipMemUnmap / hipMemRelease / hipMemAddressFree to return physical pages
-// cleanly to the driver between pipeline stages (Qwen3-VL -> DiT -> Upscaler -> VAE),
+// cleanly to the driver between pipeline stages (Encoder -> Backbone -> Upscaler -> Decoder),
 // with automatic fallback to hipMalloc / hipFree when VMM is unsupported.
 class VmmPool {
 public:

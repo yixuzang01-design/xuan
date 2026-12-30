@@ -1,5 +1,6 @@
 #include "app/h3_server_parity_api.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #ifdef R9700_HAVE_FULL_PIPELINE
 #include "app/h3_full_parity_runner.hpp"
@@ -333,7 +334,7 @@ public:
         uint16_t port,
         bool mock_worker,
         fs::path out_dir,
-        std::string models_dir = r9700::default_models_dir(),
+        std::string models_dir = r9700::models::h3::default_models_dir(),
         std::string input_dir = "",
         std::string tokenizer_dir = "",
         std::string prompt_cache_dir = "",
@@ -1333,7 +1334,7 @@ bool http_call(
 }
 
 int run_self_test() {
-    const fs::path scratch = r9700::default_scratch_dir("h3_server_selftest");
+    const fs::path scratch = r9700::models::h3::default_scratch_dir("h3_server_selftest");
     H3SingleQueueServer srv("127.0.0.1", 0, true, scratch);
     if (!srv.start() || srv.bound_port() == 0) return 1;
     const uint16_t p = srv.bound_port();
@@ -1533,7 +1534,7 @@ int main(int argc, char** argv) {
     uint16_t port = 8799;
     bool mock_worker = false, self_test = false;
     fs::path out_dir = "build/renders";
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     std::string input_dir;
     std::string tokenizer_dir;
     std::string prompt_cache_dir;

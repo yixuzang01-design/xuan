@@ -1,3 +1,4 @@
+#include "h3/h3_paths.hpp"
 #include "app/h3_twopass_orchestrator.hpp"
 #include "models/h3/h3_latent_relay.hpp"
 #include "codecs/video_vae/ref_media_io.hpp"
@@ -1236,7 +1237,7 @@ float compute_long_take_attn_temp(int32_t seq_len, int32_t ref_seq_362) noexcept
 }
 
 LatentMediaCache::LatentMediaCache(std::string cache_dir, uint64_t max_bytes, bool enabled)
-    : cache_dir_(cache_dir.empty() ? r9700::default_cache_dir("latent_media").string() : std::move(cache_dir)),
+    : cache_dir_(cache_dir.empty() ? r9700::models::h3::default_cache_dir("latent_media").string() : std::move(cache_dir)),
       max_bytes_(max_bytes),
       enabled_(enabled) {
     if (const char* env = std::getenv("H3_NO_LATENT_MEDIA_CACHE");

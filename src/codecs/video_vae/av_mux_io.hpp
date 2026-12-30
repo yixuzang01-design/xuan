@@ -19,6 +19,16 @@ bool write_rgb24_png_ffmpeg(
     const std::string& out_png_path,
     std::string* err = nullptr);
 
+// v0.6.0 Wave 0: 12-thread parallel zlib lossless RGB24 PNG writer (520ms -> ~45ms at 2K, 100% standard PNG).
+bool write_rgb24_png_zlib_mt(
+    const uint8_t* rgb24,
+    int32_t width,
+    int32_t height,
+    const std::string& out_png_path,
+    std::string* err = nullptr,
+    int32_t num_threads = 12,
+    int32_t compression_level = 3);
+
 bool write_stage_d_keyframe_pngs(
     const uint8_t* frames_rgb24,
     int32_t num_frames,
@@ -73,7 +83,8 @@ public:
         hipStream_t d2h_stream = nullptr,
         StreamingChunkHostCallback on_host_chunk = nullptr,
         std::string* err = nullptr,
-        MuxPixelFormat pix_fmt = MuxPixelFormat::Yuv420pBt709);
+        MuxPixelFormat pix_fmt = MuxPixelFormat::Yuv420pBt709,
+        std::vector<int32_t> qa_sample_frames = {});
 
     MuxPixelFormat pixel_format() const;
 

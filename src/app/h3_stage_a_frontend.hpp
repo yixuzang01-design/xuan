@@ -3,6 +3,7 @@
 #include "codecs/qwen3vl/qwen3vl_prompt_cache.hpp"
 #include "codecs/qwen3vl/qwen_bpe_tokenizer.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #include <array>
 #include <cstddef>
@@ -17,7 +18,7 @@ struct StageAFrontendRequest {
     std::string prompt_text;
     std::vector<std::string> ref_image_paths;
     std::string qwen_model_path;
-    std::string tokenizer_dir = r9700::default_tokenizer_dir();
+    std::string tokenizer_dir = r9700::models::h3::default_tokenizer_dir();
     std::string cache_dir;
     std::string cache_extra_tag;
     std::string out_cond_path;

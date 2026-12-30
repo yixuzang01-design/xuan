@@ -1,6 +1,7 @@
 #pragma once
 
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,7 +11,7 @@
 namespace r9700::app {
 
 inline constexpr const char* kH3CliVersion = "0.5.2-rocm10";
-inline std::string default_models_dir() { return r9700::default_models_dir(); }
+inline std::string default_models_dir() { return r9700::models::h3::default_models_dir(); }
 
 inline constexpr uint64_t kVmmStageGranularityBytes = 2ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxStageVramSafeMiB = 30720;   // 30 GiB hard ceiling on 32 GiB R9700
@@ -69,7 +70,7 @@ struct RenderCliOptions {
     int32_t spark_layer_mask_reuse = 1;
     bool reuse_kv = false;
     VideoVaeMode video_vae_mode = VideoVaeMode::Fp16;
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     std::string prompt_cache_dir;
     bool no_prompt_cache = false;
     bool keep_qwen_pagecache = false;
@@ -85,7 +86,7 @@ struct ServeCliOptions {
     std::string host = "127.0.0.1";
     uint16_t port = 8799;
     std::string out_dir = "build/renders";
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     std::string prompt_cache_dir;
     bool no_prompt_cache = false;
     bool resident_dit = false;
@@ -93,7 +94,7 @@ struct ServeCliOptions {
 };
 
 struct DoctorCliOptions {
-    std::string models_dir = r9700::default_models_dir();
+    std::string models_dir = r9700::models::h3::default_models_dir();
     bool json = false;
 };
 

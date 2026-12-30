@@ -1,4 +1,5 @@
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "codecs/qwen3vl/qwen3vl_config.hpp"
 #include "codecs/qwen3vl/qwen_bpe_tokenizer.hpp"
 #include "r9700/safetensors.hpp"
@@ -172,7 +173,7 @@ int main() {
     // -------------------------------------------------------------------------
     // Gate 2 & Gate 3: Load C++ tokenizers & run pure-CPU ComfyUI Python Oracle
     // -------------------------------------------------------------------------
-    const std::string tok_dir = r9700::default_tokenizer_dir();
+    const std::string tok_dir = r9700::models::h3::default_tokenizer_dir();
     if (!fs::exists(fs::path(tok_dir) / "vocab.json") && !require_real_models()) {
         std::cout << "[SKIP] Qwen2.5 tokenizer absent: " << tok_dir << std::endl;
         std::cout << "=== ALL QWEN3-VL CPU GATES PASSED ===" << std::endl;

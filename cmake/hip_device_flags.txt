@@ -1,0 +1,7 @@
+--offload-arch=gfx1201
+-O3
+-mno-wavefrontsize64
+-std=c++20
+-Wall
+-Wextra
+-Wno-unused-parameter
