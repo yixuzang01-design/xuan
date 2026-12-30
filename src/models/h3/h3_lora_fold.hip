@@ -14,6 +14,8 @@ struct alignas(8) I8x8 {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -22,6 +24,8 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 __device__ __forceinline__ void global_store_wait_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt_vscnt null, 0x0\n\ts_barrier" ::: "memory");
 #else
     __threadfence_block();
 #endif

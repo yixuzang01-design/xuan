@@ -5,7 +5,7 @@
 #include "models/h3/h3_config.hpp"
 #include "models/h3/h3_weight_map.hpp"
 
-#if __has_include(<hipblaslt/hipblaslt.h>)
+#if __has_include(<hipblaslt/hipblaslt.h>) && !(defined(XUAN_ARCH_GFX1100) && defined(R9700_HIPBLASLT_ARCH_READY) && (R9700_HIPBLASLT_ARCH_READY == 0))
 #define R9700_USE_HIPBLASLT 1
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-copy-with-user-provided-copy"
@@ -734,6 +734,8 @@ int main() {
 
 #ifdef R9700_USE_HIPBLASLT
     run_hipblaslt_i8_i32_probe(w_qkv, 21504);
+#elif defined(XUAN_ARCH_GFX1100) && defined(R9700_HIPBLASLT_ARCH_READY) && (R9700_HIPBLASLT_ARCH_READY == 0)
+    std::printf("[hipBLASLt Probe] skipped on gfx1100 (R9700_HIPBLASLT_ARCH_READY=0: Tensile gfx1100 library unavailable).\n");
 #endif
 
     // Benchmark 4 Large GEMMs at S=21504 (Workload A) and S=77824 (Workload B)

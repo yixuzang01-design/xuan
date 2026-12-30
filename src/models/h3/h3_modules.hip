@@ -35,6 +35,8 @@ __device__ __forceinline__ float wave32_sum(float v) {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -58,9 +60,29 @@ __device__ __forceinline__ float silu_f32(float x) {
 using h3_bf16x8 = __bf16 __attribute__((ext_vector_type(8)));
 using h3_f32x8  = float  __attribute__((ext_vector_type(8)));
 
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
 __device__ __forceinline__ __bf16 hip_bf16_to_raw(__hip_bfloat16 v) {
     return __builtin_bit_cast(__bf16, v);
+}
+#endif
+#if defined(__gfx1100__)
+using h3_s16x8  = short __attribute__((ext_vector_type(8)));
+using h3_s16x16 = short __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ h3_s16x16 h3_load_s16x16(const __bf16* p) {
+    const h3_s16x8 lo = *reinterpret_cast<const h3_s16x8*>(p);
+    const h3_s16x8 hi = *reinterpret_cast<const h3_s16x8*>(p + 8);
+    return h3_s16x16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                     hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+}
+__device__ __forceinline__ uint32_t h3_swap_half_u32(uint32_t u) {
+    return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+}
+__device__ __forceinline__ uint32_t h3_pack_bf16_pair(float a, float b) {
+    const uint32_t ua = __float_as_uint(a);
+    const uint32_t ub = __float_as_uint(b);
+    const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+    const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+    return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
 }
 #endif
 
@@ -276,7 +298,11 @@ void refiner_dense_attn_d128_kernel(
             }
             tile_max = fmaxf(tile_max, sc);
         }
+#if defined(__gfx1100__)
+        asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#else
         asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#endif
 
         const float new_max = fmaxf(m_max, tile_max);
         const float alpha = exp2f(m_max - new_max);
@@ -919,7 +945,7 @@ void video_patch_embed_fused_permuted_ozaki_wmma_kernel(
     int32_t pw,
     int32_t hidden)
 {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     // LDS: 5 KiB (a_hi) + 5 KiB (a_lo) + 10 KiB (w_hi) + 10 KiB (w_lo) = 30 KiB.
     __shared__ alignas(16) __bf16 s_a_hi[64][40];
     __shared__ alignas(16) __bf16 s_a_lo[64][40];
@@ -1056,6 +1082,78 @@ void video_patch_embed_fused_permuted_ozaki_wmma_kernel(
         load_w_row(wr1, gn1);
         lds_barrier_gfx12();
 
+#if defined(__gfx1100__)
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_s16x16 ah0 = h3_load_s16x16(&s_a_hi[wm_off + idx16][k_sub]);
+            const h3_s16x16 ah1 = h3_load_s16x16(&s_a_hi[wm_off + 16 + idx16][k_sub]);
+            const h3_s16x16 al0 = h3_load_s16x16(&s_a_lo[wm_off + idx16][k_sub]);
+            const h3_s16x16 al1 = h3_load_s16x16(&s_a_lo[wm_off + 16 + idx16][k_sub]);
+            #pragma unroll
+            for (int32_t nt = 0; nt < 2; ++nt) {
+                const h3_s16x16 wh = h3_load_s16x16(&s_w_hi[wn_off + nt * 16 + idx16][k_sub]);
+                const h3_s16x16 wl = h3_load_s16x16(&s_w_lo[wn_off + nt * 16 + idx16][k_sub]);
+                acc_hi[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, ah0, acc_hi[0][nt]);
+                acc_hi[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, ah1, acc_hi[1][nt]);
+                acc_lo[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, ah0, acc_lo[0][nt]);
+                acc_lo[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, ah1, acc_lo[1][nt]);
+                acc_lo[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, al0, acc_lo[0][nt]);
+                acc_lo[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, al1, acc_lo[1][nt]);
+            }
+        }
+        if (kb + 32 < patch_dim) {
+            lds_barrier_gfx12();
+        }
+    }
+
+    const bool out_vec_ok =
+        ((reinterpret_cast<uintptr_t>(out_tokens_bf16) & 15u) == 0u) && ((hidden & 7) == 0);
+    #pragma unroll
+    for (int32_t mt = 0; mt < 2; ++mt) {
+        const int32_t r_out = tok_base + wm_off + mt * 16 + idx16;
+        if (r_out >= n_tok) continue;
+        __hip_bfloat16* dst_row = out_tokens_bf16 + static_cast<int64_t>(r_out) * hidden;
+        #pragma unroll
+        for (int32_t nt = 0; nt < 2; ++nt) {
+            const int32_t c_tile = n_base + wn_off + nt * 16;
+            if (c_tile >= hidden) continue;
+            if (out_vec_ok && c_tile + 15 < hidden) {
+                float vals[8];
+                #pragma unroll
+                for (int32_t j = 0; j < 8; ++j) {
+                    const int32_t c = c_tile + 2 * j + half;
+                    const float b = bias_f32 ? bias_f32[c] : 0.0f;
+                    vals[j] = (acc_hi[mt][nt][j] + acc_lo[mt][nt][j]) + b;
+                }
+                const uint32_t m0 = h3_pack_bf16_pair(vals[0], vals[1]);
+                const uint32_t m1 = h3_pack_bf16_pair(vals[2], vals[3]);
+                const uint32_t m2 = h3_pack_bf16_pair(vals[4], vals[5]);
+                const uint32_t m3 = h3_pack_bf16_pair(vals[6], vals[7]);
+                const uint32_t r0 = h3_swap_half_u32((half == 0) ? m2 : m0);
+                const uint32_t r1 = h3_swap_half_u32((half == 0) ? m3 : m1);
+                const uint32_t ev0 = (half == 0) ? m0 : r0;
+                const uint32_t od0 = (half == 0) ? r0 : m2;
+                const uint32_t ev1 = (half == 0) ? m1 : r1;
+                const uint32_t od1 = (half == 0) ? r1 : m3;
+                *reinterpret_cast<uint4*>(dst_row + c_tile + half * 8) = make_uint4(
+                    __builtin_amdgcn_perm(od0, ev0, 0x05040100u),
+                    __builtin_amdgcn_perm(od0, ev0, 0x07060302u),
+                    __builtin_amdgcn_perm(od1, ev1, 0x05040100u),
+                    __builtin_amdgcn_perm(od1, ev1, 0x07060302u));
+            } else {
+                #pragma unroll
+                for (int32_t j = 0; j < 8; ++j) {
+                    const int32_t c = c_tile + 2 * j + half;
+                    if (c < hidden) {
+                        const float b = bias_f32 ? bias_f32[c] : 0.0f;
+                        dst_row[c] = __float2bfloat16((acc_hi[mt][nt][j] + acc_lo[mt][nt][j]) + b);
+                    }
+                }
+            }
+        }
+    }
+#else
         // 3. Native gfx1201 Wave32 BF16 WMMA accumulate (3 Ozaki cross-terms).
         #pragma unroll
         for (int32_t ks = 0; ks < 2; ++ks) {
@@ -1114,6 +1212,7 @@ void video_patch_embed_fused_permuted_ozaki_wmma_kernel(
         }
     }
 #endif
+#endif
 }
 
 // v0.5.0 FinalLayer v2 Video: BM=64 BN=96 BK=32 offline pre-split BF16 [w_hi, w_lo] Wave32 WMMA.
@@ -1144,7 +1243,7 @@ void final_modulate_linear_unpatchify_video_v2_bm64_kernel(
     int32_t W_orig,
     bool negate_output)
 {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     // LDS: 5 KiB (s_a) + 7.5 KiB (s_w_hi) + 7.5 KiB (s_w_lo) + 0.25 KiB (s_rstd) = 20.25 KiB.
     __shared__ alignas(16) __bf16 s_a[64][40];
     __shared__ alignas(16) __bf16 s_w_hi[96][40];
@@ -1315,6 +1414,59 @@ void final_modulate_linear_unpatchify_video_v2_bm64_kernel(
         }
         lds_barrier_gfx12();
 
+#if defined(__gfx1100__)
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_s16x16 a0 = h3_load_s16x16(&s_a[wm_off + idx16][k_sub]);
+            #pragma unroll
+            for (int32_t nt = 0; nt < 3; ++nt) {
+                const h3_s16x16 wh = h3_load_s16x16(&s_w_hi[wn_off + nt * 16 + idx16][k_sub]);
+                const h3_s16x16 wl = h3_load_s16x16(&s_w_lo[wn_off + nt * 16 + idx16][k_sub]);
+                acc_hi[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, a0, acc_hi[nt]);
+                acc_lo[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, a0, acc_lo[nt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t r_out = r_base + wm_off + idx16;
+    if (r_out >= seg_len) return;
+    const int32_t hw_tok = h_tok * w_tok;
+    const int32_t tt0 = r_out / hw_tok;
+    const int32_t rem0 = r_out - tt0 * hw_tok;
+    const int32_t ht0 = rem0 / w_tok;
+    const int32_t wt0 = rem0 - ht0 * w_tok;
+
+    #pragma unroll
+    for (int32_t nt = 0; nt < 3; ++nt) {
+        const int32_t d_tile = n_base + wn_off + nt * 16;
+        if (d_tile >= patch_dim) continue;
+        #pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+            const int32_t d_out = d_tile + 2 * j + half;
+            if (d_out < patch_dim) {
+                const int32_t c_ch = d_out / pt_ph_pw;
+                int32_t rem = d_out - c_ch * pt_ph_pw;
+                const int32_t rr = rem / ph_pw;
+                rem -= rr * ph_pw;
+                const int32_t p = rem / pw;
+                const int32_t q = rem - p * pw;
+                const int32_t t_full = tt0 * pt + rr;
+                const int32_t h_full = ht0 * ph + p;
+                const int32_t w_full = wt0 * pw + q;
+                if (t_full < T_orig && h_full < H_orig && w_full < W_orig) {
+                    const float b_val = bias_f32 ? bias_f32[d_out] : 0.0f;
+                    float val = (acc_hi[nt][j] + acc_lo[nt][j]) + b_val;
+                    if (negate_output) val = -val;
+                    const int64_t dst_idx =
+                        (((static_cast<int64_t>(c_ch) * T_orig + t_full) * H_orig + h_full) * W_orig) + w_full;
+                    out_video_ncthw_f32[dst_idx] = val;
+                }
+            }
+        }
+    }
+#else
         // 3. Native gfx1201 Wave32 BF16 WMMA accumulate.
         #pragma unroll
         for (int32_t ks = 0; ks < 2; ++ks) {
@@ -1380,6 +1532,7 @@ void final_modulate_linear_unpatchify_video_v2_bm64_kernel(
         }
     }
 #endif
+#endif
 }
 
 // v0.5.0 FinalLayer v2 Audio: BM=64 BN=32 BK=32 offline pre-split BF16 [w_hi, w_lo] Wave32 WMMA.
@@ -1403,7 +1556,7 @@ void final_modulate_linear_unpack_audio_v2_bm64_kernel(
     int32_t Ta,
     bool negate_output)
 {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     // LDS: 5 KiB (s_a) + 2.5 KiB (s_w_hi) + 2.5 KiB (s_w_lo) + 0.25 KiB (s_rstd) = 10.25 KiB.
     __shared__ alignas(16) __bf16 s_a[64][40];
     __shared__ alignas(16) __bf16 s_w_hi[32][40];
@@ -1557,6 +1710,35 @@ void final_modulate_linear_unpack_audio_v2_bm64_kernel(
         }
         lds_barrier_gfx12();
 
+#if defined(__gfx1100__)
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_s16x16 a0 = h3_load_s16x16(&s_a[wm_off + idx16][k_sub]);
+            const h3_s16x16 wh = h3_load_s16x16(&s_w_hi[wn_off + idx16][k_sub]);
+            const h3_s16x16 wl = h3_load_s16x16(&s_w_lo[wn_off + idx16][k_sub]);
+            acc_hi = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, a0, acc_hi);
+            acc_lo = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, a0, acc_lo);
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t r_out = r_base + wm_off + idx16;
+    if (r_out < seg_len && r_out < ch * Ta) {
+        const int32_t s_ch = r_out / Ta;
+        const int32_t t = r_out - s_ch * Ta;
+        const int32_t d_tile = n_base + wn_off;
+        #pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+            const int32_t d_out = d_tile + 2 * j + half;
+            if (d_out < C) {
+                float val = (acc_hi[j] + acc_lo[j]) + (bias_f32 ? bias_f32[d_out] : 0.0f);
+                if (negate_output) val = -val;
+                out_audio_f32[(static_cast<int64_t>(d_out) * ch + s_ch) * Ta + t] = val;
+            }
+        }
+    }
+#else
         #pragma unroll
         for (int32_t ks = 0; ks < 2; ++ks) {
             const int32_t k_sub = ks * 16 + half * 8;
@@ -1584,6 +1766,7 @@ void final_modulate_linear_unpack_audio_v2_bm64_kernel(
             }
         }
     }
+#endif
 #endif
 }
 
@@ -1615,7 +1798,7 @@ void final_modulate_linear_unpatchify_video_wmma_ozaki_kernel(
     int32_t W_orig,
     bool negate_output)
 {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     // LDS: 10 KiB (s_a) + 7.5 KiB (s_w_hi) + 7.5 KiB (s_w_lo) + 0.5 KiB (s_rstd) = 25.5 KiB.
     // Inner stride 40 __bf16 (80 B = 20 banks, 16-byte aligned) eliminates 128-bit LDS bank conflicts.
     __shared__ alignas(16) __bf16 s_a[128][40];
@@ -1832,6 +2015,87 @@ void final_modulate_linear_unpatchify_video_wmma_ozaki_kernel(
         }
         lds_barrier_gfx12();
 
+#if defined(__gfx1100__)
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_s16x16 a0 = h3_load_s16x16(&s_a[wm_off + idx16][k_sub]);
+            const h3_s16x16 a1 = h3_load_s16x16(&s_a[wm_off + 16 + idx16][k_sub]);
+            #pragma unroll
+            for (int32_t nt = 0; nt < 3; ++nt) {
+                const h3_s16x16 wh = h3_load_s16x16(&s_w_hi[wn_off + nt * 16 + idx16][k_sub]);
+                acc_hi[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, a0, acc_hi[0][nt]);
+                acc_hi[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, a1, acc_hi[1][nt]);
+                const h3_s16x16 wl = h3_load_s16x16(&s_w_lo[wn_off + nt * 16 + idx16][k_sub]);
+                acc_lo[0][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, a0, acc_lo[0][nt]);
+                acc_lo[1][nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, a1, acc_lo[1][nt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t hw_tok = h_tok * w_tok;
+    const int32_t r0_out = r_base + wm_off + idx16;
+    const int32_t r1_out = r0_out + 16;
+
+    int32_t tt0 = 0, ht0 = 0, wt0 = 0;
+    if (r0_out < seg_len) {
+        tt0 = r0_out / hw_tok;
+        const int32_t rem0 = r0_out - tt0 * hw_tok;
+        ht0 = rem0 / w_tok;
+        wt0 = rem0 - ht0 * w_tok;
+    }
+    int32_t tt1 = 0, ht1 = 0, wt1 = 0;
+    if (r1_out < seg_len) {
+        tt1 = r1_out / hw_tok;
+        const int32_t rem1 = r1_out - tt1 * hw_tok;
+        ht1 = rem1 / w_tok;
+        wt1 = rem1 - ht1 * w_tok;
+    }
+
+    #pragma unroll
+    for (int32_t nt = 0; nt < 3; ++nt) {
+        const int32_t d_tile = n_base + wn_off + nt * 16;
+        if (d_tile >= patch_dim) continue;
+        #pragma unroll
+        for (int32_t j = 0; j < 8; ++j) {
+            const int32_t d_out = d_tile + 2 * j + half;
+            if (d_out < patch_dim) {
+                const int32_t c_ch = d_out / pt_ph_pw;
+                int32_t rem = d_out - c_ch * pt_ph_pw;
+                const int32_t rr = rem / ph_pw;
+                rem -= rr * ph_pw;
+                const int32_t p = rem / pw;
+                const int32_t q = rem - p * pw;
+                const float b_val = bias_f32 ? bias_f32[d_out] : 0.0f;
+                if (r0_out < seg_len) {
+                    const int32_t t_full = tt0 * pt + rr;
+                    const int32_t h_full = ht0 * ph + p;
+                    const int32_t w_full = wt0 * pw + q;
+                    if (t_full < T_orig && h_full < H_orig && w_full < W_orig) {
+                        float val = (acc_hi[0][nt][j] + acc_lo[0][nt][j]) + b_val;
+                        if (negate_output) val = -val;
+                        const int64_t dst_idx =
+                            (((static_cast<int64_t>(c_ch) * T_orig + t_full) * H_orig + h_full) * W_orig) + w_full;
+                        out_video_ncthw_f32[dst_idx] = val;
+                    }
+                }
+                if (r1_out < seg_len) {
+                    const int32_t t_full = tt1 * pt + rr;
+                    const int32_t h_full = ht1 * ph + p;
+                    const int32_t w_full = wt1 * pw + q;
+                    if (t_full < T_orig && h_full < H_orig && w_full < W_orig) {
+                        float val = (acc_hi[1][nt][j] + acc_lo[1][nt][j]) + b_val;
+                        if (negate_output) val = -val;
+                        const int64_t dst_idx =
+                            (((static_cast<int64_t>(c_ch) * T_orig + t_full) * H_orig + h_full) * W_orig) + w_full;
+                        out_video_ncthw_f32[dst_idx] = val;
+                    }
+                }
+            }
+        }
+    }
+#else
         // 3. Native gfx1201 Wave32 BF16 WMMA accumulate (2 K-subtiles of 16).
         #pragma unroll
         for (int32_t ks = 0; ks < 2; ++ks) {
@@ -1925,6 +2189,7 @@ void final_modulate_linear_unpatchify_video_wmma_ozaki_kernel(
         }
     }
 #endif
+#endif
 }
 
 // W4-MODULES: BM=128 BN=32 BK=32 2-Term BF16 Ozaki native Wave32 WMMA fused FinalLayer Audio.
@@ -1947,7 +2212,7 @@ void final_modulate_linear_unpack_audio_wmma_ozaki_kernel(
     int32_t Ta,
     bool negate_output)
 {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     // LDS: 10 KiB (s_a) + 2.5 KiB (s_w_hi) + 2.5 KiB (s_w_lo) + 0.5 KiB (s_rstd) = 15.5 KiB.
     __shared__ alignas(16) __bf16 s_a[128][40];
     __shared__ alignas(16) __bf16 s_w_hi[32][40];
@@ -2139,6 +2404,41 @@ void final_modulate_linear_unpack_audio_wmma_ozaki_kernel(
         }
         lds_barrier_gfx12();
 
+#if defined(__gfx1100__)
+        #pragma unroll
+        for (int32_t ks = 0; ks < 2; ++ks) {
+            const int32_t k_sub = ks * 16;
+            const h3_s16x16 a0 = h3_load_s16x16(&s_a[wm_off + idx16][k_sub]);
+            #pragma unroll
+            for (int32_t nt = 0; nt < 2; ++nt) {
+                const h3_s16x16 wh = h3_load_s16x16(&s_w_hi[nt * 16 + idx16][k_sub]);
+                acc_hi[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wh, a0, acc_hi[nt]);
+                const h3_s16x16 wl = h3_load_s16x16(&s_w_lo[nt * 16 + idx16][k_sub]);
+                acc_lo[nt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(wl, a0, acc_lo[nt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t r_out = r_base + wm_off + idx16;
+    if (r_out < seg_len) {
+        const int32_t s_ch = r_out / Ta;
+        const int32_t t = r_out - s_ch * Ta;
+        #pragma unroll
+        for (int32_t nt = 0; nt < 2; ++nt) {
+            const int32_t d_tile = n_base + nt * 16;
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                const int32_t d_out = d_tile + 2 * j + half;
+                if (d_out < C) {
+                    float val = (acc_hi[nt][j] + acc_lo[nt][j]) + (bias_f32 ? bias_f32[d_out] : 0.0f);
+                    if (negate_output) val = -val;
+                    out_audio_f32[(static_cast<int64_t>(d_out) * ch + s_ch) * Ta + t] = val;
+                }
+            }
+        }
+    }
+#else
         #pragma unroll
         for (int32_t ks = 0; ks < 2; ++ks) {
             const int32_t k_sub = ks * 16;
@@ -2172,6 +2472,7 @@ void final_modulate_linear_unpack_audio_wmma_ozaki_kernel(
             }
         }
     }
+#endif
 #endif
 }
 

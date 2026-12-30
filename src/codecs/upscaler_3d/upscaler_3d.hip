@@ -17,13 +17,15 @@ static_assert(sizeof(BF16x8) == 16, "BF16x8 must be 16 bytes");
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
 }
 
 __device__ __forceinline__ uint32_t pack_lo16_pair(uint32_t a, uint32_t b) {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     return __builtin_amdgcn_perm(b, a, 0x05040100u);
 #else
     return (a & 0xFFFFu) | ((b & 0xFFFFu) << 16);
@@ -31,7 +33,7 @@ __device__ __forceinline__ uint32_t pack_lo16_pair(uint32_t a, uint32_t b) {
 }
 
 __device__ __forceinline__ uint32_t pack_hi16_pair(uint32_t a, uint32_t b) {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     return __builtin_amdgcn_perm(b, a, 0x07060302u);
 #else
     return (a >> 16) | (b & 0xFFFF0000u);

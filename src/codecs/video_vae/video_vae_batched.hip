@@ -18,6 +18,8 @@ constexpr float   kInv127 = 1.0f / 127.0f;
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -435,11 +437,251 @@ void k_vit3d_qk_norm_rope_d64_fast_bf16(
     }
 }
 
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __launch_bounds__(256, 3)
+#endif
 void k_vit3d_flash_attn_d64_wmma_bf16_batched(
     const __hip_bfloat16* __restrict__ qkv_bf16, __hip_bfloat16* __restrict__ out_bf16,
     int32_t S, int32_t H, float scale)
 {
+#if defined(__gfx1100__)
+    using s16x16 = short __attribute__((ext_vector_type(16)));
+    constexpr int32_t kD = 64, kBr = 128, kBc = 64;
+    __shared__ alignas(16) s16x8 smem_k[2][kBc][8];
+    __shared__ alignas(16) s16x8 smem_vt[2][kD][8];
+
+    auto join_s16x16 = [](s16x8 lo, s16x8 hi) __attribute__((always_inline)) -> s16x16 {
+        return s16x16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                      hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+    };
+    auto swap_half_u32 = [](uint32_t u) __attribute__((always_inline)) -> uint32_t {
+        return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+    };
+    auto pack_bf16_pair = [](float a, float b) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t ua = __float_as_uint(a);
+        const uint32_t ub = __float_as_uint(b);
+        const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+        const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+        return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
+    };
+
+    const int32_t qb128 = static_cast<int32_t>(blockIdx.x);
+    const int32_t h = static_cast<int32_t>(blockIdx.y), b = static_cast<int32_t>(blockIdx.z);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5, lane = tid & 31, half = lane >> 4, idx16 = lane & 15;
+    const int64_t qkv_stride = static_cast<int64_t>(3) * H * kD;
+    const short* qkv_s16 = reinterpret_cast<const short*>(qkv_bf16 + static_cast<int64_t>(b) * S * qkv_stride);
+    __hip_bfloat16* out_b = out_bf16 + static_cast<int64_t>(b) * S * H * kD;
+    const int64_t q_off_h = static_cast<int64_t>(3 * h + 0) * kD;
+    const int64_t k_off_h = static_cast<int64_t>(3 * h + 1) * kD;
+    const int64_t v_off_h = static_cast<int64_t>(3 * h + 2) * kD;
+    const int32_t wave_q_base = qb128 * kBr + wave_id * 16;
+    const int32_t qr = wave_q_base + idx16;
+
+    s16x16 q_reg[4];
+    f32x8 o_acc[4];
+    {
+        const int32_t qr_c = (qr < S) ? qr : (S - 1);
+        const short* qp = qkv_s16 + static_cast<int64_t>(qr_c) * qkv_stride + q_off_h;
+        #pragma unroll
+        for (int ds = 0; ds < 4; ++ds) {
+            const s16x8 lo = *reinterpret_cast<const s16x8*>(qp + ds * 16);
+            const s16x8 hi = *reinterpret_cast<const s16x8*>(qp + ds * 16 + 8);
+            q_reg[ds] = join_s16x16(lo, hi);
+            o_acc[ds] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+    float m_i = -1e30f, l_i = 0.0f;
+    const float scale_log2e = scale * kLog2E;
+
+    const int32_t r_pair = tid >> 3;
+    const int32_t r0 = r_pair * 2;
+    const int32_t r1 = r0 + 1;
+    const int32_t c8 = tid & 7;
+    const int32_t load_d = c8 * 8;
+    const int32_t vt_k8 = r_pair >> 2;
+    const int32_t vt_sub = r_pair & 3;
+    const int32_t nk_tiles = (S + kBc - 1) / kBc;
+
+    auto load_kv_gmem_clamped = [&](int32_t kb_base, s16x8& kv0, s16x8& kv1, s16x8& vv0, s16x8& vv1) __attribute__((always_inline)) {
+        const int32_t gk0 = (kb_base + r0 < S) ? (kb_base + r0) : (S - 1);
+        const int32_t gk1 = (kb_base + r1 < S) ? (kb_base + r1) : (S - 1);
+        const short* rb0 = qkv_s16 + static_cast<int64_t>(gk0) * qkv_stride + load_d;
+        const short* rb1 = qkv_s16 + static_cast<int64_t>(gk1) * qkv_stride + load_d;
+        kv0 = *reinterpret_cast<const s16x8*>(rb0 + k_off_h);
+        vv0 = *reinterpret_cast<const s16x8*>(rb0 + v_off_h);
+        kv1 = *reinterpret_cast<const s16x8*>(rb1 + k_off_h);
+        vv1 = *reinterpret_cast<const s16x8*>(rb1 + v_off_h);
+    };
+
+    auto store_kv_lds = [&](int32_t stage, int32_t kb_base, s16x8 kv0, s16x8 kv1, s16x8 vv0, s16x8 vv1) __attribute__((always_inline)) {
+        if (kb_base + kBc > S) {
+            const s16x8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (kb_base + r0 >= S) { kv0 = zero8; vv0 = zero8; }
+            if (kb_base + r1 >= S) { kv1 = zero8; vv1 = zero8; }
+        }
+        smem_k[stage][r0][c8 ^ (r0 & 7)] = kv0;
+        smem_k[stage][r1][c8 ^ (r1 & 7)] = kv1;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int32_t d_row = load_d + j;
+            const uint32_t pair_u32 =
+                static_cast<uint32_t>(static_cast<uint16_t>(vv0[j])) |
+                (static_cast<uint32_t>(static_cast<uint16_t>(vv1[j])) << 16);
+            reinterpret_cast<uint32_t*>(&smem_vt[stage][d_row][vt_k8 ^ j ^ c8])[vt_sub] = pair_u32;
+        }
+    };
+
+    {
+        s16x8 kv0, kv1, vv0, vv1;
+        load_kv_gmem_clamped(0, kv0, kv1, vv0, vv1);
+        store_kv_lds(0, 0, kv0, kv1, vv0, vv1);
+        lds_barrier_gfx12();
+    }
+
+    const int32_t sw_k = idx16 & 7;
+    const int32_t sw_vt_base = (idx16 & 7) ^ (idx16 >> 3);
+
+    auto interleave_p_s16x16 = [&](const float (&pv)[8]) __attribute__((always_inline)) -> s16x16 {
+        uint32_t my_u[4];
+        my_u[0] = pack_bf16_pair(pv[0], pv[1]);
+        my_u[1] = pack_bf16_pair(pv[2], pv[3]);
+        my_u[2] = pack_bf16_pair(pv[4], pv[5]);
+        my_u[3] = pack_bf16_pair(pv[6], pv[7]);
+        uint32_t pw[8];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t oth = swap_half_u32(my_u[i]);
+            const uint32_t ev = (half == 0) ? my_u[i] : oth;
+            const uint32_t od = (half == 0) ? oth : my_u[i];
+            pw[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+            pw[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+        }
+        return __builtin_bit_cast(s16x16, pw);
+    };
+
+    for (int32_t ti = 0; ti < nk_tiles; ++ti) {
+        const int32_t stage = ti & 1;
+        const int32_t kb = ti * kBc;
+        const int32_t pf_kb = ((ti + 1 < nk_tiles) ? (ti + 1) : ti) * kBc;
+
+        s16x8 n_kv0, n_kv1, n_vv0, n_vv1;
+        load_kv_gmem_clamped(pf_kb, n_kv0, n_kv1, n_vv0, n_vv1);
+        __builtin_amdgcn_sched_barrier(0);
+
+        if (wave_q_base < S) {
+            #pragma unroll
+            for (int kp = 0; kp < 2; ++kp) {
+                const int32_t ks0 = kp * 2;
+                const int32_t k_pair_base = kb + ks0 * 16;
+                if (k_pair_base < S) {
+                    f32x8 s_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    f32x8 s_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    const int32_t kr_a0 = ks0 * 16 + idx16;
+                    const int32_t kr_a1 = kr_a0 + 16;
+                    #pragma unroll
+                    for (int ds = 0; ds < 4; ++ds) {
+                        const int32_t pk0 = (ds * 2 + 0) ^ sw_k;
+                        const int32_t pk1 = (ds * 2 + 1) ^ sw_k;
+                        s16x16 a_k0 = join_s16x16(smem_k[stage][kr_a0][pk0], smem_k[stage][kr_a0][pk1]);
+                        s16x16 a_k1 = join_s16x16(smem_k[stage][kr_a1][pk0], smem_k[stage][kr_a1][pk1]);
+                        s_acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_k0, q_reg[ds], s_acc0);
+                        s_acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_k1, q_reg[ds], s_acc1);
+                    }
+                    const bool full32 = (k_pair_base + 32 <= S);
+                    float m_loc = -1e30f;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int32_t k0 = k_pair_base + 2 * r + half;
+                        const int32_t k1 = k0 + 16;
+                        float sv0 = (full32 || (k0 < S)) ? (s_acc0[r] * scale_log2e) : -1e30f;
+                        float sv1 = (full32 || (k1 < S)) ? (s_acc1[r] * scale_log2e) : -1e30f;
+                        s_acc0[r] = sv0;
+                        s_acc1[r] = sv1;
+                        m_loc = fmaxf(m_loc, fmaxf(sv0, sv1));
+                    }
+                    float m_sub = fmaxf(m_loc, swap_half_wave32(m_loc));
+                    if (m_sub > m_i) {
+                        float alpha = __builtin_amdgcn_exp2f(m_i - m_sub);
+                        l_i *= alpha;
+                        #pragma unroll
+                        for (int dt = 0; dt < 4; ++dt) o_acc[dt] *= alpha;
+                        m_i = m_sub;
+                    }
+                    float pv0[8];
+                    float p_sum = 0.0f;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int32_t k0 = k_pair_base + 2 * r + half;
+                        pv0[r] = (full32 || (k0 < S)) ? __builtin_amdgcn_exp2f(s_acc0[r] - m_i) : 0.0f;
+                        p_sum += pv0[r];
+                    }
+                    const s16x16 p_bf16_0 = interleave_p_s16x16(pv0);
+                    #pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const int32_t d_row = dt * 16 + idx16;
+                        const int32_t sw_vt = sw_vt_base ^ (dt * 2);
+                        s16x16 a_vt0 = join_s16x16(
+                            smem_vt[stage][d_row][(ks0 * 2 + 0) ^ sw_vt],
+                            smem_vt[stage][d_row][(ks0 * 2 + 1) ^ sw_vt]);
+                        o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_vt0, p_bf16_0, o_acc[dt]);
+                    }
+                    float pv1[8];
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        const int32_t k1 = k_pair_base + 16 + 2 * r + half;
+                        pv1[r] = (full32 || (k1 < S)) ? __builtin_amdgcn_exp2f(s_acc1[r] - m_i) : 0.0f;
+                        p_sum += pv1[r];
+                    }
+                    l_i += p_sum + swap_half_wave32(p_sum);
+                    if (k_pair_base + 16 < S) {
+                        const s16x16 p_bf16_1 = interleave_p_s16x16(pv1);
+                        #pragma unroll
+                        for (int dt = 0; dt < 4; ++dt) {
+                            const int32_t d_row = dt * 16 + idx16;
+                            const int32_t sw_vt = sw_vt_base ^ (dt * 2);
+                            s16x16 a_vt1 = join_s16x16(
+                                smem_vt[stage][d_row][((ks0 + 1) * 2 + 0) ^ sw_vt],
+                                smem_vt[stage][d_row][((ks0 + 1) * 2 + 1) ^ sw_vt]);
+                            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a_vt1, p_bf16_1, o_acc[dt]);
+                        }
+                    }
+                }
+            }
+        }
+
+        __builtin_amdgcn_sched_barrier(0);
+        if (ti + 1 < nk_tiles) {
+            store_kv_lds(stage ^ 1, pf_kb, n_kv0, n_kv1, n_vv0, n_vv1);
+            lds_barrier_gfx12();
+        }
+    }
+
+    if (qr < S) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __hip_bfloat16* out_row = out_b + (static_cast<int64_t>(qr) * H + h) * kD;
+        #pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            const uint32_t m0 = pack_bf16_pair(o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l);
+            const uint32_t m1 = pack_bf16_pair(o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
+            const uint32_t m2 = pack_bf16_pair(o_acc[dt][4] * inv_l, o_acc[dt][5] * inv_l);
+            const uint32_t m3 = pack_bf16_pair(o_acc[dt][6] * inv_l, o_acc[dt][7] * inv_l);
+            const uint32_t r0 = swap_half_u32((half == 0) ? m2 : m0);
+            const uint32_t r1 = swap_half_u32((half == 0) ? m3 : m1);
+            const uint32_t ev0 = (half == 0) ? m0 : r0;
+            const uint32_t od0 = (half == 0) ? r0 : m2;
+            const uint32_t ev1 = (half == 0) ? m1 : r1;
+            const uint32_t od1 = (half == 0) ? r1 : m3;
+            *reinterpret_cast<uint4*>(out_row + dt * 16 + half * 8) = make_uint4(
+                __builtin_amdgcn_perm(od0, ev0, 0x05040100u),
+                __builtin_amdgcn_perm(od0, ev0, 0x07060302u),
+                __builtin_amdgcn_perm(od1, ev1, 0x05040100u),
+                __builtin_amdgcn_perm(od1, ev1, 0x07060302u));
+        }
+    }
+#else
     constexpr int32_t kD = 64, kBr = 128, kBc = 64;
     __shared__ alignas(16) s16x8 smem_k[2][kBc][8];
     __shared__ alignas(16) s16x8 smem_vt[2][kD][8];
@@ -625,6 +867,7 @@ void k_vit3d_flash_attn_d64_wmma_bf16_batched(
                     o_acc[dt][4] * inv_l, o_acc[dt][5] * inv_l, o_acc[dt][6] * inv_l, o_acc[dt][7] * inv_l);
         }
     }
+#endif
 }
 
 __global__ __launch_bounds__(256)
