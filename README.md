@@ -1,35 +1,46 @@
 # xuan (宣) — Native C++20 / HIP MiniMax-H3 Engine for RDNA4 (`gfx1201`)
 
-**xuan** (*Xuan paper*, 宣纸 — traditional Chinese fine-art paper) is a standalone, zero-Python, pure native **C++20 / HIP** inference engine for **MiniMax-H3** built from scratch for single-GPU **AMD Radeon AI PRO R9700 32GB** (RDNA4 / `gfx1201`).
+**xuan** (*Xuan paper*, 宣纸 — traditional Chinese fine-art paper) is a standalone, zero-Python, pure native **C++20 / HIP** inference engine for **MiniMax-H3** (video+audio and still image) built from scratch for single-GPU **AMD Radeon AI PRO R9700 32GB** (RDNA4 / `gfx1201`, production-validated under the **`210.0 W` silent power wall**).
 
-> **Architecture Note**: This is **not** a fork or CUDA-compatibility port. It contains zero `compat/rocm`, zero CUTLASS, zero CUDA macro wrappers, and zero BUSL-1.1 source code. All performance-critical GPU kernels are hand-written natively for RDNA4 Wave32 (`-mno-wavefrontsize64`) using `gfx1201` `v_wmma` intrinsics.
+> **Architecture Note (`v0.5.2`)**: This is **not** a fork or CUDA-compatibility port. It contains zero `compat/rocm`, zero CUTLASS, zero CUDA macro wrappers, and zero BUSL-1.1 source code. All performance-critical GPU kernels are hand-written natively for RDNA4 Wave32 (`-mno-wavefrontsize64`) using `gfx1201` `v_wmma` intrinsics on **ROCm 10.2.0 / HIP 7.17.26434 / AMD clang 24.0.0 / hipBLASLt 1.5**.
 
 ---
 
-## Key Features
+## Key Features (`xuan v0.5.2`)
 
-- **Zero Python Runtime**: Single native LTO binaries — `h3_cli` (~4.4 MB), `h3_server` (~4.4 MB HTTP FIFO queue server with optional `--resident-dit`), and `r9700_doctor` (environment & model self-check).
-- **100% Lossless Pipeline (Zero INT4 / Zero AdaLN Pruning)**:
+- **Zero Python Runtime & Hardware Self-Check**:
+  - Standalone native LTO binaries: `h3_cli` (video/audio/image render & multi-segment `decode`), `h3_server` (HTTP FIFO queue server with optional `--resident-dit` and mutually exclusive `StageManager` VRAM hot-swap), and `r9700_doctor` (ROCm toolchain, AM5 iGPU `gfx1036` multi-node guard, sysfs VRAM/busy/`210.0 W` silent power-wall check, `comfyui-r9700-video.service` occupancy check, lossless model & optional H3-Image / `ffmpeg` diagnostics).
+  - Repo-managed production CLI wrapper `scripts/xuan-prod` (`hd-highres`, `image`, `extend`, `decode`, pre-flight disk free-space check, orphan temp-file cleanup).
+- **100% Lossless Pipeline & RDNA4 Wave32 Assembly Gates**:
   - Runs the full unpruned 34.04 GB `minimax_h3_ref2va_int8_convrot` 50-layer DiT with precomputed exact BF16 AdaLN tables (`396.8 MiB` for 20 steps, `0.00 ms` AdaLN GEMV / PCIe H2D stall inside the denoising loop).
-  - Hard-rejects `int4` / `w4a8` / `awq` / `gptq` and pruned `[96768, 8]` weights at discovery and validation time.
-- **Native RDNA4 `gfx1201` Wave32 Assembly Gates**:
-  - Every compiled `.co` kernel is audited against strict hardware invariants: `wavefront_size == 32`, `vgpr_spill_count == 0`, `sgpr_spill_count == 0`, `private_segment_fixed_size == 0`, `ds_bpermute == 0`, `global_inv == 0`.
-  - Current `v0.3.1` LTO build (`ROCm 10.2.0 / AMD Clang 24`): **23 production `.co` files · 287 GPU kernels · 1,648 `v_wmma` instructions · 0 violations**.
-- **Runtime BF16 Low-Rank LoRA Bypass & Spark Modality Hardening (`v0.3.1`)**:
-  - Low-rank / non-Turbo LoRAs (`rank <= 32` and `!is_turbo`) execute via an exact **runtime BF16 low-rank bypass** (`y += sum_i scale_i * ((x @ A_i^T) @ B_i^T)`) on top of untouched offline INT8 ConvRot base weights, eliminating `4.95x–7.41x` INT8 stochastic-rounding fold noise (`blocks.0.out_proj`: `relL2 6.4253 -> 0.0023`, `cos 0.1523 -> 0.999997`; 50-layer 3-LoRA PyTorch parity `cos=0.999662, relL2=0.02602`) while keeping 128-rank Turbo LoRAs on the high-speed inplace INT8 fold path and preserving `VRAM-GATE delta_mib == 0` across Two-Pass `reconfigure_loras`.
-  - Note on ComfyUI recipe scaling: ComfyUI's `LoraLoaderModelOnly` adds rank-16 deltas into BF16-dequantized weights (`weight += bf16(delta)`), which silently truncates ~50%–62% of small LoRA entries (`eff_gain ≈ 0.38–0.50`). Because `xuan v0.3.1` computes exact mathematical LoRA contributions (`eff_gain = 1.00`), aggressive multi-LoRA stacks tuned on ComfyUI should be scaled by `~0.4x–0.5x` when ported to `xuan`.
-  - Hardened Spark sparse attention (`k_target` decoupled from conditioning sink blocks, non-64-aligned audio/video boundary split to prevent cross-modal sink mixing), restored RDNA4 Pass1→Pass2 global store sync (`s_wait_storecnt`) in `h3_lora_fold.hip`, fixed `token_refiner` `d_delta` zero-init & `hipBLASLt` `CachedAlgoEntry` keys, accelerated `K=16` GEMM fallback, and added `F16/I32/I64` `.alpha` + `.dora_scale` rejection + `convrot_groupsize` metadata detection.
-- **Native GPU Fun-ControlNet Union 2.0 (`v0.3.0`)**:
-  - Directly loads the real 12.62 GiB (`124`-tensor) `MiniMax-H3-Fun-Controlnet-Union-2.0-comfy.safetensors` checkpoint with active-step AdaLN precomputation (`38.76 MiB`) and double-buffered 1-block PCIe Gen5 async streaming (`0.000 ms/block` exposed H2D stall), supporting `depth` / `canny` / `pose` / `tile` / `inpaint` and `--control-end 0.40` mid-schedule release.
-- **Native Ultra-Long 1088p Two-Pass (Zero Layer Offload + DiT Residency)**:
-  - Zero-copy `1.00×` Q-chunked QKV (`32,768` balanced chunks), 12-thread `PipelinedWeightStreamer`, `Qwen3VLPromptCache`, **Two-Pass `B1 → C → B2` `20.3 GiB` DiT residency** (zero DiT reload across Stage C), GPU-direct `u8` RGB + async `StreamingMp4Muxer`, and opt-in Track B sparse flags (`--spark-topk-schedule`, `--spark-layer-mask-reuse`, off by default).
-  - Runs **10.1s (`243f`)** and **15.1s (`362f`)** 1920×1088 Two-Pass **100% resident in 32GB VRAM (`27.2–27.9 GiB` peak, zero OOM, zero offload, `vmm_post_free = 0 MiB`, `Swap = 0`, `PF_DELTA = 0`)**.
+  - Hard-rejects `int4` / `w4a8` / `awq` / `gptq` and pruned `[96768, 8]` Ref2VA weights at discovery and validation time.
+  - **26 / 26 production `src_*.co` modules** (`src/kernels/`, `src/models/h3/`, `src/codecs/`) audited via `llvm-objdump` for `wavefront_size == 32`, `vgpr_spill_count == 0`, `sgpr_spill_count == 0`, `private_segment_fixed_size == 0`, `ds_bpermute == 0`, `global_inv == 0` (23 `.co` / 287 kernels / 1,648 `v_wmma` verified in `v0.3.1`, expanded to 26 `.co` through `v0.5.2`).
+- **Default GPU Native BT.709 `yuv420p` Mux & Lossless Acceleration**:
+  - Stage D renders GPU-direct **BT.709 left-chroma `yuv420p`** straight into async `StreamingMp4Muxer` by default (`--mux-rgb24` opt-in frame-audit path also tags `left` chroma location).
+  - Opt-in solvers and sparse routing: `--solver euler|abm32|unipc`, `--cube-sparse` with **`--cube-keep 0.15`** default, `--spark-topk-schedule`, `--pass2-spark-topk-schedule`, `--spark-layer-mask-reuse {1,2}`, `--fast-master`, and `--lora-compat exact|comfy-half|comfy-mmse` (runtime BF16 low-rank LoRA bypass for `rank <= 32` non-Turbo LoRAs eliminating `4.95x–7.41x` INT8 fold noise while preserving `VRAM-GATE delta_mib == 0`).
+  - **`hd-highres` preset**: `1344×768` 15-step Stage B1 → `1920×1088` 3-step `denoise=0.40` Stage B2 (`+98%` base spatial density for fine details).
+- **Ultra-Long 1088p Two-Pass, True Pass-2 ControlNet & `>362f` Auto Sliding Window**:
+  - Two-Pass `B1 → C → B2` **`20.3 GiB` DiT zero-reload residency** runs `10.1s (243f)` and `15.1s (362f)` 1920×1088 100% resident in 32GB VRAM (`27.2–27.9 GiB` peak, zero offload, `vmm_post_free = 0 MiB`, `Swap = 0`, `PF_DELTA = 0`).
+  - Native GPU **Fun-ControlNet Union 2.0** (`12.62 GiB` checkpoint streamed with `0.000 ms/block` exposed H2D stall, `depth`/`canny`/`pose`/`tile`/`inpaint`) with true 1088p **`--pass2-controlnet 1`** dual-resolution refinement (`--pass2-control-video`, `--pass2-control-strength/start/end`).
+  - **`>362f` Automatic Stage B2 Sliding Window**: clips longer than `362f` automatically engage ping-pong MultiDiffusion windowed 1088p Stage B2 refinement without OOM.
+  - **`--allow-aspect-stretch`**: explicit opt-in when Two-Pass target aspect ratio differs from Stage B1 (otherwise safely rejected during planning).
+- **Route B Lossless `.latent` v2 Relay (`--extend`) & Unified `decode`**:
+  - Self-contained streaming `XUANLAT2` (`.latent` v2) container with CRC32C and exact MiniMax-H3 causal period-5 `{1,4,4,4,4}` temporal mapping (`17k+5` pixel frames ↔ `vt = 5k+2`).
+  - `--extend <seg.latent[:K_lat][:at=idx][:tail|:head]>` enforces `(K_lat - 2) % 5 == 0` phase lock (default **`K_lat = 7`** = 22px; exact 24fps/40Hz AV quantum `Δvt = 15 → 51px → 85 aud`), combining **PrefixStream soft noise anchor** (`sigma_pre ∈ [0.035, 0.050]`), cosine-squared AV cross-fade, and segment-local RoPE reset.
+  - Combine `--save-latent seg_k.latent --decode off` across segments, then run `h3_cli decode` (or `xuan-prod decode`) for single-pass causal temporally-tiled Video VAE + BigVGAN output with zero pixel-space round-trip degradation.
+- **Production `H3-Image` Suite (`--mode h3_image`)**:
+  - **6-step PDD** (`Piecewise Distilled Denoising`, optional `--dynamic-shift`) on native `gfx1201` Wave32 INT8 ConvRot DiT + `H3ImageVAE` FP16.
+  - Multi-reference **`--ref`** (`<Picture 1..3>`, `32×32` Qwen3-VL 2D M-RoPE patch grid + negative Frame-ID VAE latent KV conditioning).
+  - Local masked inpainting **`--canvas` + `--mask[:feather=px]` + `--denoise`** with dual-layer latent blending + exact pixel-space passthrough (`M_px == 0` guaranteed **`MAE == 0.0`** bit-exact).
+- **`v0.5.2` Security & Stability Hardening**:
+  - **Server Security & Resilience**: strict `out_dir` sandbox confinement & symlink rejection for `/v1/waves/submit`, `/approve`, and `/reject` (blocking arbitrary file deletion); `POST /v1/jobs/<id>/complete` watermark release; immutable server-owned `static_cache_bytes`; JSON recursion depth cap (`<= 64`); bounded job queue (`429`); RAII `ScopedFd` and exception-safe GPU teardown in worker loops (zero deadlock).
+  - **Runtime, Kernel & CLI Hardening**: fixed `--lora-compat` warm-residency short-circuit; `q_norm_w` cross-session restoration; RAII failure rollback for DiT load/session/LoRA fold; `>362f` B2 sliding-window + ControlNet arena reuse (`arena_generation()` graph invalidation) & pre-free stream sync; per-stage `VmmPool` fallback preservation; pinned-staging `H3ImageVAE` transfers; Audio VAE `NaN` clamp guard; host launcher 64-bit overflow guards; atomic `.tmp.<pid>.<seq>` writes; nearest-valid `--frames` / `% 32` hints and dead-flag early rejection.
 
 ---
 
 ## Verified Benchmarks (Single R9700 32GB · 210W Silent Power Cap)
 
-Measured on Ryzen 7 9700X + 64GB DDR5-6000 + AMD Radeon AI PRO R9700 32GB (locked at **210W** silent cap, vs 300W stock, `Swap = 0`), **Ubuntu 26.04.1 LTS (Linux 7.0)**, **ROCm 10.2.0 (HIP 7.17.26434, AMD Clang 24.0.0)**, `--offload-arch=gfx1201 -O3 -mno-wavefrontsize64 -std=c++20` (`-ffp-contract=off` scoped strictly to BF16-emulation reference TUs).
+Measured on Ryzen 7 9700X + 64GB DDR5-6000 + AMD Radeon AI PRO R9700 32GB (locked at **210.0 W** silent cap, vs 300.0 W stock, `Swap = 0`), **Ubuntu 26.04.1 LTS (Linux 7.0)**, **ROCm 10.2.0 (HIP 7.17.26434, AMD Clang 24.0.0, hipBLASLt 1.5)**, `--offload-arch=gfx1201 -O3 -mno-wavefrontsize64 -std=c++20` (`-ffp-contract=off` scoped strictly to BF16-emulation reference TUs). The tables below preserve the verified `v0.2` / `v0.3` 210W baseline numbers without extrapolation.
 
 ### Core Operator & Single-Stage Benchmarks
 
@@ -61,19 +72,19 @@ Strict apples-to-apples serial runs on the same **R9700 32GB (210W cap)** using 
 
 ## Feature Parity Status
 
-- **Verified E2E on R9700 (7 / 7 Production Capabilities)**:
-  - `T2VA` (text-to-video+audio, verified up to `362f` / `15.1s`)
-  - `Ref2VA` (multi-image character/scene reference)
-  - `Two-Pass 544p → 3D Upscaler → 1088p` (4-step Turbo LoRA + `--lock-audio`, **`20.3 GiB` DiT zero-reload residency**, verified up to **`362f` / `15.1s` 1920×1088** zero-offload)
+- **Verified Production Capabilities on R9700 (`v0.5.2`)**:
+  - `T2VA` (text-to-video+audio, verified up to `362f` single-window and `>362f` auto Stage B2 sliding window)
+  - `Ref2VA` (multi-image character/scene reference, `hd-highres` `1344×768 → 1920×1088` workflow)
+  - `Two-Pass 544p/768p → 3D Upscaler → 1088p` (4-step / 3-step Turbo LoRA + `--lock-audio`, **`20.3 GiB` DiT zero-reload residency**, `--allow-aspect-stretch` opt-in)
   - `FL2VA` (first/last frame + keyframe guides)
-  - `RV2V` (multi-frame reference video + `--ref-video-audio {auto,0,1}` — unbiased stochastic rounding in `h3_lora_fold.hip` + Spark conditioning sinks)
+  - `RV2V` (multi-frame reference video + `--ref-video-audio {auto,0,1}` — unbiased stochastic rounding + Spark conditioning sinks)
   - `Audio-Anchored Lipsync` (external 32kHz voiceover + `--lock-audio`)
-  - `Fun-ControlNet Union 2.0` (`src/models/h3/h3_controlnet_gpu.*`, `h3_controlnet_prep.*`): Native GPU 12.62 GiB checkpoint streaming (`depth`/`canny`/`pose`/`tile`/`inpaint`, `--control-start`/`--control-end`), E2E verified on 1088p 124f Blender-depth 2P combat (`512.70 s`, `PF_DELTA=0`, `vmm_post_free=0 MiB`).
-- **Opt-In Track B Sparse Options (Off by Default)**:
-  - `--spark-topk-schedule`, `--pass2-spark-topk-schedule`, `--spark-layer-mask-reuse {1,2}`: Pure sparse attention acceleration (`2.14×` vs ComfyUI on Case 3, `25.96 dB` PSNR vs Track A); never uses step-skipping caches.
+  - `Fun-ControlNet Union 2.0` (`src/models/h3/h3_controlnet_gpu.*`, `h3_controlnet_prep.*`): Native GPU 12.62 GiB checkpoint streaming (`depth`/`canny`/`pose`/`tile`/`inpaint`, `--control-start`/`--control-end`) plus true 1088p **`--pass2-controlnet 1`**
+  - `Route B .latent v2 Relay & Unified Decode` (`src/models/h3/h3_latent_relay.*`, `src/app/h3_multi_decode.*`): Exact MiniMax-H3 period-5 `{1,4,4,4,4}` (`17k+5` / `vt=5k+2` / `(K_lat-2)%5==0`, default `K_lat=7`) `--extend` continuation + causal temporally-tiled multi-segment `decode`
+  - `H3-Image Suite` (`src/models/h3/h3_image_pipeline.*`, `src/codecs/image_vae/h3_image_vae*`, `src/codecs/qwen3vl/h3_ref_image_packer.*`): 6-step PDD text-to-image, up to 3 `--ref` `<Picture 1..3>` editing, and `--canvas --mask[:feather]` bit-exact local inpainting
+- **Opt-In Solvers & Sparse Options (Lossless Defaults Preserved)**:
+  - `--solver euler|abm32|unipc`, `--cube-sparse` (`--cube-keep 0.15` default), `--spark-topk-schedule`, `--pass2-spark-topk-schedule`, `--spark-layer-mask-reuse {1,2}`, `--fast-master`, `--lora-compat exact|comfy-half|comfy-mmse` (note: ComfyUI's `LoraLoaderModelOnly` BF16 fold silently truncates ~50%–62% of small rank-16 LoRA deltas, so `xuan` provides `--lora-compat exact` by default plus `comfy-half`/`comfy-mmse` compatibility modes).
   - `--reuse-kv`: Experimental approximate static-prefix KV reuse (disabled by default; automatically disabled when `cfg > 1.0`).
-- **Early Experimental / Unmerged Tier-2 Module**:
-  - `MiniMax-H3-Image` (`src/codecs/image_vae/h3_image_vae*`): **Early experimental standalone VAE** (15 native `gfx1201` kernels 0-spill; VMM & CPU reference patched, pending DiT `adaln_t_table`/`_pdd_head` wiring and GPU E2E verification).
 - **Known Notes**:
   - **`test_qwen3vl_gpu` legacy `relL2 < 0.03` threshold on ROCm 10.2.0**: Upgrading to ROCm 10.2.0 speeds up Qwen3-VL 32B by `2.72×` (`8.46 s → 3.10 s`, vision `5.4×`) with `4786 / 4788` tokens at `cos = 0.99976 / relL2 = 0.0218`, while 2 extreme vision attention-sink tokens (`tok=73, 1403` channel `731`) lift aggregate `relL2` to `0.0435` (`cos = 0.99907`, `PSNR = 94.77 dB`), tripping the legacy ROCm 7.2 `< 0.03` unit-test threshold without affecting E2E visual quality.
 
@@ -83,7 +94,7 @@ Strict apples-to-apples serial runs on the same **R9700 32GB (210W cap)** using 
 
 ### Prerequisites
 - AMD Radeon RDNA4 (`gfx1201`, e.g., Radeon AI PRO R9700 32GB)
-- ROCm 7.2+ or **ROCm 10.2.0** (recommended, `${ROCM_PATH}/bin/hipcc` & `${ROCM_PATH}/llvm/bin/clang++`)
+- **ROCm 10.2.0** recommended (`HIP 7.17.26434`, `AMD clang 24.0.0`, `hipBLASLt 1.5`, `${ROCM_PATH}/bin/hipcc` & `${ROCM_PATH}/llvm/bin/clang++`)
 - CMake >= 3.24, Ninja, `ffmpeg` / `ffprobe`
 - MiniMax-H3 safetensors weights & Qwen2.5 BPE tokenizer files
 
@@ -101,7 +112,7 @@ export H3_PYTHON=python3                              # optional Python executab
 
 ### Configure & Build
 ```bash
-# Fast development build (LTO off)
+# Fast development build (LTO off; reserve 2 CPU threads -> -j14 on 16T host)
 cmake -S . -B build -G Ninja -DR9700_ENABLE_LTO=OFF
 ninja -C build -j14 h3_cli h3_server r9700_doctor
 
@@ -109,7 +120,7 @@ ninja -C build -j14 h3_cli h3_server r9700_doctor
 cmake -S . -B build_lto -G Ninja -DR9700_ENABLE_LTO=ON
 ninja -C build_lto -j14 h3_cli h3_server r9700_doctor
 
-# Verify toolchain, GPU sysfs, and lossless model headers
+# Verify ROCm toolchain, AM5 iGPU isolation, 210W power wall, GPU occupancy, and model headers
 HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 ./build_lto/r9700_doctor
 ```
 
@@ -120,13 +131,28 @@ HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= \
   ./build_lto/h3_cli render --mode t2va --width 960 --height 544 --frames 39 --plan-only --json \
   --prompt "A traditional wooden warship cutting through golden ocean mist at sunrise."
 
-# Live render on R9700 (writes out_t2va.mp4 and out_t2va.mp4.manifest.json)
+# Two-Pass 1088p render with UniPC + cube-keep 0.15 (GPU native BT.709 yuv420p by default)
 HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 ./build_lto/h3_cli render \
-  --mode t2va --width 960 --height 544 --frames 39 --steps 8 --dense-steps 2 --seed 42 \
+  --mode ref2va --width 1344 --height 768 --frames 124 --steps 15 --dense-steps 3 \
+  --solver unipc --cube-sparse --cube-keep 0.15 \
+  --twopass --pass2-width 1920 --pass2-height 1088 --pass2-steps 3 --pass2-denoise 0.40 --lock-audio 1 \
   --models-dir "$H3_MODELS_DIR" --tokenizer-dir "$H3_TOKENIZER_DIR" \
-  --lora "$H3_MODELS_DIR/loras/minimax_h3_ref2v_turbo_8step_v1.1_768p_comfyui_bf16.safetensors:1.0" \
   --prompt "A traditional wooden warship cutting through golden ocean mist at sunrise." \
-  --out out_t2va.mp4
+  --out out_1088p.mp4
+
+# Route B lossless .latent v2 continuation (--extend) and single-pass unified decode
+HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 ./build_lto/h3_cli render \
+  --mode t2va --width 960 --height 544 --frames 73 --extend seg1.latent:7:tail \
+  --save-latent seg2.latent --decode off --prompt "The warship turns into the harbor."
+HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 ./build_lto/h3_cli decode \
+  seg1.latent seg2.latent --out full_relay.mp4
+
+# H3-Image 6-step PDD (--ref and --canvas/--mask[:feather] supported)
+HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 ./build_lto/h3_cli render \
+  --mode h3_image --width 1920 --height 1088 --steps 6 --seed 42 \
+  --ref-image ref1.png --canvas base.png --mask mask.png:16 --denoise 0.85 \
+  --prompt "<Picture 1> Cinematic wooden warship at golden sunrise." \
+  --out out_image.png
 
 # Standalone HTTP single-queue server
 HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 ./build_lto/h3_server \
@@ -148,11 +174,12 @@ HIP_VISIBLE_DEVICES= ROCR_VISIBLE_DEVICES= CUDA_VISIBLE_DEVICES= ./build/h3_serv
 
 ## Repository Layout
 
-- `include/r9700/` — Runtime types, safetensors mmap/writer, arenas, HIP VMM pool, kernel interfaces, portable path helpers (`paths.hpp`)
-- `src/kernels/` — Native `gfx1201` Wave32 WMMA kernels (INT8 GEMM/GEMV, ConvRot/Hadamard, Dense & Spark Attention, RMSNorm+RoPE, hipBLASLt wrapper)
-- `src/models/h3/` — MiniMax-H3 50L DiT, precomputed AdaLN, Turbo LoRA fold, full-mode planner/runtime, native GPU Fun-ControlNet Union 2.0 (`h3_controlnet_gpu`, `h3_controlnet_prep`)
-- `src/codecs/` — Qwen3-VL 32B INT8 encoder + BPE tokenizer, ViT3D Video VAE (encode/decode), BigVGAN Audio VAE (encode/decode), 3D Latent Upscaler, early experimental H3-Image VAE (`h3_image_vae`)
-- `src/app/` — `h3_cli`, `h3_server`, `r9700_doctor`, two-pass orchestrator, release manifest
+- `include/r9700/`, `include/h3/`, `include/kernels/`, `include/app/` — Runtime types, safetensors mmap/writer, arenas, HIP VMM pool, kernel interfaces, portable path helpers (`paths.hpp`), Route B `.latent` v2 / H3-Image / `StageManager` contracts
+- `src/kernels/` — Native `gfx1201` Wave32 WMMA kernels (INT8 GEMM/GEMV, PairedSwiGLU, Conv3D WMMA, ConvRot/Hadamard, Dense & Spark Attention, RMSNorm+RoPE, generic `tensor_blend`, hipBLASLt wrapper)
+- `src/models/h3/` — MiniMax-H3 50L DiT, precomputed AdaLN, Turbo LoRA fold & runtime BF16 bypass, full-mode planner/runtime, native GPU Fun-ControlNet Union 2.0 (`h3_controlnet_gpu`, `h3_controlnet_prep`), Route B `.latent` v2 relay (`h3_latent_relay`), `H3-Image` 6-step PDD pipeline (`h3_image_pipeline`)
+- `src/codecs/` — Qwen3-VL 32B INT8 encoder + BPE tokenizer + ref image packer, ViT3D Video VAE (encode/decode + GPU BT.709 `yuv420p` mux), BigVGAN Audio VAE (encode/decode), 3D Latent Upscaler, production `H3ImageVAE` FP16 (`h3_image_vae`)
+- `src/app/` — `h3_cli`, `h3_server`, `r9700_doctor`, `h3_stage_manager`, `h3_multi_decode`, two-pass orchestrator, release manifest
+- `scripts/` — Repo-managed `xuan-prod` production wrapper, `swarm_wt.sh`, `check_hip_obj.sh`, `r9700_gpu_lock.sh`
 - `benches/` — Operator & single-layer HIP Graph microbenchmarks
 - `tests/` — Pure-CPU unit tests, GPU parity/VRAM gates, PyTorch reference oracle scripts
 
