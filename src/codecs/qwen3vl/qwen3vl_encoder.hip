@@ -65,6 +65,8 @@ __device__ __forceinline__ float wave32_sum(float v) {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -676,6 +678,188 @@ void gqa_causal_attn_wmma_d128_kernel(
         return static_cast<_Float16>(fminf(fmaxf(v, -65504.0f), 65504.0f));
     };
 
+#if defined(__gfx1100__)
+    using f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+    using f16x2  = _Float16 __attribute__((ext_vector_type(2)));
+    auto join_f16x16 = [](f16x8 lo, f16x8 hi) __attribute__((always_inline)) -> f16x16 {
+        return f16x16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                      hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+    };
+    auto swap_half_u32 = [](uint32_t u) __attribute__((always_inline)) -> uint32_t {
+        return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+    };
+    auto pack_f16_pair = [](float a, float b) __attribute__((always_inline)) -> uint32_t {
+        f16x2 v = {static_cast<_Float16>(a), static_cast<_Float16>(b)};
+        return __builtin_bit_cast(uint32_t, v);
+    };
+    auto pack_bf16_pair = [](float a, float b) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t ua = __float_as_uint(a);
+        const uint32_t ub = __float_as_uint(b);
+        const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+        const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+        return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
+    };
+
+    f16x16 q_reg[8];
+    const __hip_bfloat16* q_row_ptr =
+        q_bf16 + (static_cast<int64_t>(q_clamp) * num_heads + q_h) * D;
+    #pragma unroll
+    for (int32_t ds = 0; ds < 8; ++ds) {
+        const BF16Pack8 pq0 = *reinterpret_cast<const BF16Pack8*>(q_row_ptr + ds * 16);
+        const BF16Pack8 pq1 = *reinterpret_cast<const BF16Pack8*>(q_row_ptr + ds * 16 + 8);
+        q_reg[ds] = {
+            to_clamped_f16(pq0.v[0]), to_clamped_f16(pq0.v[1]),
+            to_clamped_f16(pq0.v[2]), to_clamped_f16(pq0.v[3]),
+            to_clamped_f16(pq0.v[4]), to_clamped_f16(pq0.v[5]),
+            to_clamped_f16(pq0.v[6]), to_clamped_f16(pq0.v[7]),
+            to_clamped_f16(pq1.v[0]), to_clamped_f16(pq1.v[1]),
+            to_clamped_f16(pq1.v[2]), to_clamped_f16(pq1.v[3]),
+            to_clamped_f16(pq1.v[4]), to_clamped_f16(pq1.v[5]),
+            to_clamped_f16(pq1.v[6]), to_clamped_f16(pq1.v[7]),
+        };
+    }
+
+    f32x8 o_acc[8];
+    #pragma unroll
+    for (int32_t dt = 0; dt < 8; ++dt) {
+        o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    const float scale_log2e = scale * kLog2E;
+
+    const int32_t total_kv = prefix_len + S;
+    const int32_t k_limit = causal ? ((prefix_len + q_base + 16 < total_kv) ? (prefix_len + q_base + 16) : total_kv) : total_kv;
+    const int32_t load_r  = tid >> 4;
+    const int32_t load_c  = (tid & 15) * 8;
+
+    for (int32_t k_base = 0; k_base < k_limit; k_base += 16) {
+        const int32_t gk = k_base + load_r;
+        f16x8 kv_zero = {static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
+                         static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
+                         static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f),
+                         static_cast<_Float16>(0.0f), static_cast<_Float16>(0.0f)};
+        f16x8 k_vec = kv_zero;
+        f16x8 v_vec = kv_zero;
+        if (gk < total_kv) {
+            const bool from_prefix = (gk < prefix_len);
+            const int32_t row_idx = from_prefix ? gk : (gk - prefix_len);
+            const __hip_bfloat16* k_src = from_prefix ? k_prefix_bf16 : k_bf16;
+            const __hip_bfloat16* v_src = from_prefix ? v_prefix_bf16 : v_bf16;
+            const int64_t kv_off = (static_cast<int64_t>(row_idx) * num_kv_heads + kv_h) * D + load_c;
+            const BF16Pack8 pk = *reinterpret_cast<const BF16Pack8*>(k_src + kv_off);
+            const BF16Pack8 pv = *reinterpret_cast<const BF16Pack8*>(v_src + kv_off);
+            k_vec = {
+                to_clamped_f16(pk.v[0]), to_clamped_f16(pk.v[1]),
+                to_clamped_f16(pk.v[2]), to_clamped_f16(pk.v[3]),
+                to_clamped_f16(pk.v[4]), to_clamped_f16(pk.v[5]),
+                to_clamped_f16(pk.v[6]), to_clamped_f16(pk.v[7]),
+            };
+            v_vec = {
+                to_clamped_f16(pv.v[0]), to_clamped_f16(pv.v[1]),
+                to_clamped_f16(pv.v[2]), to_clamped_f16(pv.v[3]),
+                to_clamped_f16(pv.v[4]), to_clamped_f16(pv.v[5]),
+                to_clamped_f16(pv.v[6]), to_clamped_f16(pv.v[7]),
+            };
+        }
+        *reinterpret_cast<f16x8*>(&smem_k[load_r][load_c]) = k_vec;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            smem_vt[load_c + i][load_r] = v_vec[i];
+        }
+        lds_barrier_gfx12();
+
+        if (valid_head) {
+            f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int32_t ds = 0; ds < 8; ++ds) {
+                const f16x8 k0 = *reinterpret_cast<const f16x8*>(&smem_k[idx16][ds * 16]);
+                const f16x8 k1 = *reinterpret_cast<const f16x8*>(&smem_k[idx16][ds * 16 + 8]);
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(join_f16x16(k0, k1), q_reg[ds], s_acc);
+            }
+
+            float s_val[8];
+            float m_local = -1e30f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int32_t kp = k_base + 2 * r + half;
+                const bool ok = (kp < total_kv) && (!causal || kp <= q_abs);
+                const float sv = ok ? (s_acc[r] * scale_log2e) : -1e30f;
+                s_val[r] = sv;
+                m_local = fmaxf(m_local, sv);
+            }
+            const float m_tile = fmaxf(m_local, lane_xor16(m_local));
+
+            const bool valid_tile = (m_tile > -1e25f);
+            const float m_new = valid_tile ? fmaxf(m_i, m_tile) : m_i;
+            const float alpha = valid_tile ? __builtin_amdgcn_exp2f(m_i - m_new) : 1.0f;
+            l_i *= alpha;
+            #pragma unroll
+            for (int32_t dt = 0; dt < 8; ++dt) {
+                o_acc[dt] *= alpha;
+            }
+            m_i = m_new;
+
+            float pv[8];
+            float p_sum = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                pv[r] = (valid_tile && s_val[r] > -1e25f) ? __builtin_amdgcn_exp2f(s_val[r] - m_i) : 0.0f;
+                p_sum += pv[r];
+            }
+            l_i += p_sum + lane_xor16(p_sum);
+
+            uint32_t my_u[4];
+            my_u[0] = pack_f16_pair(pv[0], pv[1]);
+            my_u[1] = pack_f16_pair(pv[2], pv[3]);
+            my_u[2] = pack_f16_pair(pv[4], pv[5]);
+            my_u[3] = pack_f16_pair(pv[6], pv[7]);
+            uint32_t pw[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t oth = swap_half_u32(my_u[i]);
+                const uint32_t ev = (half == 0) ? my_u[i] : oth;
+                const uint32_t od = (half == 0) ? oth : my_u[i];
+                pw[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+                pw[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+            }
+            const f16x16 p_f16 = __builtin_bit_cast(f16x16, pw);
+
+            #pragma unroll
+            for (int32_t dt = 0; dt < 8; ++dt) {
+                const int32_t d_col = dt * 16 + idx16;
+                const f16x8 v0 = *reinterpret_cast<const f16x8*>(&smem_vt[d_col][0]);
+                const f16x8 v1 = *reinterpret_cast<const f16x8*>(&smem_vt[d_col][8]);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(join_f16x16(v0, v1), p_f16, o_acc[dt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    if (valid_head && q_pos < S) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __hip_bfloat16* out_row = out_bf16 + (static_cast<int64_t>(q_pos) * num_heads + q_h) * D;
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            const uint32_t m0 = pack_bf16_pair(o_acc[dt][0] * inv_l, o_acc[dt][1] * inv_l);
+            const uint32_t m1 = pack_bf16_pair(o_acc[dt][2] * inv_l, o_acc[dt][3] * inv_l);
+            const uint32_t m2 = pack_bf16_pair(o_acc[dt][4] * inv_l, o_acc[dt][5] * inv_l);
+            const uint32_t m3 = pack_bf16_pair(o_acc[dt][6] * inv_l, o_acc[dt][7] * inv_l);
+            const uint32_t r0 = swap_half_u32((half == 0) ? m2 : m0);
+            const uint32_t r1 = swap_half_u32((half == 0) ? m3 : m1);
+            const uint32_t ev0 = (half == 0) ? m0 : r0;
+            const uint32_t od0 = (half == 0) ? r0 : m2;
+            const uint32_t ev1 = (half == 0) ? m1 : r1;
+            const uint32_t od1 = (half == 0) ? r1 : m3;
+            *reinterpret_cast<uint4*>(out_row + dt * 16 + half * 8) = make_uint4(
+                __builtin_amdgcn_perm(od0, ev0, 0x05040100u),
+                __builtin_amdgcn_perm(od0, ev0, 0x07060302u),
+                __builtin_amdgcn_perm(od1, ev1, 0x05040100u),
+                __builtin_amdgcn_perm(od1, ev1, 0x07060302u));
+        }
+    }
+#else
     // Preload Q [16, 128] into persistent FP16 registers for this wave
     f16x8 q_reg[8];
     const __hip_bfloat16* q_row_ptr =
@@ -811,6 +995,7 @@ void gqa_causal_attn_wmma_d128_kernel(
             *reinterpret_cast<BF16Pack8*>(out_row + d_base) = po;
         }
     }
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -1202,7 +1387,11 @@ void swiglu_concat_convrot_quant_i8_kernel(
 //     Macro-tile: 64x64x32, 256 threads (8 Wave32s, 4 in M x 2 in N), 10 KiB LDS,
 //     vgpr_spill_count == 0, ds_bpermute == 0.
 // ----------------------------------------------------------------------------
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __launch_bounds__(256, 4)
+#endif
 void vis_linear_bf16_wmma_f32_kernel(
     const float* __restrict__ x_f32,
     const __hip_bfloat16* __restrict__ w_bf16,
@@ -1310,6 +1499,123 @@ void vis_linear_bf16_wmma_f32_kernel(
             #pragma unroll
             for (int32_t r = 0; r < 8; ++r) {
                 const int32_t gn = nb + r;
+                if (gn < N) {
+                    float v = acc[r];
+                    if (b_bf16 != nullptr) {
+                        v += __bfloat162float(b_bf16[gn]);
+                    }
+                    out_row[gn] = v;
+                }
+            }
+        };
+        store_8(n0_base, acc0);
+        store_8(n1_base, acc1);
+    }
+#elif defined(__gfx1100__)
+    using s16x8  = short __attribute__((ext_vector_type(8)));
+    using s16x16 = short __attribute__((ext_vector_type(16)));
+    constexpr int32_t LDS_STRIDE = 40;
+    __shared__ short smem_a[64][LDS_STRIDE];
+    __shared__ short smem_b[64][LDS_STRIDE];
+
+    auto join_s16x16 = [](s16x8 lo, s16x8 hi) __attribute__((always_inline)) -> s16x16 {
+        return s16x16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                      hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+    };
+
+    const int32_t m_base  = static_cast<int32_t>(blockIdx.y) * 64;
+    const int32_t n_base  = static_cast<int32_t>(blockIdx.x) * 64;
+    const int32_t tid     = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane    = tid & 31;
+    const int32_t half    = lane >> 4;
+    const int32_t idx16   = lane & 15;
+
+    const int32_t wm_off = (wave_id >> 1) * 16;
+    const int32_t wn_off = (wave_id & 1) * 32;
+
+    f32x8 acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    f32x8 acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    const int32_t load_r = tid >> 2;
+    const int32_t load_c = (tid & 3) << 3;
+    const int32_t gm_load = m_base + load_r;
+    const int32_t gn_load = n_base + load_r;
+    const bool k_vec8_aligned = ((K & 7) == 0);
+    const float* x_row_load = (gm_load < M) ? (x_f32 + static_cast<int64_t>(gm_load) * K) : nullptr;
+    const __hip_bfloat16* w_row_load = (gn_load < N) ? (w_bf16 + static_cast<int64_t>(gn_load) * K) : nullptr;
+    const s16x8 z8 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int32_t kb = 0; kb < K; kb += 32) {
+        const int32_t gk = kb + load_c;
+        s16x8 a_vec = z8;
+        if (x_row_load != nullptr) {
+            if (k_vec8_aligned && (gk + 8 <= K)) {
+                const float4 x0 = *reinterpret_cast<const float4*>(x_row_load + gk);
+                const float4 x1 = *reinterpret_cast<const float4*>(x_row_load + gk + 4);
+                a_vec = {
+                    __builtin_bit_cast(short, __float2bfloat16(x0.x)),
+                    __builtin_bit_cast(short, __float2bfloat16(x0.y)),
+                    __builtin_bit_cast(short, __float2bfloat16(x0.z)),
+                    __builtin_bit_cast(short, __float2bfloat16(x0.w)),
+                    __builtin_bit_cast(short, __float2bfloat16(x1.x)),
+                    __builtin_bit_cast(short, __float2bfloat16(x1.y)),
+                    __builtin_bit_cast(short, __float2bfloat16(x1.z)),
+                    __builtin_bit_cast(short, __float2bfloat16(x1.w)),
+                };
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    a_vec[i] = (gk + i < K)
+                        ? __builtin_bit_cast(short, __float2bfloat16(x_row_load[gk + i]))
+                        : static_cast<short>(0);
+                }
+            }
+        }
+        *reinterpret_cast<s16x8*>(&smem_a[load_r][load_c]) = a_vec;
+
+        s16x8 b_vec = z8;
+        if (w_row_load != nullptr) {
+            if (k_vec8_aligned && (gk + 8 <= K)) {
+                b_vec = *reinterpret_cast<const s16x8*>(w_row_load + gk);
+            } else {
+                const short* w_raw = reinterpret_cast<const short*>(w_row_load);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    b_vec[i] = (gk + i < K) ? w_raw[gk + i] : static_cast<short>(0);
+                }
+            }
+        }
+        *reinterpret_cast<s16x8*>(&smem_b[load_r][load_c]) = b_vec;
+
+        lds_barrier_gfx12();
+
+        #pragma unroll
+        for (int32_t kk = 0; kk < 32; kk += 16) {
+            const s16x16 a_frag  = join_s16x16(
+                *reinterpret_cast<const s16x8*>(&smem_a[wm_off + idx16][kk]),
+                *reinterpret_cast<const s16x8*>(&smem_a[wm_off + idx16][kk + 8]));
+            const s16x16 b_frag0 = join_s16x16(
+                *reinterpret_cast<const s16x8*>(&smem_b[wn_off + idx16][kk]),
+                *reinterpret_cast<const s16x8*>(&smem_b[wn_off + idx16][kk + 8]));
+            const s16x16 b_frag1 = join_s16x16(
+                *reinterpret_cast<const s16x8*>(&smem_b[wn_off + 16 + idx16][kk]),
+                *reinterpret_cast<const s16x8*>(&smem_b[wn_off + 16 + idx16][kk + 8]));
+            acc0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_frag0, a_frag, acc0);
+            acc1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b_frag1, a_frag, acc1);
+        }
+        lds_barrier_gfx12();
+    }
+
+    const int32_t gm = m_base + wm_off + idx16;
+    if (gm < M) {
+        const int32_t n0_base = n_base + wn_off;
+        const int32_t n1_base = n0_base + 16;
+        float* out_row = out_f32 + static_cast<int64_t>(gm) * N;
+        auto store_8 = [&](int32_t nb, const f32x8& acc) __attribute__((always_inline)) {
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t gn = nb + 2 * r + half;
                 if (gn < N) {
                     float v = acc[r];
                     if (b_bf16 != nullptr) {
@@ -1653,6 +1959,167 @@ void vis_varlen_attn_wmma_f16_to_f32_kernel(
     const int32_t hd_stride = num_heads * head_dim;
     const int64_t qkv_row_stride = static_cast<int64_t>(3) * hd_stride;
 
+#if defined(__gfx1100__)
+    using f16x16 = _Float16 __attribute__((ext_vector_type(16)));
+    using f16x2  = _Float16 __attribute__((ext_vector_type(2)));
+    auto join_f16x16 = [](f16x8 lo, f16x8 hi) __attribute__((always_inline)) -> f16x16 {
+        return f16x16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                      hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+    };
+    auto swap_half_u32 = [](uint32_t u) __attribute__((always_inline)) -> uint32_t {
+        return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+    };
+    auto pack_f16_pair = [](float a, float b) __attribute__((always_inline)) -> uint32_t {
+        f16x2 v = {static_cast<_Float16>(a), static_cast<_Float16>(b)};
+        return __builtin_bit_cast(uint32_t, v);
+    };
+
+    f16x16 q_reg[MAX_TILES];
+    const _Float16* q_ptr = qkv_f16 + static_cast<int64_t>(q_global) * qkv_row_stride + h * head_dim;
+    #pragma unroll
+    for (int32_t ds = 0; ds < MAX_TILES; ++ds) {
+        const int32_t d0 = ds * 16;
+        q_reg[ds] = {
+            (d0 +  0 < head_dim) ? q_ptr[d0 +  0] : static_cast<_Float16>(0.0f),
+            (d0 +  1 < head_dim) ? q_ptr[d0 +  1] : static_cast<_Float16>(0.0f),
+            (d0 +  2 < head_dim) ? q_ptr[d0 +  2] : static_cast<_Float16>(0.0f),
+            (d0 +  3 < head_dim) ? q_ptr[d0 +  3] : static_cast<_Float16>(0.0f),
+            (d0 +  4 < head_dim) ? q_ptr[d0 +  4] : static_cast<_Float16>(0.0f),
+            (d0 +  5 < head_dim) ? q_ptr[d0 +  5] : static_cast<_Float16>(0.0f),
+            (d0 +  6 < head_dim) ? q_ptr[d0 +  6] : static_cast<_Float16>(0.0f),
+            (d0 +  7 < head_dim) ? q_ptr[d0 +  7] : static_cast<_Float16>(0.0f),
+            (d0 +  8 < head_dim) ? q_ptr[d0 +  8] : static_cast<_Float16>(0.0f),
+            (d0 +  9 < head_dim) ? q_ptr[d0 +  9] : static_cast<_Float16>(0.0f),
+            (d0 + 10 < head_dim) ? q_ptr[d0 + 10] : static_cast<_Float16>(0.0f),
+            (d0 + 11 < head_dim) ? q_ptr[d0 + 11] : static_cast<_Float16>(0.0f),
+            (d0 + 12 < head_dim) ? q_ptr[d0 + 12] : static_cast<_Float16>(0.0f),
+            (d0 + 13 < head_dim) ? q_ptr[d0 + 13] : static_cast<_Float16>(0.0f),
+            (d0 + 14 < head_dim) ? q_ptr[d0 + 14] : static_cast<_Float16>(0.0f),
+            (d0 + 15 < head_dim) ? q_ptr[d0 + 15] : static_cast<_Float16>(0.0f),
+        };
+    }
+
+    f32x8 o_acc[MAX_TILES];
+    #pragma unroll
+    for (int32_t dt = 0; dt < MAX_TILES; ++dt) {
+        o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    const float scale_log2e = scale * kLog2E;
+    const int32_t load_r = tid >> 4;
+    const int32_t load_c = (tid & 15) * 8;
+    const _Float16* kv_head_base = qkv_f16 + static_cast<int64_t>(seq_start) * qkv_row_stride + hd_stride + h * head_dim;
+
+    for (int32_t k_rel = 0; k_rel < seq_len; k_rel += 16) {
+        const int32_t k_pos_rel = k_rel + load_r;
+        if (k_pos_rel < seq_len && load_c < head_dim) {
+            const _Float16* k_src = kv_head_base + static_cast<int64_t>(k_pos_rel) * qkv_row_stride;
+            const _Float16* v_src = k_src + hd_stride;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int32_t c = load_c + i;
+                smem_k[load_r][c] = (c < head_dim) ? k_src[c] : static_cast<_Float16>(0.0f);
+                smem_v[load_r][c] = (c < head_dim) ? v_src[c] : static_cast<_Float16>(0.0f);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                smem_k[load_r][load_c + i] = static_cast<_Float16>(0.0f);
+                smem_v[load_r][load_c + i] = static_cast<_Float16>(0.0f);
+            }
+        }
+        lds_barrier_gfx12();
+
+        if (q_macro_base + wave_id * 16 < seq_len) {
+            f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int32_t ds = 0; ds < MAX_TILES; ++ds) {
+                const f16x8 k0 = *reinterpret_cast<const f16x8*>(&smem_k[idx16][ds * 16]);
+                const f16x8 k1 = *reinterpret_cast<const f16x8*>(&smem_k[idx16][ds * 16 + 8]);
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(join_f16x16(k0, k1), q_reg[ds], s_acc);
+            }
+
+            float s_val[8];
+            float m_local = -1e30f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int32_t kp = k_rel + 2 * r + half;
+                const float sv = (kp < seq_len) ? (s_acc[r] * scale_log2e) : -1e30f;
+                s_val[r] = sv;
+                m_local = fmaxf(m_local, sv);
+            }
+            const float m_tile = fmaxf(m_local, lane_xor16(m_local));
+
+            const bool valid_tile = (m_tile > -1e25f);
+            const float m_new = valid_tile ? fmaxf(m_i, m_tile) : m_i;
+            const float alpha = valid_tile ? __builtin_amdgcn_exp2f(m_i - m_new) : 1.0f;
+            l_i *= alpha;
+            #pragma unroll
+            for (int32_t dt = 0; dt < MAX_TILES; ++dt) {
+                o_acc[dt] *= alpha;
+            }
+            m_i = m_new;
+
+            float pv[8];
+            float p_sum = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                pv[r] = (valid_tile && s_val[r] > -1e25f) ? __builtin_amdgcn_exp2f(s_val[r] - m_i) : 0.0f;
+                p_sum += pv[r];
+            }
+            l_i += p_sum + lane_xor16(p_sum);
+
+            uint32_t my_u[4];
+            my_u[0] = pack_f16_pair(pv[0], pv[1]);
+            my_u[1] = pack_f16_pair(pv[2], pv[3]);
+            my_u[2] = pack_f16_pair(pv[4], pv[5]);
+            my_u[3] = pack_f16_pair(pv[6], pv[7]);
+            uint32_t pw[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t oth = swap_half_u32(my_u[i]);
+                const uint32_t ev = (half == 0) ? my_u[i] : oth;
+                const uint32_t od = (half == 0) ? oth : my_u[i];
+                pw[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+                pw[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+            }
+            const f16x16 p_f16 = __builtin_bit_cast(f16x16, pw);
+
+            #pragma unroll
+            for (int32_t dt = 0; dt < MAX_TILES; ++dt) {
+                const int32_t d_col = dt * 16 + idx16;
+                f16x16 v_frag = {
+                    smem_v[ 0][d_col], smem_v[ 1][d_col], smem_v[ 2][d_col], smem_v[ 3][d_col],
+                    smem_v[ 4][d_col], smem_v[ 5][d_col], smem_v[ 6][d_col], smem_v[ 7][d_col],
+                    smem_v[ 8][d_col], smem_v[ 9][d_col], smem_v[10][d_col], smem_v[11][d_col],
+                    smem_v[12][d_col], smem_v[13][d_col], smem_v[14][d_col], smem_v[15][d_col],
+                };
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(v_frag, p_f16, o_acc[dt]);
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    if (valid_q) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        float* out_row = out_f32 + static_cast<int64_t>(q_global) * hd_stride + h * head_dim;
+        #pragma unroll
+        for (int32_t dt = 0; dt < MAX_TILES; ++dt) {
+            const int32_t d0 = dt * 16;
+            if (d0 < head_dim) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int32_t dc = d0 + 2 * r + half;
+                    if (dc < head_dim) {
+                        out_row[dc] = o_acc[dt][r] * inv_l;
+                    }
+                }
+            }
+        }
+    }
+#else
     f16x8 q_reg[MAX_TILES];
     const _Float16* q_ptr = qkv_f16 + static_cast<int64_t>(q_global) * qkv_row_stride + h * head_dim;
     #pragma unroll
@@ -1778,6 +2245,7 @@ void vis_varlen_attn_wmma_f16_to_f32_kernel(
             }
         }
     }
+#endif
 }
 
 // Native gfx1201 Wave32 WMMA Bidirectional Varlen Vision Attention (supports arbitrary head_dim <= 128, e.g. 72)
@@ -1820,6 +2288,181 @@ void vis_varlen_attn_wmma_kernel(
     const int32_t hd_stride = num_heads * head_dim;
     const int64_t qkv_row_stride = static_cast<int64_t>(3) * hd_stride;
 
+#if defined(__gfx1100__)
+    using s16x8  = short __attribute__((ext_vector_type(8)));
+    using s16x16 = short __attribute__((ext_vector_type(16)));
+    auto join_s16x16 = [](s16x8 lo, s16x8 hi) __attribute__((always_inline)) -> s16x16 {
+        return s16x16{lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
+                      hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]};
+    };
+    auto swap_half_u32 = [](uint32_t u) __attribute__((always_inline)) -> uint32_t {
+        return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+    };
+    auto pack_bf16_pair = [](float a, float b) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t ua = __float_as_uint(a);
+        const uint32_t ub = __float_as_uint(b);
+        const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
+        const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
+        return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
+    };
+
+    s16x16 q_reg[8];
+    const short* q_ptr = reinterpret_cast<const short*>(
+        qkv_bf16 + static_cast<int64_t>(q_global) * qkv_row_stride + h * head_dim);
+    #pragma unroll
+    for (int32_t ds = 0; ds < 8; ++ds) {
+        const int32_t d0 = ds * 16;
+        q_reg[ds] = {
+            (d0 +  0 < head_dim) ? q_ptr[d0 +  0] : static_cast<short>(0),
+            (d0 +  1 < head_dim) ? q_ptr[d0 +  1] : static_cast<short>(0),
+            (d0 +  2 < head_dim) ? q_ptr[d0 +  2] : static_cast<short>(0),
+            (d0 +  3 < head_dim) ? q_ptr[d0 +  3] : static_cast<short>(0),
+            (d0 +  4 < head_dim) ? q_ptr[d0 +  4] : static_cast<short>(0),
+            (d0 +  5 < head_dim) ? q_ptr[d0 +  5] : static_cast<short>(0),
+            (d0 +  6 < head_dim) ? q_ptr[d0 +  6] : static_cast<short>(0),
+            (d0 +  7 < head_dim) ? q_ptr[d0 +  7] : static_cast<short>(0),
+            (d0 +  8 < head_dim) ? q_ptr[d0 +  8] : static_cast<short>(0),
+            (d0 +  9 < head_dim) ? q_ptr[d0 +  9] : static_cast<short>(0),
+            (d0 + 10 < head_dim) ? q_ptr[d0 + 10] : static_cast<short>(0),
+            (d0 + 11 < head_dim) ? q_ptr[d0 + 11] : static_cast<short>(0),
+            (d0 + 12 < head_dim) ? q_ptr[d0 + 12] : static_cast<short>(0),
+            (d0 + 13 < head_dim) ? q_ptr[d0 + 13] : static_cast<short>(0),
+            (d0 + 14 < head_dim) ? q_ptr[d0 + 14] : static_cast<short>(0),
+            (d0 + 15 < head_dim) ? q_ptr[d0 + 15] : static_cast<short>(0),
+        };
+    }
+
+    f32x8 o_acc[8];
+    #pragma unroll
+    for (int32_t dt = 0; dt < 8; ++dt) {
+        o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    const float scale_log2e = scale * kLog2E;
+    const int32_t load_r = tid >> 4;
+    const int32_t load_c = (tid & 15) * 8;
+
+    for (int32_t k_rel = 0; k_rel < seq_len; k_rel += 16) {
+        const int32_t k_pos_rel = k_rel + load_r;
+        if (k_pos_rel < seq_len && load_c < head_dim) {
+            const int32_t gk = seq_start + k_pos_rel;
+            const __bf16* k_src = reinterpret_cast<const __bf16*>(
+                qkv_bf16 + static_cast<int64_t>(gk) * qkv_row_stride + hd_stride + h * head_dim);
+            const __bf16* v_src = reinterpret_cast<const __bf16*>(
+                qkv_bf16 + static_cast<int64_t>(gk) * qkv_row_stride + 2 * hd_stride + h * head_dim);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int32_t c = load_c + i;
+                smem_k[load_r][c] = (c < head_dim) ? k_src[c] : static_cast<__bf16>(0.0f);
+                smem_v[load_r][c] = (c < head_dim) ? v_src[c] : static_cast<__bf16>(0.0f);
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                smem_k[load_r][load_c + i] = static_cast<__bf16>(0.0f);
+                smem_v[load_r][load_c + i] = static_cast<__bf16>(0.0f);
+            }
+        }
+        lds_barrier_gfx12();
+
+        if (q_macro_base + wave_id * 16 < seq_len) {
+            f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int32_t ds = 0; ds < 8; ++ds) {
+                if (ds * 16 < head_dim) {
+                    const s16x8 k0 = *reinterpret_cast<const s16x8*>(&smem_k[idx16][ds * 16]);
+                    const s16x8 k1 = *reinterpret_cast<const s16x8*>(&smem_k[idx16][ds * 16 + 8]);
+                    s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(join_s16x16(k0, k1), q_reg[ds], s_acc);
+                }
+            }
+
+            float s_val[8];
+            float m_local = -1e30f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int32_t kp = k_rel + 2 * r + half;
+                const float sv = (kp < seq_len) ? (s_acc[r] * scale_log2e) : -1e30f;
+                s_val[r] = sv;
+                m_local = fmaxf(m_local, sv);
+            }
+            const float m_tile = fmaxf(m_local, lane_xor16(m_local));
+
+            const bool valid_tile = (m_tile > -1e25f);
+            const float m_new = valid_tile ? fmaxf(m_i, m_tile) : m_i;
+            const float alpha = valid_tile ? __builtin_amdgcn_exp2f(m_i - m_new) : 1.0f;
+            l_i *= alpha;
+            #pragma unroll
+            for (int32_t dt = 0; dt < 8; ++dt) {
+                o_acc[dt] *= alpha;
+            }
+            m_i = m_new;
+
+            float pv[8];
+            float p_sum = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                pv[r] = (valid_tile && s_val[r] > -1e25f) ? __builtin_amdgcn_exp2f(s_val[r] - m_i) : 0.0f;
+                p_sum += pv[r];
+            }
+            l_i += p_sum + lane_xor16(p_sum);
+
+            uint32_t my_u[4];
+            my_u[0] = pack_bf16_pair(pv[0], pv[1]);
+            my_u[1] = pack_bf16_pair(pv[2], pv[3]);
+            my_u[2] = pack_bf16_pair(pv[4], pv[5]);
+            my_u[3] = pack_bf16_pair(pv[6], pv[7]);
+            uint32_t pw[8];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t oth = swap_half_u32(my_u[i]);
+                const uint32_t ev = (half == 0) ? my_u[i] : oth;
+                const uint32_t od = (half == 0) ? oth : my_u[i];
+                pw[2 * i + 0] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+                pw[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+            }
+            const s16x16 p_bf16 = __builtin_bit_cast(s16x16, pw);
+
+            #pragma unroll
+            for (int32_t dt = 0; dt < 8; ++dt) {
+                if (dt * 16 < head_dim) {
+                    const int32_t d_col = dt * 16 + idx16;
+                    s16x16 v_frag = {
+                        __builtin_bit_cast(short, smem_v[ 0][d_col]), __builtin_bit_cast(short, smem_v[ 1][d_col]),
+                        __builtin_bit_cast(short, smem_v[ 2][d_col]), __builtin_bit_cast(short, smem_v[ 3][d_col]),
+                        __builtin_bit_cast(short, smem_v[ 4][d_col]), __builtin_bit_cast(short, smem_v[ 5][d_col]),
+                        __builtin_bit_cast(short, smem_v[ 6][d_col]), __builtin_bit_cast(short, smem_v[ 7][d_col]),
+                        __builtin_bit_cast(short, smem_v[ 8][d_col]), __builtin_bit_cast(short, smem_v[ 9][d_col]),
+                        __builtin_bit_cast(short, smem_v[10][d_col]), __builtin_bit_cast(short, smem_v[11][d_col]),
+                        __builtin_bit_cast(short, smem_v[12][d_col]), __builtin_bit_cast(short, smem_v[13][d_col]),
+                        __builtin_bit_cast(short, smem_v[14][d_col]), __builtin_bit_cast(short, smem_v[15][d_col]),
+                    };
+                    o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(v_frag, p_bf16, o_acc[dt]);
+                }
+            }
+        }
+        lds_barrier_gfx12();
+    }
+
+    if (valid_q) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __hip_bfloat16* out_row = out_bf16 + static_cast<int64_t>(q_global) * hd_stride + h * head_dim;
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            const int32_t d0 = dt * 16;
+            if (d0 < head_dim) {
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int32_t dc = d0 + 2 * r + half;
+                    if (dc < head_dim) {
+                        out_row[dc] = __float2bfloat16(o_acc[dt][r] * inv_l);
+                    }
+                }
+            }
+        }
+    }
+#else
     bf16x8 q_reg[8];
     const __bf16* q_ptr = reinterpret_cast<const __bf16*>(
         qkv_bf16 + static_cast<int64_t>(q_global) * qkv_row_stride + h * head_dim);
@@ -1960,6 +2603,7 @@ void vis_varlen_attn_wmma_kernel(
             }
         }
     }
+#endif
 }
 
 } // namespace

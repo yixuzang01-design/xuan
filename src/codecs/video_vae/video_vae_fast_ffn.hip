@@ -4,6 +4,9 @@ namespace r9700::video_vae::kernels {
 
 namespace {
 
+#if defined(__gfx1100__)
+using i32x4 = int __attribute__((ext_vector_type(4)));
+#endif
 using i32x2 = int __attribute__((ext_vector_type(2)));
 using i32x8 = int __attribute__((ext_vector_type(8)));
 
@@ -18,15 +21,25 @@ struct FfnCtaSwizzle {
     uint32_t group_m = 8;
 };
 
+#if defined(__gfx1100__)
+struct FfnFrag6 {
+    i32x4 a0, a1;
+    i32x4 bg0, bg1;
+    i32x4 bu0, bu1;
+};
+#else
 struct FfnFrag6 {
     i32x2 a0, a1;
     i32x2 bg0, bg1;
     i32x2 bu0, bu1;
 };
+#endif
 
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -35,6 +48,8 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 __device__ __forceinline__ void wave_lds_fence_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
 #else
     __threadfence_block();
 #endif
@@ -61,10 +76,15 @@ __device__ __forceinline__ void smem_store_swizzled16(
     int32_t c16,
     ulong2 val)
 {
+#if defined(__gfx1100__)
+    const int32_t phys_c16 = c16 ^ ((row >> 1) & 3);
+    *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = val;
+#else
     const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
     const int32_t swap_lo  = (row >> 1) & 1;
     const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
     *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+#endif
 }
 
 union FfnSwigluShared {
@@ -82,7 +102,11 @@ static_assert(sizeof(FfnSwigluShared) == 16384, "FfnSwigluShared must stay exact
 // kk=3 WMMA overlap across ds_store_b128, FastDivmod L3 swizzle, and wave-private BF16x8 epilogue.
 // Macro-tile: BM=128, BN=64 (64 gate + 64 up), BK=64. 256 threads (4x2 Wave32s).
 template <bool A_TILED, bool B_TILED>
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __launch_bounds__(256, 4)
+#endif
 void vit3d_ff1_swiglu_128x64x64_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -187,8 +211,14 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         const int32_t k_idx16 = tid & 15;
         const int32_t rA0 = (k_wave >> 1) * 32 + k_idx16;
         const int32_t rB0 = (k_wave & 1) * 32 + k_idx16;
+#if defined(__gfx1100__)
+        sA_base = static_cast<uint32_t>(rA0 * 64 + (((rA0 >> 1) & 3) << 4));
+        sB_base = static_cast<uint32_t>(rB0 * 64 + (((rB0 >> 1) & 3) << 4));
+        (void)k_half;
+#else
         sA_base = static_cast<uint32_t>(rA0 * 64 + ((k_half ^ ((rA0 >> 1) & 7)) << 3));
         sB_base = static_cast<uint32_t>(rB0 * 64 + ((k_half ^ ((rB0 >> 1) & 7)) << 3));
+#endif
     }
 
     auto load_frag = [&](uint32_t kk, FfnFrag6& f) __attribute__((always_inline)) {
@@ -197,6 +227,26 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         const uint8_t* smemBu = reinterpret_cast<const uint8_t*>(sh.main.sBu);
         const uint32_t offA = sA_base ^ (kk << 4);
         const uint32_t offB = sB_base ^ (kk << 4);
+#if defined(__gfx1100__)
+        f.a0  = *reinterpret_cast<const i32x4*>(smemA  + offA);
+        f.a1  = *reinterpret_cast<const i32x4*>(smemA  + offA + 1024u);
+        f.bg0 = *reinterpret_cast<const i32x4*>(smemBg + offB);
+        f.bg1 = *reinterpret_cast<const i32x4*>(smemBg + offB + 1024u);
+        f.bu0 = *reinterpret_cast<const i32x4*>(smemBu + offB);
+        f.bu1 = *reinterpret_cast<const i32x4*>(smemBu + offB + 1024u);
+    };
+
+    auto mma_step = [&](const FfnFrag6& f) __attribute__((always_inline)) {
+        acc_g[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a0, true, f.bg0, acc_g[0][0], false);
+        acc_g[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a0, true, f.bg1, acc_g[0][1], false);
+        acc_g[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a1, true, f.bg0, acc_g[1][0], false);
+        acc_g[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a1, true, f.bg1, acc_g[1][1], false);
+        acc_u[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a0, true, f.bu0, acc_u[0][0], false);
+        acc_u[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a0, true, f.bu1, acc_u[0][1], false);
+        acc_u[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a1, true, f.bu0, acc_u[1][0], false);
+        acc_u[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, f.a1, true, f.bu1, acc_u[1][1], false);
+    };
+#else
         f.a0  = *reinterpret_cast<const i32x2*>(smemA  + offA);
         f.a1  = *reinterpret_cast<const i32x2*>(smemA  + offA + 1024u);
         f.bg0 = *reinterpret_cast<const i32x2*>(smemBg + offB);
@@ -215,6 +265,7 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         acc_u[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.bu0, acc_u[1][0], false);
         acc_u[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.bu1, acc_u[1][1], false);
     };
+#endif
 
     // Main pipelined K-loop (kt = 0 .. num_k_tiles - 2): branchless VMEM prefetch, 24-VGPR ping-pong ds_load,
     // kk=3 8x WMMA overlapped between barrier #1 + 4x ds_store_b128 and barrier #2.
@@ -337,6 +388,15 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
     float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
     lds_as[lane] = my_as;
     wave_lds_fence_gfx12();
+#if defined(__gfx1100__)
+    float as[2][8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        as[0][r] = lds_as[2 * r + half];
+        as[1][r] = lds_as[16 + 2 * r + half];
+    }
+    wave_lds_fence_gfx12();
+#else
     const float4 a00 = *reinterpret_cast<const float4*>(lds_as + half * 8);
     const float4 a01 = *reinterpret_cast<const float4*>(lds_as + half * 8 + 4);
     const float4 a10 = *reinterpret_cast<const float4*>(lds_as + 16 + half * 8);
@@ -346,9 +406,12 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         {a00.x, a00.y, a00.z, a00.w, a01.x, a01.y, a01.z, a01.w},
         {a10.x, a10.y, a10.z, a10.w, a11.x, a11.y, a11.z, a11.w}
     };
+#endif
 
     const int32_t elem_in_v8 = idx16 & 7;
+#if !defined(__gfx1100__)
     const int32_t base_v8    = (idx16 >> 3) ^ (half << 1);
+#endif
     const int32_t read_r8    = lane >> 2; // 0..7
     const int32_t read_c4    = lane & 3;  // 0..3
     const int32_t gn_store   = pid_n * 64 + wave_n_base + read_c4 * 8;
@@ -357,7 +420,9 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
     for (int wm = 0; wm < 2; ++wm) {
         #pragma unroll
         for (int wn = 0; wn < 2; ++wn) {
+#if !defined(__gfx1100__)
             const int32_t slot_base = base_v8 ^ (wn << 1);
+#endif
             const float sg = bsg[wn];
             const float su = bsu[wn];
             const float zg = bzg[wn];
@@ -367,8 +432,16 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
                 const float sm = as[wm][r];
                 const float g = static_cast<float>(acc_g[wm][wn][r]) * (sm * sg) + zg;
                 const float u = static_cast<float>(acc_u[wm][wn][r]) * (sm * su) + zu;
+#if defined(__gfx1100__)
+                const int32_t row16 = 2 * r + half;
+                const int32_t sw_w = (row16 & 3) ^ ((row16 >> 2) & 2);
+                const int32_t col_v8 = (wn << 1) | (idx16 >> 3);
+                wave_lds[row16][col_v8 ^ sw_w].v[elem_in_v8] =
+                    fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
+#else
                 wave_lds[half * 8 + r][slot_base ^ (r & 3)].v[elem_in_v8] =
                     fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
+#endif
             }
         }
         wave_lds_fence_gfx12();

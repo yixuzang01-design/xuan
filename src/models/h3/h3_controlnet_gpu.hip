@@ -17,6 +17,8 @@ struct alignas(16) BF16x8Pack {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #else
     __syncthreads();
 #endif
@@ -78,7 +80,7 @@ __device__ __forceinline__ uint32_t pack_2xf32_to_bf16_u32(float a, float b) {
     const uint32_t ub = __float_as_uint(b);
     const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
     const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
 #else
     return (ra >> 16) | (rb & 0xFFFF0000u);
