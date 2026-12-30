@@ -24,6 +24,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(R9700_ENABLE_LTO "Enable global LTO (release integration only)" OFF)
+set(XUAN_TARGET_ARCH "gfx1201" CACHE STRING "Target AMD GPU architecture (gfx1201 or gfx1100)")
+set_property(CACHE XUAN_TARGET_ARCH PROPERTY STRINGS "gfx1201" "gfx1100")
+if(NOT XUAN_TARGET_ARCH STREQUAL "gfx1201" AND NOT XUAN_TARGET_ARCH STREQUAL "gfx1100")
+    message(FATAL_ERROR "Unsupported XUAN_TARGET_ARCH='${XUAN_TARGET_ARCH}' (expected gfx1201 or gfx1100)")
+endif()
+
 
 find_program(HIPCC_EXECUTABLE NAMES hipcc HINTS "${ROCM_PATH}/bin" PATHS /usr/bin NO_DEFAULT_PATH)
 if(NOT HIPCC_EXECUTABLE)
@@ -43,7 +49,7 @@ if(NOT R9700_HIPBLASLT_LIB)
 endif()
 
 set(R9700_HIP_FLAGS
-    --offload-arch=gfx1201
+    --offload-arch=${XUAN_TARGET_ARCH}
     -O3
     -mno-wavefrontsize64
     -std=c++20
@@ -51,6 +57,18 @@ set(R9700_HIP_FLAGS
     -Wextra
     -Wno-unused-parameter
 )
+set(XUAN_ARCH_CXX_FLAGS "")
+if(XUAN_TARGET_ARCH STREQUAL "gfx1100")
+    list(APPEND R9700_HIP_FLAGS -DXUAN_ARCH_GFX1100=1)
+    list(APPEND XUAN_ARCH_CXX_FLAGS -DXUAN_ARCH_GFX1100=1)
+    if(EXISTS "${ROCM_PATH}/lib/hipblaslt/library/gfx1100")
+        list(APPEND R9700_HIP_FLAGS -DR9700_HIPBLASLT_ARCH_READY=1)
+        list(APPEND XUAN_ARCH_CXX_FLAGS -DR9700_HIPBLASLT_ARCH_READY=1)
+    else()
+        list(APPEND R9700_HIP_FLAGS -DR9700_HIPBLASLT_ARCH_READY=0)
+        list(APPEND XUAN_ARCH_CXX_FLAGS -DR9700_HIPBLASLT_ARCH_READY=0)
+    endif()
+endif()
 set(R9700_CXX_LTO_COMPILE_FLAGS "")
 set(R9700_CXX_LTO_LINK_FLAGS "")
 if(R9700_ENABLE_LTO)
@@ -67,13 +85,17 @@ set_source_files_properties(
 )
 
 # Runtime base library (CPU + HIP runtime API, model-agnostic)
-add_library(r9700_runtime STATIC
+set(R9700_RUNTIME_SRCS
     src/runtime/safetensors.cpp
     src/runtime/safetensors_writer.cpp
     src/runtime/arena.cpp
     src/runtime/vmm_pool.cpp
     src/runtime/pinned_copy.cpp
 )
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/block_streamer.cpp")
+    list(APPEND R9700_RUNTIME_SRCS src/runtime/block_streamer.cpp)
+endif()
+add_library(r9700_runtime STATIC ${R9700_RUNTIME_SRCS})
 target_include_directories(r9700_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -81,6 +103,7 @@ target_include_directories(r9700_runtime PUBLIC
 )
 target_compile_options(r9700_runtime PRIVATE
     -O3 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+    ${XUAN_ARCH_CXX_FLAGS}
     ${R9700_CXX_LTO_COMPILE_FLAGS}
 )
 target_link_options(r9700_runtime PUBLIC -pthread)
@@ -119,6 +142,7 @@ target_include_directories(r9700_tier1_parity PUBLIC
 )
 target_compile_options(r9700_tier1_parity PRIVATE
     -O3 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__=1
+    ${XUAN_ARCH_CXX_FLAGS}
     ${R9700_CXX_LTO_COMPILE_FLAGS}
 )
 target_link_options(r9700_tier1_parity PUBLIC -pthread ${R9700_CXX_LTO_LINK_FLAGS})
@@ -154,7 +178,7 @@ function(r9700_compile_hip_obj OUT_OBJ_VAR SRC_REL)
                 -c "${SRC_ABS}" -o "${CO_OUT}"
         DEPENDS "${SRC_ABS}"
         DEPFILE "${OBJ_OUT}.d"
-        COMMENT "Building HIP object & gfx1201 .co for ${SRC_REL}"
+        COMMENT "Building HIP object & ${XUAN_TARGET_ARCH} .co for ${SRC_REL}"
         VERBATIM
     )
     set_source_files_properties("${OBJ_OUT}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
@@ -198,6 +222,7 @@ function(r9700_add_hip_executable TARGET_NAME)
     )
     target_compile_options(${TARGET_NAME} PRIVATE
         -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+        ${XUAN_ARCH_CXX_FLAGS}
         ${R9700_CXX_LTO_COMPILE_FLAGS}
     )
     target_link_options(${TARGET_NAME} PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})
@@ -573,6 +598,7 @@ function(r9700_add_cpu_exe TARGET_NAME)
         "${ROCM_PATH}/include")
     target_compile_options(${TARGET_NAME} PRIVATE
         -O2 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__=1
+        ${XUAN_ARCH_CXX_FLAGS}
         ${R9700_CXX_LTO_COMPILE_FLAGS}
     )
     target_link_options(${TARGET_NAME} PRIVATE -pthread ${R9700_CXX_LTO_LINK_FLAGS})
@@ -680,6 +706,16 @@ target_link_libraries(test_schema_compat_cpu PRIVATE r9700_runtime)
 # 4) Standalone Doctor & Tier-1 CPU gates
 r9700_add_cpu_exe(r9700_doctor
     src/app/doctor.cpp)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_streamer_cpu.cpp")
+    r9700_add_cpu_exe(test_block_streamer_cpu tests/test_block_streamer_cpu.cpp)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_doctor_7900xtx_cpu.cpp")
+    r9700_add_cpu_exe(test_doctor_7900xtx_cpu
+        src/app/doctor.cpp
+        tests/test_doctor_7900xtx_cpu.cpp)
+    target_compile_definitions(test_doctor_7900xtx_cpu PRIVATE XUAN_ARCH_GFX1100=1 R9700_DOCTOR_NO_MAIN=1)
+endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_ref_av_encoders_cpu.cpp")
     r9700_add_cpu_exe(test_h3_ref_av_encoders_cpu tests/test_h3_ref_av_encoders_cpu.cpp)

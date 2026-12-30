@@ -38,6 +38,7 @@ tmp_*
 /TASKS_BATCH*.md
 docs/*.md
 !docs/gfx1201_wmma_verified.md
+!docs/7900XTX_PORTING_ROADMAP.md
 scripts/*.py
 scripts/__pycache__/
 .*_state.json

@@ -8,7 +8,8 @@
 #endif
 
 // Standard GFX12 Wave32 launch bounds helpers (256 threads = 8 waves/WG).
-#if defined(__HIP_DEVICE_COMPILE__)
+// Scoped strictly to __gfx1201__ so RDNA3 (24-VGPR granularity) never forces 12-wave spills.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
 #define R9700_LAUNCH_BOUNDS_W12 \
     __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
 #define R9700_LAUNCH_BOUNDS_W10 \
@@ -101,7 +102,7 @@ R9700_CACHE_DEVICE u32x4 load_b128_hot_act(const void* ptr) {
 
 // Non-temporal 128-bit load (bypasses caches where supported).
 R9700_CACHE_DEVICE u32x4 load_b128_nt(const void* ptr) {
-#if defined(__gfx1201__) && defined(__clang__)
+#if (defined(__gfx1201__) || defined(__gfx1100__)) && defined(__clang__)
     return __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
 #else
     return *reinterpret_cast<const u32x4*>(ptr);
@@ -110,7 +111,7 @@ R9700_CACHE_DEVICE u32x4 load_b128_nt(const void* ptr) {
 
 // Non-temporal 128-bit store (bypasses caches to avoid polluting MALL on final outputs).
 R9700_CACHE_DEVICE void store_b128_nt(void* ptr, u32x4 val) {
-#if defined(__gfx1201__) && defined(__clang__)
+#if (defined(__gfx1201__) || defined(__gfx1100__)) && defined(__clang__)
     __builtin_nontemporal_store(val, reinterpret_cast<u32x4*>(ptr));
 #else
     *reinterpret_cast<u32x4*>(ptr) = val;
