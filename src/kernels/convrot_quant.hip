@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/cache_hints.cuh"
 
 #include <cstdio>
 #include <utility>
@@ -14,6 +15,24 @@ constexpr float   kInv127 = 1.0f / 127.0f;
 struct alignas(16) BF16x8 {
     __hip_bfloat16 v[8];
 };
+
+// Non-temporal 128-bit streaming BF16x8 load (caller ensures 16-byte alignment)
+// Prevents 1-2 GiB/layer streaming SwiGLU reads from thrashing 64 MiB MALL.
+__device__ __forceinline__ BF16x8 load_bf16x8_nt_aligned(const __hip_bfloat16* ptr) {
+    return __builtin_bit_cast(BF16x8, r9700::cache::load_b128_nt(ptr));
+}
+
+__device__ __forceinline__ BF16x8 load_bf16x8_nt_guarded(const __hip_bfloat16* ptr, bool aligned16) {
+    if (aligned16) {
+        return load_bf16x8_nt_aligned(ptr);
+    }
+    BF16x8 out;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        out.v[i] = ptr[i];
+    }
+    return out;
+}
 
 __device__ __forceinline__ void unpack_bf16x2_nolicm(
     uint32_t packed, int32_t loop_dep, float& lo, float& hi)
@@ -515,8 +534,8 @@ void fused_convrot_quant_tiled_multirow_kernel(
                 BF16x8 pu[MAX_ITERS];
                 #pragma unroll
                 for (int it = 0; it < MAX_ITERS; ++it) {
-                    pg[it] = *reinterpret_cast<const BF16x8*>(x + rb + lane_col0 + it * 2048);
-                    pu[it] = *reinterpret_cast<const BF16x8*>(x + rb + K + lane_col0 + it * 2048);
+                    pg[it] = load_bf16x8_nt_aligned(x + rb + lane_col0 + it * 2048);
+                    pu[it] = load_bf16x8_nt_aligned(x + rb + K + lane_col0 + it * 2048);
                 }
                 #pragma unroll
                 for (int it = 0; it < MAX_ITERS; ++it) {
@@ -554,8 +573,8 @@ void fused_convrot_quant_tiled_multirow_kernel(
                     BF16x8 pu[MAX_ITERS - 1];
                     #pragma unroll
                     for (int it = 0; it < MAX_ITERS - 1; ++it) {
-                        pg[it] = *reinterpret_cast<const BF16x8*>(x + rb + lane_col0 + it * 2048);
-                        pu[it] = *reinterpret_cast<const BF16x8*>(x + rb + K + lane_col0 + it * 2048);
+                        pg[it] = load_bf16x8_nt_aligned(x + rb + lane_col0 + it * 2048);
+                        pu[it] = load_bf16x8_nt_aligned(x + rb + K + lane_col0 + it * 2048);
                     }
                     #pragma unroll
                     for (int it = 0; it < MAX_ITERS - 1; ++it) {
@@ -595,8 +614,8 @@ void fused_convrot_quant_tiled_multirow_kernel(
                 const int32_t col = lane_col0 + it * 2048;
                 if (col < K) {
                     if constexpr (MODE == 1) {
-                        BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
-                        BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
+                        BF16x8 pg = load_bf16x8_nt_aligned(x + rb + col);
+                        BF16x8 pu = load_bf16x8_nt_aligned(x + rb + K + col);
                         #pragma unroll
                         for (int i = 0; i < 8; ++i) {
                             float g = __bfloat162float(pg.v[i]);
@@ -894,8 +913,8 @@ void fused_convrot_quant_reg_kernel(
         if (col < K) {
             if constexpr (MODE == 1) {
                 const int64_t rb = static_cast<int64_t>(row) * in_stride;
-                BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
-                BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
+                BF16x8 pg = load_bf16x8_nt_aligned(x + rb + col);
+                BF16x8 pu = load_bf16x8_nt_aligned(x + rb + K + col);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     float g = __bfloat162float(pg.v[i]);
@@ -1052,8 +1071,11 @@ void fused_convrot_quant_2pass_kernel(
         if (active && col < K) {
             if constexpr (MODE == 1) {
                 const int64_t rb = static_cast<int64_t>(row) * in_stride;
-                BF16x8 pg = *reinterpret_cast<const BF16x8*>(x + rb + col);
-                BF16x8 pu = *reinterpret_cast<const BF16x8*>(x + rb + K + col);
+                const bool x_aligned16 =
+                    ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
+                    ((in_stride & 7LL) == 0LL) && ((K & 7) == 0);
+                BF16x8 pg = load_bf16x8_nt_guarded(x + rb + col, x_aligned16);
+                BF16x8 pu = load_bf16x8_nt_guarded(x + rb + K + col, x_aligned16);
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     vals[i] = fast_silu_exact(__bfloat162float(pg.v[i])) * __bfloat162float(pu.v[i]);
@@ -1156,11 +1178,14 @@ void dispatch_convrot(
         return;
     }
     const bool use_tiled_a = tiled_a && ((K & (kTileK - 1)) == 0);
+    const bool x_aligned16 =
+        ((reinterpret_cast<uintptr_t>(x) & 15ULL) == 0ULL) &&
+        ((in_stride & 7LL) == 0LL);
     const int32_t grid_rows = use_tiled_a ? ((M + kTileM - 1) & ~(kTileM - 1)) : M;
     const float inv_K = static_cast<float>(1.0 / static_cast<double>(K));
     const dim3 block(256);
 
-    if (use_tiled_a && K <= 16384) {
+    if (use_tiled_a && K <= 16384 && (MODE != 1 || x_aligned16)) {
         if (K <= 4096) {
             const dim3 grid(static_cast<uint32_t>(grid_rows / 4));
             hipLaunchKernelGGL((fused_convrot_quant_tiled_multirow_kernel<MODE, APPLY_SILU, 2, 4>), grid, block, 0, stream,
@@ -1191,7 +1216,7 @@ void dispatch_convrot(
     }
 
     const dim3 grid(static_cast<uint32_t>(grid_rows));
-    if (!use_tiled_a && K <= 16384) {
+    if (!use_tiled_a && K <= 16384 && (MODE != 1 || x_aligned16)) {
         if (K <= 4096) {
             hipLaunchKernelGGL((fused_convrot_quant_reg_kernel<MODE, APPLY_SILU, 2>), grid, block, 0, stream,
                 x, norm_w, shift_table, scale_table, segments_dev, n_segments,

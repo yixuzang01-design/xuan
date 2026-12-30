@@ -62,7 +62,7 @@ void test_hadamard_f32_kernel(const float* __restrict__ x, float* __restrict__ y
             #pragma unroll
             for (int i = 0; i < 8; ++i) sw[pad_idx(lane * 8 + i)] = v[i];
         }
-        __syncthreads();
+        r9700::kernels::attn_detail::lds_barrier_gfx12();
         if (active) {
             int32_t b1 = ((lane >> 1) << 4) + ((lane & 1) << 1);
             #pragma unroll
@@ -73,7 +73,7 @@ void test_hadamard_f32_kernel(const float* __restrict__ x, float* __restrict__ y
                 sw[p0] = t0; sw[p1] = t1; sw[p2] = t2; sw[p3] = t3;
             }
         }
-        __syncthreads();
+        r9700::kernels::attn_detail::lds_barrier_gfx12();
         int32_t b2 = ((lane >> 3) << 6) + ((lane & 7) << 1);
         if (G == 64) {
             if (active) {
@@ -85,7 +85,7 @@ void test_hadamard_f32_kernel(const float* __restrict__ x, float* __restrict__ y
                     sw[p0] = t0 * 0.125f; sw[p1] = t1 * 0.125f; sw[p2] = t2 * 0.125f; sw[p3] = t3 * 0.125f;
                 }
             }
-            __syncthreads();
+            r9700::kernels::attn_detail::lds_barrier_gfx12();
         } else {
             if (active) {
                 #pragma unroll
@@ -96,7 +96,7 @@ void test_hadamard_f32_kernel(const float* __restrict__ x, float* __restrict__ y
                     sw[p0] = t0; sw[p1] = t1; sw[p2] = t2; sw[p3] = t3;
                 }
             }
-            __syncthreads();
+            r9700::kernels::attn_detail::lds_barrier_gfx12();
             if (active) {
                 int32_t b3 = lane << 1;
                 #pragma unroll
@@ -107,7 +107,7 @@ void test_hadamard_f32_kernel(const float* __restrict__ x, float* __restrict__ y
                     sw[p0] = t0 * 0.0625f; sw[p1] = t1 * 0.0625f; sw[p2] = t2 * 0.0625f; sw[p3] = t3 * 0.0625f;
                 }
             }
-            __syncthreads();
+            r9700::kernels::attn_detail::lds_barrier_gfx12();
         }
         if (active && col < K) {
             #pragma unroll
@@ -115,7 +115,7 @@ void test_hadamard_f32_kernel(const float* __restrict__ x, float* __restrict__ y
                 y[static_cast<int64_t>(row) * K + col + i] = sw[pad_idx(lane * 8 + i)];
             }
         }
-        __syncthreads();
+        r9700::kernels::attn_detail::lds_barrier_gfx12();
     }
 }
 
@@ -1172,9 +1172,78 @@ int main() {
             HIP_CHECK(hipFree(d_sin)); HIP_CHECK(hipFree(d_ws));
         };
 
+        bench_r2_3("kv_micro16512", 16512);
         bench_r2_3("544p", 21504);
         bench_r2_3("Chunk32k", 32768);
         bench_r2_3("1088p", 77824);
+
+        // v0.6.0 W0 microbench: direct KV quant (16w/SIMD) & tiled SwiGLU NT load at S=16512 (grid_m=129)
+        {
+            const int32_t S_kv_b = 16512;
+            const int32_t NK_b = (S_kv_b + ad::kAttnBc - 1) / ad::kAttnBc;
+            const size_t qkv_bytes = static_cast<size_t>(S_kv_b) * 3 * inner * sizeof(__hip_bfloat16);
+            const size_t cs_bytes  = static_cast<size_t>(S_kv_b) * (ROT / 2) * sizeof(float);
+            const size_t kv_ws_bytes = r9700::kernels::attn_kv_workspace_bytes(S_kv_b, H, D, true);
+            const size_t kv_aux_bytes = r9700::kernels::attn_kv_stats_aux_bytes(S_kv_b, H, D);
+            const size_t fc1_bytes = static_cast<size_t>(S_kv_b) * (2 * FFN) * sizeof(__hip_bfloat16);
+            const int32_t S_kv_pad = ((S_kv_b + 127) / 128) * 128;
+            __hip_bfloat16* d_qkv_b = nullptr;
+            float* d_cos_b = nullptr;
+            float* d_sin_b = nullptr;
+            void* d_kv_ws_b = nullptr;
+            void* d_kv_aux_b = nullptr;
+            __hip_bfloat16* d_fc1_b = nullptr;
+            int8_t* d_sq_b = nullptr;
+            float* d_ss_b = nullptr;
+            HIP_CHECK(hipMalloc(&d_qkv_b, qkv_bytes));
+            HIP_CHECK(hipMalloc(&d_cos_b, cs_bytes));
+            HIP_CHECK(hipMalloc(&d_sin_b, cs_bytes));
+            HIP_CHECK(hipMalloc(&d_kv_ws_b, kv_ws_bytes));
+            HIP_CHECK(hipMalloc(&d_kv_aux_b, kv_aux_bytes));
+            HIP_CHECK(hipMalloc(&d_fc1_b, fc1_bytes));
+            HIP_CHECK(hipMalloc(&d_sq_b, static_cast<size_t>(S_kv_pad) * FFN));
+            HIP_CHECK(hipMalloc(&d_ss_b, static_cast<size_t>(S_kv_b) * sizeof(float)));
+            HIP_CHECK(hipMemset(d_qkv_b, 0x3C, qkv_bytes));
+            HIP_CHECK(hipMemset(d_cos_b, 0, cs_bytes));
+            HIP_CHECK(hipMemset(d_sin_b, 0, cs_bytes));
+            HIP_CHECK(hipMemset(d_kv_ws_b, 0, kv_ws_bytes));
+            HIP_CHECK(hipMemset(d_kv_aux_b, 0, kv_aux_bytes));
+            HIP_CHECK(hipMemset(d_fc1_b, 0x3C, fc1_bytes));
+            // Seed k_mean / v_mean / v_scale once via is_first_chunk=true before timing steady-state direct quant
+            r9700::kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                d_qkv_b + inner, qkv_stride, d_k_norm_w, d_cos_b, d_sin_b,
+                0, S_kv_b, S_kv_b, d_kv_ws_b, d_kv_aux_b,
+                H, D, ROT, cfg.qk_norm_eps, true, true, stream);
+            r9700::kernels::launch_v_direct_quant_chunk(
+                d_qkv_b + 2 * inner, qkv_stride,
+                0, S_kv_b, S_kv_b, d_kv_ws_b, d_kv_aux_b,
+                H, D, true, true, true, stream);
+            HIP_CHECK(hipStreamSynchronize(stream));
+            float t_kv_direct = time_ms([&](hipStream_t st) {
+                r9700::kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                    d_qkv_b + inner, qkv_stride, d_k_norm_w, d_cos_b, d_sin_b,
+                    0, S_kv_b, S_kv_b, d_kv_ws_b, d_kv_aux_b,
+                    H, D, ROT, cfg.qk_norm_eps, true, false, st);
+                r9700::kernels::launch_v_direct_quant_chunk(
+                    d_qkv_b + 2 * inner, qkv_stride,
+                    0, S_kv_b, S_kv_b, d_kv_ws_b, d_kv_aux_b,
+                    H, D, true, false, true, st);
+            });
+            float t_swiglu_nt = time_ms([&](hipStream_t st) {
+                r9700::kernels::launch_fused_swiglu_convrot_quant_i8(
+                    d_fc1_b, d_sq_b, d_ss_b, S_kv_b, FFN, 256, true, st, 0, true);
+            });
+            std::printf("[PERF W0 S=%d (grid_m=129, NK=%d)] kv_direct_quant=%.3f ms  swiglu_convrot_nt_tiled=%.3f ms\n",
+                        S_kv_b, NK_b, t_kv_direct, t_swiglu_nt);
+            HIP_CHECK(hipFree(d_qkv_b));
+            HIP_CHECK(hipFree(d_cos_b));
+            HIP_CHECK(hipFree(d_sin_b));
+            HIP_CHECK(hipFree(d_kv_ws_b));
+            HIP_CHECK(hipFree(d_kv_aux_b));
+            HIP_CHECK(hipFree(d_fc1_b));
+            HIP_CHECK(hipFree(d_sq_b));
+            HIP_CHECK(hipFree(d_ss_b));
+        }
 
         HIP_CHECK(hipEventDestroy(ev0));
         HIP_CHECK(hipEventDestroy(ev1));
