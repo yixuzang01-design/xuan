@@ -214,6 +214,9 @@ public:
     static void release_shared_pinned_cache() noexcept;
     void set_keep_pinned_cache_for_b2(bool enable) noexcept { keep_pinned_cache_for_b2_ = enable; }
     bool keep_pinned_cache_for_b2() const noexcept { return keep_pinned_cache_for_b2_; }
+    // Monotonic generation counter incremented whenever embed_arena_ or branch.arena is reallocated.
+    // Callers with captured ControlNet HIP graphs should call release_controlnet_graphs() if changed.
+    uint64_t arena_generation() const noexcept { return arena_generation_; }
 
     static H3ControlNetBlockPacketLayout compute_block_packet_layout(
         int32_t hidden,
@@ -535,6 +538,8 @@ private:
 
     // Async DMA stream & cross-stream events
     hipStream_t ctrl_dma_stream_ = nullptr;
+    hipStream_t last_compute_stream_ = nullptr;
+    uint64_t    arena_generation_ = 0;
     hipEvent_t  dma_fork_ev_ = nullptr;
     hipEvent_t  slot_ready_ev_[2] = {nullptr, nullptr};
     hipEvent_t  slot_done_ev_[2]  = {nullptr, nullptr};

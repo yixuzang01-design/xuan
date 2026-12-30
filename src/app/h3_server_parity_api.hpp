@@ -110,6 +110,7 @@ public:
     ServerHttpResponse handle_post_wave_submit(std::string_view json_body);
     ServerHttpResponse handle_post_job_approve(std::string_view job_id, std::string_view json_body);
     ServerHttpResponse handle_post_job_reject(std::string_view job_id, std::string_view json_body);
+    ServerHttpResponse handle_post_job_complete(std::string_view job_id, std::string_view json_body);
     ServerHttpResponse handle_get_wave_status() const;
 
     struct WavePoolWatermarkStatus {

@@ -34,8 +34,8 @@ struct PackedQwenVisionRef {
     int32_t orig_w = 0;
     int32_t resized_h = 0;                // Strictly aligned to qwen_patch_grid (>= qwen_patch_grid)
     int32_t resized_w = 0;                // Area resized_h * resized_w <= max_qwen_equiv_side^2
-    int32_t qwen_patch_grid = 28;         // Effective spatial alignment grid (e.g. 28)
-    int32_t patch_size = 14;              // qwen_patch_grid / spatial_merge_size
+    int32_t qwen_patch_grid = 32;         // Effective spatial alignment grid (patch=16 * merge=2 = 32)
+    int32_t patch_size = 16;              // qwen_patch_grid / spatial_merge_size
     int32_t spatial_merge_size = 2;
     int32_t temporal_patch_size = 2;
 

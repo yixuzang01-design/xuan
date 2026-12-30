@@ -46,7 +46,7 @@ struct H3ImageRefSpec {
     std::string path;
     int32_t ordinal = 1;                 // 1..3 matching <Picture 1..3>
     int32_t max_qwen_equiv_side = 1024;  // Cap area at 1024x1024 to bound 32B Qwen3-VL VRAM
-    int32_t qwen_patch_grid = 28;        // 28x28 patch grid alignment for Qwen3-VL 2D M-RoPE
+    int32_t qwen_patch_grid = 32;        // 32x32 patch grid alignment (patch=16 * merge=2) for Qwen3-VL 32B 2D M-RoPE
     int32_t vae_canvas_align = 32;       // 32px spatial alignment for H3ImageVAE
 };
 

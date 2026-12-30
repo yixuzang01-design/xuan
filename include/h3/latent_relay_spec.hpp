@@ -19,16 +19,23 @@ inline constexpr size_t kLatentContainerAlignBytes = 64;
 inline constexpr int kLatentCompatMismatchExitCode = 2;
 
 // Audio-video integer phase-lock quantum at 24 fps / 40 Hz audio latent clock:
-//   Causal 4x video stride: pixel_frames = 1 + 4 * (T_lat - 1)
-//   delta_T_lat = 3  =>  12 pixel frames = 0.5 s  =>  20 audio latent frames (exact integer!)
-#define H3_RELAY_PHASE_QUANTUM_VID_LAT 3
-#define H3_RELAY_PHASE_QUANTUM_PX_FRAMES 12
-#define H3_RELAY_PHASE_QUANTUM_AUD_LAT 20
-#define H3_RELAY_MIN_PREFIX_K_LAT 4
+//   MiniMax-H3 causal video stride (period 5): frame_per_token = {1, 4, 4, 4, 4} (17 px per 5 latents)
+//   Valid H3 video lengths: F_px = 17*k + 5  <->  vt = 5*k + 2
+//   Overlap K_lat must satisfy (K_lat - 2) % 5 == 0 (K_lat in {2, 7, 12, 17, ...}, default 7 = 22 px)
+//   so t_start = vt0 - K_lat stays divisible by 5 (zero modulo-5 phase drift).
+//   Exact integer audio-video quantum: delta_vt = 15 => 51 px = 2.125 s => 85 audio latent steps.
+#define H3_RELAY_PHASE_QUANTUM_VID_LAT 5
+#define H3_RELAY_PHASE_QUANTUM_PX_FRAMES 17
+#define H3_RELAY_AV_EXACT_QUANTUM_VID_LAT 15
+#define H3_RELAY_AV_EXACT_QUANTUM_PX_FRAMES 51
+#define H3_RELAY_AV_EXACT_QUANTUM_AUD_LAT 85
+#define H3_RELAY_MIN_PREFIX_K_LAT 2
 #define H3_RELAY_DEFAULT_PREFIX_K_LAT 7
 
-#define H3_RELAY_PIXEL_FRAMES_4X(T_LAT) ((T_LAT) <= 0 ? 0 : (1 + 4 * ((T_LAT) - 1)))
-#define H3_RELAY_IS_PHASE_LOCKED_K(K_LAT) ((K_LAT) >= 2 && (((K_LAT) - 1) % H3_RELAY_PHASE_QUANTUM_VID_LAT == 0))
+#define H3_RELAY_PIXEL_FRAMES_H3(T_LAT) \
+    ((T_LAT) <= 0 ? 0 : (17 * ((T_LAT) / 5) + (((T_LAT) % 5) == 0 ? 0 : (1 + 4 * (((T_LAT) % 5) - 1)))))
+#define H3_RELAY_PIXEL_FRAMES_4X(T_LAT) H3_RELAY_PIXEL_FRAMES_H3(T_LAT)
+#define H3_RELAY_IS_PHASE_LOCKED_K(K_LAT) ((K_LAT) >= 2 && (((K_LAT) - 2) % H3_RELAY_PHASE_QUANTUM_VID_LAT == 0))
 
 enum class LatentPayloadDType : uint32_t {
     F32 = 0,
@@ -140,35 +147,40 @@ struct AntiBurnConfig {
     int64_t prefix_noise_seed_offset = 10007LL;
 };
 
-// Pure inline helpers for audio-video integer phase-locking.
+// Pure inline helpers for H3 causal {1,4,4,4,4} temporal grid & audio-video phase-locking.
+inline constexpr int32_t relay_pixel_frames_h3(int32_t t_lat) noexcept {
+    return H3_RELAY_PIXEL_FRAMES_H3(t_lat);
+}
+
 inline constexpr int32_t relay_pixel_frames_4x(int32_t t_lat) noexcept {
-    return H3_RELAY_PIXEL_FRAMES_4X(t_lat);
+    return relay_pixel_frames_h3(t_lat);
 }
 
 inline constexpr bool relay_is_phase_locked_k_lat(int32_t k_lat) noexcept {
     return H3_RELAY_IS_PHASE_LOCKED_K(k_lat);
 }
 
-// Round K_lat upward to the nearest phase-locked value >= 4 satisfying (K_lat - 1) % 3 == 0 (4, 7, 10, 13, ...).
+// Round K_lat upward to the nearest phase-locked value >= 2 satisfying (K_lat - 2) % 5 == 0 (2, 7, 12, 17, ...).
 inline constexpr int32_t relay_snap_phase_locked_k_lat(int32_t k_lat) noexcept {
     if (k_lat <= H3_RELAY_MIN_PREFIX_K_LAT) {
         return H3_RELAY_MIN_PREFIX_K_LAT;
     }
-    const int32_t rem = (k_lat - 1) % H3_RELAY_PHASE_QUANTUM_VID_LAT;
+    const int32_t rem = (k_lat - 2) % H3_RELAY_PHASE_QUANTUM_VID_LAT;
     return (rem == 0) ? k_lat : (k_lat + (H3_RELAY_PHASE_QUANTUM_VID_LAT - rem));
 }
 
-// Exact 40 Hz audio latent steps corresponding to (t_lat - 1) video intervals at fps=24:
-//   T_aud = (aud_hz * 4 * (t_lat - 1)) / fps  (exact integer whenever (t_lat - 1) % 3 == 0 at 24fps/40Hz).
+// Exact 40 Hz audio latent steps corresponding to H3 video latent span at fps=24:
+//   T_aud = round(aud_hz * pixel_frames(t_lat) / fps)  (exact integer for delta_vt=15 -> 51px -> 85 aud).
 inline constexpr int32_t relay_audio_latents_for_video_span(
     int32_t t_lat,
     uint32_t fps = 24,
     uint32_t aud_hz = 40) noexcept
 {
-    if (t_lat <= 1 || fps == 0) {
+    if (t_lat <= 0 || fps == 0) {
         return 0;
     }
-    const int64_t num = static_cast<int64_t>(aud_hz) * 4LL * static_cast<int64_t>(t_lat - 1);
+    const int64_t px = static_cast<int64_t>(relay_pixel_frames_h3(t_lat));
+    const int64_t num = static_cast<int64_t>(aud_hz) * px;
     return static_cast<int32_t>((num + static_cast<int64_t>(fps) / 2) / static_cast<int64_t>(fps));
 }
 

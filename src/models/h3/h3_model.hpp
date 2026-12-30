@@ -141,6 +141,14 @@ public:
         const H3TimestepSchedule& sched,
         std::string* err = nullptr);
 
+    // P0-2: Inject LoRA compatibility mode before load_persistent_weights() / reconfigure_loras().
+    void set_lora_compat(H3LoraCompatMode mode) noexcept { opts_.lora_compat = mode; }
+    H3LoraCompatMode lora_compat() const noexcept { return opts_.lora_compat; }
+    H3LoraCompatMode applied_lora_compat() const noexcept { return applied_lora_compat_; }
+
+    // Release ControlNet-specific captured HIP graphs (e.g. when ControlNet arena reallocates).
+    void release_controlnet_graphs() noexcept;
+
     // Optional Fun-ControlNet Union 2.0 GPU hook (non-owning pointer; zero overhead when null/inactive).
     void attach_controlnet(H3ControlNetGpu* ctrl) noexcept;
     void detach_controlnet() noexcept;
@@ -354,7 +362,6 @@ private:
     void update_peak_vram();
     void invalidate_graphs();
     void reset_all_graphs() noexcept;
-    void release_controlnet_graphs() noexcept;
     void release_uncond_branch();
 
     struct UncondSessionState {
@@ -398,6 +405,8 @@ private:
     std::vector<H3LoraSpec> applied_loras_;
     std::vector<H3LoraSpec> applied_inplace_loras_;
     std::vector<H3LoraSpec> applied_bypass_loras_;
+    H3LoraCompatMode applied_lora_compat_ = H3LoraCompatMode::Exact;
+    float applied_q_norm_temp_scale_ = 1.0f;
     H3Config cfg_{};
     H3DitProbeReport dit_probe_{};
     H3ModelLoadOptions opts_{};

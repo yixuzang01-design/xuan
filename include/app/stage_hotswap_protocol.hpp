@@ -35,7 +35,7 @@ struct StageResidencyPolicy {
     // R9700 32 GiB VRAM redlines
     uint64_t target_vram_ceiling_bytes = 29ULL * 1024ULL * 1024ULL * 1024ULL; // 29.0 GiB target
     uint64_t hard_vram_ceiling_bytes   = 31675383808ULL;                       // 29.5 GiB hard cap
-    uint64_t max_post_free_leak_mib    = 0ULL;                                 // vmm_post_free == 0 MiB
+    uint64_t max_post_free_leak_mib    = 32ULL;                                // Align with kParityVmmPostFreeGateMiB (KFD noise tolerance)
     bool allow_dit_image_residency     = true;
     bool allow_dit_video_residency     = true;
     uint32_t cond_lru_capacity         = 32;
