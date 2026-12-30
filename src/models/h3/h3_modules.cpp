@@ -338,6 +338,9 @@ bool H3NonBlockModules::load_weights(
     final_video_w_hi_ = final_video_w_lo_ = nullptr;
     final_video_w_mut_ = final_video_b_mut_ = nullptr;
     final_video_w_hi_mut_ = final_video_w_lo_mut_ = nullptr;
+    pdd_video_w_bank_dev_ = pdd_video_b_bank_dev_ = nullptr;
+    pdd_video_w_hi_bank_dev_ = pdd_video_w_lo_bank_dev_ = nullptr;
+    pdd_block_weights_dev_ = nullptr;
     final_audio_w_ = final_audio_b_ = nullptr;
     final_audio_w_hi_ = final_audio_w_lo_ = nullptr;
     pdd_video_w_bank_host_.clear();
@@ -569,12 +572,56 @@ bool H3NonBlockModules::load_weights(
             final_video_b_ = final_video_b_mut_;
             final_video_w_hi_ = final_video_w_hi_mut_;
             final_video_w_lo_ = final_video_w_lo_mut_;
+
+            // v0.6.0 Wave 0: upload resident F32 PDD bank + block_weights slot to GPU for zero-CPU per-step blend.
+            const size_t bank_w_bytes = evw.nbytes();
+            const size_t bank_b_bytes = evb.nbytes();
+            const size_t bw_bytes = static_cast<size_t>(dims_.pdd_steps) * sizeof(float);
+            const size_t need_bank =
+                ((bank_w_bytes + 255ull) & ~255ull) +
+                ((bank_b_bytes + 255ull) & ~255ull) +
+                ((bw_bytes + 255ull) & ~255ull);
+            if (weight_arena.capacity() >= weight_arena.used() &&
+                (weight_arena.capacity() - weight_arena.used()) >= need_bank) {
+                void* dev_w_bank = weight_arena.alloc(bank_w_bytes, 256);
+                void* dev_b_bank = weight_arena.alloc(bank_b_bytes, 256);
+                void* dev_bw = weight_arena.alloc(bw_bytes, 256);
+                if (dev_w_bank && dev_b_bank && dev_bw) {
+                    PinnedStagingBuffer pdd_local_stage;
+                    PinnedStagingBuffer* pdd_stg = stage;
+                    if (!pdd_stg) {
+                        const size_t stg_sz = std::min<size_t>(
+                            PinnedStagingBuffer::kDefaultChunkBytes,
+                            std::max<size_t>(bank_w_bytes, 64ull << 10));
+                        if (!pdd_local_stage.init(stg_sz)) {
+                            if (err) *err = "hipHostMalloc failed for PDD video_out bank staging";
+                            return false;
+                        }
+                        pdd_stg = &pdd_local_stage;
+                    }
+                    if (!pdd_stg->h2d(dev_w_bank, evw.host_ptr, bank_w_bytes, stream) ||
+                        !pdd_stg->h2d(dev_b_bank, evb.host_ptr, bank_b_bytes, stream)) {
+                        if (err) *err = "Pinned H2D failed uploading PDD video_out device bank";
+                        return false;
+                    }
+                    pdd_video_w_bank_dev_ = static_cast<const float*>(dev_w_bank);
+                    pdd_video_b_bank_dev_ = static_cast<const float*>(dev_b_bank);
+                    pdd_block_weights_dev_ = static_cast<float*>(dev_bw);
+                }
+            }
             loaded_tensors_ += 2;
 
             std::vector<float> init_bw(static_cast<size_t>(dims_.pdd_steps), 0.0f);
             init_bw[0] = 1.0f;
             if (!update_pdd_video_head(init_bw.data(), dims_.pdd_steps, stream, stage, err)) {
                 return false;
+            }
+            if (pdd_video_w_bank_dev_ != nullptr) {
+                hipError_t herr = hipStreamSynchronize(stream);
+                if (herr != hipSuccess) {
+                    if (err) *err = std::string("hipStreamSynchronize failed after PDD GPU init: ") + hipGetErrorString(herr);
+                    return false;
+                }
             }
         }
     }
@@ -1113,7 +1160,8 @@ bool H3NonBlockModules::forward_final_layer_fused_unpatchify(
     hipStream_t stream,
     std::string* err,
     const int32_t* d_vid_mod_row_opt,
-    const int32_t* d_aud_mod_row_opt) const
+    const int32_t* d_aud_mod_row_opt,
+    hipStream_t audio_stream_opt) const
 {
     if (!x_bf16 || !precomp_final_adaln_bf16 || !final_norm_w_) {
         if (err) *err = "Invalid arguments in forward_final_layer_fused_unpatchify";
@@ -1121,20 +1169,92 @@ bool H3NonBlockModules::forward_final_layer_fused_unpatchify(
     }
     const int32_t hidden = dims_.hidden_size;
     const int32_t v_len = video_seg.stop - video_seg.start;
-    if (v_len > 0 && out_video_vpred_f32) {
+    const bool do_video = (v_len > 0 && out_video_vpred_f32 != nullptr);
+    int32_t a_len = 0;
+    bool do_audio = false;
+    if (audio_seg_opt && out_audio_vpred_f32_opt && aud_t > 0 && final_audio_w_) {
+        a_len = audio_seg_opt->stop - audio_seg_opt->start;
+        do_audio = (a_len > 0);
+    }
+
+    int32_t pt = 0;
+    int32_t ph = 0;
+    int32_t pw = 0;
+    int32_t h_tok = 0;
+    int32_t w_tok = 0;
+    if (do_video) {
         if (!final_video_w_) {
             if (err) *err = "FinalLayer video_out weights not loaded";
             return false;
         }
-        const int32_t pt = dims_.patch_t;
-        const int32_t ph = dims_.patch_h;
-        const int32_t pw = dims_.patch_w;
-        const int32_t h_tok = vid_h_pad / ph;
-        const int32_t w_tok = vid_w_pad / pw;
+        pt = dims_.patch_t;
+        ph = dims_.patch_h;
+        pw = dims_.patch_w;
+        h_tok = vid_h_pad / ph;
+        w_tok = vid_w_pad / pw;
         if (h_tok <= 0 || w_tok <= 0 || vid_t <= 0 || vid_h <= 0 || vid_w <= 0) {
             if (err) *err = "Invalid video shape in forward_final_layer_fused_unpatchify";
             return false;
         }
+    }
+
+    const bool use_dual_stream =
+        (do_video && do_audio && audio_stream_opt != nullptr && audio_stream_opt != stream);
+    if (use_dual_stream) {
+        hipEvent_t ev_fork = nullptr;
+        hipEvent_t ev_join = nullptr;
+        hipError_t herr = hipEventCreateWithFlags(&ev_fork, hipEventDisableTiming);
+        if (herr != hipSuccess) {
+            if (err) *err = std::string("hipEventCreateWithFlags(ev_fork) failed: ") + hipGetErrorString(herr);
+            return false;
+        }
+        herr = hipEventCreateWithFlags(&ev_join, hipEventDisableTiming);
+        if (herr != hipSuccess) {
+            (void)hipEventDestroy(ev_fork);
+            if (err) *err = std::string("hipEventCreateWithFlags(ev_join) failed: ") + hipGetErrorString(herr);
+            return false;
+        }
+        herr = hipEventRecord(ev_fork, stream);
+        if (herr == hipSuccess) {
+            herr = hipStreamWaitEvent(audio_stream_opt, ev_fork, 0);
+        }
+        if (herr != hipSuccess) {
+            (void)hipEventDestroy(ev_fork);
+            (void)hipEventDestroy(ev_join);
+            if (err) *err = std::string("FinalLayer dual-stream fork sync failed: ") + hipGetErrorString(herr);
+            return false;
+        }
+
+        launch_final_modulate_linear_unpack_audio_v2_bf16split(
+            x_bf16, final_norm_w_, precomp_final_adaln_bf16,
+            final_audio_w_hi_, final_audio_w_lo_, final_audio_w_, final_audio_b_, out_audio_vpred_f32_opt,
+            audio_seg_opt->start, a_len, audio_seg_opt->mod_row, d_aud_mod_row_opt,
+            hidden, dims_.final_norm_eps,
+            dims_.audio_patch_dim, dims_.audio_channels, aud_t,
+            /*negate_output=*/true, audio_stream_opt);
+
+        launch_final_modulate_linear_unpatchify_video_v2_bf16split(
+            x_bf16, final_norm_w_, precomp_final_adaln_bf16,
+            final_video_w_hi_, final_video_w_lo_, final_video_w_, final_video_b_, out_video_vpred_f32,
+            video_seg.start, v_len, video_seg.mod_row, d_vid_mod_row_opt,
+            hidden, dims_.final_norm_eps,
+            dims_.video_channels, h_tok, w_tok, pt, ph, pw,
+            vid_t, vid_h, vid_w, /*negate_output=*/true, stream);
+
+        herr = hipEventRecord(ev_join, audio_stream_opt);
+        if (herr == hipSuccess) {
+            herr = hipStreamWaitEvent(stream, ev_join, 0);
+        }
+        (void)hipEventDestroy(ev_fork);
+        (void)hipEventDestroy(ev_join);
+        if (herr != hipSuccess) {
+            if (err) *err = std::string("FinalLayer dual-stream join sync failed: ") + hipGetErrorString(herr);
+            return false;
+        }
+        return true;
+    }
+
+    if (do_video) {
         launch_final_modulate_linear_unpatchify_video_v2_bf16split(
             x_bf16, final_norm_w_, precomp_final_adaln_bf16,
             final_video_w_hi_, final_video_w_lo_, final_video_w_, final_video_b_, out_video_vpred_f32,
@@ -1144,18 +1264,60 @@ bool H3NonBlockModules::forward_final_layer_fused_unpatchify(
             vid_t, vid_h, vid_w, /*negate_output=*/true, stream);
     }
 
-    if (audio_seg_opt && out_audio_vpred_f32_opt && aud_t > 0 && final_audio_w_) {
-        const int32_t a_len = audio_seg_opt->stop - audio_seg_opt->start;
-        if (a_len > 0) {
-            launch_final_modulate_linear_unpack_audio_v2_bf16split(
-                x_bf16, final_norm_w_, precomp_final_adaln_bf16,
-                final_audio_w_hi_, final_audio_w_lo_, final_audio_w_, final_audio_b_, out_audio_vpred_f32_opt,
-                audio_seg_opt->start, a_len, audio_seg_opt->mod_row, d_aud_mod_row_opt,
-                hidden, dims_.final_norm_eps,
-                dims_.audio_patch_dim, dims_.audio_channels, aud_t,
-                /*negate_output=*/true, stream);
-        }
+    if (do_audio) {
+        launch_final_modulate_linear_unpack_audio_v2_bf16split(
+            x_bf16, final_norm_w_, precomp_final_adaln_bf16,
+            final_audio_w_hi_, final_audio_w_lo_, final_audio_w_, final_audio_b_, out_audio_vpred_f32_opt,
+            audio_seg_opt->start, a_len, audio_seg_opt->mod_row, d_aud_mod_row_opt,
+            hidden, dims_.final_norm_eps,
+            dims_.audio_patch_dim, dims_.audio_channels, aud_t,
+            /*negate_output=*/true, stream);
     }
+    return true;
+}
+
+bool H3NonBlockModules::update_pdd_video_head_gpu(
+    const float* block_weights_host,
+    int32_t num_weights,
+    hipStream_t stream,
+    std::string* err)
+{
+    if (dims_.pdd_steps <= 1) {
+        return true;
+    }
+    if (!block_weights_host || num_weights != dims_.pdd_steps) {
+        if (err) *err = "Invalid block_weights length in update_pdd_video_head_gpu";
+        return false;
+    }
+    if (!pdd_video_w_bank_dev_ || !pdd_video_b_bank_dev_ || !pdd_block_weights_dev_ ||
+        !final_video_w_mut_ || !final_video_b_mut_) {
+        if (err) *err = "PDD GPU video_out bank or active slot not allocated";
+        return false;
+    }
+    const hipError_t herr = hipMemcpyAsync(
+        pdd_block_weights_dev_,
+        block_weights_host,
+        static_cast<size_t>(num_weights) * sizeof(float),
+        hipMemcpyHostToDevice,
+        stream);
+    if (herr != hipSuccess) {
+        if (err) {
+            *err = std::string("hipMemcpyAsync failed for PDD block_weights: ") + hipGetErrorString(herr);
+        }
+        return false;
+    }
+    launch_blend_pdd_video_head_f32_and_bf16split(
+        pdd_video_w_bank_dev_,
+        pdd_video_b_bank_dev_,
+        pdd_block_weights_dev_,
+        final_video_w_mut_,
+        final_video_b_mut_,
+        final_video_w_hi_mut_,
+        final_video_w_lo_mut_,
+        dims_.pdd_steps,
+        dims_.video_patch_dim,
+        dims_.hidden_size,
+        stream);
     return true;
 }
 
@@ -1176,6 +1338,11 @@ bool H3NonBlockModules::update_pdd_video_head(
     if (!final_video_w_mut_ || !final_video_b_mut_) {
         if (err) *err = "PDD active video_out device slot not allocated";
         return false;
+    }
+    if (pdd_video_w_bank_dev_ != nullptr &&
+        pdd_video_b_bank_dev_ != nullptr &&
+        pdd_block_weights_dev_ != nullptr) {
+        return update_pdd_video_head_gpu(block_weights, num_weights, stream, err);
     }
     const size_t out_dim = static_cast<size_t>(dims_.video_patch_dim);
     const size_t in_dim = static_cast<size_t>(dims_.hidden_size);
