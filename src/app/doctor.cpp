@@ -5,6 +5,9 @@
 
 #include <fcntl.h>
 #include <hip/hip_version.h>
+#if defined(XUAN_ARCH_GFX1100)
+#include <sys/resource.h>
+#endif
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -38,6 +41,7 @@ std::string trim(const std::string& s) {
     return s.substr(b, e - b);
 }
 
+#if !defined(R9700_DOCTOR_NO_MAIN)
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -192,8 +196,16 @@ SysfsGpuInfo probe_r9700_sysfs() {
         (void)read_u64_sysfs(dev / "mem_info_vram_total", vram_tot);
         (void)read_u64_sysfs(dev / "mem_info_vram_used", vram_used);
         const bool has_busy = read_u64_sysfs(dev / "gpu_busy_percent", busy);
+#if defined(XUAN_ARCH_GFX1100)
+        std::string dev_low = device;
+        std::transform(dev_low.begin(), dev_low.end(), dev_low.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool is_target_gpu = (dev_low == "0x744c");
+        if (best.found && !is_target_gpu && vram_tot <= best.vram_total_bytes) continue;
+#else
         const bool is_r9700 = (device == "0x7551");
         if (best.found && !is_r9700 && vram_tot <= best.vram_total_bytes) continue;
+#endif
 
         SysfsGpuInfo cand{true, name, device, vram_tot, vram_used, has_busy ? static_cast<int64_t>(busy) : -1};
         if (fs::exists(dev / "hwmon", ec)) {
@@ -207,15 +219,30 @@ SysfsGpuInfo probe_r9700_sysfs() {
             }
         }
         if (cand.power_cap_w > 0.0) {
+#if defined(XUAN_ARCH_GFX1100)
+            if (cand.power_cap_w >= 270.0 && cand.power_cap_w <= 300.0)
+                cand.power_profile = "sweet_spot_270_300W";
+            else if (std::fabs(cand.power_cap_w - 355.0) <= 15.0)
+                cand.power_profile = "stock_355W";
+            else if (cand.power_cap_w < 270.0)
+                cand.power_profile = "low_power";
+            else
+                cand.power_profile = "custom_high";
+#else
             if (std::fabs(cand.power_cap_w - 210.0) <= 10.0)
                 cand.power_profile = "210W_silent";
             else if (std::fabs(cand.power_cap_w - 300.0) <= 10.0)
                 cand.power_profile = "300W_stock";
             else
                 cand.power_profile = "custom";
+#endif
         }
         best = cand;
+#if defined(XUAN_ARCH_GFX1100)
+        if (is_target_gpu) break;
+#else
         if (is_r9700) break;
+#endif
     }
     return best;
 }
@@ -267,9 +294,16 @@ std::string format_power_cap_display(const SysfsGpuInfo& gpu) {
     if (gpu.power_cap_w <= 0.0) return gpu.power_profile;
     std::ostringstream os;
     os << std::fixed << std::setprecision(1) << gpu.power_cap_w << " W";
+#if defined(XUAN_ARCH_GFX1100)
+    if (gpu.power_cap_w >= 270.0 && gpu.power_cap_w <= 300.0) os << " (sweet spot 270-300W)";
+    else if (std::fabs(gpu.power_cap_w - 355.0) <= 15.0) os << " (stock 355W)";
+    else if (gpu.power_cap_w < 270.0) os << " (low power <270W)";
+    else os << " (custom >300W)";
+#else
     if (std::fabs(gpu.power_cap_w - 210.0) <= 10.0) os << " (silent wall)";
     else if (std::fabs(gpu.power_cap_w - 300.0) <= 10.0) os << " (stock)";
     else os << " (" << gpu.power_profile << ")";
+#endif
     return os.str();
 }
 
@@ -436,9 +470,246 @@ fs::path resolve_tokenizer_dir_doctor(const fs::path& models_dir, const std::str
     }
     return fs::path(r9700::default_tokenizer_dir());
 }
+#endif // !R9700_DOCTOR_NO_MAIN
 
 } // namespace
 
+#if defined(XUAN_ARCH_GFX1100)
+namespace r9700 {
+namespace doctor_gfx1100 {
+
+struct Navi31GpuClassification {
+    bool is_navi31 = false;
+    bool is_xtx_24gb = false;
+    bool is_xt_20gb = false;
+    bool block_streamer_ready = false;
+    std::string sku_name;
+    double vram_total_gib = 0.0;
+    double headless_budget_gib = 0.0;
+    double desktop_budget_gib = 0.0;
+    std::string detail;
+};
+
+struct HostMemInfo {
+    bool parsed = false;
+    uint64_t mem_total_bytes = 0;
+    uint64_t mem_available_bytes = 0;
+    double mem_total_gib = 0.0;
+    double mem_available_gib = 0.0;
+    std::string recommended_backing_mode;
+    bool hip_graph_recommended = false;
+    bool low_ram_warn = false;
+    std::string note;
+};
+
+struct MemlockEvaluation {
+    bool ok = false;
+    bool unlimited = false;
+    uint64_t soft_limit_bytes = 0;
+    uint64_t hard_limit_bytes = 0;
+    double soft_limit_gib = 0.0;
+    std::string status;
+    std::string hint;
+};
+
+struct Navi31PowerCapAdvice {
+    bool known = false;
+    double power_cap_w = 0.0;
+    std::string tier;
+    std::string display;
+    std::string advice;
+};
+
+Navi31GpuClassification classify_navi31_gpu(const std::string& device_id,
+                                            uint64_t vram_total_bytes,
+                                            const std::string& kfd_gfx_arch = "") {
+    Navi31GpuClassification out{};
+    out.vram_total_gib = static_cast<double>(vram_total_bytes) / 1073741824.0;
+
+    std::string dev_low = trim(device_id);
+    std::transform(dev_low.begin(), dev_low.end(), dev_low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::string arch_low = trim(kfd_gfx_arch);
+    std::transform(arch_low.begin(), arch_low.end(), arch_low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    const bool pci_match = (dev_low == "0x744c" || dev_low == "744c");
+    const bool arch_match = (arch_low == "gfx1100");
+    out.is_navi31 = pci_match || arch_match;
+
+    if (!out.is_navi31) {
+        out.sku_name = "non-Navi31";
+        out.block_streamer_ready = false;
+        out.detail = "Non-Navi31 GPU (expected gfx1100 / PCI 0x744c for XUAN_ARCH_GFX1100)";
+        return out;
+    }
+
+    if (out.vram_total_gib >= 23.0) {
+        out.is_xtx_24gb = true;
+        out.block_streamer_ready = true;
+        out.sku_name = "RX 7900 XTX (24GB)";
+        out.headless_budget_gib = 23.3;
+        out.desktop_budget_gib = 22.3;
+        out.detail = "BlockStreamer hybrid streaming ready (usable VRAM budget: headless ~23.3 GiB / desktop ~22.3 GiB)";
+    } else if (out.vram_total_gib >= 19.0) {
+        out.is_xt_20gb = true;
+        out.block_streamer_ready = true;
+        out.sku_name = "RX 7900 XT (20GB)";
+        out.headless_budget_gib = 19.3;
+        out.desktop_budget_gib = 18.3;
+        out.detail = "RX 7900 XT 20GB detected (vs 7900 XTX 24GB); BlockStreamer hybrid streaming requires reduced resident prefix K (usable VRAM budget: headless ~19.3 GiB / desktop ~18.3 GiB)";
+    } else {
+        out.sku_name = "Navi31 (constrained VRAM)";
+        out.block_streamer_ready = false;
+        out.detail = "Navi31 GPU detected with VRAM < 19 GiB; insufficient for H3 BlockStreamer profile";
+    }
+    return out;
+}
+
+HostMemInfo parse_meminfo_text(const std::string& meminfo_text) {
+    HostMemInfo info{};
+    std::istringstream iss(meminfo_text);
+    std::string line;
+    bool has_total = false;
+    bool has_avail = false;
+    while (std::getline(iss, line)) {
+        const size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        const std::string key = trim(line.substr(0, colon));
+        if (key != "MemTotal" && key != "MemAvailable") continue;
+        std::istringstream vss(line.substr(colon + 1));
+        uint64_t val = 0;
+        std::string unit;
+        if (!(vss >> val)) continue;
+        (void)(vss >> unit);
+        uint64_t bytes = val;
+        if (unit == "kB" || unit == "KB" || unit == "KiB") {
+            bytes = val * 1024ULL;
+        } else if (unit == "mB" || unit == "MB" || unit == "MiB") {
+            bytes = val * 1024ULL * 1024ULL;
+        } else if (unit == "gB" || unit == "GB" || unit == "GiB") {
+            bytes = val * 1024ULL * 1024ULL * 1024ULL;
+        }
+        if (key == "MemTotal") {
+            info.mem_total_bytes = bytes;
+            has_total = true;
+        } else if (key == "MemAvailable") {
+            info.mem_available_bytes = bytes;
+            has_avail = true;
+        }
+    }
+    info.parsed = has_total && (info.mem_total_bytes > 0);
+    if (!info.parsed) {
+        info.recommended_backing_mode = "ChunkedUnpinnedStaging";
+        info.hip_graph_recommended = false;
+        info.low_ram_warn = true;
+        info.note = "Unable to parse /proc/meminfo; defaulting to ChunkedUnpinnedStaging (Eager fallback)";
+        return info;
+    }
+    info.mem_total_gib = static_cast<double>(info.mem_total_bytes) / 1073741824.0;
+    info.mem_available_gib = has_avail ? (static_cast<double>(info.mem_available_bytes) / 1073741824.0) : 0.0;
+    if (info.mem_total_gib >= 48.0) {
+        info.recommended_backing_mode = "PinnedContiguousRing";
+        info.hip_graph_recommended = true;
+        info.low_ram_warn = false;
+        info.note = "Host RAM >= 48 GiB: PinnedContiguousRing + HIP Graph capture recommended";
+        if (has_avail && info.mem_available_gib < 18.0) {
+            info.low_ram_warn = true;
+            info.note += " (WARN: MemAvailable < 18 GiB, close background apps before pinning overflow blocks)";
+        }
+    } else {
+        info.recommended_backing_mode = "ChunkedUnpinnedStaging";
+        info.hip_graph_recommended = false;
+        info.low_ram_warn = true;
+        info.note = "Host RAM < 48 GiB (32 GiB class): auto ChunkedUnpinnedStaging Eager fallback (HIP Graph disabled)";
+    }
+    return info;
+}
+
+MemlockEvaluation evaluate_memlock_bytes(uint64_t soft_limit_bytes,
+                                         uint64_t hard_limit_bytes,
+                                         bool is_unlimited = false) {
+    static constexpr uint64_t kRecommendedMinMemlockBytes = 16ULL << 30; // 16 GiB
+    MemlockEvaluation ev{};
+    ev.soft_limit_bytes = soft_limit_bytes;
+    ev.hard_limit_bytes = hard_limit_bytes;
+    ev.unlimited = is_unlimited || (soft_limit_bytes == static_cast<uint64_t>(RLIM_INFINITY));
+    if (ev.unlimited) {
+        ev.ok = true;
+        ev.status = "OK";
+        ev.hint = "";
+        return ev;
+    }
+    ev.soft_limit_gib = static_cast<double>(soft_limit_bytes) / 1073741824.0;
+    if (soft_limit_bytes >= kRecommendedMinMemlockBytes) {
+        ev.ok = true;
+        ev.status = "OK";
+        ev.hint = "";
+    } else {
+        ev.ok = false;
+        ev.status = "WARN";
+        ev.hint = "RLIMIT_MEMLOCK < 16 GiB; run 'ulimit -l unlimited' or raise memlock in /etc/security/limits.conf";
+    }
+    return ev;
+}
+
+Navi31PowerCapAdvice classify_navi31_power_cap(double power_cap_w) {
+    Navi31PowerCapAdvice out{};
+    out.power_cap_w = power_cap_w;
+    if (power_cap_w <= 0.0) {
+        out.known = false;
+        out.tier = "unknown";
+        out.display = "unknown";
+        out.advice = "Power cap unavailable from hwmon sysfs (read-only check)";
+        return out;
+    }
+    out.known = true;
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(1) << power_cap_w << " W";
+    if (power_cap_w >= 270.0 && power_cap_w <= 300.0) {
+        out.tier = "sweet_spot_270_300W";
+        os << " (sweet spot 270-300W)";
+        out.advice = "Optimal 270-300 W efficiency sweet spot for RX 7900 XTX sustained inference (read-only)";
+    } else if (std::fabs(power_cap_w - 355.0) <= 15.0) {
+        out.tier = "stock_355W";
+        os << " (stock 355W)";
+        out.advice = "Stock 355 W power wall; 270-300 W sweet spot recommended for thermals/acoustics (read-only; doctor never writes sysfs)";
+    } else if (power_cap_w < 270.0) {
+        out.tier = "low_power";
+        os << " (low power <270W)";
+        out.advice = "Power cap < 270 W may throttle sustained gfx1100 WMMA clocks; 270-300 W sweet spot recommended (read-only)";
+    } else {
+        out.tier = "custom_high";
+        os << " (custom >300W)";
+        out.advice = "Custom high power cap (>300 W); 270-300 W sweet spot gives best perf/W on Navi31 (read-only)";
+    }
+    out.display = os.str();
+    return out;
+}
+
+HostMemInfo probe_proc_meminfo() {
+    std::ifstream ifs("/proc/meminfo");
+    if (!ifs.is_open()) return parse_meminfo_text("");
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    return parse_meminfo_text(ss.str());
+}
+
+MemlockEvaluation probe_process_memlock() {
+    struct rlimit rl{};
+    if (::getrlimit(RLIMIT_MEMLOCK, &rl) != 0) {
+        return evaluate_memlock_bytes(0, 0, false);
+    }
+    return evaluate_memlock_bytes(static_cast<uint64_t>(rl.rlim_cur),
+                                  static_cast<uint64_t>(rl.rlim_max),
+                                  rl.rlim_cur == RLIM_INFINITY);
+}
+
+} // namespace doctor_gfx1100
+} // namespace r9700
+#endif // XUAN_ARCH_GFX1100
+
+#if !defined(R9700_DOCTOR_NO_MAIN)
 int main(int argc, char** argv) {
     bool json_mode = false;
     fs::path models_dir = r9700::default_models_dir();
@@ -504,7 +775,26 @@ int main(int argc, char** argv) {
     const double vram_free_gib = (gpu.found && gpu.vram_total_bytes >= gpu.vram_used_bytes)
         ? (static_cast<double>(gpu.vram_total_bytes - gpu.vram_used_bytes) / 1073741824.0)
         : 0.0;
+#if defined(XUAN_ARCH_GFX1100)
+    std::string matched_kfd_arch;
+    for (const auto& kn : kfd_gpus) {
+        if (kn.gfx_arch == "gfx1100") {
+            matched_kfd_arch = kn.gfx_arch;
+            break;
+        }
+    }
+    if (matched_kfd_arch.empty() && !kfd_gpus.empty()) {
+        matched_kfd_arch = kfd_gpus.front().gfx_arch;
+    }
+    const auto navi31 = r9700::doctor_gfx1100::classify_navi31_gpu(gpu.device_id, gpu.vram_total_bytes, matched_kfd_arch);
+    const auto host_mem = r9700::doctor_gfx1100::probe_proc_meminfo();
+    const auto memlock = r9700::doctor_gfx1100::probe_process_memlock();
+    const auto power_advice = r9700::doctor_gfx1100::classify_navi31_power_cap(gpu.power_cap_w);
+    const double vram_clean_thresh_gib = navi31.is_xtx_24gb ? 22.0 : (navi31.is_xt_20gb ? 18.0 : 22.0);
+    const bool vram_low_warn = gpu.found && (vram_free_gib < vram_clean_thresh_gib);
+#else
     const bool vram_low_warn = gpu.found && (vram_free_gib < 30.5);
+#endif
     std::string comfy_service_state = run_version_cmd_cpu("systemctl", {"--user", "is-active", "comfyui-r9700-video.service"});
     if (comfy_service_state.empty()) comfy_service_state = "inactive";
     const bool comfy_active_warn = (comfy_service_state == "active");
@@ -572,7 +862,12 @@ int main(int argc, char** argv) {
 
     bool all_models_ok = true;
     for (const auto& m : models) if (!m.ok) all_models_ok = false;
+#if defined(XUAN_ARCH_GFX1100)
+    const bool any_warn = disk_warn || multi_gpu_env_warn || vram_low_warn || comfy_active_warn ||
+                          !memlock.ok || host_mem.low_ram_warn || !navi31.is_navi31;
+#else
     const bool any_warn = disk_warn || multi_gpu_env_warn || vram_low_warn || comfy_active_warn;
+#endif
     const bool overall_ok = rocm_ok && ffmpeg_ok && tok_ok && gpu.found && disk_stat_ok && all_models_ok;
 
     if (json_mode) {
@@ -618,6 +913,39 @@ int main(int argc, char** argv) {
                << "\", \"simd_count\": " << kfd_gpus[i].simd_count << "}";
         }
         js << "]},\n"
+#if defined(XUAN_ARCH_GFX1100)
+           << "  \"gfx1100_diagnostics\": {"
+           << "\"navi31\": {\"is_navi31\": " << (navi31.is_navi31 ? "true" : "false")
+           << ", \"is_xtx_24gb\": " << (navi31.is_xtx_24gb ? "true" : "false")
+           << ", \"is_xt_20gb\": " << (navi31.is_xt_20gb ? "true" : "false")
+           << ", \"sku_name\": \"" << json_escape(navi31.sku_name)
+           << "\", \"block_streamer_ready\": " << (navi31.block_streamer_ready ? "true" : "false")
+           << ", \"vram_total_gib\": " << navi31.vram_total_gib
+           << ", \"headless_budget_gib\": " << navi31.headless_budget_gib
+           << ", \"desktop_budget_gib\": " << navi31.desktop_budget_gib
+           << ", \"detail\": \"" << json_escape(navi31.detail) << "\"}, "
+           << "\"memlock\": {\"ok\": " << (memlock.ok ? "true" : "false")
+           << ", \"unlimited\": " << (memlock.unlimited ? "true" : "false")
+           << ", \"soft_limit_bytes\": " << memlock.soft_limit_bytes
+           << ", \"hard_limit_bytes\": " << memlock.hard_limit_bytes
+           << ", \"soft_limit_gib\": " << memlock.soft_limit_gib
+           << ", \"status\": \"" << json_escape(memlock.status)
+           << "\", \"hint\": \"" << json_escape(memlock.hint) << "\"}, "
+           << "\"host_memory\": {\"parsed\": " << (host_mem.parsed ? "true" : "false")
+           << ", \"mem_total_bytes\": " << host_mem.mem_total_bytes
+           << ", \"mem_available_bytes\": " << host_mem.mem_available_bytes
+           << ", \"mem_total_gib\": " << host_mem.mem_total_gib
+           << ", \"mem_available_gib\": " << host_mem.mem_available_gib
+           << ", \"recommended_backing_mode\": \"" << json_escape(host_mem.recommended_backing_mode)
+           << "\", \"hip_graph_recommended\": " << (host_mem.hip_graph_recommended ? "true" : "false")
+           << ", \"low_ram_warn\": " << (host_mem.low_ram_warn ? "true" : "false")
+           << ", \"note\": \"" << json_escape(host_mem.note) << "\"}, "
+           << "\"power_cap_advice\": {\"known\": " << (power_advice.known ? "true" : "false")
+           << ", \"power_cap_w\": " << power_advice.power_cap_w
+           << ", \"tier\": \"" << json_escape(power_advice.tier)
+           << "\", \"display\": \"" << json_escape(power_advice.display)
+           << "\", \"advice\": \"" << json_escape(power_advice.advice) << "\"}},\n"
+#endif
            << "  \"disk_root\": {\"status\": \"" << (disk_warn ? "WARN" : "OK")
            << "\", \"free_gib\": " << root_free_gib << ", \"total_gib\": " << root_total_gib << "},\n"
            << "  \"models\": [\n";
@@ -650,9 +978,36 @@ int main(int argc, char** argv) {
                       << "inject HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES= to pin R9700.\n";
         }
         if (vram_low_warn) {
+#if defined(XUAN_ARCH_GFX1100)
+            std::cout << "[WARN] Free VRAM is " << std::fixed << std::setprecision(2) << vram_free_gib
+                      << " GiB (< " << std::setprecision(1) << vram_clean_thresh_gib
+                      << " GiB clean threshold); another process or desktop compositor may be occupying VRAM.\n";
+#else
             std::cout << "[WARN] Free VRAM is " << std::fixed << std::setprecision(2) << vram_free_gib
                       << " GiB (< 30.5 GiB clean threshold); another process or service may be occupying the R9700.\n";
+#endif
         }
+#if defined(XUAN_ARCH_GFX1100)
+        std::cout << "[Navi31 / BlockStreamer] " << (navi31.is_navi31 ? "OK" : "WARN")
+                  << " | " << navi31.sku_name << " (" << gpu.device_id << ") | "
+                  << navi31.detail << "\n";
+        std::cout << "[RLIMIT_MEMLOCK] " << memlock.status << " | "
+                  << (memlock.unlimited ? std::string("unlimited")
+                                        : ([&]() {
+                                              std::ostringstream ms;
+                                              ms << std::fixed << std::setprecision(2) << memlock.soft_limit_gib << " GiB";
+                                              return ms.str();
+                                          })());
+        if (!memlock.hint.empty()) std::cout << " | " << memlock.hint;
+        std::cout << "\n";
+        std::cout << "[Host RAM] " << (host_mem.low_ram_warn ? "WARN" : "OK")
+                  << " | Total " << std::fixed << std::setprecision(2) << host_mem.mem_total_gib
+                  << " GiB, Available " << host_mem.mem_available_gib
+                  << " GiB | Mode: " << host_mem.recommended_backing_mode
+                  << (host_mem.hip_graph_recommended ? " (HIP Graph)" : " (Eager fallback)")
+                  << " | " << host_mem.note << "\n";
+        std::cout << "[Navi31 Power] " << power_advice.display << " | " << power_advice.advice << "\n";
+#endif
         if (comfy_active_warn) {
             std::cout << "[WARN] comfyui-r9700-video.service is active on R9700; stop it before running xuan.\n";
         }
@@ -669,3 +1024,4 @@ int main(int argc, char** argv) {
     }
     return overall_ok ? 0 : 1;
 }
+#endif // !R9700_DOCTOR_NO_MAIN
