@@ -116,18 +116,20 @@ bool prepare_av_noise_f32(
     size_t audio_numel,
     bool lock_audio,
     std::string* err) {
-    if (video_numel == 0 || audio_numel == 0) {
+    if (video_numel == 0 || (audio_numel == 0 && !lock_audio)) {
         return set_err(err, "prepare_av_noise_f32: video_numel and audio_numel must be > 0");
     }
-    if (!out_video_noise || !out_audio_noise) {
+    if (!out_video_noise || (audio_numel > 0 && !out_audio_noise)) {
         return set_err(err, "prepare_av_noise_f32: output pointers must not be null");
     }
     DeterministicRng rng(static_cast<uint64_t>(seed));
     rng.fill_normal_f32(out_video_noise, video_numel);
-    if (lock_audio) {
-        std::fill_n(out_audio_noise, audio_numel, 0.0f);
-    } else {
-        rng.fill_normal_f32(out_audio_noise, audio_numel);
+    if (audio_numel > 0) {
+        if (lock_audio) {
+            std::fill_n(out_audio_noise, audio_numel, 0.0f);
+        } else {
+            rng.fill_normal_f32(out_audio_noise, audio_numel);
+        }
     }
     return true;
 }
@@ -140,13 +142,14 @@ bool prepare_av_noise_f32(
     std::vector<float>& out_video_noise,
     std::vector<float>& out_audio_noise,
     std::string* err) {
-    if (video_numel == 0 || audio_numel == 0) {
+    if (video_numel == 0 || (audio_numel == 0 && !lock_audio)) {
         return set_err(err, "prepare_av_noise_f32: video_numel and audio_numel must be > 0");
     }
     out_video_noise.resize(video_numel);
     out_audio_noise.resize(audio_numel);
     return prepare_av_noise_f32(
-        seed, out_video_noise.data(), video_numel, out_audio_noise.data(), audio_numel, lock_audio, err);
+        seed, out_video_noise.data(), video_numel,
+        audio_numel > 0 ? out_audio_noise.data() : nullptr, audio_numel, lock_audio, err);
 }
 
 bool assemble_h3_cond_safetensors(

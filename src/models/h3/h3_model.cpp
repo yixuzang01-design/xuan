@@ -310,6 +310,18 @@ void H3Model::detach_controlnet() noexcept {
     ctrl_ = nullptr;
 }
 
+bool H3Model::update_pdd_video_head(
+    const float* block_weights,
+    int32_t num_weights,
+    std::string* err)
+{
+    if (!weights_loaded_) {
+        if (err) *err = "H3Model::update_pdd_video_head called before weights loaded";
+        return false;
+    }
+    return non_block_.update_pdd_video_head(block_weights, num_weights, stream_, &io_stage_, err);
+}
+
 void H3Model::release_session() noexcept {
     if (stream_ != nullptr) {
         (void)hipStreamSynchronize(stream_);
@@ -397,6 +409,7 @@ void H3Model::release_session() noexcept {
     kv_layer_bytes_ = 0;
 
     d_t_emb_all_ = nullptr;
+    d_t_emb_all_f32_ = nullptr;
     d_final_adaln_table_ = nullptr;
     d_cos_ = nullptr;
     d_sin_ = nullptr;
@@ -486,6 +499,7 @@ void H3Model::release() {
     non_block_ = H3NonBlockModules{};
     blocks_.clear();
     blocks_.shrink_to_fit();
+    model_mmap_.advise_file_dontneed();
     model_mmap_.close();
     loaded_model_path_.clear();
     applied_loras_.clear();
@@ -1015,6 +1029,9 @@ bool H3Model::load_persistent_weights(
         applied_loras_ = std::move(norm_loras);
     }
 
+    // Release 20-32 GiB safetensors pagecache once persistent weights are resident in VRAM
+    // so Stage A <-> Image DiT <-> Video DiT hotswaps keep host RAM flat with Swap == 0 B.
+    model_mmap_.advise_file_dontneed();
     return true;
 }
 
@@ -1541,11 +1558,15 @@ bool H3Model::init_session(
     const size_t ffn    = static_cast<size_t>(cfg_.ffn_size);
     const size_t hidden = static_cast<size_t>(cfg_.hidden_size);
     const size_t t_emb_bytes = align256(static_cast<size_t>(unique_t_count_) * dims.time_embed_dim * sizeof(__hip_bfloat16));
+    const size_t t_emb_f32_bytes = dims.use_adaln_curves
+        ? align256(static_cast<size_t>(unique_t_count_) * dims.time_embed_dim * sizeof(float))
+        : 0ull;
     const size_t final_adaln_bytes = align256(
         static_cast<size_t>(unique_t_count_) * dims.final_modalities * 2ull * hidden * sizeof(__hip_bfloat16));
 
     const size_t persistent_bytes =
         t_emb_bytes +                                                                              // d_t_emb_all_
+        t_emb_f32_bytes +                                                                          // d_t_emb_all_f32_
         final_adaln_bytes +                                                                        // d_final_adaln_table_
         2ull * align256(static_cast<size_t>(seq_len_) * half_rot * sizeof(float)) +                // d_cos_, d_sin_
         align256(static_cast<size_t>(std::max<int32_t>(h_static_rows, 1)) * hidden * sizeof(__hip_bfloat16)) + // d_h_static_
@@ -1611,6 +1632,14 @@ bool H3Model::init_session(
         if (err) *err = "act_arena OOM carving d_t_emb_all_";
         return false;
     }
+    d_t_emb_all_f32_ = nullptr;
+    if (t_emb_f32_bytes > 0) {
+        d_t_emb_all_f32_ = static_cast<float*>(act_arena_.alloc(t_emb_f32_bytes, 256));
+        if (!d_t_emb_all_f32_) {
+            if (err) *err = "act_arena OOM carving d_t_emb_all_f32_";
+            return false;
+        }
+    }
     const size_t after_temb_mark = act_arena_.mark();
     {
         const auto t_pre0 = std::chrono::steady_clock::now();
@@ -1626,7 +1655,7 @@ bool H3Model::init_session(
             if (err) *err = "Pinned H2D unique_t failed";
             return false;
         }
-        if (!non_block_.forward_time_embedder(blas_, d_ut, unique_t_count_, d_t_emb_all_, nullptr, te_ws, stream_, err)) {
+        if (!non_block_.forward_time_embedder(blas_, d_ut, unique_t_count_, d_t_emb_all_, d_t_emb_all_f32_, te_ws, stream_, err)) {
             return false;
         }
         if (hipStreamSynchronize(stream_) != hipSuccess) {
@@ -1638,7 +1667,7 @@ bool H3Model::init_session(
         H3AdalnPrecomputer precomp;
         precomp.set_pack_threads(12);
         if (!precomp.precompute(model_mmap_, cfg_, d_t_emb_all_, unique_t_count_,
-                                adaln_arena_, adaln_table_, stream_, err, &act_arena_)) {
+                                adaln_arena_, adaln_table_, stream_, err, &act_arena_, d_t_emb_all_f32_)) {
             return false;
         }
         act_arena_.reset(after_temb_mark);
@@ -1733,7 +1762,7 @@ bool H3Model::init_session(
     // Precompute FinalLayer AdaLN modulation table once per session
     if (!non_block_.precompute_final_adaln_table(
             blas_, d_t_emb_all_, unique_t_count_, d_final_adaln_table_,
-            mod_ws_.final_tsilu_bf16, stream_, err)) {
+            mod_ws_.final_tsilu_bf16, stream_, err, d_t_emb_all_f32_)) {
         return false;
     }
 
@@ -3034,6 +3063,9 @@ bool H3Model::run_single_step_oracle(
     auto* d_ut = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(in.num_unique_t) * sizeof(float), 256));
     d_t_emb_all_ = static_cast<__hip_bfloat16*>(
         act_arena_.alloc(static_cast<size_t>(in.num_unique_t) * dims.time_embed_dim * sizeof(__hip_bfloat16), 256));
+    d_t_emb_all_f32_ = dims.use_adaln_curves
+        ? static_cast<float*>(act_arena_.alloc(static_cast<size_t>(in.num_unique_t) * dims.time_embed_dim * sizeof(float), 256))
+        : nullptr;
     d_cos_ = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(in.seq_len) * half_rot * sizeof(float), 256));
     d_sin_ = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(in.seq_len) * half_rot * sizeof(float), 256));
     d_h_work_ = static_cast<__hip_bfloat16*>(
@@ -3046,7 +3078,8 @@ bool H3Model::run_single_step_oracle(
     d_video_in_ = static_cast<float*>(act_arena_.alloc(vid_numel * sizeof(float), 256));
     d_audio_in_ = static_cast<float*>(act_arena_.alloc(std::max<size_t>(aud_numel, 1) * sizeof(float), 256));
     d_video_rows_out_ = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(vid_tokens) * dims.video_patch_dim * sizeof(float), 256));
-    d_audio_rows_out_ = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(std::max<int32_t>(aud_tokens, 1)) * dims.audio_patch_dim * sizeof(float), 256));
+    d_audio_rows_out_ = static_cast<float*>(act_arena_.alloc(
+        static_cast<size_t>(std::max<int32_t>(aud_tokens, 1)) * std::max<int32_t>(dims.audio_patch_dim, 1) * sizeof(float), 256));
     d_video_out_ = static_cast<float*>(act_arena_.alloc(vid_numel * sizeof(float), 256));
     d_audio_out_ = static_cast<float*>(act_arena_.alloc(std::max<size_t>(aud_numel, 1) * sizeof(float), 256));
 
@@ -3064,7 +3097,7 @@ bool H3Model::run_single_step_oracle(
 
     // 1. TimeEmbedder + 50-layer AdaLN Precompute
     (void)hipMemcpyAsync(d_ut, in.unique_t, static_cast<size_t>(in.num_unique_t) * sizeof(float), hipMemcpyHostToDevice, stream_);
-    if (!non_block_.forward_time_embedder(blas_, d_ut, in.num_unique_t, d_t_emb_all_, nullptr, mod_ws_, stream_, err)) {
+    if (!non_block_.forward_time_embedder(blas_, d_ut, in.num_unique_t, d_t_emb_all_, d_t_emb_all_f32_, mod_ws_, stream_, err)) {
         return false;
     }
     (void)hipStreamSynchronize(stream_);
@@ -3075,7 +3108,7 @@ bool H3Model::run_single_step_oracle(
     H3AdalnPrecomputer precomp;
     precomp.set_pack_threads(12);
     if (!precomp.precompute(model_mmap_, cfg_, d_t_emb_all_, in.num_unique_t,
-                            adaln_arena_, adaln_table_, stream_, err, &act_arena_)) {
+                            adaln_arena_, adaln_table_, stream_, err, &act_arena_, d_t_emb_all_f32_)) {
         return false;
     }
     adaln_precomp_ms_ = precomp.last_stats().total_wall_ms;
@@ -3168,6 +3201,11 @@ bool H3Model::run_single_step_oracle(
     (void)hipMemcpy(out.h_final.data(), d_h_work_, out.h_final.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost);
 
     // 4. FinalLayer + unpatchify/unpack (-out)
+    if (in.pdd_block_weights != nullptr && in.pdd_num_weights > 0) {
+        if (!update_pdd_video_head(in.pdd_block_weights, in.pdd_num_weights, err)) {
+            return false;
+        }
+    }
     const ModSegment final_vid_seg{video_seg_desc_.start, video_seg_desc_.stop, in.idx_v};
     const ModSegment final_aud_seg{audio_seg_desc_.start, audio_seg_desc_.stop, in.idx_a};
     if (!non_block_.forward_final_layer(
@@ -3175,7 +3213,7 @@ bool H3Model::run_single_step_oracle(
             final_vid_seg, d_video_rows_out_,
             has_audio_seg_ ? &final_aud_seg : nullptr,
             has_audio_seg_ ? d_audio_rows_out_ : nullptr,
-            mod_ws_, stream_, err)) {
+            mod_ws_, stream_, err, d_t_emb_all_f32_)) {
         return false;
     }
 

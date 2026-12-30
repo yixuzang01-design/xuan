@@ -92,6 +92,7 @@ add_library(r9700_tier1_parity STATIC
     src/codecs/video_vae/video_vae_multiframe_encoder.cpp
     src/codecs/video_vae/ref_media_io.cpp
     src/codecs/qwen3vl/qwen_bpe_tokenizer.cpp
+    src/codecs/qwen3vl/h3_ref_image_packer.cpp
     src/models/h3/h3_cond_builder.cpp
     src/models/h3/h3_cond_assembler.cpp
     src/models/h3/h3_cond_io.cpp
@@ -100,12 +101,16 @@ add_library(r9700_tier1_parity STATIC
     src/models/h3/h3_full_modes_probe.cpp
     src/models/h3/h3_mode_runtime.cpp
     src/models/h3/h3_controlnet_prep.cpp
+    src/models/h3/h3_latent_relay.cpp
+    src/models/h3/h3_image_pipeline.cpp
     src/app/h3_twopass_handoff.cpp
     src/app/h3_release_manifest.cpp
     src/app/h3_parity_cli_args.cpp
     src/app/h3_twopass_orchestrator.cpp
     src/app/h3_tier1_parity_bridge.cpp
     src/app/h3_server_parity_api.cpp
+    src/app/h3_stage_manager.cpp
+    src/app/h3_multi_decode.cpp
 )
 target_include_directories(r9700_tier1_parity PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -443,6 +448,9 @@ r9700_add_hip_executable(test_audio_vae_gpu
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_codecs_cpu.cpp")
     add_executable(test_video_codecs_cpu
         src/codecs/upscaler_3d/upscaler_3d.cpp
+        src/codecs/image_vae/h3_image_vae_probe.cpp
+        src/codecs/image_vae/h3_image_vae_cpu.cpp
+        src/codecs/image_vae/h3_image_vae.cpp
         src/codecs/video_vae/video_vae.cpp
         tests/test_video_codecs_cpu.cpp
     )
@@ -703,6 +711,26 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_h3_controlnet_prep_cpu.cpp")
     target_link_libraries(test_h3_controlnet_prep_cpu PRIVATE r9700_tier1_parity)
 endif()
 
+# v0.5.1 CPU unit gates: tensor_blend, latent_relay, pdd_schedule, stage_manager & multi_decode
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_tensor_blend_cpu.cpp")
+    r9700_add_hip_executable(test_tensor_blend_cpu
+        src/kernels/tensor_blend.hip
+        tests/unit/test_tensor_blend_cpu.cpp
+    )
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_latent_relay_lock.cpp")
+    r9700_add_cpu_exe(test_latent_relay_lock tests/unit/test_latent_relay_lock.cpp)
+    target_link_libraries(test_latent_relay_lock PRIVATE r9700_tier1_parity)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_pdd_schedule.cpp")
+    r9700_add_cpu_exe(test_pdd_schedule tests/unit/test_pdd_schedule.cpp)
+    target_link_libraries(test_pdd_schedule PRIVATE r9700_tier1_parity)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_stage_manager_multi_decode_cpu.cpp")
+    r9700_add_cpu_exe(test_stage_manager_multi_decode_cpu tests/unit/test_stage_manager_multi_decode_cpu.cpp)
+    target_link_libraries(test_stage_manager_multi_decode_cpu PRIVATE r9700_tier1_parity)
+endif()
+
 # v0.4.1 Gate 2: Pure CPU 3D Cube Permutation, Sink Decoupling, ABM32 & 5-Batch Compaction Proof
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v041_cube_abm32_cpu.cpp")
     r9700_add_hip_executable(test_v041_cube_abm32_cpu
@@ -755,11 +783,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/kernels/attn_dense_wmma.hip
         src/kernels/attn_spark_wmma.hip
         src/kernels/lora_bypass.hip
+        src/kernels/tensor_blend.hip
         src/models/h3/h3_adaln_split.hip
         src/models/h3/h3_adaln_precompute.hip
         src/models/h3/h3_controlnet_gpu.hip
         src/models/h3/h3_modules.hip
         src/models/h3/h3_lora_fold.hip
+        src/codecs/image_vae/h3_image_vae.hip
         src/codecs/video_vae/video_vae.hip
         src/codecs/video_vae/video_vae_batched.hip
         src/codecs/video_vae/video_vae_attn_q8.hip
@@ -780,6 +810,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/models/h3/h3_modules.cpp
         src/models/h3/h3_adaln_precompute.cpp
         src/models/h3/h3_lora_fold.cpp
+        src/codecs/image_vae/h3_image_vae_probe.cpp
+        src/codecs/image_vae/h3_image_vae_cpu.cpp
+        src/codecs/image_vae/h3_image_vae.cpp
         src/codecs/video_vae/video_vae.cpp
         src/codecs/video_vae/video_vae_gpu.cpp
         src/codecs/video_vae/video_vae_encoder_cpu.cpp

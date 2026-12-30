@@ -722,6 +722,313 @@ def cmd_refine(args) -> int:
     return rc
 
 
+def _parse_size_wxh(spec: str) -> tuple[int, int]:
+    raw = (spec or "").strip().lower()
+    if "x" not in raw:
+        print(f"[ERROR] invalid -s/--size '{spec}' (expected WxH e.g. 1920x1088)", file=sys.stderr)
+        sys.exit(2)
+    parts = raw.split("x", 1)
+    try:
+        w = int(parts[0])
+        h = int(parts[1])
+    except ValueError:
+        print(f"[ERROR] invalid -s/--size '{spec}' (expected integer WxH)", file=sys.stderr)
+        sys.exit(2)
+    if w <= 0 or h <= 0:
+        print(f"[ERROR] -s/--size dimensions must be positive: {spec}", file=sys.stderr)
+        sys.exit(2)
+    return w, h
+
+
+def _resolve_spec_with_colon_suffix(raw: str, flag_name: str, mode: str) -> str:
+    """Resolve a file path that may carry trailing :suffix tokens (e.g. mask.png:16 or seg1.latent:7:tail)."""
+    if not raw or not raw.strip():
+        print(f"[ERROR] {flag_name} received an empty specification", file=sys.stderr)
+        sys.exit(2)
+    s = raw.strip()
+    suffix_tokens: list[str] = []
+    head = s
+    while ":" in head:
+        cand_head, tok = head.rsplit(":", 1)
+        if not cand_head:
+            break
+        low = tok.lower()
+        matched = False
+        if mode == "mask":
+            if low.startswith("feather="):
+                try:
+                    int(low.split("=", 1)[1])
+                    matched = True
+                except ValueError:
+                    matched = False
+            else:
+                try:
+                    int(low)
+                    matched = True
+                except ValueError:
+                    matched = False
+        elif mode == "extend":
+            if low in ("tail", "head"):
+                matched = True
+            elif low.startswith("at="):
+                try:
+                    int(low.split("=", 1)[1])
+                    matched = True
+                except ValueError:
+                    matched = False
+            else:
+                try:
+                    int(low)
+                    matched = True
+                except ValueError:
+                    matched = False
+        if not matched:
+            break
+        suffix_tokens.append(tok)
+        head = cand_head
+    resolved_path = resolve_media_file(head, flag_name)
+    if not suffix_tokens:
+        return resolved_path
+    suffix_tokens.reverse()
+    return resolved_path + ":" + ":".join(suffix_tokens)
+
+
+def _wrap_and_exec_gpu_cli(
+    cli: list[str],
+    *,
+    label: str,
+    out_label: str,
+    plan_only: bool = False,
+    no_systemd_run: bool = False,
+    dry_run: bool = False,
+    stop_comfyui: bool = False,
+) -> int:
+    if plan_only:
+        plan_cli = cli + ["--plan-only", "--json"]
+        env = os.environ.copy()
+        env["HIP_VISIBLE_DEVICES"] = ""
+        env["ROCR_VISIBLE_DEVICES"] = ""
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        print("+", " ".join(plan_cli), flush=True)
+        if dry_run:
+            return 0
+        return subprocess.call(plan_cli, env=env)
+
+    full_cmd = cli
+    if not no_systemd_run:
+        full_cmd = [
+            "systemd-run", "--user", "--wait", "--pipe", "--collect",
+            f"--working-directory={WORKSPACE_ROOT}",
+            "-E", "HIP_VISIBLE_DEVICES=0",
+            "-E", "ROCR_VISIBLE_DEVICES=0",
+            "-E", "CUDA_VISIBLE_DEVICES=",
+        ] + cli
+
+    print("+", " ".join(full_cmd), flush=True)
+    if dry_run:
+        return 0
+
+    check_gpu_clean(auto_stop_comfy=stop_comfyui)
+    t0 = time.monotonic()
+    rc = subprocess.call(full_cmd)
+    dt = time.monotonic() - t0
+    print(f"[xuan-prod] {label} finished exit={rc} wall={dt:.2f}s out={out_label}", flush=True)
+    return rc
+
+
+def cmd_image(args) -> int:
+    # Validate --ref count (<= 3) and --canvas/--mask pairing.
+    flat_refs: list[str] = []
+    for item in (args.ref or []):
+        if isinstance(item, list):
+            flat_refs.extend(item)
+        else:
+            flat_refs.append(item)
+    if len(flat_refs) > 3:
+        print(f"[ERROR] xuan-prod image supports at most 3 --ref images (got {len(flat_refs)})", file=sys.stderr)
+        return 2
+    if bool(args.canvas) != bool(args.mask):
+        print("[ERROR] --canvas and --mask must be provided together as a pair", file=sys.stderr)
+        return 2
+    if args.denoise is not None and not (0.0 < args.denoise <= 1.0):
+        print(f"[ERROR] --denoise must be in (0, 1], got {args.denoise}", file=sys.stderr)
+        return 2
+
+    width, height = _parse_size_wxh(args.size)
+    cfg = load_presets()
+
+    prompt_val = args.prompt
+    if os.path.isfile(prompt_val) and not prompt_val.startswith("@"):
+        prompt_val = "@" + os.path.abspath(prompt_val)
+
+    out_path = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+
+    cli = [
+        XUAN_CLI,
+        "--mode", "h3_image",
+        "--models-dir", cfg["models_dir"],
+        "--tokenizer-dir", cfg["tokenizer_dir"],
+        "--prompt", prompt_val,
+        "--width", str(width),
+        "--height", str(height),
+        "--steps", str(args.steps),
+        "--cfg", str(args.cfg),
+        "--seed", str(args.seed),
+        "--out", out_path,
+    ]
+    if args.negative:
+        cli += ["--negative-prompt", args.negative]
+    for rimg in flat_refs:
+        cli += ["--ref", resolve_media_file(rimg, "--ref")]
+    if args.canvas and args.mask:
+        cli += ["--canvas", resolve_media_file(args.canvas, "--canvas")]
+        cli += ["--mask", _resolve_spec_with_colon_suffix(args.mask, "--mask", "mask")]
+    if args.denoise is not None:
+        cli += ["--denoise", str(args.denoise)]
+    if args.dynamic_shift:
+        cli += ["--dynamic-shift"]
+    if args.prompt_cache_dir:
+        cli += ["--prompt-cache-dir", os.path.abspath(args.prompt_cache_dir)]
+    if args.no_prompt_cache:
+        cli += ["--no-prompt-cache"]
+    if args.save_latent is not None:
+        cli += ["--save-latent", "auto" if args.save_latent == "auto" else os.path.abspath(args.save_latent)]
+
+    return _wrap_and_exec_gpu_cli(
+        cli,
+        label="image",
+        out_label=out_path,
+        plan_only=args.plan_only,
+        no_systemd_run=args.no_systemd_run,
+        dry_run=args.dry_run,
+        stop_comfyui=args.stop_comfyui,
+    )
+
+
+def cmd_extend(args) -> int:
+    cfg = load_presets()
+    p = cfg["presets"][args.preset]
+    extend_spec = _resolve_spec_with_colon_suffix(args.from_spec, "--from", "extend")
+
+    mode = args.mode or p["mode"]
+    width = args.width or p["width"]
+    height = args.height or p["height"]
+    raw_frames = args.frames or p["frames"]
+    frames = snap_frames(raw_frames)
+    if frames != raw_frames:
+        print(f"[xuan-prod] snapped frames {raw_frames} -> {frames} (5+17k rule)", flush=True)
+
+    steps = args.steps if args.steps is not None else p["steps"]
+    dense_steps = args.dense_steps if args.dense_steps is not None else p["dense_steps"]
+    shift_v = args.shift_v if args.shift_v is not None else p["shift_v"]
+    shift_a = args.shift_a if args.shift_a is not None else p["shift_a"]
+    cfg_scale = args.cfg if args.cfg is not None else p["cfg"]
+    spark_topk = args.spark_topk if args.spark_topk is not None else p["spark_topk"]
+    vae_mode = args.video_vae_mode or cfg.get("default_video_vae_mode", "int8")
+
+    prompt_val = args.prompt
+    if os.path.isfile(prompt_val) and not prompt_val.startswith("@"):
+        prompt_val = "@" + os.path.abspath(prompt_val)
+
+    decode_mode = args.decode
+    out_path = None
+    if args.out:
+        out_path = os.path.abspath(args.out)
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    elif decode_mode != "off":
+        if args.save_latent and args.save_latent != "auto":
+            stem = os.path.splitext(os.path.abspath(args.save_latent))[0]
+            out_path = stem + ".mp4"
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        else:
+            print("[ERROR] xuan-prod extend requires -o/--out unless --decode off is specified", file=sys.stderr)
+            return 2
+
+    cli = [
+        XUAN_CLI, "render",
+        "--mode", mode,
+        "--models-dir", cfg["models_dir"],
+        "--tokenizer-dir", cfg["tokenizer_dir"],
+        "--extend", extend_spec,
+        "--prompt", prompt_val,
+        "--width", str(width), "--height", str(height),
+        "--frames", str(frames),
+        "--steps", str(steps),
+        "--dense-steps", str(dense_steps),
+        "--cfg", str(cfg_scale),
+        "--shift-v", str(shift_v),
+        "--shift-a", str(shift_a),
+        "--spark-topk", str(spark_topk),
+        "--seed", str(args.seed),
+        "--video-vae-mode", vae_mode,
+    ]
+    if args.negative:
+        cli += ["--negative-prompt", args.negative]
+    if args.save_latent is not None:
+        if args.save_latent == "auto":
+            cli += ["--save-latent", "auto"]
+        else:
+            sl_abs = os.path.abspath(args.save_latent)
+            os.makedirs(os.path.dirname(sl_abs), exist_ok=True)
+            cli += ["--save-latent", sl_abs]
+    if decode_mode is not None:
+        cli += ["--decode", decode_mode]
+    if out_path:
+        cli += ["--out", out_path]
+    if args.prompt_cache_dir:
+        cli += ["--prompt-cache-dir", os.path.abspath(args.prompt_cache_dir)]
+    if args.no_prompt_cache:
+        cli += ["--no-prompt-cache"]
+
+    out_label = out_path if out_path else (os.path.abspath(args.save_latent) if args.save_latent and args.save_latent != "auto" else "<latent-only>")
+    return _wrap_and_exec_gpu_cli(
+        cli,
+        label="extend",
+        out_label=out_label,
+        plan_only=args.plan_only,
+        no_systemd_run=args.no_systemd_run,
+        dry_run=args.dry_run,
+        stop_comfyui=args.stop_comfyui,
+    )
+
+
+def cmd_decode(args) -> int:
+    cfg = load_presets()
+    if not args.segments:
+        print("[ERROR] xuan-prod decode requires at least one .latent segment path", file=sys.stderr)
+        return 2
+    if args.temporal_chunk_latents is not None and not (1 <= args.temporal_chunk_latents <= 17):
+        print("[ERROR] --temporal-chunk-latents must be in [1, 17]", file=sys.stderr)
+        return 2
+
+    resolved_segs = [resolve_media_file(s, "segment") for s in args.segments]
+    out_path = os.path.abspath(args.out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    vae_mode = args.video_vae_mode or cfg.get("default_video_vae_mode", "int8")
+
+    cli = [XUAN_CLI, "decode"] + resolved_segs + [
+        "-o", out_path,
+        "--models-dir", cfg["models_dir"],
+        "--video-vae-mode", vae_mode,
+    ]
+    if args.fps is not None:
+        cli += ["--fps", str(args.fps)]
+    if args.temporal_chunk_latents is not None:
+        cli += ["--temporal-chunk-latents", str(args.temporal_chunk_latents)]
+
+    return _wrap_and_exec_gpu_cli(
+        cli,
+        label="decode",
+        out_label=out_path,
+        plan_only=False,
+        no_systemd_run=args.no_systemd_run,
+        dry_run=args.dry_run,
+        stop_comfyui=args.stop_comfyui,
+    )
+
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="xuan-prod", description="xuan R9700 frozen production runner")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -879,6 +1186,67 @@ def main() -> int:
     refp.add_argument("--plan-only", action="store_true", help="Pure-CPU dry validation via h3_cli --plan-only --json")
     refp.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
     refp.set_defaults(func=cmd_refine)
+
+    imgp = sub.add_parser("image", help="Generate/edit still image via H3-Image 6-step PDD (--ref, --canvas/--mask)")
+    imgp.add_argument("-p", "--prompt", required=True, help="Prompt text or path to .txt file")
+    imgp.add_argument("-o", "--out", default="h3_image_out.png", help="Output .png path (default: h3_image_out.png)")
+    imgp.add_argument("-s", "--size", default="1920x1088", help="Target resolution WxH (default: 1920x1088)")
+    imgp.add_argument("--steps", type=int, default=6, help="PDD diffusion steps (default: 6)")
+    imgp.add_argument("--cfg", type=float, default=1.0, help="Classifier-free guidance scale (default: 1.0)")
+    imgp.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    imgp.add_argument("--ref", action="append", nargs="+", help="Reference image path(s), up to 3 (<Picture 1..3>)")
+    imgp.add_argument("--canvas", help="Base canvas image for masked inpainting (requires --mask)")
+    imgp.add_argument("--mask", help="Inpaint mask path[:feather_px] (requires --canvas)")
+    imgp.add_argument("--denoise", type=float, help="Inpaint denoise strength in (0, 1] (e.g. 0.85)")
+    imgp.add_argument("--negative", "--negative-prompt", dest="negative", default="", help="Optional negative prompt")
+    imgp.add_argument("--dynamic-shift", action="store_true", help="Enable resolution-adaptive Flow Shift")
+    imgp.add_argument("--prompt-cache-dir", help="Prompt cache directory for Qwen3-VL reuse")
+    imgp.add_argument("--no-prompt-cache", action="store_true", help="Disable Qwen3-VL prompt cache")
+    imgp.add_argument("--save-latent", nargs="?", const="auto", default=None, help="Optional path or 'auto' to save image latent")
+    imgp.add_argument("--stop-comfyui", action="store_true", help="Stop comfyui-r9700-video.service automatically if active")
+    imgp.add_argument("--no-systemd-run", action="store_true", help="Invoke xuan-cli directly without systemd-run wrapper")
+    imgp.add_argument("--plan-only", action="store_true", help="Pure-CPU dry validation via h3_cli --plan-only --json")
+    imgp.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
+    imgp.set_defaults(func=cmd_image)
+
+    extp = sub.add_parser("extend", help="Extend video in latent space from a prior .latent segment (Route B relay)")
+    extp.add_argument("--from", dest="from_spec", required=True, help="Prior segment spec: seg1.latent[:K_lat][:at=idx][:tail|:head]")
+    extp.add_argument("-p", "--prompt", required=True, help="Prompt text or path to .txt file")
+    extp.add_argument("--save-latent", nargs="?", const="auto", default=None, help="Save extended segment .latent path (or 'auto')")
+    extp.add_argument("--decode", choices=["on", "off"], default=None, help="Toggle immediate VAE decode ('off' for latent-only relay)")
+    extp.add_argument("-o", "--out", help="Output .mp4 path (optional when --decode off)")
+    extp.add_argument("--preset", default="hd", choices=["literary", "hd", "hd-highres", "combat", "combat-cn", "t2va", "fl2va", "rv2v", "lipsync"], help="Base production preset (default: hd)")
+    extp.add_argument("--mode", choices=["t2va", "ref2va", "fl2va", "rv2v"])
+    extp.add_argument("--width", type=int)
+    extp.add_argument("--height", type=int)
+    extp.add_argument("--frames", type=int, help="Auto-snapped to 5+17k")
+    extp.add_argument("--seed", type=int, default=42)
+    extp.add_argument("--steps", type=int)
+    extp.add_argument("--dense-steps", type=int)
+    extp.add_argument("--cfg", type=float)
+    extp.add_argument("--shift-v", type=float)
+    extp.add_argument("--shift-a", type=float)
+    extp.add_argument("--spark-topk", type=float)
+    extp.add_argument("--negative", "--negative-prompt", dest="negative", default="")
+    extp.add_argument("--video-vae-mode", choices=["fp16", "int8"])
+    extp.add_argument("--prompt-cache-dir", help="Prompt cache directory for Qwen3-VL reuse")
+    extp.add_argument("--no-prompt-cache", action="store_true", help="Disable Qwen3-VL prompt cache")
+    extp.add_argument("--stop-comfyui", action="store_true", help="Stop comfyui-r9700-video.service automatically if active")
+    extp.add_argument("--no-systemd-run", action="store_true", help="Invoke xuan-cli directly without systemd-run wrapper")
+    extp.add_argument("--plan-only", action="store_true", help="Pure-CPU dry validation via h3_cli --plan-only --json")
+    extp.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
+    extp.set_defaults(func=cmd_extend)
+
+    decp = sub.add_parser("decode", help="Stream-stitch and decode one or more .latent segments into a single MP4")
+    decp.add_argument("segments", nargs="+", help="Ordered .latent segment path(s) to stitch and decode")
+    decp.add_argument("-o", "--out", required=True, help="Output .mp4 path")
+    decp.add_argument("--video-vae-mode", choices=["fp16", "int8"])
+    decp.add_argument("--fps", type=int, help="Optional FPS override")
+    decp.add_argument("--temporal-chunk-latents", type=int, help="Causal temporal tile cap in [1, 17] (default: 17)")
+    decp.add_argument("--stop-comfyui", action="store_true", help="Stop comfyui-r9700-video.service automatically if active")
+    decp.add_argument("--no-systemd-run", action="store_true", help="Invoke xuan-cli directly without systemd-run wrapper")
+    decp.add_argument("--dry-run", action="store_true", help="Print resolved command without executing")
+    decp.set_defaults(func=cmd_decode)
 
     args = ap.parse_args()
     return args.func(args)

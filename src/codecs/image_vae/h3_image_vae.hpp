@@ -1,4 +1,5 @@
 #pragma once
+#include "h3/image_pipeline_spec.hpp"
 #include "r9700/bf16_gemm.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/types.hpp"
@@ -189,6 +190,40 @@ struct ImageVitDeviceLayerBindings {
     const __hip_bfloat16* scale2 = nullptr;       // [D]
 };
 
+struct ImageNormDeviceDesc {
+    const float* weight = nullptr; // [C]
+    const float* bias = nullptr;   // [C]
+    int32_t dim = 0;
+    int32_t num_groups = 32;
+    float eps = 1e-5f;
+};
+
+struct ImageConvDeviceDesc {
+    const __hip_bfloat16* weight_2d = nullptr; // [Co, Ci * kh * kw] active t = kt - 1 slice
+    const float* bias = nullptr;               // [Co] (nullable)
+    int32_t in_channels = 0;
+    int32_t out_channels = 0;
+    int32_t k_h = 1;
+    int32_t k_w = 1;
+    int32_t stride_h = 1;
+    int32_t stride_w = 1;
+};
+
+struct ImageEncoderResBlockDeviceDesc {
+    ImageNormDeviceDesc norm1;
+    ImageConvDeviceDesc conv1;
+    ImageNormDeviceDesc norm2;
+    ImageConvDeviceDesc conv2;
+    bool has_nin_shortcut = false;
+    ImageConvDeviceDesc nin_shortcut;
+};
+
+struct ImageEncoderDownLevelDeviceDesc {
+    std::vector<ImageEncoderResBlockDeviceDesc> blocks;
+    bool has_downsample = false;
+    ImageConvDeviceDesc downsample_conv;
+};
+
 // Pure CPU helpers for 2D RoPE, tile splitting, and linear feather blending
 TileAxisPlan split_spatial_tiles_1d(
     int32_t input_len,
@@ -222,6 +257,29 @@ void finalize_chw_to_rgb24_cpu(
     int32_t height,
     int32_t width,
     bool apply_imagenet_denorm = false);
+
+// Pixel-space 100% bit-exact unmasked region lock composite for RGB24 HWC [H, W, 3].
+// Rules:
+//   - mask_px_hw[y*W+x] <= 0.0f => exact 3-byte copy from canvas_rgb24 (protected_mae == 0.0, protected_max_abs_diff == 0)
+//   - mask_px_hw[y*W+x] >= 1.0f => exact 3-byte copy from decoded_rgb24
+//   - 0.0f < m < 1.0f           => std::clamp(std::lround(m * dec + (1 - m) * can), 0L, 255L)
+bool composite_masked_rgb24_exact(
+    const uint8_t* decoded_rgb24,
+    const uint8_t* canvas_rgb24,
+    const float* mask_px_hw,
+    int32_t height,
+    int32_t width,
+    uint8_t* out_rgb24,
+    r9700::models::h3::H3MaskCompositeMetrics* out_metrics = nullptr);
+
+bool composite_masked_rgb24_exact(
+    const uint8_t* decoded_rgb24,
+    const uint8_t* canvas_rgb24,
+    const float* mask_px_hw,
+    int32_t height,
+    int32_t width,
+    std::vector<uint8_t>& out_rgb24,
+    r9700::models::h3::H3MaskCompositeMetrics* out_metrics = nullptr);
 
 namespace kernels {
 
@@ -391,6 +449,55 @@ void launch_finalize_imagenet_to_rgb24(
     int32_t width,
     hipStream_t stream);
 
+// Optional GPU launcher for bit-exact pixel-space RGB24 mask composite.
+void launch_composite_masked_rgb24_exact(
+    const uint8_t* decoded_rgb24,
+    const uint8_t* canvas_rgb24,
+    const float* mask_px_hw,
+    uint8_t* out_rgb24,
+    int32_t height,
+    int32_t width,
+    hipStream_t stream);
+
+// GroupNorm + SiLU over CHW FP32 [C, H, W] using Wave32 DPP/permlane reduction (zero ds_bpermute).
+void launch_groupnorm_silu_chw_f32(
+    const float* x_chw,
+    const float* weight,
+    const float* bias,
+    float* y_chw,
+    int32_t C,
+    int32_t H,
+    int32_t W,
+    int32_t num_groups,
+    float eps,
+    hipStream_t stream);
+
+// Reflect-padded 2D im2col from FP32 CHW [Ci, H, W] -> BF16 [Ci * k_h * k_w, Oh * Ow] for GEMM W[Co, K] @ col[K, M].
+void launch_im2col_reflect_chw_f32_to_bf16(
+    const float* x_chw,
+    __hip_bfloat16* col_km_bf16,
+    int32_t Ci,
+    int32_t H,
+    int32_t W,
+    int32_t k_h,
+    int32_t k_w,
+    int32_t stride_h,
+    int32_t stride_w,
+    int32_t pad_top,
+    int32_t pad_left,
+    int32_t Oh,
+    int32_t Ow,
+    hipStream_t stream);
+
+// In-place CHW FP32 bias + optional residual add: y[c, p] += (bias ? bias[c] : 0) + (res ? res[c, p] : 0).
+void launch_add_bias_residual_chw_f32(
+    float* y_chw,
+    const float* bias_f32,
+    const float* residual_chw,
+    int32_t C,
+    int32_t HW,
+    hipStream_t stream);
+
 } // namespace kernels
 
 class H3ImageVAE {
@@ -464,6 +571,65 @@ public:
         bool enable_tiling = true,
         std::string* err = nullptr) const;
 
+    // Estimate VRAM required for tiled single-image GPU encoding (< 0.5 GiB for 256px tiles).
+    H3ImageVaeVramBudget estimate_encoder_vram_budget(
+        int32_t max_tile_h = 256,
+        int32_t max_tile_w = 256) const;
+
+    // Stage active 2D (t = k_t - 1) encoder weights and bounded tiled conv workspace into VmmPool.
+    bool stage_encoder_to_vmm(
+        VmmPool& pool,
+        int32_t max_tile_h = 256,
+        int32_t max_tile_w = 256,
+        hipStream_t stream = nullptr,
+        std::string* err = nullptr);
+
+    void release_encoder_gpu(VmmPool* pool = nullptr);
+    bool is_encoder_gpu_staged() const { return enc_gpu_staged_; }
+
+    // Pure native gfx1201 tiled GPU single-image encoder numerically aligned with encode_cpu.
+    // Input: float32 CHW [3, H, W] in [-1, 1] (or [0, 1] if input_in_zero_one == true).
+    bool encode_gpu(
+        const float* image_chw,
+        int32_t height,
+        int32_t width,
+        std::vector<float>& out_latents_nchw,
+        bool input_in_zero_one = false,
+        bool sample_posterior = false,
+        const float* custom_noise_nchw = nullptr,
+        bool enable_tiling = true,
+        hipStream_t stream = nullptr,
+        std::string* err = nullptr);
+
+    // High-efficiency single-image RGB24 HWC [H, W, 3] encoder entrypoint:
+    // Uses staged GPU tiled encoder (or transiently stages into `pool` if non-null and decoder is not staged);
+    // falls back to multithreaded tiled CPU encoder aligned with encode_cpu.
+    bool encode_rgb24_auto(
+        const uint8_t* rgb24_hwc,
+        int32_t height,
+        int32_t width,
+        std::vector<float>& out_latents_nchw,
+        VmmPool* pool = nullptr,
+        hipStream_t stream = nullptr,
+        bool sample_posterior = false,
+        const float* custom_noise_nchw = nullptr,
+        bool enable_tiling = true,
+        std::string* err = nullptr);
+
+    // High-efficiency single-image float32 CHW [3, H, W] encoder entrypoint (auto GPU / multithreaded CPU).
+    bool encode_chw_auto(
+        const float* image_chw,
+        int32_t height,
+        int32_t width,
+        std::vector<float>& out_latents_nchw,
+        bool input_in_zero_one = false,
+        VmmPool* pool = nullptr,
+        hipStream_t stream = nullptr,
+        bool sample_posterior = false,
+        const float* custom_noise_nchw = nullptr,
+        bool enable_tiling = true,
+        std::string* err = nullptr);
+
     const H3ImageVaeConfig& config() const { return cfg_; }
     const ImageConvHostDesc& post_quant_conv() const { return post_quant_conv_; }
     const ImageConvHostDesc& quant_conv() const { return quant_conv_; }
@@ -502,6 +668,33 @@ private:
         float* d_tile_raw_chw,
         hipStream_t stream,
         std::string* err);
+
+    bool encode_single_tile_moments_gpu(
+        const float* norm_img_chw,
+        int32_t tile_h,
+        int32_t tile_w,
+        std::vector<float>& out_moments_chw,
+        hipStream_t stream,
+        std::string* err);
+
+    bool encode_single_tile_moments_cpu_mt(
+        const float* norm_img_chw,
+        int32_t tile_h,
+        int32_t tile_w,
+        std::vector<float>& out_moments_chw,
+        int32_t num_threads,
+        std::string* err) const;
+
+    bool encode_chw_cpu_mt(
+        const float* image_chw,
+        int32_t height,
+        int32_t width,
+        std::vector<float>& out_latents_nchw,
+        bool input_in_zero_one,
+        bool sample_posterior,
+        const float* custom_noise_nchw,
+        bool enable_tiling,
+        std::string* err) const;
 
     SafetensorsMmap mmap_;
     H3ImageVaeConfig cfg_{};
@@ -573,6 +766,22 @@ private:
     float* d_canvas_ = nullptr;
     float* d_out_chw_01_ = nullptr;
     uint8_t* d_out_rgb24_ = nullptr;
+
+    // Staged GPU encoder state (bounded tiled workspace inside VmmPool)
+    bool enc_gpu_staged_ = false;
+    int32_t staged_enc_tile_h_ = 0;
+    int32_t staged_enc_tile_w_ = 0;
+    ImageConvDeviceDesc d_enc_conv_in_{};
+    std::vector<ImageEncoderDownLevelDeviceDesc> d_enc_levels_;
+    ImageNormDeviceDesc d_enc_norm_out_{};
+    ImageConvDeviceDesc d_enc_conv_out_{};
+    ImageConvDeviceDesc d_enc_quant_conv_{};
+    float* d_enc_h_ = nullptr;
+    float* d_enc_r_ = nullptr;
+    float* d_enc_tmp_ = nullptr;
+    __hip_bfloat16* d_enc_col_bf16_ = nullptr;
+    size_t d_enc_feat_elems_ = 0;
+    size_t d_enc_col_elems_ = 0;
 };
 
 } // namespace r9700::image_vae

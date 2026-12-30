@@ -160,6 +160,14 @@ struct ParityCliRequest {
     std::string color_anchor_latent_path; // Cross-shot latent low-freq mean/std soft anchor (beta=0.25)
     float color_anchor_beta = 0.25f;
 
+    // v0.5.1 Route B lossless .latent v2 continuation & H3-Image full suite
+    std::string extend_spec;              // --extend <seg.latent[:K_lat][:at=idx][:tail|:head]>
+    bool decode_enabled = true;           // --decode on|off (false skips Stage D)
+    std::string canvas_path;              // --canvas <path> for H3-Image masked inpainting
+    std::string mask_path;                // --mask <path[:feather=px]>
+    int32_t mask_feather_px = 16;
+    bool dynamic_shift = false;           // --dynamic-shift for H3-Image 6-step PDD
+
     // Explicit flag tracking so user-supplied flags always override --fast-master / --cube-sparse defaults
     bool steps_explicit = false;
     bool pass2_steps_explicit = false;
@@ -171,6 +179,7 @@ struct ParityCliRequest {
     bool cube_sparse_explicit = false;
     bool cube_keep_explicit = false;
     bool sink_decouple_explicit = false;
+    bool cfg_explicit = false;
 
     bool plan_only = false;
     bool dry_run = false;

@@ -788,10 +788,17 @@ private:
         const std::string body = raw.substr(header_end + 4, content_len);
 
         if (method == "GET" && clean == "/health") {
-            send_http(fd, 200,
-                      std::string("{\"status\":\"ok\",\"mode\":\"") +
-                          (mock_worker_ ? "mock_worker" : "full_pipeline") +
-                          "\",\"single_gpu_queue\":true}");
+            std::ostringstream js;
+            js << "{\"status\":\"ok\",\"mode\":\""
+               << (mock_worker_ ? "mock_worker" : "full_pipeline")
+               << "\",\"single_gpu_queue\":true";
+#ifdef R9700_HAVE_FULL_PIPELINE
+            if (warm_ctx_) {
+                js << ",\"stage_manager\":" << warm_ctx_->stage_status_json();
+            }
+#endif
+            js << "}";
+            send_http(fd, 200, js.str());
             return;
         }
 
@@ -864,7 +871,14 @@ private:
                << ",\"gpu_busy_percent\":" << g.busy_pct
                << ",\"power_cap_w\":" << g.power_cap_w
                << ",\"power_profile\":\"" << json_escape(g.power_profile)
-               << "\",\"temp_c\":" << g.temp_c << "}}";
+               << "\",\"temp_c\":" << g.temp_c << "}";
+#ifdef R9700_HAVE_FULL_PIPELINE
+            if (warm_ctx_) {
+                js << ",\"active_dit_model\":\"" << json_escape(warm_ctx_->active_dit_model_path()) << "\""
+                   << ",\"stage_manager\":" << warm_ctx_->stage_status_json();
+            }
+#endif
+            js << "}";
             send_http(fd, 200, js.str());
             return;
         }
@@ -927,6 +941,108 @@ private:
                 fifo_.push_back(job->id);
             }
             cv_.notify_one();
+            std::unique_lock<std::mutex> lk(mu_);
+            done_cv_.wait(lk, [&] { return !running_.load() || job->status == "done" || job->status == "error"; });
+            send_http(fd, job->sync_resp.status_code, job->sync_resp.body, job->sync_resp.content_type);
+            return;
+        }
+
+        // v0.5.1 H3-Image production endpoint (serialized on single GPU FIFO queue)
+        if (method == "POST" && (clean == "/v1/image/generate" || clean == "/v1/h3/image/generate")) {
+            std::string eff_body = body;
+            if (find_top_level_json_value(eff_body, "mode") == std::string_view::npos) {
+                const size_t lb = eff_body.find('{');
+                if (lb != std::string::npos) {
+                    size_t next_non_ws = lb + 1;
+                    while (next_non_ws < eff_body.size() && std::isspace(static_cast<unsigned char>(eff_body[next_non_ws]))) {
+                        ++next_non_ws;
+                    }
+                    const bool empty_obj = (next_non_ws < eff_body.size() && eff_body[next_non_ws] == '}');
+                    eff_body.insert(lb + 1, empty_obj ? "\"mode\":\"h3_image\"" : "\"mode\":\"h3_image\",");
+                }
+            }
+            const size_t async_pos = find_top_level_json_value(eff_body, "async");
+            const bool is_async = (async_pos != std::string_view::npos && eff_body.compare(async_pos, 4, "true") == 0);
+            auto job = std::make_shared<QueuedParityJob>();
+            job->sync_waiter = !is_async;
+            job->request_json = eff_body;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                char b[32];
+                std::snprintf(b, sizeof(b), "img_%06llu", static_cast<unsigned long long>(++submit_counter_));
+                job->id = b;
+            }
+            std::string err;
+            const std::string def_out = (out_dir_ / (job->id + ".png")).string();
+            if (!prepare_job_plan(eff_body, def_out, *job, &err)) {
+                send_http(fd, 400,
+                          "{\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"" +
+                              json_escape(err) + "\"}}");
+                return;
+            }
+            size_t qpos = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                jobs_[job->id] = job;
+                fifo_.push_back(job->id);
+                qpos = fifo_.size();
+            }
+            cv_.notify_one();
+            if (is_async) {
+                send_http(fd, 200,
+                          "{\"ok\":true,\"job_id\":\"" + job->id +
+                              "\",\"status\":\"queued\",\"mode\":\"" + json_escape(job->mode) +
+                              "\",\"queue_position\":" + std::to_string(qpos) + "}");
+                return;
+            }
+            std::unique_lock<std::mutex> lk(mu_);
+            done_cv_.wait(lk, [&] { return !running_.load() || job->status == "done" || job->status == "error"; });
+            send_http(fd, job->sync_resp.status_code, job->sync_resp.body, job->sync_resp.content_type);
+            return;
+        }
+
+        // v0.5.1 Route B video continuation endpoint (serialized on single GPU FIFO queue)
+        if (method == "POST" && (clean == "/v1/video/extend" || clean == "/v1/h3/video/extend")) {
+            if (find_top_level_json_value(body, "extend") == std::string_view::npos &&
+                find_top_level_json_value(body, "extend_spec") == std::string_view::npos) {
+                send_http(fd, 400,
+                          "{\"ok\":false,\"error\":{\"code\":\"missing_extend_spec\",\"message\":\"POST /v1/video/extend requires top-level 'extend' or 'extend_spec'\"}}");
+                return;
+            }
+            const size_t async_pos = find_top_level_json_value(body, "async");
+            const bool is_async = (async_pos != std::string_view::npos && body.compare(async_pos, 4, "true") == 0);
+            auto job = std::make_shared<QueuedParityJob>();
+            job->sync_waiter = !is_async;
+            job->request_json = body;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                char b[32];
+                std::snprintf(b, sizeof(b), "ext_%06llu", static_cast<unsigned long long>(++submit_counter_));
+                job->id = b;
+            }
+            std::string err;
+            const std::string def_out = (out_dir_ / (job->id + ".mp4")).string();
+            if (!prepare_job_plan(body, def_out, *job, &err)) {
+                send_http(fd, 400,
+                          "{\"ok\":false,\"error\":{\"code\":\"invalid_request\",\"message\":\"" +
+                              json_escape(err) + "\"}}");
+                return;
+            }
+            size_t qpos = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                jobs_[job->id] = job;
+                fifo_.push_back(job->id);
+                qpos = fifo_.size();
+            }
+            cv_.notify_one();
+            if (is_async) {
+                send_http(fd, 200,
+                          "{\"ok\":true,\"job_id\":\"" + job->id +
+                              "\",\"status\":\"queued\",\"mode\":\"" + json_escape(job->mode) +
+                              "\",\"queue_position\":" + std::to_string(qpos) + "}");
+                return;
+            }
             std::unique_lock<std::mutex> lk(mu_);
             done_cv_.wait(lk, [&] { return !running_.load() || job->status == "done" || job->status == "error"; });
             send_http(fd, job->sync_resp.status_code, job->sync_resp.body, job->sync_resp.content_type);

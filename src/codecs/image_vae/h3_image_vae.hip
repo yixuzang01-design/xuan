@@ -34,6 +34,14 @@ __device__ __forceinline__ float fast_silu(float x) {
     return x / (1.0f + __expf(-x));
 }
 
+__device__ __forceinline__ void lds_barrier_gfx12() {
+#if defined(__gfx1201__) || defined(__gfx1200__)
+    asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#else
+    __syncthreads();
+#endif
+}
+
 __global__ __launch_bounds__(256)
 void k_convert_f16_to_bf16(
     const __half* __restrict__ src,
@@ -200,7 +208,7 @@ void k_rmsnorm_bf16(
     if (lane == 0) {
         lds_sq[wid] = sq;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (wid == 0) {
         float wsq = (lane < 8) ? lds_sq[lane] : 0.0f;
@@ -209,7 +217,7 @@ void k_rmsnorm_bf16(
             lds_sq[0] = rsqrtf(wsq / static_cast<float>(D) + eps);
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     float rstd = lds_sq[0];
     for (int32_t d = tid; d < D; d += 256) {
@@ -256,7 +264,7 @@ void k_layernorm_bf16(
         lds_sum[wid] = sum;
         lds_sq[wid] = sq;
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (wid == 0) {
         float ws = (lane < 8) ? lds_sum[lane] : 0.0f;
@@ -271,7 +279,7 @@ void k_layernorm_bf16(
             lds_sq[0] = rsqrtf(var + eps);
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     float mean = lds_sum[0];
     float rstd = lds_sq[0];
@@ -340,7 +348,7 @@ void k_qk_unit_rmsnorm_2d_rope_bf16(
             }
         }
     }
-    __syncthreads();
+    lds_barrier_gfx12();
 
     if (active && rot_dim > 0 && rot_dim <= 128) {
         for (int32_t p = lane; p < half_rot; p += 32) {
@@ -423,7 +431,7 @@ void k_image_vit_flash_attn_d64_wmma_bf16(
             smem_k[r][d] = kv;
             smem_vt[d][r] = vv;
         }
-        __syncthreads();
+        lds_barrier_gfx12();
 
         #pragma unroll
         for (int32_t ks = 0; ks < 2; ++ks) {
@@ -473,7 +481,7 @@ void k_image_vit_flash_attn_d64_wmma_bf16(
                 }
             }
         }
-        __syncthreads();
+        lds_barrier_gfx12();
     }
 
     if (q_row < S) {
@@ -591,28 +599,36 @@ void k_feather_blend_2d_chw_f32(
 
     float val = 0.0f;
     if (axis == 0) {
-        // Blend along Y (height): a[-blend_extent:, :] blended with b[:blend_extent, :], followed by b[blend_extent:, :]
-        if (y < blend_extent && blend_extent > 0) {
-            float wb = static_cast<float>(y) / static_cast<float>(blend_extent);
-            float wa = 1.0f - wb;
-            int32_t ay = (a_h - blend_extent) + y;
-            float va = src_a[(static_cast<int64_t>(c) * a_h + ay) * a_w + x];
-            float vb = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+        // Concatenate and feather-blend along Y (height): a[0 : a_h - ov], blend(a[-ov:], b[:ov]), b[ov:]
+        const int32_t split = a_h - blend_extent;
+        if (y < split) {
+            val = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+        } else if (y < a_h && blend_extent > 0) {
+            const int32_t by = y - split;
+            const float wb = static_cast<float>(by) / static_cast<float>(blend_extent);
+            const float wa = 1.0f - wb;
+            const float va = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+            const float vb = src_b[(static_cast<int64_t>(c) * b_h + by) * b_w + x];
             val = fmaf(va, wa, vb * wb);
         } else {
-            val = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+            const int32_t by = y - split;
+            val = src_b[(static_cast<int64_t>(c) * b_h + by) * b_w + x];
         }
     } else {
-        // Blend along X (width): a[:, -blend_extent:] blended with b[:, :blend_extent], followed by b[:, blend_extent:]
-        if (x < blend_extent && blend_extent > 0) {
-            float wb = static_cast<float>(x) / static_cast<float>(blend_extent);
-            float wa = 1.0f - wb;
-            int32_t ax = (a_w - blend_extent) + x;
-            float va = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + ax];
-            float vb = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+        // Concatenate and feather-blend along X (width): a[:, 0 : a_w - ov], blend(a[:, -ov:], b[:, :ov]), b[:, ov:]
+        const int32_t split = a_w - blend_extent;
+        if (x < split) {
+            val = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+        } else if (x < a_w && blend_extent > 0) {
+            const int32_t bx = x - split;
+            const float wb = static_cast<float>(bx) / static_cast<float>(blend_extent);
+            const float wa = 1.0f - wb;
+            const float va = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+            const float vb = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + bx];
             val = fmaf(va, wa, vb * wb);
         } else {
-            val = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+            const int32_t bx = x - split;
+            val = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + bx];
         }
     }
     dst[idx] = val;
@@ -682,6 +698,195 @@ void k_finalize_imagenet_to_rgb24(
         dst_u8[1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
         dst_u8[2] = static_cast<uint8_t>(bl * 255.0f + 0.5f);
     }
+}
+
+__device__ __forceinline__ int32_t reflect_coord_dev(int32_t idx, int32_t len) {
+    if (len <= 1) return 0;
+    while (idx < 0 || idx >= len) {
+        idx = (idx < 0) ? -idx : (2 * (len - 1) - idx);
+    }
+    return idx;
+}
+
+__global__ __launch_bounds__(256)
+void k_composite_masked_rgb24_exact(
+    const uint8_t* __restrict__ decoded_rgb24,
+    const uint8_t* __restrict__ canvas_rgb24,
+    const float* __restrict__ mask_px_hw,
+    uint8_t* __restrict__ out_rgb24,
+    int32_t height,
+    int32_t width)
+{
+    const int64_t total_px = static_cast<int64_t>(height) * width;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_px) return;
+
+    const float m = mask_px_hw[idx];
+    const int64_t off = idx * 3;
+    if (!(m > 0.0f)) {
+        // Strictly bit-exact copy of unmasked canvas pixels (protected_mae == 0.0, max_diff == 0)
+        out_rgb24[off + 0] = canvas_rgb24[off + 0];
+        out_rgb24[off + 1] = canvas_rgb24[off + 1];
+        out_rgb24[off + 2] = canvas_rgb24[off + 2];
+    } else if (m >= 1.0f) {
+        out_rgb24[off + 0] = decoded_rgb24[off + 0];
+        out_rgb24[off + 1] = decoded_rgb24[off + 1];
+        out_rgb24[off + 2] = decoded_rgb24[off + 2];
+    } else {
+        const float inv_m = 1.0f - m;
+        #pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const float dec_v = static_cast<float>(decoded_rgb24[off + c]);
+            const float can_v = static_cast<float>(canvas_rgb24[off + c]);
+            const float blended = fmaf(m, dec_v, inv_m * can_v);
+            int32_t q = static_cast<int32_t>(floorf(blended + 0.5f));
+            q = q < 0 ? 0 : (q > 255 ? 255 : q);
+            out_rgb24[off + c] = static_cast<uint8_t>(q);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_groupnorm_silu_chw_f32(
+    const float* __restrict__ x_chw,
+    const float* __restrict__ weight,
+    const float* __restrict__ bias,
+    float* __restrict__ y_chw,
+    int32_t C,
+    int32_t H,
+    int32_t W,
+    int32_t num_groups,
+    float eps)
+{
+    const int32_t g = static_cast<int32_t>(blockIdx.x);
+    if (g >= num_groups) return;
+
+    const int32_t cpg = C / num_groups;
+    const int64_t hw = static_cast<int64_t>(H) * W;
+    const int64_t gsz = static_cast<int64_t>(cpg) * hw;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t lane = tid & 31;
+    const int32_t wave = tid >> 5;
+
+    __shared__ float s_wave[8];
+    __shared__ float s_mean;
+    __shared__ float s_inv;
+
+    float local_sum = 0.0f;
+    for (int32_t c_loc = 0; c_loc < cpg; ++c_loc) {
+        const float* x_c = x_chw + static_cast<int64_t>(g * cpg + c_loc) * hw;
+        for (int64_t p = tid; p < hw; p += 256) {
+            local_sum += x_c[p];
+        }
+    }
+    float w_sum = wave32_sum(local_sum);
+    if (lane == 0) s_wave[wave] = w_sum;
+    lds_barrier_gfx12();
+
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += s_wave[i];
+        s_mean = tot / static_cast<float>(gsz);
+    }
+    lds_barrier_gfx12();
+    const float mean = s_mean;
+
+    float local_var = 0.0f;
+    for (int32_t c_loc = 0; c_loc < cpg; ++c_loc) {
+        const float* x_c = x_chw + static_cast<int64_t>(g * cpg + c_loc) * hw;
+        for (int64_t p = tid; p < hw; p += 256) {
+            const float df = x_c[p] - mean;
+            local_var = fmaf(df, df, local_var);
+        }
+    }
+    float w_var = wave32_sum(local_var);
+    if (lane == 0) s_wave[wave] = w_var;
+    lds_barrier_gfx12();
+
+    if (tid == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) tot += s_wave[i];
+        s_inv = rsqrtf(tot / static_cast<float>(gsz) + eps);
+    }
+    lds_barrier_gfx12();
+    const float inv = s_inv;
+
+    for (int32_t c_loc = 0; c_loc < cpg; ++c_loc) {
+        const int32_t ch = g * cpg + c_loc;
+        const float wc = (weight != nullptr) ? weight[ch] : 1.0f;
+        const float bc = (bias != nullptr) ? bias[ch] : 0.0f;
+        const float* x_c = x_chw + static_cast<int64_t>(ch) * hw;
+        float* y_c = y_chw + static_cast<int64_t>(ch) * hw;
+        for (int64_t p = tid; p < hw; p += 256) {
+            const float v = fmaf((x_c[p] - mean) * inv, wc, bc);
+            y_c[p] = fast_silu(v);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_im2col_reflect_chw_f32_to_bf16(
+    const float* __restrict__ x_chw,
+    __hip_bfloat16* __restrict__ col_km_bf16,
+    int32_t Ci,
+    int32_t H,
+    int32_t W,
+    int32_t k_h,
+    int32_t k_w,
+    int32_t stride_h,
+    int32_t stride_w,
+    int32_t pad_top,
+    int32_t pad_left,
+    int32_t Oh,
+    int32_t Ow)
+{
+    const int32_t ci = static_cast<int32_t>(blockIdx.y);
+    const int64_t M = static_cast<int64_t>(Oh) * Ow;
+    const int64_t m = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (ci >= Ci || m >= M) return;
+
+    const float* x_ci = x_chw + static_cast<int64_t>(ci) * H * W;
+    if (k_h == 1 && k_w == 1 && stride_h == 1 && stride_w == 1 && pad_top == 0 && pad_left == 0) {
+        col_km_bf16[static_cast<int64_t>(ci) * M + m] = __float2bfloat16(x_ci[m]);
+        return;
+    }
+
+    const int32_t oy = static_cast<int32_t>(m / Ow);
+    const int32_t ox = static_cast<int32_t>(m - static_cast<int64_t>(oy) * Ow);
+    const int32_t base_y = oy * stride_h - pad_top;
+    const int32_t base_x = ox * stride_w - pad_left;
+    const int64_t k_base = static_cast<int64_t>(ci) * k_h * k_w;
+
+    for (int32_t ky = 0; ky < k_h; ++ky) {
+        const int32_t iy = reflect_coord_dev(base_y + ky, H);
+        const float* x_row = x_ci + static_cast<int64_t>(iy) * W;
+        for (int32_t kx = 0; kx < k_w; ++kx) {
+            const int32_t ix = reflect_coord_dev(base_x + kx, W);
+            const int64_t k = k_base + static_cast<int64_t>(ky) * k_w + kx;
+            col_km_bf16[k * M + m] = __float2bfloat16(x_row[ix]);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256)
+void k_add_bias_residual_chw_f32(
+    float* __restrict__ y_chw,
+    const float* __restrict__ bias_f32,
+    const float* __restrict__ residual_chw,
+    int32_t C,
+    int32_t HW)
+{
+    const int32_t c = static_cast<int32_t>(blockIdx.y);
+    const int32_t p = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
+    if (c >= C || p >= HW) return;
+
+    const int64_t idx = static_cast<int64_t>(c) * HW + p;
+    float v = y_chw[idx];
+    if (bias_f32 != nullptr) v += bias_f32[c];
+    if (residual_chw != nullptr) v += residual_chw[idx];
+    y_chw[idx] = v;
 }
 
 } // namespace
@@ -954,6 +1159,81 @@ void launch_finalize_imagenet_to_rgb24(
     dim3 grid(static_cast<uint32_t>((total + 255) / 256));
     hipLaunchKernelGGL(k_finalize_imagenet_to_rgb24, grid, block, 0, stream,
                        raw_chw, out_chw_01, out_rgb24, batch, height, width);
+}
+
+void launch_composite_masked_rgb24_exact(
+    const uint8_t* decoded_rgb24,
+    const uint8_t* canvas_rgb24,
+    const float* mask_px_hw,
+    uint8_t* out_rgb24,
+    int32_t height,
+    int32_t width,
+    hipStream_t stream)
+{
+    const int64_t total = static_cast<int64_t>(height) * width;
+    if (total <= 0) return;
+    dim3 block(256);
+    dim3 grid(static_cast<uint32_t>((total + 255) / 256));
+    hipLaunchKernelGGL(k_composite_masked_rgb24_exact, grid, block, 0, stream,
+                       decoded_rgb24, canvas_rgb24, mask_px_hw, out_rgb24, height, width);
+}
+
+void launch_groupnorm_silu_chw_f32(
+    const float* x_chw,
+    const float* weight,
+    const float* bias,
+    float* y_chw,
+    int32_t C,
+    int32_t H,
+    int32_t W,
+    int32_t num_groups,
+    float eps,
+    hipStream_t stream)
+{
+    if (C <= 0 || H <= 0 || W <= 0 || num_groups <= 0) return;
+    dim3 block(256);
+    dim3 grid(static_cast<uint32_t>(num_groups));
+    hipLaunchKernelGGL(k_groupnorm_silu_chw_f32, grid, block, 0, stream,
+                       x_chw, weight, bias, y_chw, C, H, W, num_groups, eps);
+}
+
+void launch_im2col_reflect_chw_f32_to_bf16(
+    const float* x_chw,
+    __hip_bfloat16* col_km_bf16,
+    int32_t Ci,
+    int32_t H,
+    int32_t W,
+    int32_t k_h,
+    int32_t k_w,
+    int32_t stride_h,
+    int32_t stride_w,
+    int32_t pad_top,
+    int32_t pad_left,
+    int32_t Oh,
+    int32_t Ow,
+    hipStream_t stream)
+{
+    const int64_t M = static_cast<int64_t>(Oh) * Ow;
+    if (Ci <= 0 || M <= 0 || k_h <= 0 || k_w <= 0) return;
+    dim3 block(256);
+    dim3 grid(static_cast<uint32_t>((M + 255) / 256), static_cast<uint32_t>(Ci));
+    hipLaunchKernelGGL(k_im2col_reflect_chw_f32_to_bf16, grid, block, 0, stream,
+                       x_chw, col_km_bf16, Ci, H, W, k_h, k_w, stride_h, stride_w, pad_top, pad_left, Oh, Ow);
+}
+
+void launch_add_bias_residual_chw_f32(
+    float* y_chw,
+    const float* bias_f32,
+    const float* residual_chw,
+    int32_t C,
+    int32_t HW,
+    hipStream_t stream)
+{
+    if (C <= 0 || HW <= 0) return;
+    dim3 block(256);
+    dim3 grid(static_cast<uint32_t>((HW + 255) / 256), static_cast<uint32_t>(C));
+    hipLaunchKernelGGL(k_add_bias_residual_chw_f32, grid, block, 0, stream,
+                       y_chw, bias_f32, residual_chw, C, HW);
 }
 
 } // namespace r9700::image_vae::kernels

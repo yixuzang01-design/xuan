@@ -1,4 +1,5 @@
 #include "app/h3_server_parity_api.hpp"
+#include "models/h3/h3_latent_relay.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -525,7 +526,8 @@ bool H3ServerParityApi::validate_and_confine_http_paths(
         const fs::path base_out = fs::weakly_canonical(fs::path(cfg_.out_dir), ec);
         if (ec || base_out.empty()) return fail("failed to canonicalize server out_dir");
         if (req.out_path.empty() || req.out_path == "build/h3_out.mp4") {
-            req.out_path = (base_out / (stem + ".mp4")).string();
+            const char* ext = (req.mode == models::h3::H3GenerationMode::H3Image) ? ".png" : ".mp4";
+            req.out_path = (base_out / (stem + ext)).string();
         } else {
             if (has_dotdot_or_nul(req.out_path)) {
                 return fail("out_path rejected: path traversal ('..') or NUL is forbidden");
@@ -625,7 +627,9 @@ bool H3ServerParityApi::validate_and_confine_http_paths(
     if (!check_media(req.control_video_path, "control_video") ||
         !check_media(req.control_image_path, "control_image") ||
         !check_media(req.control_inpaint_mask_path, "control_inpaint_mask") ||
-        !check_media(req.control_source_video_path, "control_source_video")) {
+        !check_media(req.control_source_video_path, "control_source_video") ||
+        !check_media(req.canvas_path, "canvas_path") ||
+        !check_media(req.mask_path, "mask_path")) {
         return false;
     }
     if (!req.controlnet_path.empty()) {
@@ -739,8 +743,24 @@ bool H3ServerParityApi::validate_and_confine_http_paths(
     };
     if (!check_opt_artifact(req.save_cond_path, "save_cond_path", true) ||
         !check_opt_artifact(req.from_cond_path, "from_cond_path", false) ||
+        !check_opt_artifact(req.save_latent_path, "save_latent_path", true) ||
+        !check_opt_artifact(req.from_latent_path, "from_latent_path", false) ||
         !check_opt_artifact(req.color_anchor_latent_path, "color_anchor_latent_path", false)) {
         return false;
+    }
+    if (!req.extend_spec.empty()) {
+        models::h3::ExtendSliceSpec parsed_ext{};
+        std::string parse_err;
+        if (!models::h3::parse_extend_slice_spec(req.extend_spec, parsed_ext, &parse_err)) {
+            return fail("extend_spec rejected: " + parse_err);
+        }
+        const std::string raw_prefix = parsed_ext.path;
+        const std::string suffix = req.extend_spec.substr(raw_prefix.size());
+        std::string checked_path = raw_prefix;
+        if (!check_opt_artifact(checked_path, "extend_spec", false)) {
+            return false;
+        }
+        req.extend_spec = checked_path + suffix;
     }
     return true;
 }

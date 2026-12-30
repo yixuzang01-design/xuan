@@ -9,7 +9,7 @@
 
 namespace r9700::app {
 
-inline constexpr const char* kH3CliVersion = "0.5.0-rocm10";
+inline constexpr const char* kH3CliVersion = "0.5.1-rocm10";
 inline std::string default_models_dir() { return r9700::default_models_dir(); }
 
 inline constexpr uint64_t kVmmStageGranularityBytes = 2ULL * 1024ULL * 1024ULL;
@@ -31,6 +31,7 @@ enum class CliSubcommand {
     Render,
     Serve,
     Doctor,
+    Decode,
 };
 
 enum class ResolutionMode {

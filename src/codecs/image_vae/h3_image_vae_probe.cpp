@@ -94,16 +94,28 @@ static void bind_conv(ImageConvHostDesc& d, const SafetensorEntry& t, bool is_bi
 
 TileAxisPlan split_spatial_tiles_1d(int32_t input_len, int32_t tile_size, int32_t tile_overlap_min, int32_t vae_ratio) {
     TileAxisPlan plan;
-    if (input_len <= tile_size) { plan.start_idx.push_back(0); plan.tile_len.push_back(input_len); return plan; }
-    const int32_t l_total = input_len / vae_ratio, l_tile = tile_size / vae_ratio, l_ov = tile_overlap_min / vae_ratio;
-    const int32_t step = std::max(1, l_tile - l_ov);
-    const int32_t n = 1 + (l_total - l_tile + step - 1) / step;
-    plan.start_idx.resize(n);
-    plan.tile_len.assign(n, tile_size);
-    for (int32_t i = 0; i < n; ++i) plan.start_idx[i] = ((n > 1) ? ((i * (l_total - l_tile)) / (n - 1)) : 0) * vae_ratio;
-    plan.start_idx.back() = input_len - tile_size;
-    plan.overlaps.resize(n - 1);
-    for (int32_t i = 0; i + 1 < n; ++i) plan.overlaps[i] = (plan.start_idx[i] + plan.tile_len[i]) - plan.start_idx[i + 1];
+    if (tile_size >= input_len) { plan.start_idx.push_back(0); plan.tile_len.push_back(input_len); return plan; }
+    int32_t n = (input_len + tile_size - 1) / tile_size;
+    int32_t remaining = 0;
+    while (true) {
+        remaining = tile_size * n - tile_overlap_min * (n - 1) - input_len;
+        if (remaining < 0) {
+            ++n;
+        } else {
+            break;
+        }
+    }
+    plan.tile_len.assign(static_cast<size_t>(n), tile_size);
+    plan.overlaps.assign(static_cast<size_t>(n - 1), tile_overlap_min);
+    const int32_t remaining_units = (vae_ratio > 0) ? (remaining / vae_ratio) : 0;
+    for (int32_t i = 0; i < remaining_units; ++i) {
+        plan.overlaps[static_cast<size_t>(i % (n - 1))] += vae_ratio;
+    }
+    plan.start_idx.resize(static_cast<size_t>(n));
+    plan.start_idx[0] = 0;
+    for (int32_t i = 0; i < n - 1; ++i) {
+        plan.start_idx[static_cast<size_t>(i + 1)] = plan.start_idx[static_cast<size_t>(i)] + tile_size - plan.overlaps[static_cast<size_t>(i)];
+    }
     return plan;
 }
 

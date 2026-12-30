@@ -35,6 +35,9 @@ struct H3NonBlockDims {
     int32_t rope_inv_freq_len = 0;   // e.g. 16 -> half_rot = 48, rot_dim = 96
     int32_t refiner_layers = 0;      // e.g. 2
     int32_t final_modalities = 1;    // e.g. 1 (FinalLayer AdalnProj expand=2, modalities=1 -> 10752)
+    bool use_adaln_curves = false;   // true for curve-form checkpoints (adaln_t_table, no time_embedder, apply_silu=false)
+    int32_t adaln_curve_rows = 0;    // e.g. 1025 for MiniMax-H3-Image
+    int32_t pdd_steps = 1;           // e.g. 6 for MiniMax-H3-Image PDD 6-head bank
     float norm_eps = 1e-5f;
     float qk_norm_eps = 1e-5f;
     float final_norm_eps = 1e-5f;
@@ -84,6 +87,19 @@ void launch_time_sinusoid_f32(
     float* out_emb_f32,
     int32_t M,
     int32_t freq_dim,
+    hipStream_t stream);
+
+// Curve-form AdaLN table linear interpolation (matches ComfyUI MiniMaxH3Model::_time_embedding):
+//   pos = clamp(t, 0, 1) * (table_rows - 1), i0 = min(floor(pos), table_rows - 2),
+//   val = lerp(table[i0, c], table[i0 + 1, c], pos - i0).
+void launch_adaln_curve_interp_f32(
+    const float* t_f32,
+    const float* adaln_t_table_f32,
+    __hip_bfloat16* out_bf16,
+    float* out_f32_opt,
+    int32_t M,
+    int32_t table_rows,
+    int32_t embed_dim,
     hipStream_t stream);
 
 void launch_silu_inplace_f32(
@@ -780,7 +796,8 @@ public:
         float* out_audio_rows_f32_opt, // [audio_seg.stop - audio_seg.start, 32]
         const H3ModulesWorkspace& ws,
         hipStream_t stream,
-        std::string* err = nullptr) const;
+        std::string* err = nullptr,
+        const float* t_emb_f32_opt = nullptr) const;
 
     // 5a. Precompute FinalLayer AdaLN modulation table [M * final_modalities, 2 * hidden] BF16
     bool precompute_final_adaln_table(
@@ -790,7 +807,8 @@ public:
         __hip_bfloat16* out_final_adaln_bf16,
         __hip_bfloat16* scratch_tsilu_bf16,
         hipStream_t stream,
-        std::string* err = nullptr) const;
+        std::string* err = nullptr,
+        const float* t_emb_f32_opt = nullptr) const;
 
     // 3a-fused. Wave32 0-spill fused Video PatchEmbed (zero proj_f32 / patch_buf_f32 scratch)
     bool forward_video_patch_embed_fused_bf16(
@@ -842,6 +860,15 @@ public:
         const int32_t* d_vid_mod_row_opt = nullptr,
         const int32_t* d_aud_mod_row_opt = nullptr) const;
 
+    // v0.5.1 PDD 6-head video_out bank dynamic per-step blend (fixed device pointers -> HIP Graph safe).
+    // block_weights must have length == dims_.pdd_steps (block_weights[0] == 1.0f; delta weights 1..pdd_steps-1).
+    bool update_pdd_video_head(
+        const float* block_weights,
+        int32_t num_weights,
+        hipStream_t stream,
+        PinnedStagingBuffer* h2d_stage = nullptr,
+        std::string* err = nullptr);
+
     // v0.5.0 TokenRefiner 2-layer BF16 clean backup (~432 MiB) for <10 ms zero-mmap multi-LoRA switch
     bool snapshot_refiner_clean_backup(hipStream_t stream, std::string* err = nullptr);
     bool restore_refiner_clean_backup(hipStream_t stream, std::string* err = nullptr);
@@ -855,11 +882,12 @@ private:
     H3NonBlockDims dims_{};
     int32_t loaded_tensors_ = 0;
 
-    // TimeEmbedder (F32)
+    // TimeEmbedder (F32) or Curve-form adaln_t_table (F32 [adaln_curve_rows, time_embed_dim])
     const float* te_in_w_ = nullptr;
     const float* te_in_b_ = nullptr;
     const float* te_out_w_ = nullptr;
     const float* te_out_b_ = nullptr;
+    const float* adaln_t_table_ = nullptr;
 
     // ConditionProj & TokenRefiner (BF16)
     const __hip_bfloat16* cond_proj_w_ = nullptr;
@@ -883,10 +911,21 @@ private:
     const __hip_bfloat16* final_norm_w_ = nullptr;
     const __hip_bfloat16* final_adaln_w_ = nullptr;
     const __hip_bfloat16* final_adaln_b_ = nullptr;
+    const void* final_adaln_w_raw_ = nullptr;
+    DType final_adaln_w_dtype_ = DType::BF16;
+    const void* final_adaln_b_raw_ = nullptr;
+    DType final_adaln_b_dtype_ = DType::BF16;
     const float* final_video_w_ = nullptr;
     const float* final_video_b_ = nullptr;
     const __hip_bfloat16* final_video_w_hi_ = nullptr;
     const __hip_bfloat16* final_video_w_lo_ = nullptr;
+    // Mutable active 1-head device slot & host F32 bank for PDD multi-head checkpoints (pdd_steps > 1)
+    float* final_video_w_mut_ = nullptr;
+    float* final_video_b_mut_ = nullptr;
+    __hip_bfloat16* final_video_w_hi_mut_ = nullptr;
+    __hip_bfloat16* final_video_w_lo_mut_ = nullptr;
+    std::vector<float> pdd_video_w_bank_host_;
+    std::vector<float> pdd_video_b_bank_host_;
     const float* final_audio_w_ = nullptr;
     const float* final_audio_b_ = nullptr;
     const __hip_bfloat16* final_audio_w_hi_ = nullptr;

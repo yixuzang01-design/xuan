@@ -268,8 +268,10 @@ bool finalize_release_manifest(ReleaseManifest& manifest) {
     manifest.gate = evaluate_four_stage_gate(manifest.stages);
     if (manifest.run_id.empty()) manifest.gate.reasons.push_back("run_id is empty");
     if (manifest.output_mp4_path.empty()) manifest.gate.reasons.push_back("output_mp4_path is empty");
-    if (!manifest.frame_qa.passed) manifest.gate.reasons.push_back("frame_qa failed");
-    if (!manifest.audio_qa.passed) manifest.gate.reasons.push_back("audio_qa failed");
+    if (manifest.stages[3].enabled) {
+        if (!manifest.frame_qa.passed) manifest.gate.reasons.push_back("frame_qa failed");
+        if (!manifest.audio_qa.passed) manifest.gate.reasons.push_back("audio_qa failed");
+    }
     manifest.gate.passed = manifest.gate.reasons.empty();
     return manifest.gate.passed;
 }
