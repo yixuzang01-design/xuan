@@ -256,8 +256,14 @@ bool parse_flat_json_object(
         }
         return false;
     };
-    std::function<bool(WaveJsonField&)> parse_val;
-    parse_val = [&](WaveJsonField& val) -> bool {
+    constexpr int kMaxJsonDepth = 64;
+    bool depth_exceeded = false;
+    std::function<bool(WaveJsonField&, int)> parse_val;
+    parse_val = [&](WaveJsonField& val, int depth) -> bool {
+        if (depth > kMaxJsonDepth) {
+            depth_exceeded = true;
+            return false;
+        }
         ws();
         if (p >= src.size()) return false;
         const char c = src[p];
@@ -275,6 +281,7 @@ bool parse_flat_json_object(
             p += 4; val.kind = WaveJsonField::Kind::Null; return true;
         }
         if (c == '{') {
+            if (depth >= kMaxJsonDepth) { depth_exceeded = true; return false; }
             ++p; ws();
             val.kind = WaveJsonField::Kind::Other;
             if (p < src.size() && src[p] == '}') { ++p; return true; }
@@ -282,7 +289,7 @@ bool parse_flat_json_object(
                 std::string k; WaveJsonField nested;
                 if (!parse_str(k)) return false;
                 ws(); if (p >= src.size() || src[p] != ':') return false; ++p;
-                if (!parse_val(nested)) return false;
+                if (!parse_val(nested, depth + 1)) return false;
                 ws();
                 if (p < src.size() && src[p] == ',') { ++p; continue; }
                 if (p < src.size() && src[p] == '}') { ++p; return true; }
@@ -290,12 +297,13 @@ bool parse_flat_json_object(
             }
         }
         if (c == '[') {
+            if (depth >= kMaxJsonDepth) { depth_exceeded = true; return false; }
             ++p; ws();
             val.kind = WaveJsonField::Kind::Other;
             if (p < src.size() && src[p] == ']') { ++p; return true; }
             while (true) {
                 WaveJsonField elem;
-                if (!parse_val(elem)) return false;
+                if (!parse_val(elem, depth + 1)) return false;
                 ws();
                 if (p < src.size() && src[p] == ',') { ++p; continue; }
                 if (p < src.size() && src[p] == ']') { ++p; return true; }
@@ -359,7 +367,14 @@ bool parse_flat_json_object(
         ws();
         if (p >= src.size() || src[p] != ':') { if (err) *err = "expected ':' after key"; return false; }
         ++p;
-        if (!parse_val(val)) { if (err) *err = "invalid JSON value for key: " + key; return false; }
+        if (!parse_val(val, 1)) {
+            if (err) {
+                *err = depth_exceeded
+                    ? "JSON nesting depth exceeded (max 64)"
+                    : ("invalid JSON value for key: " + key);
+            }
+            return false;
+        }
         out[std::move(key)] = std::move(val);
         ws();
         if (p < src.size() && src[p] == ',') { ++p; continue; }
@@ -390,13 +405,97 @@ std::string serialize_wave_pool_status_fields(const H3ServerParityApi::WavePoolW
     return os.str();
 }
 
-bool try_unlink_regular_file(const std::string& p) {
-    if (p.empty()) return false;
+bool has_dotdot_or_nul(std::string_view raw) {
+    if (raw.find('\0') != std::string_view::npos) return true;
+    const fs::path p(raw);
+    for (const auto& part : p) {
+        if (part == "..") return true;
+    }
+    return false;
+}
+
+bool is_path_strictly_inside(const fs::path& target_canon, const fs::path& base_canon) {
+    if (target_canon.empty() || base_canon.empty()) return false;
+    const fs::path rel = target_canon.lexically_relative(base_canon);
+    if (rel.empty() || rel == ".") return false;
+    for (const auto& part : rel) {
+        if (part == "..") return false;
+    }
+    return true;
+}
+
+bool has_symlink_component_from(const fs::path& base, const fs::path& rel_or_abs) {
     std::error_code ec;
+    if (fs::is_symlink(rel_or_abs, ec)) return true;
+    fs::path cur = base;
+    const fs::path rel = rel_or_abs.is_absolute() ? rel_or_abs.lexically_relative(base) : rel_or_abs;
+    for (const auto& part : rel) {
+        if (part.empty() || part == ".") continue;
+        if (part == "..") return true;
+        cur /= part;
+        if (fs::is_symlink(cur, ec)) return true;
+    }
+    return false;
+}
+
+bool confine_wave_path_to_out_dir(
+    const std::string& out_dir,
+    std::string& p,
+    const char* label,
+    std::string& err_out) {
+    if (p.empty()) return true;
+    if (out_dir.empty()) {
+        err_out = std::string(label) + " rejected: server out_dir must be configured for wave paths";
+        return false;
+    }
+    if (has_dotdot_or_nul(p)) {
+        err_out = std::string(label) + " rejected: path traversal ('..') or NUL is forbidden";
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    ec.clear();
+    const fs::path base_out = fs::weakly_canonical(fs::path(out_dir), ec);
+    if (ec || base_out.empty()) {
+        err_out = "failed to canonicalize server out_dir";
+        return false;
+    }
+    const fs::path raw_p(p);
+    const fs::path joined = raw_p.is_absolute() ? raw_p : (base_out / raw_p);
+    if (fs::is_symlink(joined, ec)) {
+        err_out = std::string(label) + " rejected: symlinks are forbidden";
+        return false;
+    }
+    ec.clear();
+    const fs::path canon = fs::weakly_canonical(joined, ec);
+    if (ec || !is_path_strictly_inside(canon, base_out)) {
+        err_out = std::string(label) + " rejected: must reside strictly inside server output directory";
+        return false;
+    }
+    if (has_symlink_component_from(base_out, joined)) {
+        err_out = std::string(label) + " rejected: symlinks are forbidden";
+        return false;
+    }
+    p = canon.string();
+    return true;
+}
+
+bool try_unlink_regular_file(const std::string& p, const std::string& out_dir) {
+    if (p.empty() || out_dir.empty()) return false;
+    if (has_dotdot_or_nul(p)) return false;
+    std::error_code ec;
+    const fs::path base_out = fs::weakly_canonical(fs::path(out_dir), ec);
+    if (ec || base_out.empty()) return false;
     const fs::path fp(p);
-    if (!fs::exists(fp, ec) || ec) return false;
-    if (fs::is_symlink(fp, ec) || !fs::is_regular_file(fp, ec) || ec) return false;
-    const bool removed = fs::remove(fp, ec);
+    const fs::path joined = fp.is_absolute() ? fp : (base_out / fp);
+    if (has_symlink_component_from(base_out, joined)) return false;
+    ec.clear();
+    const fs::path canon = fs::weakly_canonical(joined, ec);
+    if (ec || !is_path_strictly_inside(canon, base_out)) return false;
+    ec.clear();
+    if (!fs::exists(canon, ec) || ec) return false;
+    if (fs::is_symlink(canon, ec) || !fs::is_regular_file(canon, ec) || ec) return false;
+    const bool removed = fs::remove(canon, ec);
     return !ec && removed;
 }
 
@@ -464,39 +563,6 @@ std::string serialize_capabilities_json(const ServerParityCapabilities& caps) {
     }
     os << "]}";
     return os.str();
-}
-
-bool has_dotdot_or_nul(std::string_view raw) {
-    if (raw.find('\0') != std::string_view::npos) return true;
-    const fs::path p(raw);
-    for (const auto& part : p) {
-        if (part == "..") return true;
-    }
-    return false;
-}
-
-bool is_path_strictly_inside(const fs::path& target_canon, const fs::path& base_canon) {
-    if (target_canon.empty() || base_canon.empty()) return false;
-    const fs::path rel = target_canon.lexically_relative(base_canon);
-    if (rel.empty() || rel == ".") return false;
-    for (const auto& part : rel) {
-        if (part == "..") return false;
-    }
-    return true;
-}
-
-bool has_symlink_component_from(const fs::path& base, const fs::path& rel_or_abs) {
-    std::error_code ec;
-    if (fs::is_symlink(rel_or_abs, ec)) return true;
-    fs::path cur = base;
-    const fs::path rel = rel_or_abs.is_absolute() ? rel_or_abs.lexically_relative(base) : rel_or_abs;
-    for (const auto& part : rel) {
-        if (part.empty() || part == ".") continue;
-        if (part == "..") return true;
-        cur /= part;
-        if (fs::is_symlink(cur, ec)) return true;
-    }
-    return false;
 }
 
 void H3ServerParityApi::apply_default_paths(ParityCliRequest& req) const {
@@ -982,20 +1048,15 @@ ServerHttpResponse H3ServerParityApi::handle_post_wave_submit(std::string_view j
         return make_error_response(400, "invalid_request_json", "wave byte fields must be non-negative integers");
     }
 
-    auto check_wave_path = [&](const std::string& p, const char* label) -> std::string {
-        if (p.empty()) return {};
-        if (has_dotdot_or_nul(p)) return std::string(label) + " rejected: path traversal ('..') or NUL is forbidden";
-        std::error_code ec;
-        if (fs::is_symlink(fs::path(p), ec)) return std::string(label) + " rejected: symlinks are forbidden";
-        return {};
-    };
-    for (const auto& pair : std::vector<std::pair<const std::string*, const char*>>{
+    for (const auto& pair : std::vector<std::pair<std::string*, const char*>>{
              {&rec.cond_path, "cond_path"},
              {&rec.b1_latent_path, "b1_latent_path"},
              {&rec.preview_mp4_path, "preview_mp4_path"},
              {&rec.final_mp4_path, "final_mp4_path"}}) {
-        const std::string perr = check_wave_path(*pair.first, pair.second);
-        if (!perr.empty()) return make_error_response(400, "invalid_request_path", perr);
+        std::string perr;
+        if (!confine_wave_path_to_out_dir(cfg_.out_dir, *pair.first, pair.second, perr)) {
+            return make_error_response(400, "invalid_request_path", perr);
+        }
     }
 
     if (!has_cond_bytes && !rec.cond_path.empty()) {
@@ -1017,7 +1078,10 @@ ServerHttpResponse H3ServerParityApi::handle_post_wave_submit(std::string_view j
             return make_error_response(409, "duplicate_shot_id", "shot_id already registered: " + rec.shot_id);
         }
 
-        const uint64_t eff_static = has_static_bytes ? req_static_bytes : static_cache_bytes_;
+        // P1-4: static_cache_bytes_ is strictly server-owned; ignore client static_cache_bytes.
+        (void)has_static_bytes;
+        (void)req_static_bytes;
+        const uint64_t eff_static = static_cache_bytes_;
         uint64_t cur_dyn = 0;
         size_t cur_pending = 0;
         size_t cur_approved = 0;
@@ -1089,7 +1153,7 @@ ServerHttpResponse H3ServerParityApi::handle_post_wave_submit(std::string_view j
             return ServerHttpResponse{429, "application/json", os.str()};
         }
 
-        if (has_static_bytes) static_cache_bytes_ = req_static_bytes;
+        // Server-owned static_cache_bytes_ is never overwritten by client submit JSON.
         if (!rec.cond_path.empty() && is_active) {
             int32_t& rc = cond_ref_counts_[rec.cond_path];
             ++rc;
@@ -1142,10 +1206,12 @@ ServerHttpResponse H3ServerParityApi::handle_post_job_approve(
             if (it->second.kind != WaveJsonField::Kind::Str) {
                 return make_error_response(400, "invalid_request_json", "final_mp4_path must be string");
             }
-            if (has_dotdot_or_nul(it->second.s)) {
-                return make_error_response(400, "invalid_request_path", "final_mp4_path traversal forbidden");
+            std::string cand_final = it->second.s;
+            std::string perr;
+            if (!confine_wave_path_to_out_dir(cfg_.out_dir, cand_final, "final_mp4_path", perr)) {
+                return make_error_response(400, "invalid_request_path", perr);
             }
-            final_mp4 = it->second.s;
+            final_mp4 = std::move(cand_final);
         }
     }
 
@@ -1158,6 +1224,9 @@ ServerHttpResponse H3ServerParityApi::handle_post_job_approve(
         }
         if (it->second.wave_state == "rejected") {
             return make_error_response(409, "shot_already_rejected", "Cannot approve rejected shot: " + std::string(job_id));
+        }
+        if (it->second.wave_state == "completed") {
+            return make_error_response(409, "shot_already_completed", "Cannot approve completed shot: " + std::string(job_id));
         }
         it->second.wave_state = "approved";
         if (!final_mp4.empty()) it->second.final_mp4_path = final_mp4;
@@ -1209,10 +1278,13 @@ ServerHttpResponse H3ServerParityApi::handle_post_job_reject(
             return make_error_response(404, "shot_not_found", "Unknown wave job_id: " + std::string(job_id));
         }
         auto& rec = it->second;
+        if (rec.wave_state == "completed") {
+            return make_error_response(409, "shot_already_completed", "Cannot reject completed shot: " + std::string(job_id));
+        }
         if (rec.wave_state != "rejected") {
             rec.wave_state = "rejected";
-            unlinked_b1 = try_unlink_regular_file(rec.b1_latent_path);
-            unlinked_preview = try_unlink_regular_file(rec.preview_mp4_path);
+            unlinked_b1 = try_unlink_regular_file(rec.b1_latent_path, cfg_.out_dir);
+            unlinked_preview = try_unlink_regular_file(rec.preview_mp4_path, cfg_.out_dir);
             freed_bytes += rec.b1_bytes;
             rec.b1_bytes = 0;
             if (!rec.cond_path.empty()) {
@@ -1221,7 +1293,7 @@ ServerHttpResponse H3ServerParityApi::handle_post_job_reject(
                     if (rit->second > 0) --rit->second;
                     remaining_cond_refs = rit->second;
                     if (rit->second <= 0) {
-                        unlinked_cond = try_unlink_regular_file(rec.cond_path);
+                        unlinked_cond = try_unlink_regular_file(rec.cond_path, cfg_.out_dir);
                         auto bit = cond_file_bytes_.find(rec.cond_path);
                         if (bit != cond_file_bytes_.end()) {
                             freed_bytes += bit->second;
@@ -1265,6 +1337,98 @@ ServerHttpResponse H3ServerParityApi::handle_post_job_reject(
     return ServerHttpResponse{200, "application/json", os.str()};
 }
 
+ServerHttpResponse H3ServerParityApi::handle_post_job_complete(
+    std::string_view job_id, std::string_view json_body) {
+    std::string final_mp4;
+    if (!json_body.empty()) {
+        std::unordered_map<std::string, WaveJsonField> fields;
+        std::string parse_err;
+        if (!parse_flat_json_object(json_body, fields, &parse_err)) {
+            return make_error_response(400, "invalid_request_json", parse_err);
+        }
+        const auto it = fields.find("final_mp4_path");
+        if (it != fields.end() && it->second.kind != WaveJsonField::Kind::Null) {
+            if (it->second.kind != WaveJsonField::Kind::Str) {
+                return make_error_response(400, "invalid_request_json", "final_mp4_path must be string");
+            }
+            std::string cand_final = it->second.s;
+            std::string perr;
+            if (!confine_wave_path_to_out_dir(cfg_.out_dir, cand_final, "final_mp4_path", perr)) {
+                return make_error_response(400, "invalid_request_path", perr);
+            }
+            final_mp4 = std::move(cand_final);
+        }
+    }
+
+    WaveShotRecord snap{};
+    int32_t remaining_cond_refs = 0;
+    uint64_t freed_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wave_shots_.find(std::string(job_id));
+        if (it == wave_shots_.end()) {
+            return make_error_response(404, "shot_not_found", "Unknown wave job_id: " + std::string(job_id));
+        }
+        auto& rec = it->second;
+        if (rec.wave_state != "approved" && rec.wave_state != "completed") {
+            return make_error_response(
+                409,
+                "invalid_wave_state_transition",
+                "Cannot complete shot in state '" + rec.wave_state + "' (must be 'approved'): " + std::string(job_id));
+        }
+        if (!final_mp4.empty()) rec.final_mp4_path = final_mp4;
+        if (rec.wave_state == "approved") {
+            rec.wave_state = "completed";
+            freed_bytes += rec.b1_bytes;
+            rec.b1_bytes = 0;
+            if (!rec.cond_path.empty()) {
+                auto rit = cond_ref_counts_.find(rec.cond_path);
+                if (rit != cond_ref_counts_.end()) {
+                    if (rit->second > 0) --rit->second;
+                    remaining_cond_refs = rit->second;
+                    if (rit->second <= 0) {
+                        auto bit = cond_file_bytes_.find(rec.cond_path);
+                        if (bit != cond_file_bytes_.end()) {
+                            freed_bytes += bit->second;
+                            cond_file_bytes_.erase(bit);
+                        }
+                        cond_ref_counts_.erase(rit);
+                        remaining_cond_refs = 0;
+                    }
+                }
+                for (auto& kv : wave_shots_) {
+                    if (kv.second.cond_path == rec.cond_path) {
+                        kv.second.cond_ref_count = remaining_cond_refs;
+                    }
+                }
+            } else if (rec.cond_bytes > 0) {
+                freed_bytes += rec.cond_bytes;
+            }
+            rec.cond_bytes = 0;
+        } else if (!rec.cond_path.empty()) {
+            const auto rit = cond_ref_counts_.find(rec.cond_path);
+            remaining_cond_refs = (rit != cond_ref_counts_.end()) ? rit->second : 0;
+        }
+        snap = rec;
+    }
+    const WavePoolWatermarkStatus st = wave_pool_status();
+    size_t active_cond_files = 0, total_shots = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        total_shots = wave_shots_.size();
+        for (const auto& kv : cond_ref_counts_) if (kv.second > 0) ++active_cond_files;
+    }
+    std::ostringstream os;
+    os << "{\"ok\":true,\"job_id\":\"" << esc(snap.shot_id)
+       << "\",\"shot_id\":\"" << esc(snap.shot_id)
+       << "\",\"wave_state\":\"completed\""
+       << ",\"final_mp4_path\":\"" << esc(snap.final_mp4_path)
+       << "\",\"remaining_cond_ref_count\":" << remaining_cond_refs
+       << ",\"freed_bytes\":" << freed_bytes
+       << ",\"pool\":{" << serialize_wave_pool_status_fields(st, active_cond_files, total_shots) << "}}";
+    return ServerHttpResponse{200, "application/json", os.str()};
+}
+
 ServerHttpResponse H3ServerParityApi::handle_request(const ServerHttpRequest& req) {
     return handle(req.method, req.path, req.body);
 }
@@ -1281,11 +1445,15 @@ ServerHttpResponse H3ServerParityApi::handle(std::string_view method, std::strin
             const std::string_view tail = std::string_view(clean).substr(pfx.size());
             constexpr std::string_view kApproveSfx = "/approve";
             constexpr std::string_view kRejectSfx = "/reject";
+            constexpr std::string_view kCompleteSfx = "/complete";
             if (method == "POST" && tail.ends_with(kApproveSfx) && tail.size() > kApproveSfx.size()) {
                 return handle_post_job_approve(tail.substr(0, tail.size() - kApproveSfx.size()), body);
             }
             if (method == "POST" && tail.ends_with(kRejectSfx) && tail.size() > kRejectSfx.size()) {
                 return handle_post_job_reject(tail.substr(0, tail.size() - kRejectSfx.size()), body);
+            }
+            if (method == "POST" && tail.ends_with(kCompleteSfx) && tail.size() > kCompleteSfx.size()) {
+                return handle_post_job_complete(tail.substr(0, tail.size() - kCompleteSfx.size()), body);
             }
             if (method == "GET" && pfx == "/v1/h3/jobs/") {
                 return handle_get_job(tail);

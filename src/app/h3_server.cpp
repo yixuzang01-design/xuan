@@ -3,6 +3,7 @@
 
 #ifdef R9700_HAVE_FULL_PIPELINE
 #include "app/h3_full_parity_runner.hpp"
+#include <hip/hip_runtime.h>
 #endif
 
 #include <arpa/inet.h>
@@ -23,10 +24,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -84,7 +87,9 @@ const char* http_reason_phrase(int code) noexcept {
         case 400: return "Bad Request";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
+        case 409: return "Conflict";
         case 413: return "Payload Too Large";
+        case 429: return "Too Many Requests";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
         default: return "OK";
@@ -144,7 +149,19 @@ GpuSnapshot read_r9700_snapshot() {
     return snap;
 }
 
+struct ScopedFd {
+    int fd = -1;
+    explicit ScopedFd(int f) noexcept : fd(f) {}
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ~ScopedFd() {
+        if (fd >= 0) ::close(fd);
+    }
+    int get() const noexcept { return fd; }
+};
+
 size_t find_top_level_json_value(std::string_view js, std::string_view key) {
+    constexpr int kMaxJsonDepth = 64;
     int depth = 0;
     bool in_str = false;
     for (size_t i = 0; i < js.size(); ++i) {
@@ -155,11 +172,11 @@ size_t find_top_level_json_value(std::string_view js, std::string_view key) {
             continue;
         }
         if (c == '{' || c == '[') {
-            ++depth;
+            if (++depth > kMaxJsonDepth) return std::string_view::npos;
             continue;
         }
         if (c == '}' || c == ']') {
-            --depth;
+            if (--depth < 0) return std::string_view::npos;
             continue;
         }
         if (c == '"') {
@@ -192,10 +209,22 @@ size_t find_top_level_json_value(std::string_view js, std::string_view key) {
 int64_t extract_json_i64(const std::string& js, const std::string& key, int64_t def_val) {
     const size_t p = find_top_level_json_value(js, key);
     if (p == std::string_view::npos || p >= js.size()) return def_val;
+    const char* start = js.c_str() + p;
     char* endp = nullptr;
     errno = 0;
-    long long v = std::strtoll(js.c_str() + p, &endp, 10);
-    return (errno != 0 || endp == js.c_str() + p) ? def_val : static_cast<int64_t>(v);
+    long long v = std::strtoll(start, &endp, 10);
+    if (errno == 0 && endp != start && *endp != '.' && *endp != 'e' && *endp != 'E') {
+        return static_cast<int64_t>(v);
+    }
+    char* dend = nullptr;
+    errno = 0;
+    double d = std::strtod(start, &dend);
+    if (errno != 0 || dend == start || !std::isfinite(d)) return def_val;
+    if (d < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        d > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+        return def_val;
+    }
+    return static_cast<int64_t>(d);
 }
 
 std::string extract_json_str(const std::string& js, const std::string& key) {
@@ -293,9 +322,11 @@ class H3SingleQueueServer {
 public:
     static constexpr size_t kHttpWorkerCount = 8;
     static constexpr size_t kMaxPendingHttpClients = 64;
+    static constexpr size_t kMaxPendingJobs = 128;
     static constexpr size_t kMaxRetainedJobs = 1024;
     static constexpr size_t kMaxHttpHeaderBytes = 64u * 1024u;
     static constexpr size_t kMaxHttpBodyBytes = 1u << 20;
+    static constexpr int kMaxMockDelayMs = 60000;
 
     H3SingleQueueServer(
         std::string host,
@@ -432,7 +463,7 @@ private:
         if (mock_worker_) {
             if (job.mock_delay_ms > 0) {
                 std::this_thread::sleep_for(
-                    std::chrono::milliseconds(std::clamp(job.mock_delay_ms, 1, 2000)));
+                    std::chrono::milliseconds(std::clamp(job.mock_delay_ms, 1, kMaxMockDelayMs)));
             }
             if (job.is_legacy_mock_delay) {
                 std::ofstream ofs(job.output_path, std::ios::binary);
@@ -511,7 +542,38 @@ private:
             }
 
             QueuedParityJob local_copy = *job;
-            execute_queued_job(local_copy);
+            try {
+                execute_queued_job(local_copy);
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[h3_server] worker_loop exception on %s: %s\n",
+                             local_copy.id.c_str(), ex.what());
+#ifdef R9700_HAVE_FULL_PIPELINE
+                if (!mock_worker_) {
+                    (void)hipDeviceSynchronize();
+                    if (warm_ctx_) warm_ctx_->release_gpu_residency();
+                }
+#endif
+                local_copy.error_msg = std::string("worker exception: ") + ex.what();
+                local_copy.sync_resp = ServerHttpResponse{
+                    500,
+                    "application/json",
+                    "{\"ok\":false,\"error\":{\"code\":\"worker_exception\",\"message\":\"" +
+                        json_escape(local_copy.error_msg) + "\"}}"};
+            } catch (...) {
+                std::fprintf(stderr, "[h3_server] worker_loop unknown exception on %s\n",
+                             local_copy.id.c_str());
+#ifdef R9700_HAVE_FULL_PIPELINE
+                if (!mock_worker_) {
+                    (void)hipDeviceSynchronize();
+                    if (warm_ctx_) warm_ctx_->release_gpu_residency();
+                }
+#endif
+                local_copy.error_msg = "worker unknown exception";
+                local_copy.sync_resp = ServerHttpResponse{
+                    500,
+                    "application/json",
+                    "{\"ok\":false,\"error\":{\"code\":\"worker_exception\",\"message\":\"worker unknown exception\"}}"};
+            }
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -560,8 +622,19 @@ private:
                 cfd = client_fds_.front();
                 client_fds_.pop_front();
             }
-            handle_client(cfd);
-            ::close(cfd);
+            ScopedFd sfd(cfd);
+            try {
+                handle_client(sfd.get());
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "[h3_server] http_worker_loop exception: %s\n", ex.what());
+                send_http(sfd.get(), 500,
+                          "{\"ok\":false,\"error\":{\"code\":\"internal_error\",\"message\":\"" +
+                              json_escape(ex.what()) + "\"}}");
+            } catch (...) {
+                std::fprintf(stderr, "[h3_server] http_worker_loop unknown exception\n");
+                send_http(sfd.get(), 500,
+                          "{\"ok\":false,\"error\":{\"code\":\"internal_error\",\"message\":\"unknown server exception\"}}");
+            }
         }
     }
 
@@ -599,25 +672,49 @@ private:
         }
     }
 
+    static bool is_client_disconnected(int fd) noexcept {
+        char peek = 0;
+        const ssize_t n = ::recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+        return false;
+    }
+
+    bool wait_sync_job_or_disconnect(int fd, const std::shared_ptr<QueuedParityJob>& job) {
+        std::unique_lock<std::mutex> lk(mu_);
+        while (running_.load() && job->status != "done" && job->status != "error") {
+            done_cv_.wait_for(lk, std::chrono::milliseconds(100), [&] {
+                return !running_.load() || job->status == "done" || job->status == "error";
+            });
+            if (!running_.load() || job->status == "done" || job->status == "error") break;
+            lk.unlock();
+            const bool disconnected = is_client_disconnected(fd);
+            lk.lock();
+            if (disconnected) return false;
+        }
+        return true;
+    }
+
     bool prepare_job_plan(
         const std::string& body,
         const std::string& default_out_path,
         QueuedParityJob& job,
         std::string* err) {
-        const int64_t delay_ms = extract_json_i64(body, "mock_delay_ms", 0);
-        if (mock_worker_ && delay_ms > 0 && find_top_level_json_value(body, "mode") == std::string_view::npos &&
+        const int64_t raw_delay_ms = extract_json_i64(body, "mock_delay_ms", 0);
+        const int clamped_delay_ms = static_cast<int>(std::clamp<int64_t>(raw_delay_ms, 0, kMaxMockDelayMs));
+        if (mock_worker_ && clamped_delay_ms > 0 && find_top_level_json_value(body, "mode") == std::string_view::npos &&
             find_top_level_json_value(body, "frames") == std::string_view::npos) {
             if (!is_strictly_inside_canon_dir(fs::path(default_out_path), out_dir_canon_)) {
                 if (err) *err = "default_out_path outside server output directory";
                 return false;
             }
             job.is_legacy_mock_delay = true;
-            job.mock_delay_ms = static_cast<int>(delay_ms);
+            job.mock_delay_ms = clamped_delay_ms;
             job.output_path = default_out_path;
             job.manifest_path = default_out_path + ".manifest.json";
             return true;
         }
-        job.mock_delay_ms = static_cast<int>(std::max<int64_t>(0, delay_ms));
+        job.mock_delay_ms = clamped_delay_ms;
         if (!parity_api_.prepare_http_plan(body, job.id, job.plan, err)) return false;
         if (!is_strictly_inside_canon_dir(fs::path(job.plan.request.out_path), out_dir_canon_)) {
             if (err) *err = "out_path rejected: must reside strictly inside server output directory";
@@ -830,6 +927,7 @@ private:
                 const std::string_view tail = std::string_view(clean).substr(pfx.size());
                 constexpr std::string_view kApproveSfx = "/approve";
                 constexpr std::string_view kRejectSfx = "/reject";
+                constexpr std::string_view kCompleteSfx = "/complete";
                 if (tail.ends_with(kApproveSfx) && tail.size() > kApproveSfx.size()) {
                     const auto r = parity_api_.handle_post_job_approve(
                         tail.substr(0, tail.size() - kApproveSfx.size()), body);
@@ -839,6 +937,12 @@ private:
                 if (tail.ends_with(kRejectSfx) && tail.size() > kRejectSfx.size()) {
                     const auto r = parity_api_.handle_post_job_reject(
                         tail.substr(0, tail.size() - kRejectSfx.size()), body);
+                    send_http(fd, r.status_code, r.body, r.content_type);
+                    return;
+                }
+                if (tail.ends_with(kCompleteSfx) && tail.size() > kCompleteSfx.size()) {
+                    const auto r = parity_api_.handle_post_job_complete(
+                        tail.substr(0, tail.size() - kCompleteSfx.size()), body);
                     send_http(fd, r.status_code, r.body, r.content_type);
                     return;
                 }
@@ -904,6 +1008,11 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (fifo_.size() >= kMaxPendingJobs) {
+                    send_http(fd, 429,
+                              "{\"ok\":false,\"error\":{\"code\":\"queue_full\",\"message\":\"pending job queue full\"}}");
+                    return;
+                }
                 jobs_[job->id] = job;
                 fifo_.push_back(job->id);
                 qpos = fifo_.size();
@@ -937,13 +1046,22 @@ private:
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (fifo_.size() >= kMaxPendingJobs) {
+                    send_http(fd, 429,
+                              "{\"ok\":false,\"error\":{\"code\":\"queue_full\",\"message\":\"pending job queue full\"}}");
+                    return;
+                }
                 jobs_[job->id] = job;
                 fifo_.push_back(job->id);
             }
             cv_.notify_one();
-            std::unique_lock<std::mutex> lk(mu_);
-            done_cv_.wait(lk, [&] { return !running_.load() || job->status == "done" || job->status == "error"; });
-            send_http(fd, job->sync_resp.status_code, job->sync_resp.body, job->sync_resp.content_type);
+            if (!wait_sync_job_or_disconnect(fd, job)) return;
+            ServerHttpResponse sync_resp;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_resp = job->sync_resp;
+            }
+            send_http(fd, sync_resp.status_code, sync_resp.body, sync_resp.content_type);
             return;
         }
 
@@ -983,6 +1101,11 @@ private:
             size_t qpos = 0;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (fifo_.size() >= kMaxPendingJobs) {
+                    send_http(fd, 429,
+                              "{\"ok\":false,\"error\":{\"code\":\"queue_full\",\"message\":\"pending job queue full\"}}");
+                    return;
+                }
                 jobs_[job->id] = job;
                 fifo_.push_back(job->id);
                 qpos = fifo_.size();
@@ -995,9 +1118,13 @@ private:
                               "\",\"queue_position\":" + std::to_string(qpos) + "}");
                 return;
             }
-            std::unique_lock<std::mutex> lk(mu_);
-            done_cv_.wait(lk, [&] { return !running_.load() || job->status == "done" || job->status == "error"; });
-            send_http(fd, job->sync_resp.status_code, job->sync_resp.body, job->sync_resp.content_type);
+            if (!wait_sync_job_or_disconnect(fd, job)) return;
+            ServerHttpResponse sync_resp;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_resp = job->sync_resp;
+            }
+            send_http(fd, sync_resp.status_code, sync_resp.body, sync_resp.content_type);
             return;
         }
 
@@ -1031,6 +1158,11 @@ private:
             size_t qpos = 0;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (fifo_.size() >= kMaxPendingJobs) {
+                    send_http(fd, 429,
+                              "{\"ok\":false,\"error\":{\"code\":\"queue_full\",\"message\":\"pending job queue full\"}}");
+                    return;
+                }
                 jobs_[job->id] = job;
                 fifo_.push_back(job->id);
                 qpos = fifo_.size();
@@ -1043,9 +1175,13 @@ private:
                               "\",\"queue_position\":" + std::to_string(qpos) + "}");
                 return;
             }
-            std::unique_lock<std::mutex> lk(mu_);
-            done_cv_.wait(lk, [&] { return !running_.load() || job->status == "done" || job->status == "error"; });
-            send_http(fd, job->sync_resp.status_code, job->sync_resp.body, job->sync_resp.content_type);
+            if (!wait_sync_job_or_disconnect(fd, job)) return;
+            ServerHttpResponse sync_resp;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_resp = job->sync_resp;
+            }
+            send_http(fd, sync_resp.status_code, sync_resp.body, sync_resp.content_type);
             return;
         }
 
@@ -1333,6 +1469,29 @@ int run_self_test() {
         if (!http_call(p, "POST", "/v1/jobs/w_s1_0/reject", "{}", code, body) || code != 200 ||
             body.find("\"unlinked_cond\":true") == std::string::npos ||
             fs::exists(wave_cond) || fs::exists(wave_b1) || fs::exists(wave_prev)) {
+            return 1;
+        }
+        // Verify POST /v1/jobs/<id>/complete transitions approved -> completed and releases accounting
+        const fs::path wave_cond2 = scratch / "selftest_s2.cond.safetensors";
+        const fs::path wave_b12 = scratch / "selftest_s2_seed0.b1.latent";
+        const fs::path wave_final2 = scratch / "selftest_s2_final.mp4";
+        { std::ofstream(wave_cond2, std::ios::binary) << "COND2"; }
+        { std::ofstream(wave_b12, std::ios::binary) << "B12"; }
+        { std::ofstream(wave_final2, std::ios::binary) << "FINAL"; }
+        const std::string sub2 = "{\"shot_id\":\"w_s2_0\",\"cond_path\":\"" + wave_cond2.string() +
+                                 "\",\"b1_latent_path\":\"" + wave_b12.string() +
+                                 "\",\"cond_bytes\":1024,\"b1_bytes\":512}";
+        if (!http_call(p, "POST", "/v1/waves/submit", sub2, code, body) || code != 200) return 1;
+        if (!http_call(p, "POST", "/v1/jobs/w_s2_0/approve", "{}", code, body) || code != 200) return 1;
+        const std::string comp_body = "{\"final_mp4_path\":\"" + wave_final2.string() + "\"}";
+        if (!http_call(p, "POST", "/v1/jobs/w_s2_0/complete", comp_body, code, body) || code != 200 ||
+            body.find("\"wave_state\":\"completed\"") == std::string::npos ||
+            !fs::exists(wave_final2)) {
+            return 1;
+        }
+        if (!http_call(p, "GET", "/v1/waves/status", "", code, body) || code != 200 ||
+            body.find("\"dynamic_pool_bytes\":0") == std::string::npos ||
+            body.find("\"total_pool_bytes\":0") == std::string::npos) {
             return 1;
         }
     }

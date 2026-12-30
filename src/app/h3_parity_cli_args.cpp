@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace r9700::app {
@@ -145,17 +146,20 @@ struct JParser {
         }
         set_err(err, "unterminated JSON string"); return false;
     }
-    bool val(JVal& v, std::string* err) {
+    static constexpr int kMaxJsonDepth = 64;
+    bool val(JVal& v, std::string* err, int depth = 0) {
+        if (depth > kMaxJsonDepth) { set_err(err, "JSON nesting depth exceeded (max 64)"); return false; }
         ws(); if (p >= src.size()) { set_err(err, "JSON EOF"); return false; }
         char c = src[p];
         if (c == '"') { v.k = JVal::Str; return str(v.s, err); }
         if (c == '{') {
+            if (depth + 1 > kMaxJsonDepth) { set_err(err, "JSON nesting depth exceeded (max 64)"); return false; }
             v.k = JVal::Obj; ++p; ws();
             if (p < src.size() && src[p] == '}') { ++p; return true; }
             while (p < src.size()) {
                 std::string key; ws(); if (!str(key, err)) return false;
                 ws(); if (p >= src.size() || src[p++] != ':') { set_err(err, "expected ':'"); return false; }
-                JVal ch; if (!val(ch, err)) return false;
+                JVal ch; if (!val(ch, err, depth + 1)) return false;
                 v.keys.push_back(std::move(key)); v.vals.push_back(std::move(ch)); ws();
                 if (p < src.size() && src[p] == ',') { ++p; continue; }
                 if (p < src.size() && src[p] == '}') { ++p; return true; }
@@ -164,10 +168,11 @@ struct JParser {
             set_err(err, "bad JSON object"); return false;
         }
         if (c == '[') {
+            if (depth + 1 > kMaxJsonDepth) { set_err(err, "JSON nesting depth exceeded (max 64)"); return false; }
             v.k = JVal::Arr; ++p; ws();
             if (p < src.size() && src[p] == ']') { ++p; return true; }
             while (p < src.size()) {
-                JVal el; if (!val(el, err)) return false;
+                JVal el; if (!val(el, err, depth + 1)) return false;
                 v.a.push_back(std::move(el)); ws();
                 if (p < src.size() && src[p] == ',') { ++p; continue; }
                 if (p < src.size() && src[p] == ']') { ++p; return true; }
@@ -354,6 +359,10 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     }
     if (f == "--dynamic-shift") {
         r.dynamic_shift = (v == "1" || v == "true");
+        return v == "0" || v == "1" || v == "false" || v == "true";
+    }
+    if (f == "--allow-aspect-stretch") {
+        r.allow_aspect_stretch = (v == "1" || v == "true");
         return v == "0" || v == "1" || v == "false" || v == "true";
     }
     if (f == "--color-anchor-beta") {
@@ -755,6 +764,14 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             continue;
         }
         if (a == "--no-dynamic-shift") { req.dynamic_shift = false; continue; }
+        if (a == "--allow-aspect-stretch") {
+            req.allow_aspect_stretch = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.allow_aspect_stretch = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-allow-aspect-stretch") { req.allow_aspect_stretch = false; continue; }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -816,13 +833,35 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         if (k == "mask_path" || k == "mask") return std::string("--mask");
         if (k == "mask_feather_px" || k == "mask_feather") return std::string("--mask-feather");
         if (k == "dynamic_shift") return std::string("--dynamic-shift");
+        if (k == "allow_aspect_stretch") return std::string("--allow-aspect-stretch");
         for (char& ch : k) if (ch == '_') ch = '-';
         return "--" + k;
+    };
+    auto double_to_i32 = [&](double d, const std::string& field, int32_t& out) -> bool {
+        if (!std::isfinite(d) || std::floor(d) != d ||
+            d < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+            d > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+            set_err(err, field + " must be a finite int32 integer");
+            return false;
+        }
+        out = static_cast<int32_t>(d);
+        return true;
+    };
+    auto double_to_i64 = [&](double d, const std::string& field, int64_t& out) -> bool {
+        constexpr double kMinSafeI64 = -9223372036854775808.0;
+        constexpr double kMaxSafeI64 = 9223372036854774784.0;
+        if (!std::isfinite(d) || std::floor(d) != d || d < kMinSafeI64 || d > kMaxSafeI64) {
+            set_err(err, field + " must be a finite int64 integer");
+            return false;
+        }
+        out = static_cast<int64_t>(d);
+        return true;
     };
     for (size_t idx = 0; idx < root.keys.size(); ++idx) {
         const std::string& k = root.keys[idx]; const JVal& v = root.vals[idx];
         if (v.k == JVal::Null) continue;
-        if (k == "mux_rgb24" || k == "pass2_curvature_grid" || k == "cfg_cache" || k == "dc_fbcache" || k == "dynamic_shift") {
+        if (k == "mux_rgb24" || k == "pass2_curvature_grid" || k == "cfg_cache" || k == "dc_fbcache" ||
+            k == "dynamic_shift" || k == "allow_aspect_stretch") {
             if (v.k == JVal::Bool) {
                 push_opt(to_flag(k), v.b ? "1" : "0");
             } else if (v.k == JVal::Num && (v.n == 0.0 || v.n == 1.0)) {
@@ -844,18 +883,33 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
                 synth.push_back(k == "two_pass" ? "--two-pass" : to_flag(k));
             }
         } else if (k == "ref_image_size") {
-            if (v.k == JVal::Num) push_opt("--ref-image-size", std::to_string(static_cast<int32_t>(v.n)));
+            if (v.k == JVal::Num) {
+                int32_t px = 0;
+                if (!double_to_i32(v.n, k, px)) return false;
+                push_opt("--ref-image-size", std::to_string(px));
+            }
             else if (v.k == JVal::Str) push_opt("--ref-image-size", v.s);
             else { set_err(err, "bad ref_image_size"); return false; }
         } else if (v.k == JVal::Str) {
             push_opt(to_flag(k), v.s);
         } else if (v.k == JVal::Num) {
-            bool is_int = (k == "width" || k == "height" || k == "frames" || k == "length" || k == "seed" ||
-                           k == "steps" || k == "pass2_steps" || k == "dense_steps" || k == "pass2_dense_steps" ||
-                           k == "pass2_width" || k == "pass2_height" || k == "pass2_seed" ||
-                           k == "text_len" || k == "neg_text_len" || k == "spark_layer_mask_reuse");
-            if (is_int && std::floor(v.n) != v.n) { set_err(err, k + " must be integer"); return false; }
-            push_opt(to_flag(k), is_int ? std::to_string(static_cast<int64_t>(v.n)) : std::to_string(v.n));
+            const bool is_i64 = (k == "seed" || k == "pass2_seed");
+            const bool is_i32 = (k == "width" || k == "height" || k == "frames" || k == "length" ||
+                                 k == "steps" || k == "pass2_steps" || k == "dense_steps" || k == "pass2_dense_steps" ||
+                                 k == "pass2_width" || k == "pass2_height" ||
+                                 k == "text_len" || k == "neg_text_len" || k == "spark_layer_mask_reuse" ||
+                                 k == "mask_feather" || k == "mask_feather_px");
+            if (is_i64) {
+                int64_t iv = 0;
+                if (!double_to_i64(v.n, k, iv)) return false;
+                push_opt(to_flag(k), std::to_string(iv));
+            } else if (is_i32) {
+                int32_t iv = 0;
+                if (!double_to_i32(v.n, k, iv)) return false;
+                push_opt(to_flag(k), std::to_string(iv));
+            } else {
+                push_opt(to_flag(k), std::to_string(v.n));
+            }
         } else if (k == "loras" || k == "pass2_loras") {
             if (v.k != JVal::Arr) { set_err(err, k + " must be array"); return false; }
             std::string lf = (k == "loras") ? "--lora" : "--pass2-lora";
@@ -870,9 +924,12 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
             if (v.k != JVal::Arr) { set_err(err, "guides must be array"); return false; }
             for (const auto& el : v.a) {
                 if (el.k == JVal::Str) push_opt("--guide", el.s);
-                else if (el.k == JVal::Obj && el.get("frame_idx") && el.get("path")) {
+                else if (el.k == JVal::Obj && el.get("frame_idx") && el.get("frame_idx")->k == JVal::Num &&
+                         el.get("path") && el.get("path")->k == JVal::Str) {
+                    int32_t fidx = 0;
+                    if (!double_to_i32(el.get("frame_idx")->n, "guides.frame_idx", fidx)) return false;
                     double st = (el.get("strength") && el.get("strength")->k == JVal::Num) ? el.get("strength")->n : 1.0;
-                    push_opt("--guide", std::to_string(static_cast<int32_t>(el.get("frame_idx")->n)) + ":" + el.get("path")->s + ":" + std::to_string(st));
+                    push_opt("--guide", std::to_string(fidx) + ":" + el.get("path")->s + ":" + std::to_string(st));
                 } else { set_err(err, "bad guide entry"); return false; }
             }
         } else if (k == "decode" || k == "decode_enabled") {
@@ -922,6 +979,14 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         return false;
     }
     const bool from_latent = !req.from_latent_path.empty();
+    if (from_latent && !req.from_cond_path.empty()) {
+        set_err(err, "cannot mix --from-latent with --from-cond (Stage A is bypassed by --from-latent)");
+        return false;
+    }
+    if (from_latent && !req.stage_a_batch_path.empty()) {
+        set_err(err, "cannot mix --from-latent with --stage-a-batch");
+        return false;
+    }
     H3TwoPassLatentMetadata probed_lmeta{};
     bool has_probed_lmeta = false;
     if (from_latent) {
@@ -1001,7 +1066,62 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         }
     }
     if (req.mode != H3GenerationMode::H3Image && !is_strict_h3_video_frame_count(req.frames)) {
-        set_err(err, "video frames must satisfy 17k + 5 >= 5 (got " + std::to_string(req.frames) + ")"); return false;
+        char hint[128];
+        if (req.frames < 5) {
+            std::snprintf(hint, sizeof(hint), "5 (%.2fs)", 5.0 / 24.0);
+        } else {
+            const int32_t lo = req.frames - ((req.frames - 5) % 17);
+            const int32_t hi = lo + 17;
+            std::snprintf(hint, sizeof(hint), "%d (%.2fs) or %d (%.2fs)",
+                          lo, static_cast<double>(lo) / 24.0,
+                          hi, static_cast<double>(hi) / 24.0);
+        }
+        set_err(err, "video frames must satisfy 17k + 5 >= 5 (got " + std::to_string(req.frames) +
+                         "; nearest valid: " + std::string(hint) + ")");
+        return false;
+    }
+    auto format_nearest_32px = [](int32_t v) -> std::string {
+        if (v <= 0) return "32";
+        const int32_t lo = std::max<int32_t>(32, (v / 32) * 32);
+        const int32_t hi = ((v + 31) / 32) * 32;
+        if (lo == hi) return std::to_string(lo);
+        const int32_t dlo = v - lo;
+        const int32_t dhi = hi - v;
+        if (dhi < dlo) return std::to_string(hi);
+        if (dlo < dhi) return std::to_string(lo);
+        return std::to_string(lo) + " or " + std::to_string(hi);
+    };
+    if (req.width <= 0 || (req.width % 32) != 0) {
+        set_err(err, "width must be a positive multiple of 32 (got " + std::to_string(req.width) +
+                         "; nearest valid: " + format_nearest_32px(req.width) + ")");
+        return false;
+    }
+    if (req.height <= 0 || (req.height % 32) != 0) {
+        set_err(err, "height must be a positive multiple of 32 (got " + std::to_string(req.height) +
+                         "; nearest valid: " + format_nearest_32px(req.height) + ")");
+        return false;
+    }
+    if (req.twopass) {
+        if (req.pass2_width > 0 && (req.pass2_width % 32) != 0) {
+            set_err(err, "pass2_width must be a multiple of 32 (got " + std::to_string(req.pass2_width) +
+                             "; nearest valid: " + format_nearest_32px(req.pass2_width) + ")");
+            return false;
+        }
+        if (req.pass2_height > 0 && (req.pass2_height % 32) != 0) {
+            set_err(err, "pass2_height must be a multiple of 32 (got " + std::to_string(req.pass2_height) +
+                             "; nearest valid: " + format_nearest_32px(req.pass2_height) + ")");
+            return false;
+        }
+    }
+    const bool has_pass2_cn_opts =
+        !req.pass2_control_video_path.empty() ||
+        req.pass2_control_strength >= 0.0f ||
+        req.pass2_control_start >= 0.0f ||
+        req.pass2_control_end >= 0.0f;
+    if (has_pass2_cn_opts && (!req.pass2_controlnet || !req.twopass)) {
+        set_err(err, "--pass2-control-video/--pass2-control-strength/--pass2-control-start/--pass2-control-end "
+                     "require both --twopass and --pass2-controlnet 1");
+        return false;
     }
     auto clean_p = [&](std::string_view p, const char* tag) -> bool {
         std::string hit;
@@ -1168,6 +1288,7 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
         sp.twopass.stage2_loras = std::move(s2_loras);
         sp.twopass.upscaler_3d_path = req.upscaler_3d_path;
         sp.twopass.vram_budget_mib = 32768.0;
+        sp.twopass.allow_aspect_stretch = req.allow_aspect_stretch;
         sp.twopass.stage2_spark_topk_schedule = req.pass2_spark_topk_schedule;
         sp.twopass.stage2_spark_layer_mask_reuse = req.spark_layer_mask_reuse;
     }

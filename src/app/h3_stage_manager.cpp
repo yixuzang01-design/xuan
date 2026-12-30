@@ -10,14 +10,12 @@ namespace r9700::app {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-constexpr uint64_t kOneMiB = 1024ULL * 1024ULL;
 
-uint64_t ceil_bytes_to_mib(uint64_t after_bytes, uint64_t base_bytes) noexcept {
+uint64_t floor_bytes_to_mib(uint64_t after_bytes, uint64_t base_bytes) noexcept {
     if (after_bytes <= base_bytes) {
         return 0;
     }
-    const uint64_t diff = after_bytes - base_bytes;
-    return (diff / kOneMiB) + ((diff % kOneMiB) != 0 ? 1ULL : 0ULL);
+    return (after_bytes - base_bytes) >> 20;
 }
 
 std::string escape_json_str(const std::string& s) {
@@ -168,7 +166,7 @@ bool H3StageManager::transition_to(
 
         rec.released_prior = true;
         rec.vram_after_release_bytes = vram_after;
-        rec.vmm_post_free_mib = ceil_bytes_to_mib(vram_after, vram_base);
+        rec.vmm_post_free_mib = floor_bytes_to_mib(vram_after, vram_base);
         rec.pf_delta = pf_after - pf_before;
 
         // Prior stage blocks have been released; clear residency before leak gate.

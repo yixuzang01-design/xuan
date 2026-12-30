@@ -6,6 +6,8 @@ Strictly uses the frozen production binary at ~/.local/bin/xuan-cli
 the experimental development repo at ~/r9700-h3-engine/build*.
 """
 import argparse
+import atexit
+import glob
 import hashlib
 import json
 import os
@@ -20,7 +22,73 @@ PRESETS_PATH = os.path.join(WORKSPACE_ROOT, "workflows", "presets.json")
 VALIDATOR_PATH = os.path.join(WORKSPACE_ROOT, "workflows", "validate_h3_prompt.py")
 XUAN_CLI = os.path.expanduser("~/.local/bin/xuan-cli")
 XUAN_DOCTOR = os.path.expanduser("~/.local/bin/xuan-doctor")
+XUAN_CACHE_DIR = os.path.expanduser("~/.cache/xuan")
 DEV_REPO = os.path.expanduser("~/r9700-h3-engine")
+
+_TEMP_AUDIO_CLEANUP_REG: list[tuple[str, set[str]]] = []
+
+
+def _glob_tmp_audio_files(out_dir: str) -> set[str]:
+    found: set[str] = set()
+    if not out_dir or not os.path.isdir(out_dir):
+        return found
+    for pat in ("*.tmp_audio_*_stream_s2.f32le", "*.tmp_audio_*_32k_s2.f32le"):
+        found.update(glob.glob(os.path.join(out_dir, pat)))
+    return found
+
+
+def _cleanup_registered_audio_temps() -> None:
+    while _TEMP_AUDIO_CLEANUP_REG:
+        out_dir, pre_existing = _TEMP_AUDIO_CLEANUP_REG.pop()
+        for path in _glob_tmp_audio_files(out_dir) - pre_existing:
+            try:
+                os.unlink(path)
+                print(f"[xuan-prod] cleaned orphaned temp audio: {path}", file=sys.stderr)
+            except OSError:
+                pass
+
+
+atexit.register(_cleanup_registered_audio_temps)
+
+
+def _existing_ancestor(path: str) -> str:
+    cur = os.path.abspath(path)
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur or "/"
+
+
+def check_disk_space(out_path: str | None = None, *, min_gib: float = 2.0, cache_dir: str | None = None) -> None:
+    targets: list[tuple[str, str]] = []
+    if out_path:
+        out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+        targets.append(("output dir", _existing_ancestor(out_dir)))
+    targets.append(("xuan cache", _existing_ancestor(cache_dir or XUAN_CACHE_DIR)))
+    seen_devs: set[int] = set()
+    for label, probe in targets:
+        try:
+            dev = os.stat(probe).st_dev
+        except OSError:
+            dev = -1
+        if dev != -1 and dev in seen_devs:
+            continue
+        if dev != -1:
+            seen_devs.add(dev)
+        try:
+            du = shutil.disk_usage(probe)
+        except OSError:
+            continue
+        free_gib = du.free / float(1024 ** 3)
+        if free_gib < min_gib:
+            print(
+                f"[ERROR] insufficient free disk space for {label} ({probe}): "
+                f"{free_gib:.2f} GiB free < {min_gib:.1f} GiB required.",
+                file=sys.stderr,
+            )
+            sys.exit(4)
 
 
 def snap_frames(n: int) -> int:
@@ -550,6 +618,8 @@ def cmd_run(args) -> int:
             "--pass2-dense-steps", str(p2_dense),
             "--pass2-seed", str(p2_seed),
         ]
+        if getattr(args, "allow_aspect_stretch", False):
+            cli += ["--allow-aspect-stretch"]
         for lr2 in p2_lora:
             cli += ["--pass2-lora", lr2]
 
@@ -576,9 +646,15 @@ def cmd_run(args) -> int:
     if args.dry_run:
         return 0
 
+    check_disk_space(out_path, cache_dir=args.prompt_cache_dir or None)
     check_gpu_clean(auto_stop_comfy=args.stop_comfyui)
+    out_dir = os.path.dirname(out_path) or "."
+    _TEMP_AUDIO_CLEANUP_REG.append((out_dir, _glob_tmp_audio_files(out_dir)))
     t0 = time.monotonic()
-    rc = subprocess.call(full_cmd)
+    try:
+        rc = subprocess.call(full_cmd)
+    finally:
+        _cleanup_registered_audio_temps()
     dt = time.monotonic() - t0
     print(f"[xuan-prod] finished exit={rc} wall={dt:.2f}s out={out_path}", flush=True)
     return rc
@@ -612,6 +688,8 @@ def cmd_refine(args) -> int:
         cli += ["--pass2-width", str(args.pass2_width)]
     if args.pass2_height is not None:
         cli += ["--pass2-height", str(args.pass2_height)]
+    if getattr(args, "allow_aspect_stretch", False):
+        cli += ["--allow-aspect-stretch"]
     if args.pass2_seed is not None:
         cli += ["--pass2-seed", str(args.pass2_seed)]
     if args.spark_topk is not None:
@@ -714,9 +792,15 @@ def cmd_refine(args) -> int:
     if args.dry_run:
         return 0
 
+    check_disk_space(out_path)
     check_gpu_clean(auto_stop_comfy=args.stop_comfyui)
+    out_dir = os.path.dirname(out_path) or "."
+    _TEMP_AUDIO_CLEANUP_REG.append((out_dir, _glob_tmp_audio_files(out_dir)))
     t0 = time.monotonic()
-    rc = subprocess.call(full_cmd)
+    try:
+        rc = subprocess.call(full_cmd)
+    finally:
+        _cleanup_registered_audio_temps()
     dt = time.monotonic() - t0
     print(f"[xuan-prod] refine finished exit={rc} wall={dt:.2f}s out={out_path}", flush=True)
     return rc
@@ -828,9 +912,17 @@ def _wrap_and_exec_gpu_cli(
     if dry_run:
         return 0
 
+    out_for_check = out_label if (out_label and not out_label.startswith("<")) else None
+    check_disk_space(out_for_check)
     check_gpu_clean(auto_stop_comfy=stop_comfyui)
+    out_dir = os.path.dirname(os.path.abspath(out_for_check)) if out_for_check else None
+    if out_dir:
+        _TEMP_AUDIO_CLEANUP_REG.append((out_dir, _glob_tmp_audio_files(out_dir)))
     t0 = time.monotonic()
-    rc = subprocess.call(full_cmd)
+    try:
+        rc = subprocess.call(full_cmd)
+    finally:
+        _cleanup_registered_audio_temps()
     dt = time.monotonic() - t0
     print(f"[xuan-prod] {label} finished exit={rc} wall={dt:.2f}s out={out_label}", flush=True)
     return rc
@@ -1126,6 +1218,7 @@ def main() -> int:
     runp.add_argument("--twopass", action="store_true", help="Enable native 3D Latent 2x upscale + 1088p 4-step refine")
     runp.add_argument("--pass2-width", type=int)
     runp.add_argument("--pass2-height", type=int)
+    runp.add_argument("--allow-aspect-stretch", action="store_true", help="Allow non-proportional Two-Pass target aspect ratio")
     runp.add_argument("--pass2-steps", type=int)
     runp.add_argument("--pass2-denoise", type=float)
     runp.add_argument("--pass2-dense-steps", type=int)
@@ -1145,6 +1238,7 @@ def main() -> int:
     refp.add_argument("--out", required=True, help="Output refined MP4 path")
     refp.add_argument("--pass2-width", type=int)
     refp.add_argument("--pass2-height", type=int)
+    refp.add_argument("--allow-aspect-stretch", action="store_true", help="Allow non-proportional Two-Pass target aspect ratio")
     refp.add_argument("--pass2-steps", type=int)
     refp.add_argument("--pass2-denoise", type=float)
     refp.add_argument("--pass2-dense-steps", type=int)
