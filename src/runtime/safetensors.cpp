@@ -225,6 +225,10 @@ void SafetensorsMmap::close() {
 }
 
 void SafetensorsMmap::advise_file_dontneed() const noexcept {
+    if (map_base_ != nullptr && map_size_ > 0) {
+        // Unmap PTEs first so Linux invalidate_mapping_pages() can actually evict file pages.
+        (void)::madvise(const_cast<uint8_t*>(map_base_), map_size_, MADV_DONTNEED);
+    }
     if (fd_ >= 0) {
         (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
     }

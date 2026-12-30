@@ -599,28 +599,36 @@ void k_feather_blend_2d_chw_f32(
 
     float val = 0.0f;
     if (axis == 0) {
-        // Blend along Y (height): a[-blend_extent:, :] blended with b[:blend_extent, :], followed by b[blend_extent:, :]
-        if (y < blend_extent && blend_extent > 0) {
-            float wb = static_cast<float>(y) / static_cast<float>(blend_extent);
-            float wa = 1.0f - wb;
-            int32_t ay = (a_h - blend_extent) + y;
-            float va = src_a[(static_cast<int64_t>(c) * a_h + ay) * a_w + x];
-            float vb = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+        // Concatenate and feather-blend along Y (height): a[0 : a_h - ov], blend(a[-ov:], b[:ov]), b[ov:]
+        const int32_t split = a_h - blend_extent;
+        if (y < split) {
+            val = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+        } else if (y < a_h && blend_extent > 0) {
+            const int32_t by = y - split;
+            const float wb = static_cast<float>(by) / static_cast<float>(blend_extent);
+            const float wa = 1.0f - wb;
+            const float va = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+            const float vb = src_b[(static_cast<int64_t>(c) * b_h + by) * b_w + x];
             val = fmaf(va, wa, vb * wb);
         } else {
-            val = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+            const int32_t by = y - split;
+            val = src_b[(static_cast<int64_t>(c) * b_h + by) * b_w + x];
         }
     } else {
-        // Blend along X (width): a[:, -blend_extent:] blended with b[:, :blend_extent], followed by b[:, blend_extent:]
-        if (x < blend_extent && blend_extent > 0) {
-            float wb = static_cast<float>(x) / static_cast<float>(blend_extent);
-            float wa = 1.0f - wb;
-            int32_t ax = (a_w - blend_extent) + x;
-            float va = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + ax];
-            float vb = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+        // Concatenate and feather-blend along X (width): a[:, 0 : a_w - ov], blend(a[:, -ov:], b[:, :ov]), b[:, ov:]
+        const int32_t split = a_w - blend_extent;
+        if (x < split) {
+            val = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+        } else if (x < a_w && blend_extent > 0) {
+            const int32_t bx = x - split;
+            const float wb = static_cast<float>(bx) / static_cast<float>(blend_extent);
+            const float wa = 1.0f - wb;
+            const float va = src_a[(static_cast<int64_t>(c) * a_h + y) * a_w + x];
+            const float vb = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + bx];
             val = fmaf(va, wa, vb * wb);
         } else {
-            val = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + x];
+            const int32_t bx = x - split;
+            val = src_b[(static_cast<int64_t>(c) * b_h + y) * b_w + bx];
         }
     }
     dst[idx] = val;

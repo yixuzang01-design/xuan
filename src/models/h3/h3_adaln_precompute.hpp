@@ -86,7 +86,8 @@ public:
         H3AdalnTable& out_table,
         hipStream_t compute_stream,
         std::string* err = nullptr,
-        StaticArena* scratch_arena = nullptr);
+        StaticArena* scratch_arena = nullptr,
+        const float* t_emb_all_f32_dev = nullptr);
 
 private:
     int pack_threads_ = 12;
@@ -97,7 +98,7 @@ private:
 //   out[m, n] = (apply_silu ? silu(t_emb[m, :]) : t_emb[m, :]) @ W[n, :]^T + bias[n]
 // Supports W/bias in BF16, F16, or F32 (DType enum from r9700/types.hpp).
 hipError_t launch_pruned_adaln_linear_bf16(
-    const __hip_bfloat16* t_emb_dev, // [M_all, in_dim]
+    const __hip_bfloat16* t_emb_dev, // [M_all, in_dim] (optional if t_emb_f32_dev != nullptr)
     const void* weight_dev,          // [out_features, in_dim]
     DType weight_dtype,
     const void* bias_dev,            // [out_features] or nullptr
@@ -107,6 +108,7 @@ hipError_t launch_pruned_adaln_linear_bf16(
     int32_t in_dim,
     int32_t out_features,
     hipStream_t stream,
-    bool apply_silu = true);
+    bool apply_silu = true,
+    const float* t_emb_f32_dev = nullptr);
 
 } // namespace r9700::models::h3

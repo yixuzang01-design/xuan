@@ -125,15 +125,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool has_audio = st_oracle.has("x_audio");
+    const bool has_spark = st_oracle.has("y_spark_ref");
     const auto& e_txt    = st_oracle.at("text_embeds");
     const auto& e_vid    = st_oracle.at("x_video");
-    const auto& e_aud    = st_oracle.at("x_audio");
     const auto& e_pos    = st_oracle.at("position_ids");
     const auto& e_segs   = st_oracle.at("segments");
     const auto& e_msegs  = st_oracle.at("mod_segments");
     const auto& e_ut     = st_oracle.at("unique_t");
     const auto& e_tv     = st_oracle.at("t_v");
-    const auto& e_ta     = st_oracle.at("t_a");
 
     const auto& ref_temb = st_oracle.at("t_emb");
     const auto& ref_href = st_oracle.at("h_after_refiner");
@@ -141,14 +141,8 @@ int main(int argc, char** argv) {
     const auto& ref_b0   = st_oracle.at("h_after_b0");
     const auto& ref_b24  = st_oracle.at("h_after_b24");
     const auto& ref_b49  = st_oracle.at("h_after_b49");
-    const auto& ref_b0s  = st_oracle.at("h_after_b0_spark");
-    const auto& ref_b24s = st_oracle.at("h_after_b24_spark");
     const auto& ref_yd   = st_oracle.at("y_dense_ref");
-    const auto& ref_ys   = st_oracle.at("y_spark_ref");
     const auto& ref_vd   = st_oracle.at("out_video_dense");
-    const auto& ref_ad   = st_oracle.at("out_audio_dense");
-    const auto& ref_vs   = st_oracle.at("out_video_spark");
-    const auto& ref_as   = st_oracle.at("out_audio_spark");
 
     const int32_t n_seg = static_cast<int32_t>(e_segs.shape[0]);
     const auto* raw_segs = static_cast<const int32_t*>(e_segs.host_ptr);
@@ -165,7 +159,7 @@ int main(int argc, char** argv) {
     const int32_t m_all = static_cast<int32_t>(e_ut.shape[0]);
     const auto* ut_ptr = static_cast<const float*>(e_ut.host_ptr);
     const float t_v_val = *static_cast<const float*>(e_tv.host_ptr);
-    const float t_a_val = *static_cast<const float*>(e_ta.host_ptr);
+    const float t_a_val = has_audio ? *static_cast<const float*>(st_oracle.at("t_a").host_ptr) : t_v_val;
     const int32_t idx_v = find_closest_idx(ut_ptr, m_all, t_v_val);
     const int32_t idx_a = find_closest_idx(ut_ptr, m_all, t_a_val);
 
@@ -195,8 +189,16 @@ int main(int argc, char** argv) {
     in.vid_t         = static_cast<int32_t>(e_vid.shape[2]);
     in.vid_h         = static_cast<int32_t>(e_vid.shape[3]);
     in.vid_w         = static_cast<int32_t>(e_vid.shape[4]);
-    in.x_audio       = static_cast<const float*>(e_aud.host_ptr);
-    in.aud_t         = static_cast<int32_t>(e_aud.shape[3]);
+    if (has_audio) {
+        const auto& e_aud = st_oracle.at("x_audio");
+        in.x_audio = static_cast<const float*>(e_aud.host_ptr);
+        in.aud_t   = static_cast<int32_t>(e_aud.shape[3]);
+    }
+    if (st_oracle.has("pdd_block_weights")) {
+        const auto& e_pdd = st_oracle.at("pdd_block_weights");
+        in.pdd_block_weights = static_cast<const float*>(e_pdd.host_ptr);
+        in.pdd_num_weights   = static_cast<int32_t>(e_pdd.shape[0]);
+    }
     in.position_ids  = static_cast<const double*>(e_pos.host_ptr);
     in.seq_len       = static_cast<int32_t>(e_pos.shape[0]);
     in.segments      = seg_descs.data();
@@ -225,13 +227,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[FATAL] Dense HIP Graph failed: %s\n", err.c_str());
         return 1;
     }
-    if (!model.run_single_step_oracle(in, /*use_spark=*/true, 0.20f, /*use_hip_graph=*/false, out_spark_eager, &err)) {
-        std::fprintf(stderr, "[FATAL] Spark Eager failed: %s\n", err.c_str());
-        return 1;
-    }
-    if (!model.run_single_step_oracle(in, /*use_spark=*/true, 0.20f, /*use_hip_graph=*/true, out_spark_graph, &err)) {
-        std::fprintf(stderr, "[FATAL] Spark HIP Graph failed: %s\n", err.c_str());
-        return 1;
+    if (has_spark) {
+        if (!model.run_single_step_oracle(in, /*use_spark=*/true, 0.20f, /*use_hip_graph=*/false, out_spark_eager, &err)) {
+            std::fprintf(stderr, "[FATAL] Spark Eager failed: %s\n", err.c_str());
+            return 1;
+        }
+        if (!model.run_single_step_oracle(in, /*use_spark=*/true, 0.20f, /*use_hip_graph=*/true, out_spark_graph, &err)) {
+            std::fprintf(stderr, "[FATAL] Spark HIP Graph failed: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     std::printf("  AdaLN 50L Precompute: %.2f ms | Peak VRAM: %.2f MiB (%.2f GiB)\n",
@@ -273,37 +277,44 @@ int main(int argc, char** argv) {
         std::snprintf(lbl_all, sizeof(lbl_all), "%s.ALL[0:%d]", tag, in.seq_len);
         print_gate(lbl_all, mall, mall.cos_sim > 0.995);
     };
-    std::printf("  --- Layer-by-Layer Per-Segment Diagnostics (Dense & Spark) ---\n");
+    std::printf("  --- Layer-by-Layer Per-Segment Diagnostics (Dense%s) ---\n", has_spark ? " & Spark" : "");
     print_layer_segs("in_pack", out_dense_eager.h_packed_in.data(), static_cast<const __hip_bfloat16*>(ref_hin.host_ptr));
     print_layer_segs("D_L00",   out_dense_eager.h_after_b0.data(),  static_cast<const __hip_bfloat16*>(ref_b0.host_ptr));
     print_layer_segs("D_L24",   out_dense_eager.h_after_b24.data(), static_cast<const __hip_bfloat16*>(ref_b24.host_ptr));
     print_layer_segs("D_L49",   out_dense_eager.h_final.data(),     static_cast<const __hip_bfloat16*>(ref_b49.host_ptr));
-    print_layer_segs("S_L00",   out_spark_eager.h_after_b0.data(),  static_cast<const __hip_bfloat16*>(ref_b0s.host_ptr));
-    print_layer_segs("S_L24",   out_spark_eager.h_after_b24.data(), static_cast<const __hip_bfloat16*>(ref_b24s.host_ptr));
-    print_layer_segs("S_L49",   out_spark_eager.h_final.data(),     static_cast<const __hip_bfloat16*>(ref_ys.host_ptr));
+    if (has_spark) {
+        const auto& ref_b0s  = st_oracle.at("h_after_b0_spark");
+        const auto& ref_b24s = st_oracle.at("h_after_b24_spark");
+        const auto& ref_ys   = st_oracle.at("y_spark_ref");
+        print_layer_segs("S_L00",   out_spark_eager.h_after_b0.data(),  static_cast<const __hip_bfloat16*>(ref_b0s.host_ptr));
+        print_layer_segs("S_L24",   out_spark_eager.h_after_b24.data(), static_cast<const __hip_bfloat16*>(ref_b24s.host_ptr));
+        print_layer_segs("S_L49",   out_spark_eager.h_final.data(),     static_cast<const __hip_bfloat16*>(ref_ys.host_ptr));
+    }
     std::printf("  --------------------------------------------------------------\n");
-    for (int l = 0; l < 50; ++l) {
-        const size_t base = static_cast<size_t>(l) * in.seq_len * hidden;
-        auto norm_seg = [&](const std::vector<__hip_bfloat16>& v, int a, int b) {
-            double s = 0.0, mx = 0.0;
-            for (int r = a; r < b; ++r) {
-                for (int c = 0; c < hidden; ++c) {
-                    double x = __bfloat162float(v[base + static_cast<size_t>(r) * hidden + c]);
-                    s += x * x;
-                    mx = std::max(mx, std::abs(x));
+    if (has_spark && has_audio && in.seq_len >= 1024) {
+        for (int l = 0; l < 50; ++l) {
+            const size_t base = static_cast<size_t>(l) * in.seq_len * hidden;
+            auto norm_seg = [&](const std::vector<__hip_bfloat16>& v, int a, int b) {
+                double s = 0.0, mx = 0.0;
+                for (int r = a; r < b; ++r) {
+                    for (int c = 0; c < hidden; ++c) {
+                        double x = __bfloat162float(v[base + static_cast<size_t>(r) * hidden + c]);
+                        s += x * x;
+                        mx = std::max(mx, std::abs(x));
+                    }
                 }
+                return std::pair<double,double>{std::sqrt(s / ((b - a) * hidden)), mx};
+            };
+            auto [dt, dtm] = norm_seg(out_dense_eager.h_layers, 0, 192);
+            auto [da, dam] = norm_seg(out_dense_eager.h_layers, 192, 448);
+            auto [dv, dvm] = norm_seg(out_dense_eager.h_layers, 448, 1024);
+            const auto m_ds = compute_metrics_bf16(
+                out_spark_eager.h_layers.data() + base, out_dense_eager.h_layers.data() + base,
+                static_cast<size_t>(in.seq_len) * hidden);
+            if (l < 5 || l >= 23) {
+                std::printf("  [L%02d] D_rms(txt=%.1f,aud=%.1f,vid=%.1f) max_txt=%.1f | S_vs_D cos=%.6f relL2=%.5f\n",
+                            l, dt, da, dv, dtm, m_ds.cos_sim, m_ds.rel_l2);
             }
-            return std::pair<double,double>{std::sqrt(s / ((b - a) * hidden)), mx};
-        };
-        auto [dt, dtm] = norm_seg(out_dense_eager.h_layers, 0, 192);
-        auto [da, dam] = norm_seg(out_dense_eager.h_layers, 192, 448);
-        auto [dv, dvm] = norm_seg(out_dense_eager.h_layers, 448, 1024);
-        const auto m_ds = compute_metrics_bf16(
-            out_spark_eager.h_layers.data() + base, out_dense_eager.h_layers.data() + base,
-            static_cast<size_t>(in.seq_len) * hidden);
-        if (l < 5 || l >= 23) {
-            std::printf("  [L%02d] D_rms(txt=%.1f,aud=%.1f,vid=%.1f) max_txt=%.1f | S_vs_D cos=%.6f relL2=%.5f\n",
-                        l, dt, da, dv, dtm, m_ds.cos_sim, m_ds.rel_l2);
         }
     }
 
@@ -320,30 +331,40 @@ int main(int argc, char** argv) {
     print_gate("50L Dense Final out_video", m_vd, p_vd);
     all_pass = all_pass && p_vd;
 
-    const auto m_ad = compute_metrics_f32(
-        out_dense_graph.out_audio.data(), static_cast<const float*>(ref_ad.host_ptr), out_dense_graph.out_audio.size());
-    const bool p_ad = (m_ad.nan_inf == 0 && m_ad.cos_sim > 0.995 && m_ad.rel_l2 < 0.08);
-    print_gate("50L Dense Final out_audio", m_ad, p_ad);
-    all_pass = all_pass && p_ad;
+    if (has_audio && st_oracle.has("out_audio_dense")) {
+        const auto& ref_ad = st_oracle.at("out_audio_dense");
+        const auto m_ad = compute_metrics_f32(
+            out_dense_graph.out_audio.data(), static_cast<const float*>(ref_ad.host_ptr), out_dense_graph.out_audio.size());
+        const bool p_ad = (m_ad.nan_inf == 0 && m_ad.cos_sim > 0.995 && m_ad.rel_l2 < 0.08);
+        print_gate("50L Dense Final out_audio", m_ad, p_ad);
+        all_pass = all_pass && p_ad;
+    }
 
     // P1-C Spark(20%) 50-layer gates: cos_sim > 0.990, NaN=0
-    const auto m_ys = compute_metrics_bf16(
-        out_spark_graph.h_final.data(), static_cast<const __hip_bfloat16*>(ref_ys.host_ptr), out_spark_graph.h_final.size());
-    const bool p_ys = (m_ys.nan_inf == 0 && m_ys.cos_sim > 0.990);
-    print_gate("50L Spark(20%) Hidden y_spark", m_ys, p_ys);
-    all_pass = all_pass && p_ys;
+    if (has_spark) {
+        const auto& ref_ys = st_oracle.at("y_spark_ref");
+        const auto& ref_vs = st_oracle.at("out_video_spark");
+        const auto m_ys = compute_metrics_bf16(
+            out_spark_graph.h_final.data(), static_cast<const __hip_bfloat16*>(ref_ys.host_ptr), out_spark_graph.h_final.size());
+        const bool p_ys = (m_ys.nan_inf == 0 && m_ys.cos_sim > 0.990);
+        print_gate("50L Spark(20%) Hidden y_spark", m_ys, p_ys);
+        all_pass = all_pass && p_ys;
 
-    const auto m_vs = compute_metrics_f32(
-        out_spark_graph.out_video.data(), static_cast<const float*>(ref_vs.host_ptr), out_spark_graph.out_video.size());
-    const bool p_vs = (m_vs.nan_inf == 0 && m_vs.cos_sim > 0.990);
-    print_gate("50L Spark(20%) Final out_video", m_vs, p_vs);
-    all_pass = all_pass && p_vs;
+        const auto m_vs = compute_metrics_f32(
+            out_spark_graph.out_video.data(), static_cast<const float*>(ref_vs.host_ptr), out_spark_graph.out_video.size());
+        const bool p_vs = (m_vs.nan_inf == 0 && m_vs.cos_sim > 0.990);
+        print_gate("50L Spark(20%) Final out_video", m_vs, p_vs);
+        all_pass = all_pass && p_vs;
 
-    const auto m_as = compute_metrics_f32(
-        out_spark_graph.out_audio.data(), static_cast<const float*>(ref_as.host_ptr), out_spark_graph.out_audio.size());
-    const bool p_as = (m_as.nan_inf == 0 && m_as.cos_sim > 0.990);
-    print_gate("50L Spark(20%) Final out_audio", m_as, p_as);
-    all_pass = all_pass && p_as;
+        if (has_audio && st_oracle.has("out_audio_spark")) {
+            const auto& ref_as = st_oracle.at("out_audio_spark");
+            const auto m_as = compute_metrics_f32(
+                out_spark_graph.out_audio.data(), static_cast<const float*>(ref_as.host_ptr), out_spark_graph.out_audio.size());
+            const bool p_as = (m_as.nan_inf == 0 && m_as.cos_sim > 0.990);
+            print_gate("50L Spark(20%) Final out_audio", m_as, p_as);
+            all_pass = all_pass && p_as;
+        }
+    }
 
     // HIP Graph vs Eager bit-exact gates: cos_sim == 1.000000, relL2 == 0
     const auto m_gd_y = compute_metrics_bf16(
@@ -354,13 +375,15 @@ int main(int argc, char** argv) {
     print_gate("Dense HIP Graph vs Eager (50L)", m_gd_v, p_gd);
     all_pass = all_pass && p_gd;
 
-    const auto m_gs_y = compute_metrics_bf16(
-        out_spark_graph.h_final.data(), out_spark_eager.h_final.data(), out_spark_graph.h_final.size());
-    const auto m_gs_v = compute_metrics_f32(
-        out_spark_graph.out_video.data(), out_spark_eager.out_video.data(), out_spark_graph.out_video.size());
-    const bool p_gs = (m_gs_y.nan_inf == 0 && m_gs_y.rel_l2 == 0.0 && m_gs_v.rel_l2 == 0.0);
-    print_gate("Spark HIP Graph vs Eager (50L)", m_gs_v, p_gs);
-    all_pass = all_pass && p_gs;
+    if (has_spark) {
+        const auto m_gs_y = compute_metrics_bf16(
+            out_spark_graph.h_final.data(), out_spark_eager.h_final.data(), out_spark_graph.h_final.size());
+        const auto m_gs_v = compute_metrics_f32(
+            out_spark_graph.out_video.data(), out_spark_eager.out_video.data(), out_spark_graph.out_video.size());
+        const bool p_gs = (m_gs_y.nan_inf == 0 && m_gs_y.rel_l2 == 0.0 && m_gs_v.rel_l2 == 0.0);
+        print_gate("Spark HIP Graph vs Eager (50L)", m_gs_v, p_gs);
+        all_pass = all_pass && p_gs;
+    }
 
     std::printf("\n=== P1-C 50-LAYER VERDICT: %s ===\n", all_pass ? "ALL GATES PASSED" : "FAILED");
     return all_pass ? 0 : 1;

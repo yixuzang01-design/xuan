@@ -37,6 +37,7 @@ constexpr int32_t kPrunedMaxInDim = 64;
 __global__ __launch_bounds__(256, 4)
 void pruned_adaln_linear_bf16_kernel(
     const __hip_bfloat16* __restrict__ t_emb_dev,
+    const float* __restrict__ t_emb_f32_dev,
     const void* __restrict__ weight_dev,
     DType weight_dtype,
     const void* __restrict__ bias_dev,
@@ -59,7 +60,10 @@ void pruned_adaln_linear_bf16_kernel(
         const int32_t m = m_base + r;
         float val = 0.0f;
         if (m < M_all) {
-            const float raw = static_cast<float>(t_emb_dev[static_cast<size_t>(m) * in_dim + k]);
+            const size_t t_off = static_cast<size_t>(m) * in_dim + k;
+            const float raw = (t_emb_f32_dev != nullptr)
+                ? t_emb_f32_dev[t_off]
+                : static_cast<float>(t_emb_dev[t_off]);
             val = (apply_silu != 0) ? silu_f32(raw) : raw;
         }
         s_t_silu[r][k] = val;
@@ -121,9 +125,11 @@ hipError_t launch_pruned_adaln_linear_bf16(
     int32_t in_dim,
     int32_t out_features,
     hipStream_t stream,
-    bool apply_silu)
+    bool apply_silu,
+    const float* t_emb_f32_dev)
 {
-    if (M_all <= 0 || in_dim <= 0 || in_dim > kPrunedMaxInDim || out_features <= 0) {
+    if (M_all <= 0 || in_dim <= 0 || in_dim > kPrunedMaxInDim || out_features <= 0 ||
+        (t_emb_dev == nullptr && t_emb_f32_dev == nullptr)) {
         return hipErrorInvalidValue;
     }
     const uint32_t gx = static_cast<uint32_t>((out_features + 255) / 256);
@@ -135,6 +141,7 @@ hipError_t launch_pruned_adaln_linear_bf16(
         0,
         stream,
         t_emb_dev,
+        t_emb_f32_dev,
         weight_dev,
         weight_dtype,
         bias_dev,

@@ -1,4 +1,5 @@
 #include "models/h3/h3_modules.hpp"
+#include "models/h3/h3_adaln_precompute.hpp"
 #include "r9700/pinned_copy.hpp"
 
 #include <algorithm>
@@ -473,6 +474,51 @@ bool H3NonBlockModules::load_weights(
     if (!copy_typed_tensor(st, "final_layer.norm.weight",              DType::BF16, weight_arena, stage, streamer, &final_norm_w_,  loaded_tensors_, stream, err)) return false;
     if (!copy_tensor_as_bf16(st, "final_layer.adaln_proj.linear.weight", weight_arena, stage, streamer, &final_adaln_w_, loaded_tensors_, stream, err)) return false;
     if (!copy_tensor_as_bf16(st, "final_layer.adaln_proj.linear.bias",   weight_arena, stage, streamer, &final_adaln_b_, loaded_tensors_, stream, err)) return false;
+    if (dims_.use_adaln_curves && dims_.time_embed_dim <= 64) {
+        const auto& ew = st.at("final_layer.adaln_proj.linear.weight");
+        final_adaln_w_dtype_ = ew.dtype;
+        void* dev_w = weight_arena.alloc(ew.nbytes(), 256);
+        if (!dev_w) {
+            if (err) *err = "StaticArena OOM loading native final_layer.adaln_proj.linear.weight";
+            return false;
+        }
+        if (streamer != nullptr) {
+            WeightStreamItem item{};
+            item.src_host = ew.host_ptr;
+            item.dst_dev = dev_w;
+            item.nbytes = ew.nbytes();
+            item.repack_i8_btiled = false;
+            if (!streamer->enqueue(item, err)) return false;
+        } else {
+            if (!stage || !stage->h2d(dev_w, ew.host_ptr, ew.nbytes(), stream)) {
+                if (err) *err = "Pinned H2D copy failed for native final_layer.adaln_proj.linear.weight";
+                return false;
+            }
+        }
+        final_adaln_w_raw_ = dev_w;
+
+        const auto& eb = st.at("final_layer.adaln_proj.linear.bias");
+        final_adaln_b_dtype_ = eb.dtype;
+        void* dev_b = weight_arena.alloc(eb.nbytes(), 256);
+        if (!dev_b) {
+            if (err) *err = "StaticArena OOM loading native final_layer.adaln_proj.linear.bias";
+            return false;
+        }
+        if (streamer != nullptr) {
+            WeightStreamItem item{};
+            item.src_host = eb.host_ptr;
+            item.dst_dev = dev_b;
+            item.nbytes = eb.nbytes();
+            item.repack_i8_btiled = false;
+            if (!streamer->enqueue(item, err)) return false;
+        } else {
+            if (!stage || !stage->h2d(dev_b, eb.host_ptr, eb.nbytes(), stream)) {
+                if (err) *err = "Pinned H2D copy failed for native final_layer.adaln_proj.linear.bias";
+                return false;
+            }
+        }
+        final_adaln_b_raw_ = dev_b;
+    }
     if (!st.has("final_layer.video_out.weight") || !st.has("final_layer.video_out.bias")) {
         if (err) *err = "Missing final_layer.video_out weights";
         return false;
@@ -867,7 +913,8 @@ bool H3NonBlockModules::forward_final_layer(
     float* out_audio_rows_f32_opt,
     const H3ModulesWorkspace& ws,
     hipStream_t stream,
-    std::string* err) const
+    std::string* err,
+    const float* t_emb_f32_opt) const
 {
     if (M <= 0 || M > ws.max_m) {
         if (err) *err = "Invalid M in forward_final_layer";
@@ -877,15 +924,25 @@ bool H3NonBlockModules::forward_final_layer(
     const int32_t adaln_out = dims_.final_modalities * 2 * hidden;
 
     // 1. (apply_silu ? SiLU(t_emb) : t_emb) -> adaln_proj.linear (BF16)
-    const __hip_bfloat16* adaln_in = t_emb_bf16;
-    if (!dims_.use_adaln_curves) {
-        launch_silu_bf16(t_emb_bf16, ws.final_tsilu_bf16, static_cast<int64_t>(M) * dims_.time_embed_dim, stream);
-        adaln_in = ws.final_tsilu_bf16;
-    }
-    if (!blas.linear_bf16(
-            adaln_in, final_adaln_w_, final_adaln_b_, ws.final_adaln_bf16,
-            M, adaln_out, dims_.time_embed_dim, stream, err)) {
-        return false;
+    if (dims_.use_adaln_curves && final_adaln_w_raw_ != nullptr && t_emb_f32_opt != nullptr && dims_.time_embed_dim <= 64) {
+        if (launch_pruned_adaln_linear_bf16(
+                t_emb_bf16, final_adaln_w_raw_, final_adaln_w_dtype_,
+                final_adaln_b_raw_, final_adaln_b_dtype_, ws.final_adaln_bf16,
+                M, dims_.time_embed_dim, adaln_out, stream, /*apply_silu=*/false, t_emb_f32_opt) != hipSuccess) {
+            if (err) *err = "launch_pruned_adaln_linear_bf16 failed in forward_final_layer";
+            return false;
+        }
+    } else {
+        const __hip_bfloat16* adaln_in = t_emb_bf16;
+        if (!dims_.use_adaln_curves) {
+            launch_silu_bf16(t_emb_bf16, ws.final_tsilu_bf16, static_cast<int64_t>(M) * dims_.time_embed_dim, stream);
+            adaln_in = ws.final_tsilu_bf16;
+        }
+        if (!blas.linear_bf16(
+                adaln_in, final_adaln_w_, final_adaln_b_, ws.final_adaln_bf16,
+                M, adaln_out, dims_.time_embed_dim, stream, err)) {
+            return false;
+        }
     }
 
     // 2. Video segment modulate -> FP32 -> video_out (FP32, chunked to cap proj_f32 VRAM)
@@ -943,7 +1000,8 @@ bool H3NonBlockModules::precompute_final_adaln_table(
     __hip_bfloat16* out_final_adaln_bf16,
     __hip_bfloat16* scratch_tsilu_bf16,
     hipStream_t stream,
-    std::string* err) const
+    std::string* err,
+    const float* t_emb_f32_opt) const
 {
     if (M <= 0 || !t_emb_bf16 || !out_final_adaln_bf16 || !scratch_tsilu_bf16) {
         if (err) *err = "Invalid arguments in precompute_final_adaln_table";
@@ -954,6 +1012,16 @@ bool H3NonBlockModules::precompute_final_adaln_table(
         return false;
     }
     const int32_t adaln_out = dims_.final_modalities * 2 * dims_.hidden_size;
+    if (dims_.use_adaln_curves && final_adaln_w_raw_ != nullptr && t_emb_f32_opt != nullptr && dims_.time_embed_dim <= 64) {
+        if (launch_pruned_adaln_linear_bf16(
+                t_emb_bf16, final_adaln_w_raw_, final_adaln_w_dtype_,
+                final_adaln_b_raw_, final_adaln_b_dtype_, out_final_adaln_bf16,
+                M, dims_.time_embed_dim, adaln_out, stream, /*apply_silu=*/false, t_emb_f32_opt) != hipSuccess) {
+            if (err) *err = "launch_pruned_adaln_linear_bf16 failed in precompute_final_adaln_table";
+            return false;
+        }
+        return true;
+    }
     const __hip_bfloat16* adaln_in = t_emb_bf16;
     if (!dims_.use_adaln_curves) {
         launch_silu_bf16(t_emb_bf16, scratch_tsilu_bf16, static_cast<int64_t>(M) * dims_.time_embed_dim, stream);

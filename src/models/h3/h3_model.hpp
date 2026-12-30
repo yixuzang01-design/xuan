@@ -455,6 +455,7 @@ private:
 
     // Persistent device buffers inside act_arena_
     __hip_bfloat16* d_t_emb_all_ = nullptr;         // [M_all, time_embed_dim]
+    float* d_t_emb_all_f32_ = nullptr;              // [M_all, time_embed_dim] FP32 (curve-form AdaLN)
     __hip_bfloat16* d_final_adaln_table_ = nullptr; // [M_all * final_modalities, 2 * hidden]
     float* d_cos_ = nullptr;                        // [S, rot_dim / 2]
     float* d_sin_ = nullptr;                        // [S, rot_dim / 2]

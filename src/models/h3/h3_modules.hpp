@@ -796,7 +796,8 @@ public:
         float* out_audio_rows_f32_opt, // [audio_seg.stop - audio_seg.start, 32]
         const H3ModulesWorkspace& ws,
         hipStream_t stream,
-        std::string* err = nullptr) const;
+        std::string* err = nullptr,
+        const float* t_emb_f32_opt = nullptr) const;
 
     // 5a. Precompute FinalLayer AdaLN modulation table [M * final_modalities, 2 * hidden] BF16
     bool precompute_final_adaln_table(
@@ -806,7 +807,8 @@ public:
         __hip_bfloat16* out_final_adaln_bf16,
         __hip_bfloat16* scratch_tsilu_bf16,
         hipStream_t stream,
-        std::string* err = nullptr) const;
+        std::string* err = nullptr,
+        const float* t_emb_f32_opt = nullptr) const;
 
     // 3a-fused. Wave32 0-spill fused Video PatchEmbed (zero proj_f32 / patch_buf_f32 scratch)
     bool forward_video_patch_embed_fused_bf16(
@@ -909,6 +911,10 @@ private:
     const __hip_bfloat16* final_norm_w_ = nullptr;
     const __hip_bfloat16* final_adaln_w_ = nullptr;
     const __hip_bfloat16* final_adaln_b_ = nullptr;
+    const void* final_adaln_w_raw_ = nullptr;
+    DType final_adaln_w_dtype_ = DType::BF16;
+    const void* final_adaln_b_raw_ = nullptr;
+    DType final_adaln_b_dtype_ = DType::BF16;
     const float* final_video_w_ = nullptr;
     const float* final_video_b_ = nullptr;
     const __hip_bfloat16* final_video_w_hi_ = nullptr;

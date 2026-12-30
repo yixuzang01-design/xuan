@@ -311,7 +311,8 @@ bool H3AdalnPrecomputer::precompute(
     H3AdalnTable& out_table,
     hipStream_t compute_stream,
     std::string* err,
-    StaticArena* scratch_arena)
+    StaticArena* scratch_arena,
+    const float* t_emb_all_f32_dev)
 {
     const auto t_wall_begin = std::chrono::steady_clock::now();
     stats_ = H3AdalnPrecomputeStats{};
@@ -627,7 +628,7 @@ bool H3AdalnPrecomputer::precompute(
             if (launch_pruned_adaln_linear_bf16(
                     t_emb_all_dev, d_w, w_dtype, d_b, b_dtype,
                     tmp.dev_adaln_raw, M_all, cfg.adaln_in_dim, cfg.adaln_out_features,
-                    compute_stream, apply_silu) != hipSuccess) {
+                    compute_stream, apply_silu, t_emb_all_f32_dev) != hipSuccess) {
                 if (err) *err = "launch_pruned_adaln_linear_bf16 failed";
                 return false;
             }

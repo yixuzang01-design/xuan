@@ -39,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace r9700::app {
 namespace {
@@ -290,6 +291,18 @@ ParityWarmContext::ParityWarmContext(Options opts) : impl_(std::make_unique<Impl
         impl->release_dit();
         gpu_backend_vmm_pool().release_stage();
         (void)hipDeviceGraphMemTrim(0);
+        hipMemPool_t dp = nullptr;
+        if (hipDeviceGetDefaultMemPool(&dp, 0) == hipSuccess && dp != nullptr) {
+            (void)hipMemPoolTrimTo(dp, 0);
+        }
+        (void)hipDeviceSynchronize();
+        // Wait briefly for amdgpu kernel TTM delayed_delete to reflect reclaimed 20 GiB BOs in sysfs.
+        const uint64_t base = gpu_backend_vram_base_bytes();
+        uint64_t used = gpu_backend_read_vram_bytes();
+        for (int r = 0; r < 40 && used > base && ((used - base) >> 20) > 16; ++r) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            used = gpu_backend_read_vram_bytes();
+        }
     };
     sh.query_vram_used_bytes = []() { return gpu_backend_read_vram_bytes(); };
     sh.query_vram_baseline_bytes = []() { return gpu_backend_vram_base_bytes(); };
@@ -2274,13 +2287,52 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 }
             }
 
-            ok = apply_prefix_soft_anchor_step(
-                video_x.data(), vid_anc_ptr, v_eps_pre.data(),
-                vc, vt, k_vid, lh * lw, ext_sched.sigmas_v.front(), extend_ctx->anti_burn, err);
-            if (ok && !run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0) {
-                ok = apply_prefix_soft_anchor_step(
-                    audio_x.data(), extend_ctx->aud_prefix.data(), a_eps_pre.data(),
-                    ac * as, at, k_aud, 1, ext_sched.sigmas_a.front(), extend_ctx->anti_burn, err);
+            // PrefixStream soft anchor: add micro-noise sigma_pre in [0.035, 0.050] to clean
+            // predecessor latents so multi-segment continuation avoids high-frequency contrast burn,
+            // then inject along the exact Flow Matching trajectory (1 - sigma)*z_anc_soft + sigma*eps
+            // so prefix tokens share the exact noise level expected by DiT AdaLN at every step.
+            const float sigma_pre = std::clamp(
+                extend_ctx->anti_burn.sigma_prefix,
+                AntiBurnConfig::kMinSigmaPrefix,
+                AntiBurnConfig::kMaxSigmaPrefix);
+            std::vector<float> vid_anc_soft(vid_pre_elems, 0.0f);
+            for (size_t i = 0; i < vid_pre_elems; ++i) {
+                vid_anc_soft[i] = (1.0f - sigma_pre) * vid_anc_ptr[i] + sigma_pre * v_eps_pre[i];
+            }
+            std::vector<float> aud_anc_soft(aud_pre_elems, 0.0f);
+            if (!run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0) {
+                for (size_t i = 0; i < aud_pre_elems; ++i) {
+                    aud_anc_soft[i] = (1.0f - sigma_pre) * extend_ctx->aud_prefix[i] + sigma_pre * a_eps_pre[i];
+                }
+            }
+            auto inject_prefix_on_trajectory = [](float* z_full,
+                                                  const float* z_anc_soft,
+                                                  const float* z_noise_full,
+                                                  int32_t channels,
+                                                  int32_t total_t,
+                                                  int32_t k_pre,
+                                                  int32_t sp_elems,
+                                                  float sigma_cur) {
+                const float s = std::clamp(sigma_cur, 0.0f, 1.0f);
+                const float om = 1.0f - s;
+                const size_t full_c = static_cast<size_t>(total_t) * static_cast<size_t>(sp_elems);
+                const size_t pre_c = static_cast<size_t>(k_pre) * static_cast<size_t>(sp_elems);
+                for (int32_t c = 0; c < channels; ++c) {
+                    float* dst = z_full + static_cast<size_t>(c) * full_c;
+                    const float* nsrc = z_noise_full + static_cast<size_t>(c) * full_c;
+                    const float* asrc = z_anc_soft + static_cast<size_t>(c) * pre_c;
+                    for (size_t idx = 0; idx < pre_c; ++idx) {
+                        dst[idx] = om * asrc[idx] + s * nsrc[idx];
+                    }
+                }
+            };
+            inject_prefix_on_trajectory(
+                video_x.data(), vid_anc_soft.data(), v_noise.data(),
+                vc, vt, k_vid, lh * lw, ext_sched.sigmas_v.front());
+            if (!run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0) {
+                inject_prefix_on_trajectory(
+                    audio_x.data(), aud_anc_soft.data(), a_noise.data(),
+                    ac * as, at, k_aud, 1, ext_sched.sigmas_a.front());
             }
             std::fprintf(stderr,
                          "[ROUTE-B-EXTEND] Stage=%s K_lat=%d/%d K_aud=%d/%d sigma_pre=%.3f steps=%d (local RoPE [0,%d))\n",
@@ -2295,6 +2347,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             std::vector<float> a_h1((need_hist && !run_cfg.lock_audio) ? ctx.audio_numel : 0, 0.0f);
             std::vector<float> a_h2((need_hist && !run_cfg.lock_audio) ? ctx.audio_numel : 0, 0.0f);
 
+            ok = true;
             for (const auto& sp : ext_sched.steps) {
                 if (!ok) break;
                 if (sp.step < 0 || sp.step >= static_cast<int32_t>(t_sched.step_maps.size())) {
@@ -2365,13 +2418,18 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                                   ax_ptr, vac_ptr, ctx.audio_numel,
                                   sp.sigma_a, sp.sigma_a_next, run_cfg.lock_audio);
                 }
-                ok = apply_prefix_soft_anchor_step(
-                    video_x.data(), vid_anc_ptr, v_eps_pre.data(),
-                    vc, vt, k_vid, lh * lw, sp.sigma_v_next, extend_ctx->anti_burn, err);
-                if (ok && !run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0) {
-                    ok = apply_prefix_soft_anchor_step(
-                        audio_x.data(), extend_ctx->aud_prefix.data(), a_eps_pre.data(),
-                        ac * as, at, k_aud, 1, sp.sigma_a_next, extend_ctx->anti_burn, err);
+                // Keep prefix anchored on the exact Flow Matching trajectory for all intermediate steps;
+                // on the final step (sigma_next <= 1e-6), preserve the DiT's continuous denoised prefix
+                // so multi-segment cosine-squared crossfade blends seamlessly without a t=K-1->K cliff.
+                if (sp.sigma_v_next > 1e-6f) {
+                    inject_prefix_on_trajectory(
+                        video_x.data(), vid_anc_soft.data(), v_noise.data(),
+                        vc, vt, k_vid, lh * lw, sp.sigma_v_next);
+                }
+                if (ok && !run_cfg.lock_audio && k_aud > 0 && aud_pre_elems > 0 && sp.sigma_a_next > 1e-6f) {
+                    inject_prefix_on_trajectory(
+                        audio_x.data(), aud_anc_soft.data(), a_noise.data(),
+                        ac * as, at, k_aud, 1, sp.sigma_a_next);
                 }
             }
             if (ok) {
