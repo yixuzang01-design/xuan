@@ -25,7 +25,11 @@ __device__ __forceinline__ uint32_t pack_2xf32_to_ordered_u16_u32(float a, float
 // Grid: (ceil(NQ_act/64), ceil(NK/64), H), Block: 256 threads (8 Wave32s, 16 KiB XOR-swizzled LDS -> 16 waves/SIMD32).
 template <bool Aligned8>
 __global__
+#if defined(__gfx1100__)
+__launch_bounds__(256, 2)
+#else
 __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)))
+#endif
 void spark_proxy_scores_u16_wmma_kernel(
     const float* __restrict__ q_blk_mean, // [H, NQ, 128]
     const float* __restrict__ k_blk_mean, // [H, NK, 128]
@@ -97,6 +101,25 @@ void spark_proxy_scores_u16_wmma_kernel(
         }
         lds_barrier_gfx12();
 
+#if defined(__gfx1100__)
+        #pragma unroll
+        for (int32_t ds = 0; ds < 4; ++ds) {
+            const int32_t col_lo = (ds * 2) ^ row_sw;
+            const int32_t col_hi = (ds * 2 + 1) ^ row_sw;
+            const uint4 q_pair[2]  = {sm.load.smem_q[wq * 16 + idx16][col_lo],
+                                      sm.load.smem_q[wq * 16 + idx16][col_hi]};
+            const uint4 k0_pair[2] = {sm.load.smem_k[wk * 32 + idx16][col_lo],
+                                      sm.load.smem_k[wk * 32 + idx16][col_hi]};
+            const uint4 k1_pair[2] = {sm.load.smem_k[wk * 32 + 16 + idx16][col_lo],
+                                      sm.load.smem_k[wk * 32 + 16 + idx16][col_hi]};
+            r9700::arch::f16x16 b_q, a_k0, a_k1;
+            __builtin_memcpy(&b_q,  q_pair,  sizeof(b_q));
+            __builtin_memcpy(&a_k0, k0_pair, sizeof(a_k0));
+            __builtin_memcpy(&a_k1, k1_pair, sizeof(a_k1));
+            acc0 = r9700::arch::wmma_f32_16x16x16_f16(a_k0, b_q, acc0);
+            acc1 = r9700::arch::wmma_f32_16x16x16_f16(a_k1, b_q, acc1);
+        }
+#else
         #pragma unroll
         for (int32_t ds = 0; ds < 4; ++ds) {
             const int32_t col = (ds * 2 + half) ^ row_sw;
@@ -106,12 +129,25 @@ void spark_proxy_scores_u16_wmma_kernel(
             acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_k0, b_q, acc0);
             acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_k1, b_q, acc1);
         }
+#endif
         lds_barrier_gfx12();
     }
 
     // Stage ordered FP16 uint16 scores into 8 KiB LDS union for coalesced global_store_b128
     {
         const int32_t r = wq * 16 + idx16;
+#if defined(__gfx1100__)
+        const uint32_t u0_0 = pack_2xf32_to_ordered_u16_u32(acc0[0] * scale_log2e, acc0[1] * scale_log2e);
+        const uint32_t u0_1 = pack_2xf32_to_ordered_u16_u32(acc0[2] * scale_log2e, acc0[3] * scale_log2e);
+        const uint32_t u0_2 = pack_2xf32_to_ordered_u16_u32(acc0[4] * scale_log2e, acc0[5] * scale_log2e);
+        const uint32_t u0_3 = pack_2xf32_to_ordered_u16_u32(acc0[6] * scale_log2e, acc0[7] * scale_log2e);
+        const uint4 pk0 = deinterleave_8xu16_to_u4_gfx11(u0_0, u0_1, u0_2, u0_3, half);
+        const uint32_t u1_0 = pack_2xf32_to_ordered_u16_u32(acc1[0] * scale_log2e, acc1[1] * scale_log2e);
+        const uint32_t u1_1 = pack_2xf32_to_ordered_u16_u32(acc1[2] * scale_log2e, acc1[3] * scale_log2e);
+        const uint32_t u1_2 = pack_2xf32_to_ordered_u16_u32(acc1[4] * scale_log2e, acc1[5] * scale_log2e);
+        const uint32_t u1_3 = pack_2xf32_to_ordered_u16_u32(acc1[6] * scale_log2e, acc1[7] * scale_log2e);
+        const uint4 pk1 = deinterleave_8xu16_to_u4_gfx11(u1_0, u1_1, u1_2, u1_3, half);
+#else
         const uint4 pk0 = make_uint4(
             pack_2xf32_to_ordered_u16_u32(acc0[0] * scale_log2e, acc0[1] * scale_log2e),
             pack_2xf32_to_ordered_u16_u32(acc0[2] * scale_log2e, acc0[3] * scale_log2e),
@@ -122,6 +158,7 @@ void spark_proxy_scores_u16_wmma_kernel(
             pack_2xf32_to_ordered_u16_u32(acc1[2] * scale_log2e, acc1[3] * scale_log2e),
             pack_2xf32_to_ordered_u16_u32(acc1[4] * scale_log2e, acc1[5] * scale_log2e),
             pack_2xf32_to_ordered_u16_u32(acc1[6] * scale_log2e, acc1[7] * scale_log2e));
+#endif
         sm.smem_out[r][(wk * 4 + half) ^ row_sw]     = pk0;
         sm.smem_out[r][(wk * 4 + 2 + half) ^ row_sw] = pk1;
     }
@@ -190,6 +227,8 @@ __device__ __forceinline__ float wave32_sum_f32_local(float v) {
 __device__ __forceinline__ void wave_ds_fence() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::wave_lds_fence();
 #else
     __threadfence_block();
 #endif
@@ -862,7 +901,11 @@ void spark_select_and_tail_kernel(
 static constexpr int32_t kTailMaskQTile = 16;
 
 __global__
+#if defined(__gfx1100__)
+__launch_bounds__(256, 2)
+#else
 __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
+#endif
 void spark_tail_from_mask_kernel(
     const float*    __restrict__ q_blk_mean,      // [H, NQ, 128]
     const float*    __restrict__ k_blk_mean,      // [H, NK, 128]
@@ -905,6 +948,36 @@ void spark_tail_from_mask_kernel(
     const float*  k_head  = k_blk_mean + static_cast<size_t>(h) * NK * kAttnD;
     const float4* v_head4 = reinterpret_cast<const float4*>(v_blk_sum + static_cast<size_t>(h) * NK * kAttnD);
 
+#if defined(__gfx1100__)
+    r9700::arch::f16x16 q_reg[8];
+    if (idx16 < q_cnt) {
+        const float* qp = q_head + static_cast<size_t>(qb_base + idx16) * kAttnD;
+        #pragma unroll
+        for (int32_t ds = 0; ds < 8; ++ds) {
+            const float4 q0 = *reinterpret_cast<const float4*>(qp + ds * 16 + 0);
+            const float4 q1 = *reinterpret_cast<const float4*>(qp + ds * 16 + 4);
+            const float4 q2 = *reinterpret_cast<const float4*>(qp + ds * 16 + 8);
+            const float4 q3 = *reinterpret_cast<const float4*>(qp + ds * 16 + 12);
+            const uint32_t pk[8] = {
+                pack_2xf32_to_f16_u32(q0.x, q0.y),
+                pack_2xf32_to_f16_u32(q0.z, q0.w),
+                pack_2xf32_to_f16_u32(q1.x, q1.y),
+                pack_2xf32_to_f16_u32(q1.z, q1.w),
+                pack_2xf32_to_f16_u32(q2.x, q2.y),
+                pack_2xf32_to_f16_u32(q2.z, q2.w),
+                pack_2xf32_to_f16_u32(q3.x, q3.y),
+                pack_2xf32_to_f16_u32(q3.z, q3.w)
+            };
+            __builtin_memcpy(&q_reg[ds], pk, sizeof(q_reg[ds]));
+        }
+    } else {
+        const uint32_t z[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        #pragma unroll
+        for (int32_t ds = 0; ds < 8; ++ds) {
+            __builtin_memcpy(&q_reg[ds], z, sizeof(q_reg[ds]));
+        }
+    }
+#else
     // Preload Q_blk_mean[qb_base + idx16, 0..127] ONCE into FP16 WMMA B-fragments (32 VGPRs, 0 LDS)
     f16x8 q_reg[8];
     if (idx16 < q_cnt) {
@@ -927,6 +1000,7 @@ void spark_tail_from_mask_kernel(
             q_reg[ds] = __builtin_bit_cast(f16x8, z);
         }
     }
+#endif
 
     // Lane (half, idx16) tracks online softmax (m_lane, l_lane) for qi = idx16 across wave's K slices
     float m_lane = -1e30f;
@@ -997,6 +1071,86 @@ void spark_tail_from_mask_kernel(
             const uint32_t tail16 = (idx16 < q_cnt) ? ((~ex16) & vmask) : 0u;
             if (!wave32_any(tail16 != 0u)) continue;
 
+#if defined(__gfx1100__)
+            // Native RDNA3 Wave32 FP16 WMMA: Q_blk_mean[16, 128] @ K_blk_mean[16, 128]^T
+            f32x8 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const bool k_valid = (idx16 < k_cnt);
+            const float* kp    = k_head + static_cast<size_t>(kb_w + (k_valid ? idx16 : 0)) * kAttnD;
+            #pragma unroll
+            for (int32_t ds = 0; ds < 8; ++ds) {
+                r9700::arch::f16x16 a_k;
+                if (k_valid) {
+                    const float4 k0 = *reinterpret_cast<const float4*>(kp + ds * 16 + 0);
+                    const float4 k1 = *reinterpret_cast<const float4*>(kp + ds * 16 + 4);
+                    const float4 k2 = *reinterpret_cast<const float4*>(kp + ds * 16 + 8);
+                    const float4 k3 = *reinterpret_cast<const float4*>(kp + ds * 16 + 12);
+                    const uint32_t pk[8] = {
+                        pack_2xf32_to_f16_u32(k0.x, k0.y),
+                        pack_2xf32_to_f16_u32(k0.z, k0.w),
+                        pack_2xf32_to_f16_u32(k1.x, k1.y),
+                        pack_2xf32_to_f16_u32(k1.z, k1.w),
+                        pack_2xf32_to_f16_u32(k2.x, k2.y),
+                        pack_2xf32_to_f16_u32(k2.z, k2.w),
+                        pack_2xf32_to_f16_u32(k3.x, k3.y),
+                        pack_2xf32_to_f16_u32(k3.z, k3.w)
+                    };
+                    __builtin_memcpy(&a_k, pk, sizeof(a_k));
+                } else {
+                    const uint32_t z[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                    __builtin_memcpy(&a_k, z, sizeof(a_k));
+                }
+                acc = r9700::arch::wmma_f32_16x16x16_f16(a_k, q_reg[ds], acc);
+            }
+
+            float sc[8];
+            float m_loc = -1e30f;
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t lk = 2 * r + half;
+                if ((tail16 & (1u << lk)) != 0u) {
+                    const float s = fminf(fmaxf(acc[r] * scale_log2e, -65504.0f), 65504.0f);
+                    sc[r] = s;
+                    m_loc = fmaxf(m_loc, s);
+                } else {
+                    sc[r] = -1e30f;
+                }
+            }
+            const float m_blk = fmaxf(m_loc, swap_half_wave32(m_loc));
+            uint32_t nz_k_local = 0u;
+            if (tail16 != 0u) {
+                float alpha = 1.0f;
+                if (m_blk > m_lane) {
+                    alpha   = (l_lane > 0.0f) ? __builtin_amdgcn_exp2f(m_lane - m_blk) : 0.0f;
+                    l_lane *= alpha;
+                    m_lane  = m_blk;
+                }
+                float l_add = 0.0f;
+                #pragma unroll
+                for (int32_t r = 0; r < 8; ++r) {
+                    const int32_t lk = 2 * r + half;
+                    float w = 0.0f;
+                    if ((tail16 & (1u << lk)) != 0u) {
+                        w = __builtin_amdgcn_exp2f(sc[r] - m_lane);
+                        const float len = static_cast<float>(min(64, S_kv - (kb_w + lk) * 64));
+                        l_add += len * w;
+                        nz_k_local |= (1u << lk);
+                    }
+                    sm.work.w[w_grp][lk][idx16] = w;
+                }
+                l_lane += l_add + swap_half_wave32(l_add);
+                if (half == 0) {
+                    sm.work.alpha[w_grp][idx16] = alpha;
+                }
+            } else {
+                #pragma unroll
+                for (int32_t r = 0; r < 8; ++r) {
+                    sm.work.w[w_grp][2 * r + half][idx16] = 0.0f;
+                }
+                if (half == 0) {
+                    sm.work.alpha[w_grp][idx16] = 1.0f;
+                }
+            }
+#else
             // Native Wave32 FP16 WMMA: Q_blk_mean[16, 128] @ K_blk_mean[16, 128]^T
             f32x8 acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             const bool k_valid = (idx16 < k_cnt);
@@ -1068,6 +1222,7 @@ void spark_tail_from_mask_kernel(
                     sm.work.alpha[w_grp][idx16] = 1.0f;
                 }
             }
+#endif
             wave_ds_fence();
 
             // Rescale o_w[0..15] once per 16-K-block tile (uniform across wave's 32 D-lanes)
@@ -1202,7 +1357,11 @@ __device__ __forceinline__ int32_t remap_lpt_qb(
 
 template <bool Aligned64, bool ForceDense = false>
 __global__
+#if defined(__gfx1100__)
+__launch_bounds__(128, 2)
+#else
 __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(8, 8)))
+#endif
 void attn_spark_wmma_kernel(
     const int8_t*   __restrict__ q_i8,
     const float*    __restrict__ q_scale,
@@ -1259,6 +1418,398 @@ void attn_spark_wmma_kernel(
     const int32_t q_global  = qb * 64 + wave_id * 16 + idx16;
     const int32_t q_clamped = (q_global < S_q) ? q_global : (S_q - 1);
 
+#if defined(__gfx1100__)
+    // RDNA3 (gfx1100): INT8 QK^T (wmma_i32_16x16x16_iu8) + Smooth-V 1B INT8 V_T 0-ULP unpack -> FP16 PV WMMA
+    r9700::arch::i32x4 q_reg[8];
+    const int8_t* q_row_ptr = q_i8 + (static_cast<size_t>(h) * q_s_pad + q_clamped) * kAttnD;
+    #pragma unroll
+    for (int32_t ds = 0; ds < 8; ++ds) {
+        q_reg[ds] = *reinterpret_cast<const r9700::arch::i32x4*>(q_row_ptr + ds * 16);
+    }
+    const float q_row_scale_log2e =
+        q_scale[static_cast<size_t>(h) * q_s_pad + q_clamped] * attn_scale * kLog2E;
+
+    f32x8 o_acc[8];
+    #pragma unroll
+    for (int32_t dt = 0; dt < 8; ++dt) {
+        o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float m_i   = -1e30f;
+    float l_i   = 0.0f;
+    float neg_m = -fmaxf(m_i, -1e20f);
+
+    const int8_t*  k_head_base  = k_i8    + static_cast<size_t>(h) * k_s_pad * kAttnD;
+    const float*   ks_head_base = k_scale + static_cast<size_t>(h) * NK;
+    const uint8_t* vt_head_base = v_t_fp8 + static_cast<size_t>(h) * NK * (kAttnD * kAttnBc);
+
+    const uint16_t* exact_list = ForceDense ? nullptr : (spark_exact_idx + hq_idx * exact_idx_stride);
+    const int32_t   raw_exact  = ForceDense ? -1 : __builtin_amdgcn_readfirstlane(spark_exact_cnt[hq_idx]);
+    const bool      is_dense   = ForceDense || (raw_exact < 0);
+    const int32_t   n_exact    = is_dense ? NK : raw_exact;
+    const int32_t   full_nk    = S_kv >> 6;
+    const int32_t   n_full     = (!Aligned64 && n_exact > 0 &&
+                                  (is_dense || static_cast<int32_t>(exact_list[n_exact - 1]) == full_nk))
+                                     ? (n_exact - 1)
+                                     : n_exact;
+
+    uint8_t* smem_k_u8  = reinterpret_cast<uint8_t*>(&smem_k[0][0]);
+    uint8_t* smem_vt_u8 = reinterpret_cast<uint8_t*>(&smem_vt[0][0]);
+    const uint32_t sw_k       = static_cast<uint32_t>(idx16 & 7);
+    const uint32_t k_row_off  = static_cast<uint32_t>(idx16 * 128);
+    const uint32_t sw_vt      = static_cast<uint32_t>((idx16 >> 1) & 3);
+    const uint32_t vt_row_off = static_cast<uint32_t>(idx16 * 64);
+    const bool     swap64     = ((idx16 & 8) != 0);
+
+    const uint32_t lin_st_off0 = static_cast<uint32_t>(tid) << 4;
+    auto store_k_lds4 = [&](uint4 v0, uint4 v1, uint4 v2, uint4 v3) __attribute__((always_inline)) {
+        *reinterpret_cast<uint4*>(smem_k_u8 + lin_st_off0 + 0u)    = v0;
+        *reinterpret_cast<uint4*>(smem_k_u8 + lin_st_off0 + 2048u) = v1;
+        *reinterpret_cast<uint4*>(smem_k_u8 + lin_st_off0 + 4096u) = v2;
+        *reinterpret_cast<uint4*>(smem_k_u8 + lin_st_off0 + 6144u) = v3;
+    };
+    auto store_vt_lds4 = [&](uint4 v0, uint4 v1, uint4 v2, uint4 v3) __attribute__((always_inline)) {
+        *reinterpret_cast<uint4*>(smem_vt_u8 + lin_st_off0 + 0u)    = v0;
+        *reinterpret_cast<uint4*>(smem_vt_u8 + lin_st_off0 + 2048u) = v1;
+        *reinterpret_cast<uint4*>(smem_vt_u8 + lin_st_off0 + 4096u) = v2;
+        *reinterpret_cast<uint4*>(smem_vt_u8 + lin_st_off0 + 6144u) = v3;
+    };
+
+    float s_scale = 0.0f;
+
+    auto run_pair_full = [&](int32_t ks_base, bool wait_vt_before_pv, bool sig_k_after_qk) __attribute__((always_inline)) {
+        i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32x8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint32_t k_base = k_row_off + static_cast<uint32_t>(ks_base * 2048);
+        #pragma unroll
+        for (int32_t ds = 0; ds < 8; ++ds) {
+            const uint32_t off = k_base + ((static_cast<uint32_t>(ds) ^ sw_k) << 4);
+            const r9700::arch::i32x4 a_k0 = load_k_lds_off_gfx11(smem_k_u8, off, swap64);
+            const r9700::arch::i32x4 a_k1 = load_k_lds_off_gfx11(smem_k_u8, off + 2048u, swap64);
+            acc0 = r9700::arch::wmma_i32_16x16x16_iu8(a_k0, q_reg[ds], acc0);
+            acc1 = r9700::arch::wmma_i32_16x16x16_iu8(a_k1, q_reg[ds], acc1);
+        }
+        if (sig_k_after_qk) {
+            lds_barrier_signal_gfx12();
+        }
+
+        int32_t m_i32 = acc0[0];
+        #pragma unroll
+        for (int32_t r = 1; r < 8; ++r) m_i32 = max(m_i32, acc0[r]);
+        #pragma unroll
+        for (int32_t r = 0; r < 8; ++r) m_i32 = max(m_i32, acc1[r]);
+        const int32_t m_i32_wave = max(m_i32, swap_half_wave32_i32(m_i32));
+        const float   m_pair     = static_cast<float>(m_i32_wave) * s_scale;
+
+        if (wait_vt_before_pv) {
+            lds_barrier_wait_gfx12();
+        }
+        if (!wave32_any(m_pair > m_i + kPvTauLog2)) {
+            return;
+        }
+        if (m_pair > m_i) {
+            const float alpha = __builtin_amdgcn_exp2f(m_i - m_pair);
+            l_i *= alpha;
+            #pragma unroll
+            for (int32_t dt = 0; dt < 8; ++dt) {
+                o_acc[dt] *= alpha;
+            }
+            m_i   = m_pair;
+            neg_m = -fmaxf(m_i, -1e20f);
+        }
+
+        const float p0 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[0]), s_scale, neg_m));
+        const float p1 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[1]), s_scale, neg_m));
+        const float p2 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[2]), s_scale, neg_m));
+        const float p3 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[3]), s_scale, neg_m));
+        const float p4 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[4]), s_scale, neg_m));
+        const float p5 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[5]), s_scale, neg_m));
+        const float p6 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[6]), s_scale, neg_m));
+        const float p7 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[7]), s_scale, neg_m));
+        float p_sum_local = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        const r9700::arch::f16x16 p_f16_0 = pack_prob8_to_f16x16_gfx11(p0, p1, p2, p3, p4, p5, p6, p7, half);
+
+        const uint32_t vt_off0 = vt_row_off + ((static_cast<uint32_t>(ks_base + 0) ^ sw_vt) << 4);
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            const r9700::arch::f16x16 a_vt =
+                load_vt_lds_off_gfx11(smem_vt_u8, vt_off0 + static_cast<uint32_t>(dt * 1024), swap64);
+            o_acc[dt] = r9700::arch::wmma_f32_16x16x16_f16(a_vt, p_f16_0, o_acc[dt]);
+        }
+
+        const float q0 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[0]), s_scale, neg_m));
+        const float q1 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[1]), s_scale, neg_m));
+        const float q2 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[2]), s_scale, neg_m));
+        const float q3 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[3]), s_scale, neg_m));
+        const float q4 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[4]), s_scale, neg_m));
+        const float q5 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[5]), s_scale, neg_m));
+        const float q6 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[6]), s_scale, neg_m));
+        const float q7 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[7]), s_scale, neg_m));
+        p_sum_local += ((q0 + q1) + (q2 + q3)) + ((q4 + q5) + (q6 + q7));
+        l_i += p_sum_local + swap_half_wave32(p_sum_local);
+        const r9700::arch::f16x16 p_f16_1 = pack_prob8_to_f16x16_gfx11(q0, q1, q2, q3, q4, q5, q6, q7, half);
+
+        const uint32_t vt_off1 = vt_row_off + ((static_cast<uint32_t>(ks_base + 1) ^ sw_vt) << 4);
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            const r9700::arch::f16x16 a_vt =
+                load_vt_lds_off_gfx11(smem_vt_u8, vt_off1 + static_cast<uint32_t>(dt * 1024), swap64);
+            o_acc[dt] = r9700::arch::wmma_f32_16x16x16_f16(a_vt, p_f16_1, o_acc[dt]);
+        }
+    };
+
+    if (n_full > 0) {
+        const int32_t n_pipe  = (n_full < n_exact) ? n_full : (n_full - 1);
+        const int32_t n_pipe2 = (n_pipe > 0) ? (n_pipe - 1) : 0;
+        const int32_t kb0     = is_dense ? 0 : __builtin_amdgcn_readfirstlane(static_cast<int32_t>(exact_list[0]));
+        int32_t kb_nxt        = (n_pipe > 0)
+                                    ? (is_dense ? 1 : __builtin_amdgcn_readfirstlane(static_cast<int32_t>(exact_list[1])))
+                                    : kb0;
+        {
+            const uint4* k_src4  = reinterpret_cast<const uint4*>(
+                k_head_base + static_cast<size_t>(kb0) * (64 * kAttnD));
+            const uint4* vt_src4 = reinterpret_cast<const uint4*>(
+                vt_head_base + static_cast<size_t>(kb0) * (kAttnD * kAttnBc));
+            store_k_lds4(k_src4[tid], k_src4[tid + 128], k_src4[tid + 256], k_src4[tid + 384]);
+            lds_barrier_gfx12();
+            store_vt_lds4(vt_src4[tid], vt_src4[tid + 128], vt_src4[tid + 256], vt_src4[tid + 384]);
+        }
+        s_scale = q_row_scale_log2e * ks_head_base[kb0];
+        lds_barrier_signal_gfx12();
+
+        auto step_pipe = [&](int32_t ei, bool fetch_nxt2) __attribute__((always_inline)) {
+            const uint4* next_k4 = reinterpret_cast<const uint4*>(
+                k_head_base + static_cast<size_t>(kb_nxt) * (64 * kAttnD));
+            const uint4 pf_k0 = next_k4[tid];
+            const uint4 pf_k1 = next_k4[tid + 128];
+            const uint4 pf_k2 = next_k4[tid + 256];
+            const uint4 pf_k3 = next_k4[tid + 384];
+
+            run_pair_full(0, /*wait_vt_before_pv=*/true, /*sig_k_after_qk=*/false);
+
+            const uint4* next_vt4 = reinterpret_cast<const uint4*>(
+                vt_head_base + static_cast<size_t>(kb_nxt) * (kAttnD * kAttnBc));
+            const uint4 pf_vt0  = next_vt4[tid];
+            const uint4 pf_vt1  = next_vt4[tid + 128];
+            const uint4 pf_vt2  = next_vt4[tid + 256];
+            const uint4 pf_vt3  = next_vt4[tid + 384];
+            const float next_ks = ks_head_base[kb_nxt];
+            uint32_t kb_nxt2    = 0u;
+            if (fetch_nxt2) {
+                if constexpr (ForceDense) {
+                    kb_nxt2 = static_cast<uint32_t>(ei + 2);
+                } else {
+                    kb_nxt2 = is_dense ? static_cast<uint32_t>(ei + 2)
+                                       : static_cast<uint32_t>(exact_list[ei + 2]);
+                }
+            }
+
+            run_pair_full(2, /*wait_vt_before_pv=*/false, /*sig_k_after_qk=*/true);
+
+            lds_barrier_wait_gfx12();
+            store_k_lds4(pf_k0, pf_k1, pf_k2, pf_k3);
+            lds_barrier_gfx12();
+            store_vt_lds4(pf_vt0, pf_vt1, pf_vt2, pf_vt3);
+            s_scale = q_row_scale_log2e * next_ks;
+            if (fetch_nxt2) {
+                kb_nxt = __builtin_amdgcn_readfirstlane(static_cast<int32_t>(kb_nxt2));
+            }
+            lds_barrier_signal_gfx12();
+        };
+
+        for (int32_t ei = 0; ei < n_pipe2; ++ei) {
+            step_pipe(ei, true);
+        }
+        if (n_pipe > 0) {
+            step_pipe(n_pipe2, false);
+        }
+        if (n_pipe < n_full) {
+            run_pair_full(0, /*wait_vt_before_pv=*/true, /*sig_k_after_qk=*/false);
+            run_pair_full(2, /*wait_vt_before_pv=*/false, /*sig_k_after_qk=*/false);
+        }
+    }
+
+    if constexpr (!Aligned64) {
+        if (n_full < n_exact) {
+            const int32_t kb_t0 = full_nk * 64;
+            if (n_full == 0) {
+                const uint4* k_src4  = reinterpret_cast<const uint4*>(
+                    k_head_base + static_cast<size_t>(full_nk) * (64 * kAttnD));
+                const uint4* vt_src4 = reinterpret_cast<const uint4*>(
+                    vt_head_base + static_cast<size_t>(full_nk) * (kAttnD * kAttnBc));
+                store_k_lds4(k_src4[tid], k_src4[tid + 128], k_src4[tid + 256], k_src4[tid + 384]);
+                store_vt_lds4(vt_src4[tid], vt_src4[tid + 128], vt_src4[tid + 256], vt_src4[tid + 384]);
+                s_scale = q_row_scale_log2e * ks_head_base[full_nk];
+                lds_barrier_gfx12();
+            } else {
+                lds_barrier_wait_gfx12();
+            }
+            for (int32_t pair = 0; pair < 2; ++pair) {
+                const int32_t ks_base = pair * 2;
+                if (kb_t0 + ks_base * 16 >= S_kv) break;
+                float s_f32[2][8];
+                float m_local = -1e30f;
+                #pragma unroll
+                for (int32_t sub = 0; sub < 2; ++sub) {
+                    const int32_t ks = ks_base + sub;
+                    i32x8 s_i32 = {0, 0, 0, 0, 0, 0, 0, 0};
+                    #pragma unroll
+                    for (int32_t ds = 0; ds < 8; ++ds) {
+                        const r9700::arch::i32x4 a_k = load_k_lds_gfx11(smem_k, ks, idx16, ds);
+                        s_i32 = r9700::arch::wmma_i32_16x16x16_iu8(a_k, q_reg[ds], s_i32);
+                    }
+                    const int32_t k_sub_base = kb_t0 + ks * 16;
+                    #pragma unroll
+                    for (int32_t r = 0; r < 8; ++r) {
+                        const int32_t k_global = k_sub_base + 2 * r + half;
+                        const float sv = (k_global < S_kv)
+                                             ? (static_cast<float>(s_i32[r]) * s_scale)
+                                             : -1e30f;
+                        s_f32[sub][r] = sv;
+                        m_local = fmaxf(m_local, sv);
+                    }
+                }
+                const float m_pair = fmaxf(m_local, swap_half_wave32(m_local));
+                if (!wave32_any(m_pair > m_i + kPvTauLog2)) {
+                    continue;
+                }
+                if (m_pair > m_i) {
+                    const float alpha = __builtin_amdgcn_exp2f(m_i - m_pair);
+                    l_i *= alpha;
+                    #pragma unroll
+                    for (int32_t dt = 0; dt < 8; ++dt) {
+                        o_acc[dt] *= alpha;
+                    }
+                    m_i = m_pair;
+                }
+                const float m_ref = fmaxf(m_i, -1e20f);
+                float p_sum_local = 0.0f;
+                #pragma unroll
+                for (int32_t sub = 0; sub < 2; ++sub) {
+                    const int32_t ks = ks_base + sub;
+                    const int32_t k_sub_base = kb_t0 + ks * 16;
+                    const float p0 = (k_sub_base +  0 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][0] - m_ref) : 0.0f;
+                    const float p1 = (k_sub_base +  2 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][1] - m_ref) : 0.0f;
+                    const float p2 = (k_sub_base +  4 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][2] - m_ref) : 0.0f;
+                    const float p3 = (k_sub_base +  6 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][3] - m_ref) : 0.0f;
+                    const float p4 = (k_sub_base +  8 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][4] - m_ref) : 0.0f;
+                    const float p5 = (k_sub_base + 10 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][5] - m_ref) : 0.0f;
+                    const float p6 = (k_sub_base + 12 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][6] - m_ref) : 0.0f;
+                    const float p7 = (k_sub_base + 14 + half < S_kv) ? __builtin_amdgcn_exp2f(s_f32[sub][7] - m_ref) : 0.0f;
+                    p_sum_local += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+                    const r9700::arch::f16x16 p_f16 = pack_prob8_to_f16x16_gfx11(p0, p1, p2, p3, p4, p5, p6, p7, half);
+                    #pragma unroll
+                    for (int32_t dt = 0; dt < 8; ++dt) {
+                        const r9700::arch::f16x16 a_vt = load_vt_lds_gfx11(smem_vt, dt, idx16, ks);
+                        o_acc[dt] = r9700::arch::wmma_f32_16x16x16_f16(a_vt, p_f16, o_acc[dt]);
+                    }
+                }
+                l_i += p_sum_local + swap_half_wave32(p_sum_local);
+            }
+        }
+    }
+
+    lds_barrier_gfx12();
+    if (tid < 32) {
+        sm.epi.v_scale4[tid] = reinterpret_cast<const float4*>(
+            v_scale + static_cast<size_t>(h) * kAttnD)[tid];
+    } else if (tid < 64) {
+        if (!ForceDense && include_tail) {
+            const int32_t d4 = tid - 32;
+            sm.epi.tail_o4[d4] = reinterpret_cast<const float4*>(
+                spark_tail_o + hq_idx * kAttnD)[d4];
+        }
+    } else if (tid < 96) {
+        const int32_t d4 = tid - 64;
+        sm.epi.v_mean4[d4] = (v_mean != nullptr)
+            ? reinterpret_cast<const float4*>(v_mean + static_cast<size_t>(h) * kAttnD)[d4]
+            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    lds_barrier_gfx12();
+
+    float m_tail = -1e30f;
+    float l_tail = 0.0f;
+    if (!ForceDense && include_tail) {
+        m_tail = spark_tail_ml[hq_idx * 2 + 0];
+        l_tail = spark_tail_ml[hq_idx * 2 + 1];
+    }
+
+    const float* epi_vs = reinterpret_cast<const float*>(sm.epi.v_scale4);
+    const float* epi_ot = reinterpret_cast<const float*>(sm.epi.tail_o4);
+    const float* epi_vm = reinterpret_cast<const float*>(sm.epi.v_mean4);
+    uint4 pk_out[8];
+    if (l_tail > 0.0f) {
+        const float l_exact     = l_i;
+        const float m_final     = fmaxf(m_i, m_tail);
+        const float alpha_exact = __builtin_amdgcn_exp2f(m_i - m_final);
+        const float alpha_tail  = __builtin_amdgcn_exp2f(m_tail - m_final);
+        const float l_final     = l_exact * alpha_exact + l_tail * alpha_tail;
+        const float inv_l       = (l_final > 0.0f) ? (1.0f / l_final) : 0.0f;
+        const float exact_mul   = alpha_exact * inv_l;
+        const float tail_mul    = alpha_tail * inv_l;
+
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            float vals[8];
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t d = dt * 16 + 2 * r + half;
+                vals[r] = fmaf(o_acc[dt][r], epi_vs[d] * exact_mul, fmaf(epi_ot[d], tail_mul, epi_vm[d]));
+            }
+            const uint32_t u0 = pack_2xf32_to_bf16_u32(vals[0], vals[1]);
+            const uint32_t u1 = pack_2xf32_to_bf16_u32(vals[2], vals[3]);
+            const uint32_t u2 = pack_2xf32_to_bf16_u32(vals[4], vals[5]);
+            const uint32_t u3 = pack_2xf32_to_bf16_u32(vals[6], vals[7]);
+            pk_out[dt] = deinterleave_8xu16_to_u4_gfx11(u0, u1, u2, u3, half);
+        }
+    } else {
+        const float inv_denom = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            float vals[8];
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t d = dt * 16 + 2 * r + half;
+                vals[r] = fmaf(o_acc[dt][r], epi_vs[d] * inv_denom, epi_vm[d]);
+            }
+            const uint32_t u0 = pack_2xf32_to_bf16_u32(vals[0], vals[1]);
+            const uint32_t u1 = pack_2xf32_to_bf16_u32(vals[2], vals[3]);
+            const uint32_t u2 = pack_2xf32_to_bf16_u32(vals[4], vals[5]);
+            const uint32_t u3 = pack_2xf32_to_bf16_u32(vals[6], vals[7]);
+            pk_out[dt] = deinterleave_8xu16_to_u4_gfx11(u0, u1, u2, u3, half);
+        }
+    }
+
+    const int32_t row_sw  = idx16 & 7;
+    const int32_t st_half = lane >> 4;
+    const int32_t st_col8 = lane & 15;
+    const int32_t wave_q0 = qb * 64 + wave_id * 16;
+
+    auto flush_wave = [&](int32_t slot) __attribute__((always_inline)) {
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            sm.epi.buf[slot][idx16][(dt * 2 + half) ^ row_sw] = pk_out[dt];
+        }
+        wave_lds_fence_gfx12();
+        #pragma unroll
+        for (int32_t ri = 0; ri < 8; ++ri) {
+            const int32_t r     = ri * 2 + st_half;
+            const int32_t q_out = wave_q0 + r;
+            if (q_out >= q_row_start && q_out < S_q) {
+                const uint4 v = sm.epi.buf[slot][r][st_col8 ^ (r & 7)];
+                *reinterpret_cast<uint4*>(
+                    out_bf16 + (static_cast<size_t>(q_out) * out_total_heads + (out_head_offset + h)) * kAttnD + st_col8 * 8) = v;
+            }
+        }
+    };
+
+    if (wave_id < 2) {
+        flush_wave(wave_id);
+    }
+    lds_barrier_gfx12();
+    if (wave_id >= 2) {
+        flush_wave(wave_id - 2);
+    }
+#else
     i32x2 q_reg[8];
     const int8_t* q_row_ptr = q_i8 + (static_cast<size_t>(h) * q_s_pad + q_clamped) * kAttnD;
     #pragma unroll
@@ -1717,6 +2268,7 @@ void attn_spark_wmma_kernel(
     if (wave_id >= 2) {
         flush_wave(wave_id - 2);
     }
+#endif
 }
 
 void launch_attn_spark_proxy(

@@ -136,11 +136,19 @@ void attn_kv_reduce_stats_kernel(
         const float vm  = vs * inv_s;
         const float dev = fmaxf(fabsf(vm_hi - vm), fabsf(vm_lo - vm));
         v_mean[hd_off]  = vm;
+#if defined(__gfx1100__)
+        v_scale[hd_off] = fmaxf(dev * (1.0f / 127.0f), 1e-6f);
+#else
         v_scale[hd_off] = fmaxf(dev / kFp8Max, 1e-6f);
+#endif
     } else {
         const float amax = fmaxf(fabsf(vm_hi), fabsf(vm_lo));
         v_mean[hd_off]  = 0.0f;
+#if defined(__gfx1100__)
+        v_scale[hd_off] = fmaxf(amax * (1.0f / 127.0f), 1e-6f);
+#else
         v_scale[hd_off] = fmaxf(amax / kFp8Max, 1e-6f);
+#endif
     }
 }
 
@@ -490,7 +498,11 @@ void launch_attn_preprocess_q_only(
 // 16-CTA clustered lockstep diagonal ring sweep + exact -24.0f (log2) 0-ULP early-out + Smooth-V epilogue.
 template <bool Aligned64>
 __global__
+#if defined(__gfx1100__)
+__launch_bounds__(256, 2)
+#else
 __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 8)))
+#endif
 void attn_dense_wmma_kernel(
     const int8_t*  __restrict__ q_i8,
     const float*   __restrict__ q_scale,
@@ -526,6 +538,264 @@ void attn_dense_wmma_kernel(
     const int32_t q_global  = qb128 * 128 + wave_id * 16 + idx16;
     const int32_t q_clamped = (q_global < S_q) ? q_global : (S_q - 1);
 
+#if defined(__gfx1100__)
+    // RDNA3 (gfx1100): INT8 QK^T (wmma_i32_16x16x16_iu8) + Smooth-V 1B INT8 V_T 0-ULP unpack -> FP16 PV WMMA
+    r9700::arch::i32x4 q_reg[8];
+    const int8_t* q_row_ptr = q_i8 + (static_cast<size_t>(h) * q_s_pad + q_clamped) * kAttnD;
+    #pragma unroll
+    for (int32_t ds = 0; ds < 8; ++ds) {
+        q_reg[ds] = *reinterpret_cast<const r9700::arch::i32x4*>(q_row_ptr + ds * 16);
+    }
+    const float q_row_scale_log2e =
+        q_scale[static_cast<size_t>(h) * q_s_pad + q_clamped] * attn_scale * kLog2E;
+
+    f32x8 o_acc[8];
+    #pragma unroll
+    for (int32_t dt = 0; dt < 8; ++dt) {
+        o_acc[dt] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    }
+    float m_i   = -1e30f;
+    float neg_m = 1e20f;
+    float l_i   = 0.0f;
+
+    const int8_t*  k_head_base  = k_i8    + static_cast<size_t>(h) * k_s_pad * kAttnD;
+    const float*   ks_head_base = k_scale + static_cast<size_t>(h) * NK;
+    const uint8_t* vt_head_base = v_t_fp8 + static_cast<size_t>(h) * NK * (kAttnD * kAttnBc);
+
+    // Prologue: load kb = 0 into stage 0
+    {
+        const uint4* k_src4  = reinterpret_cast<const uint4*>(k_head_base);
+        const uint4* vt_src4 = reinterpret_cast<const uint4*>(vt_head_base);
+        store_k_lds(smem_k[0],  tid >> 3,        tid & 7, k_src4[tid]);
+        store_k_lds(smem_k[0], (tid + 256) >> 3, tid & 7, k_src4[tid + 256]);
+        store_vt_lds(smem_vt[0],  tid >> 2,        tid & 3, vt_src4[tid]);
+        store_vt_lds(smem_vt[0], (tid + 256) >> 2, tid & 3, vt_src4[tid + 256]);
+    }
+    float s_scale = q_row_scale_log2e * ks_head_base[0];
+    lds_barrier_gfx12();
+
+    const uint8_t* smem_k_u8  = reinterpret_cast<const uint8_t*>(&smem_k[0][0][0]);
+    const uint8_t* smem_vt_u8 = reinterpret_cast<const uint8_t*>(&smem_vt[0][0][0]);
+    const uint32_t sw_k       = static_cast<uint32_t>(idx16 & 7);
+    const uint32_t k_row_off  = static_cast<uint32_t>(idx16 * 128);
+    const uint32_t sw_vt      = static_cast<uint32_t>((idx16 >> 1) & 3);
+    const uint32_t vt_row_off = static_cast<uint32_t>(idx16 * 64);
+    const bool     swap64     = ((idx16 & 8) != 0);
+
+    auto run_pair_full = [&](uint32_t stage_bytes, int32_t ks_base) __attribute__((always_inline)) {
+        i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+        i32x8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t* k_stage_ptr  = smem_k_u8  + stage_bytes + static_cast<uint32_t>(ks_base * 2048);
+        const uint8_t* vt_stage_ptr = smem_vt_u8 + stage_bytes;
+        #pragma unroll
+        for (int32_t ds = 0; ds < 8; ++ds) {
+            const uint32_t off = k_row_off + ((static_cast<uint32_t>(ds) ^ sw_k) << 4);
+            const r9700::arch::i32x4 a_k0 = load_k_lds_off_gfx11(k_stage_ptr, off, swap64);
+            const r9700::arch::i32x4 a_k1 = load_k_lds_off_gfx11(k_stage_ptr, off + 2048u, swap64);
+            acc0 = r9700::arch::wmma_i32_16x16x16_iu8(a_k0, q_reg[ds], acc0);
+            acc1 = r9700::arch::wmma_i32_16x16x16_iu8(a_k1, q_reg[ds], acc1);
+        }
+        int32_t m_i32 = acc0[0];
+        #pragma unroll
+        for (int32_t r = 1; r < 8; ++r) m_i32 = max(m_i32, acc0[r]);
+        #pragma unroll
+        for (int32_t r = 0; r < 8; ++r) m_i32 = max(m_i32, acc1[r]);
+        const int32_t m_i32_wave = max(m_i32, swap_half_wave32_i32(m_i32));
+        const float   m_pair     = static_cast<float>(m_i32_wave) * s_scale;
+        if (!wave32_any((l_i <= 0.0f) || ((m_pair - m_i) >= kPvTauLog2))) {
+            return;
+        }
+        if (m_pair > m_i) {
+            const float alpha = __builtin_amdgcn_exp2f(m_i - m_pair);
+            l_i *= alpha;
+            #pragma unroll
+            for (int32_t dt = 0; dt < 8; ++dt) {
+                o_acc[dt] *= alpha;
+            }
+            m_i   = m_pair;
+            neg_m = -fmaxf(m_i, -1e20f);
+        }
+
+        const float p0 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[0]), s_scale, neg_m));
+        const float p1 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[1]), s_scale, neg_m));
+        const float p2 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[2]), s_scale, neg_m));
+        const float p3 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[3]), s_scale, neg_m));
+        const float p4 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[4]), s_scale, neg_m));
+        const float p5 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[5]), s_scale, neg_m));
+        const float p6 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[6]), s_scale, neg_m));
+        const float p7 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc0[7]), s_scale, neg_m));
+        float p_sum_local = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        const r9700::arch::f16x16 p_f16_0 = pack_prob8_to_f16x16_gfx11(p0, p1, p2, p3, p4, p5, p6, p7, half);
+
+        const uint32_t vt_off0 = vt_row_off + ((static_cast<uint32_t>(ks_base + 0) ^ sw_vt) << 4);
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            const r9700::arch::f16x16 a_vt =
+                load_vt_lds_off_gfx11(vt_stage_ptr, vt_off0 + static_cast<uint32_t>(dt * 1024), swap64);
+            o_acc[dt] = r9700::arch::wmma_f32_16x16x16_f16(a_vt, p_f16_0, o_acc[dt]);
+        }
+
+        const float q0 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[0]), s_scale, neg_m));
+        const float q1 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[1]), s_scale, neg_m));
+        const float q2 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[2]), s_scale, neg_m));
+        const float q3 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[3]), s_scale, neg_m));
+        const float q4 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[4]), s_scale, neg_m));
+        const float q5 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[5]), s_scale, neg_m));
+        const float q6 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[6]), s_scale, neg_m));
+        const float q7 = __builtin_amdgcn_exp2f(__builtin_fmaf(static_cast<float>(acc1[7]), s_scale, neg_m));
+        p_sum_local += ((q0 + q1) + (q2 + q3)) + ((q4 + q5) + (q6 + q7));
+        l_i += p_sum_local + swap_half_wave32(p_sum_local);
+        const r9700::arch::f16x16 p_f16_1 = pack_prob8_to_f16x16_gfx11(q0, q1, q2, q3, q4, q5, q6, q7, half);
+
+        const uint32_t vt_off1 = vt_row_off + ((static_cast<uint32_t>(ks_base + 1) ^ sw_vt) << 4);
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            const r9700::arch::f16x16 a_vt =
+                load_vt_lds_off_gfx11(vt_stage_ptr, vt_off1 + static_cast<uint32_t>(dt * 1024), swap64);
+            o_acc[dt] = r9700::arch::wmma_f32_16x16x16_f16(a_vt, p_f16_1, o_acc[dt]);
+        }
+    };
+
+    const int32_t full_nk = S_kv >> 6;
+
+    for (int32_t kb = 0; kb < full_nk; ++kb) {
+        const int32_t  cur         = kb & 1;
+        const int32_t  nxt         = cur ^ 1;
+        const uint32_t stage_bytes = static_cast<uint32_t>(cur) << 13;
+        const bool     has_next    = (kb + 1 < NK);
+        const int32_t  pf_kb       = has_next ? (kb + 1) : kb;
+
+        const uint4* next_k4 = reinterpret_cast<const uint4*>(
+            k_head_base + static_cast<size_t>(pf_kb) * (64 * kAttnD));
+        const uint4 pf_k0 = next_k4[tid];
+        const uint4 pf_k1 = next_k4[tid + 256];
+
+        run_pair_full(stage_bytes, 0);
+
+        if (has_next) {
+            store_k_lds(smem_k[nxt],  tid >> 3,        tid & 7, pf_k0);
+            store_k_lds(smem_k[nxt], (tid + 256) >> 3, tid & 7, pf_k1);
+        }
+        const uint4* next_vt4 = reinterpret_cast<const uint4*>(
+            vt_head_base + static_cast<size_t>(pf_kb) * (kAttnD * kAttnBc));
+        const uint4 pf_vt0  = next_vt4[tid];
+        const uint4 pf_vt1  = next_vt4[tid + 256];
+        const float next_ks = ks_head_base[pf_kb];
+
+        run_pair_full(stage_bytes, 2);
+
+        if (has_next) {
+            store_vt_lds(smem_vt[nxt],  tid >> 2,        tid & 3, pf_vt0);
+            store_vt_lds(smem_vt[nxt], (tid + 256) >> 2, tid & 3, pf_vt1);
+            s_scale = q_row_scale_log2e * next_ks;
+            lds_barrier_gfx12();
+        }
+    }
+
+    if constexpr (!Aligned64) {
+      if (full_nk < NK) {
+        const int32_t kb    = full_nk;
+        const int32_t cur   = kb & 1;
+        const int32_t kb_t0 = kb * 64;
+        for (int32_t pair = 0; pair < 2; ++pair) {
+            float s_f32[2][8];
+            float m_local = -1e30f;
+            #pragma unroll
+            for (int32_t sub = 0; sub < 2; ++sub) {
+                const int32_t ks = pair * 2 + sub;
+                i32x8 s_i32 = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (int32_t ds = 0; ds < 8; ++ds) {
+                    const r9700::arch::i32x4 a_k = load_k_lds_gfx11(smem_k[cur], ks, idx16, ds);
+                    s_i32 = r9700::arch::wmma_i32_16x16x16_iu8(a_k, q_reg[ds], s_i32);
+                }
+                const int32_t k_sub_base = kb_t0 + ks * 16;
+                #pragma unroll
+                for (int32_t r = 0; r < 8; ++r) {
+                    const int32_t k_global = k_sub_base + 2 * r + half;
+                    const float sv = (k_global < S_kv)
+                                         ? (static_cast<float>(s_i32[r]) * s_scale)
+                                         : -1e30f;
+                    s_f32[sub][r] = sv;
+                    m_local = fmaxf(m_local, sv);
+                }
+            }
+            const float m_pair = fmaxf(m_local, swap_half_wave32(m_local));
+            if (m_pair > m_i) {
+                const float alpha = __builtin_amdgcn_exp2f(m_i - m_pair);
+                l_i *= alpha;
+                #pragma unroll
+                for (int32_t dt = 0; dt < 8; ++dt) {
+                    o_acc[dt] *= alpha;
+                }
+                m_i = m_pair;
+            }
+            const float m_ref = fmaxf(m_i, -1e20f);
+            float p_sum_local = 0.0f;
+            #pragma unroll
+            for (int32_t sub = 0; sub < 2; ++sub) {
+                const float p0 = __builtin_amdgcn_exp2f(s_f32[sub][0] - m_ref);
+                const float p1 = __builtin_amdgcn_exp2f(s_f32[sub][1] - m_ref);
+                const float p2 = __builtin_amdgcn_exp2f(s_f32[sub][2] - m_ref);
+                const float p3 = __builtin_amdgcn_exp2f(s_f32[sub][3] - m_ref);
+                const float p4 = __builtin_amdgcn_exp2f(s_f32[sub][4] - m_ref);
+                const float p5 = __builtin_amdgcn_exp2f(s_f32[sub][5] - m_ref);
+                const float p6 = __builtin_amdgcn_exp2f(s_f32[sub][6] - m_ref);
+                const float p7 = __builtin_amdgcn_exp2f(s_f32[sub][7] - m_ref);
+                p_sum_local += ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+                const r9700::arch::f16x16 p_f16 = pack_prob8_to_f16x16_gfx11(p0, p1, p2, p3, p4, p5, p6, p7, half);
+                const int32_t ks = pair * 2 + sub;
+                #pragma unroll
+                for (int32_t dt = 0; dt < 8; ++dt) {
+                    const r9700::arch::f16x16 a_vt = load_vt_lds_gfx11(smem_vt[cur], dt, idx16, ks);
+                    o_acc[dt] = r9700::arch::wmma_f32_16x16x16_f16(a_vt, p_f16, o_acc[dt]);
+                }
+            }
+            l_i += p_sum_local + swap_half_wave32(p_sum_local);
+        }
+      }
+    }
+
+    lds_barrier_gfx12();
+    {
+        const float inv_denom = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        const float* vs_ptr = v_scale + static_cast<size_t>(h) * kAttnD;
+        const float* vm_ptr = (v_mean != nullptr) ? (v_mean + static_cast<size_t>(h) * kAttnD) : nullptr;
+        const int32_t row_sw = idx16 & 7;
+
+        #pragma unroll
+        for (int32_t dt = 0; dt < 8; ++dt) {
+            float vals[8];
+            #pragma unroll
+            for (int32_t r = 0; r < 8; ++r) {
+                const int32_t d = dt * 16 + 2 * r + half;
+                const float vm  = vm_ptr ? vm_ptr[d] : 0.0f;
+                vals[r] = __builtin_fmaf(o_acc[dt][r], vs_ptr[d] * inv_denom, vm);
+            }
+            const uint32_t u0 = pack_2xf32_to_bf16_u32(vals[0], vals[1]);
+            const uint32_t u1 = pack_2xf32_to_bf16_u32(vals[2], vals[3]);
+            const uint32_t u2 = pack_2xf32_to_bf16_u32(vals[4], vals[5]);
+            const uint32_t u3 = pack_2xf32_to_bf16_u32(vals[6], vals[7]);
+            const uint4 pk = deinterleave_8xu16_to_u4_gfx11(u0, u1, u2, u3, half);
+            sm.epilogue[wave_id][idx16][(dt * 2 + half) ^ row_sw] = pk;
+        }
+        wave_lds_fence_gfx12();
+
+        const int32_t st_half = lane >> 4;
+        const int32_t st_col8 = lane & 15;
+        const int32_t wave_q0 = qb128 * 128 + wave_id * 16;
+        #pragma unroll
+        for (int32_t ri = 0; ri < 8; ++ri) {
+            const int32_t r     = ri * 2 + st_half;
+            const int32_t q_out = wave_q0 + r;
+            if (q_out >= q_row_start && q_out < S_q) {
+                const uint4 v = sm.epilogue[wave_id][r][st_col8 ^ (r & 7)];
+                *reinterpret_cast<uint4*>(
+                    out_bf16 + (static_cast<size_t>(q_out) * H + h) * kAttnD + st_col8 * 8) = v;
+            }
+        }
+    }
+#else
     // Preload Q_wave [16, 128] into persistent registers
     i32x2 q_reg[8];
     const int8_t* q_row_ptr = q_i8 + (static_cast<size_t>(h) * q_s_pad + q_clamped) * kAttnD;
@@ -832,6 +1102,7 @@ void attn_dense_wmma_kernel(
             }
         }
     }
+#endif
 }
 
 void launch_attn_dense_wmma_main(

@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/arch_traits.hpp"
 #include "r9700/lora_bypass.hpp"
 
 #include <algorithm>
@@ -34,7 +35,7 @@ __device__ __forceinline__ uint32_t pack_2xf32_to_bf16_u32(float a, float b) {
     const uint32_t ub = __float_as_uint(b);
     const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
     const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
 #else
     return (ra >> 16) | (rb & 0xFFFF0000u);
@@ -92,6 +93,8 @@ struct Frag6 {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier();
 #else
     __syncthreads();
 #endif
@@ -100,6 +103,8 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 __device__ __forceinline__ void wave_lds_fence_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::wave_lds_fence();
 #else
     __syncthreads();
 #endif
@@ -409,7 +414,7 @@ void gemm_i8_wmma_128x128x64_impl(
 
     // 5-instruction scalar early-out for device-side dynamic M (0 VGPR cost)
     if (d_runtime_m != nullptr) {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
         const int32_t rm = __builtin_amdgcn_readfirstlane(*d_runtime_m);
 #else
         const int32_t rm = *d_runtime_m;
@@ -519,6 +524,75 @@ void gemm_i8_wmma_128x128x64_impl(
     lds_barrier_gfx12();
 
     // Keep only 2 persistent LDS read base offsets (sA_base, sB_base) across K-loop.
+#if defined(__gfx1100__)
+    uint32_t sA_base, sB_base;
+    bool swap_a, swap_b;
+    {
+        const int32_t k_wave = tid >> 5;
+        const int32_t k_idx16 = tid & 15;
+        const int32_t rA0 = (k_wave >> 1) * 32 + k_idx16;
+        const int32_t rB0 = (k_wave & 1) * 64 + k_idx16;
+        swap_a = ((rA0 >> 1) & 1) != 0;
+        swap_b = ((rB0 >> 1) & 1) != 0;
+        sA_base = static_cast<uint32_t>(rA0 * 64 + (((rA0 >> 2) & 3) << 4));
+        sB_base = static_cast<uint32_t>(rB0 * 64 + (((rB0 >> 2) & 3) << 4));
+    }
+
+    auto mma_step_kk = [&](uint32_t kk) __attribute__((always_inline)) {
+        const uint8_t* smemA = reinterpret_cast<const uint8_t*>(sh.main.sA);
+        const uint8_t* smemB = reinterpret_cast<const uint8_t*>(sh.main.sB);
+        const uint32_t offA = sA_base ^ (kk << 4);
+        const uint32_t offB = sB_base ^ (kk << 4);
+        auto ld_i8x16 = [](const uint8_t* p, bool sw) __attribute__((always_inline)) -> r9700::arch::i32x4 {
+            ulong2 raw = *reinterpret_cast<const ulong2*>(p);
+            if (sw) raw = ulong2{raw.y, raw.x};
+            return __builtin_bit_cast(r9700::arch::i32x4, raw);
+        };
+        const r9700::arch::i32x4 a0 = ld_i8x16(smemA + offA, swap_a);
+        const r9700::arch::i32x4 a1 = ld_i8x16(smemA + offA + 1024u, swap_a);
+        const r9700::arch::i32x4 b0 = ld_i8x16(smemB + offB, swap_b);
+        const r9700::arch::i32x4 b1 = ld_i8x16(smemB + offB + 1024u, swap_b);
+        acc[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(a0, b0, acc[0][0]);
+        acc[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(a0, b1, acc[0][1]);
+        acc[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(a1, b0, acc[1][0]);
+        acc[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(a1, b1, acc[1][1]);
+        const r9700::arch::i32x4 b2 = ld_i8x16(smemB + offB + 2048u, swap_b);
+        const r9700::arch::i32x4 b3 = ld_i8x16(smemB + offB + 3072u, swap_b);
+        acc[0][2] = r9700::arch::wmma_i32_16x16x16_iu8(a0, b2, acc[0][2]);
+        acc[0][3] = r9700::arch::wmma_i32_16x16x16_iu8(a0, b3, acc[0][3]);
+        acc[1][2] = r9700::arch::wmma_i32_16x16x16_iu8(a1, b2, acc[1][2]);
+        acc[1][3] = r9700::arch::wmma_i32_16x16x16_iu8(a1, b3, acc[1][3]);
+    };
+
+    for (int32_t next_kt = 1; next_kt < num_k_tiles; ++next_kt) {
+        if constexpr (A_TILED && K_ALIGNED64) {
+            a_tile_kt += 8192;
+        }
+        if constexpr (B_TILED) {
+            b_tile_kt += 8192;
+        }
+        ulong2 ga0, ga1, gb0, gb1;
+        fetch_a(next_kt, a_tile_kt, ga0, ga1);
+        __builtin_amdgcn_sched_barrier(0);
+        fetch_b(next_kt, b_tile_kt, gb0, gb1);
+        __builtin_amdgcn_sched_barrier(0);
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            mma_step_kk(kk);
+        }
+        r9700::arch::lds_barrier();
+        store_ab_to_lds(ga0, ga1, gb0, gb1);
+        r9700::arch::lds_barrier();
+    }
+
+    {
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            mma_step_kk(kk);
+        }
+    }
+#else
     uint32_t sA_base, sB_base;
     {
         const int32_t k_wave = tid >> 5;
@@ -623,12 +697,13 @@ void gemm_i8_wmma_128x128x64_impl(
 
         mma_step(f1);
     }
+#endif
     // Ensure all waves finish reading sA/sB before reusing LDS for wave-private epilogue / LoRA.
     lds_barrier_gfx12();
 
     // Derive epilogue wave/lane indices after K-loop so they don't occupy VGPRs across the K-loop.
     int32_t ep_tid = tid;
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     asm volatile("" : "+v"(ep_tid));
 #endif
     const int32_t wave_id = ep_tid >> 5;
@@ -731,10 +806,76 @@ void gemm_i8_wmma_128x128x64_impl(
             }
             lds_barrier_gfx12();
         }
+#elif defined(__gfx1100__)
+        const float raw_as_lora = a_scale[(gm_as < M) ? gm_as : (M - 1)];
+        const float my_as_lora = (gm_as < M) ? raw_as_lora : 0.0f;
+        float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
+        lds_as[lane] = my_as_lora;
+        r9700::arch::wave_lds_fence();
+
+        #pragma unroll
+        for (int wm = 0; wm < 2; ++wm) {
+            float as[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                as[r] = lds_as[wm * 16 + r9700::arch::wmma_acc_row(half, r)];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int wn = 0; wn < 4; ++wn) {
+                const int32_t gn = tile_n_base + wn * 16 + idx16;
+                const bool valid_n = (gn < N);
+                const int32_t gn_safe = valid_n ? gn : n_last;
+                const float raw_s = b_scale[gn_safe];
+                const uint16_t raw_b_u16 = bias_u16[gn_safe];
+                __builtin_amdgcn_sched_barrier(0);
+                const float w_bias = (valid_n && has_bias)
+                    ? __uint_as_float(static_cast<uint32_t>(raw_b_u16) << 16)
+                    : 0.0f;
+                const float w_scale = valid_n ? raw_s : 0.0f;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    facc[wm][wn][r] = static_cast<float>(acc[wm][wn][r]) * (as[r] * w_scale) + w_bias;
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+
+        r9700::arch::lds_barrier();
+
+        const int32_t R_pad = lora_desc.R_pad;
+        const int32_t l_row = ep_tid >> 1;
+        const int32_t l_c8  = (ep_tid & 1) * 8;
+        const int32_t gm_lora = cta_m0 + l_row;
+        const int32_t gn_lora = pid_n * 128 + l_row;
+        const int32_t rM0 = wave_m_base + idx16;
+        const int32_t rN0 = wave_n_base + idx16;
+
+        for (int32_t rb = 0; rb < R_pad; rb += 16) {
+            const uint4 v_tmp = (gm_lora < M)
+                ? *reinterpret_cast<const uint4*>(lora_desc.tmp_bf16 + static_cast<int64_t>(gm_lora) * R_pad + rb + l_c8)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v_lb = (gn_lora < N)
+                ? *reinterpret_cast<const uint4*>(lora_desc.b_bf16 + static_cast<int64_t>(gn_lora) * R_pad + rb + l_c8)
+                : make_uint4(0u, 0u, 0u, 0u);
+            *reinterpret_cast<uint4*>(&sh.lora.sTmp[l_row][l_c8]) = v_tmp;
+            *reinterpret_cast<uint4*>(&sh.lora.sLoraB[l_row][l_c8]) = v_lb;
+            r9700::arch::lds_barrier();
+
+            const r9700::arch::s16x16 t0 = *reinterpret_cast<const r9700::arch::s16x16*>(&sh.lora.sTmp[rM0][0]);
+            const r9700::arch::s16x16 t1 = *reinterpret_cast<const r9700::arch::s16x16*>(&sh.lora.sTmp[rM0 + 16][0]);
+            #pragma unroll
+            for (int wn = 0; wn < 4; ++wn) {
+                const r9700::arch::s16x16 lb = *reinterpret_cast<const r9700::arch::s16x16*>(&sh.lora.sLoraB[rN0 + wn * 16][0]);
+                facc[0][wn] = r9700::arch::wmma_f32_16x16x16_bf16(t0, lb, facc[0][wn]);
+                facc[1][wn] = r9700::arch::wmma_f32_16x16x16_bf16(t1, lb, facc[1][wn]);
+            }
+            r9700::arch::lds_barrier();
+        }
 #endif
     }
 
-    const int32_t base_vec8 = (idx16 >> 3) ^ (half << 2);
+    [[maybe_unused]] const int32_t base_vec8 = (idx16 >> 3) ^ (half << 2);
     const int32_t elem_in_vec8 = idx16 & 7;
     const int32_t read_r_off = lane >> 3;   // 0..3
     const int32_t read_c_vec8 = lane & 7;   // 0..7
@@ -783,6 +924,15 @@ void gemm_i8_wmma_128x128x64_impl(
             #pragma nounroll
             for (int wn = 0; wn < 4; ++wn) {
                 const f32x8 fv = facc[0][0];
+#if defined(__gfx1100__)
+                const int32_t col_vec8 = (wn << 1) | (idx16 >> 3);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int32_t row16 = r9700::arch::wmma_acc_row(half, r);
+                    const int32_t sw = (row16 & 7) ^ ((row16 & 8) >> 1);
+                    wave_lds[row16][col_vec8 ^ sw].v[elem_in_vec8] = fast_f32_to_bf16_rne(fv[r]);
+                }
+#else
                 const int32_t wn_xor = base_vec8 ^ (wn << 1);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -793,6 +943,7 @@ void gemm_i8_wmma_128x128x64_impl(
                 for (int r = 4; r < 8; ++r) {
                     wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(fv[r]);
                 }
+#endif
                 facc[0][0] = facc[0][1];
                 facc[0][1] = facc[0][2];
                 facc[0][2] = facc[0][3];
@@ -802,10 +953,19 @@ void gemm_i8_wmma_128x128x64_impl(
             float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
             lds_as[lane] = my_a_scale;
             wave_lds_fence_gfx12();
+#if defined(__gfx1100__)
+            float as[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                as[r] = lds_as[wm * 16 + r9700::arch::wmma_acc_row(half, r)];
+            }
+            wave_lds_fence_gfx12();
+#else
             const float4 a0 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8);
             const float4 a1 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8 + 4);
             wave_lds_fence_gfx12();
             const float as[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#endif
 
             #pragma nounroll
             for (int wn = 0; wn < 4; ++wn) {
@@ -820,6 +980,16 @@ void gemm_i8_wmma_128x128x64_impl(
                     : 0.0f;
                 const float w_scale = valid_n ? raw_s : 0.0f;
                 const i32x8 cv = acc[0][0];
+#if defined(__gfx1100__)
+                const int32_t col_vec8 = (wn << 1) | (idx16 >> 3);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const int32_t row16 = r9700::arch::wmma_acc_row(half, r);
+                    const int32_t sw = (row16 & 7) ^ ((row16 & 8) >> 1);
+                    const float val = static_cast<float>(cv[r]) * (as[r] * w_scale) + w_bias;
+                    wave_lds[row16][col_vec8 ^ sw].v[elem_in_vec8] = fast_f32_to_bf16_rne(val);
+                }
+#else
                 const int32_t wn_xor = base_vec8 ^ (wn << 1);
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -832,6 +1002,7 @@ void gemm_i8_wmma_128x128x64_impl(
                     const float val = static_cast<float>(cv[r]) * (as[r] * w_scale) + w_bias;
                     wave_lds[half * 8 + r][wn_xor ^ r].v[elem_in_vec8] = fast_f32_to_bf16_rne(val);
                 }
+#endif
                 acc[0][0] = acc[0][1];
                 acc[0][1] = acc[0][2];
                 acc[0][2] = acc[0][3];
@@ -941,7 +1112,11 @@ void gemm_i8_wmma_128x128x64_impl(
 }
 
 template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false, bool BOTH_PRESWIZ = false>
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
+#endif
 void gemm_i8_wmma_128x128x64_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -969,7 +1144,11 @@ void gemm_i8_wmma_128x128x64_kernel(
 
 // Cold fallback for K % 64 != 0: relaxed to 10 waves/EU so load_row16_safe keeps vgpr_spill_count == 0.
 template <bool B_TILED, bool FUSED_RES = false>
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 10)))
+#endif
 void gemm_i8_wmma_128x128x64_unaligned_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -996,7 +1175,11 @@ void gemm_i8_wmma_128x128x64_unaligned_kernel(
 }
 
 template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false, bool BOTH_PRESWIZ = false>
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
+#endif
 void gemm_i8_wmma_128x128x64_lora_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -1025,7 +1208,11 @@ void gemm_i8_wmma_128x128x64_lora_kernel(
 
 // Cold LoRA fallback for untiled A/B or K % 64 != 0: relaxed to 10 waves/EU to keep vgpr_spill_count == 0.
 template <bool A_TILED, bool B_TILED, bool K_ALIGNED64, bool FUSED_RES = false>
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(10, 10)))
+#endif
 void gemm_i8_wmma_128x128x64_lora_cold_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
