@@ -1,14 +1,21 @@
+#include "r9700/arena.hpp"
 #include "r9700/paths.hpp"
 #include "r9700/safetensors.hpp"
+#include "r9700/safetensors_writer.hpp"
+#include "r9700/vmm_pool.hpp"
 #include "models/h3/h3_config.hpp"
 #include "models/h3/h3_weight_map.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <string>
+#include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -108,9 +115,165 @@ bool verify_checkpoint(const std::string& path, bool expect_pruned) {
     return true;
 }
 
+bool verify_arena_plan_alloc() {
+    // Overflow / wraparound guards
+    {
+        const auto p1 = r9700::arena_plan_alloc(
+            std::numeric_limits<uintptr_t>::max() - 16u, 32u, 1024u, 64u, 256u, 0u);
+        if (p1.ok) {
+            std::cerr << "[FAIL] arena_plan_alloc must reject base_addr + current_offset wraparound\n";
+            return false;
+        }
+        const auto p2 = r9700::arena_plan_alloc(
+            0x100000u, std::numeric_limits<size_t>::max() - 8u,
+            std::numeric_limits<size_t>::max(), 16u, 256u, 0u);
+        if (p2.ok) {
+            std::cerr << "[FAIL] arena_plan_alloc must reject alignment pad overflow\n";
+            return false;
+        }
+        const auto p3 = r9700::arena_plan_alloc(
+            0x100000u, 128u, 4096u, std::numeric_limits<size_t>::max(), 256u, 0u);
+        if (p3.ok) {
+            std::cerr << "[FAIL] arena_plan_alloc must reject bytes > capacity - aligned\n";
+            return false;
+        }
+        const auto p4 = r9700::arena_plan_alloc(0x100000u, 512u, 256u, 64u, 256u, 0u);
+        if (p4.ok) {
+            std::cerr << "[FAIL] arena_plan_alloc must reject current_offset > capacity\n";
+            return false;
+        }
+    }
+    // Valid small non-colored and large colored plans
+    {
+        const auto p_small = r9700::arena_plan_alloc(0x100000u, 13u, 4096u, 128u, 256u, 3u);
+        if (!p_small.ok || p_small.colored || p_small.offset != 256u) {
+            std::cerr << "[FAIL] arena_plan_alloc small allocation mismatch\n";
+            return false;
+        }
+        constexpr size_t kLarge = r9700::StaticArena::kCacheColorThreshold;
+        const auto p_large = r9700::arena_plan_alloc(
+            0x1000000u, 0u, kLarge + (128ULL << 10), kLarge, 256u, 5u);
+        if (!p_large.ok || !p_large.colored || p_large.coloring_pad >= r9700::StaticArena::kCacheColorStride) {
+            std::cerr << "[FAIL] arena_plan_alloc large colored allocation mismatch\n";
+            return false;
+        }
+    }
+    std::cout << "[PASS] arena_plan_alloc wraparound and coloring checks\n";
+    return true;
+}
+
+bool verify_vmm_plan_ranges() {
+    constexpr size_t kGran = r9700::VmmPool::kDefaultGranularity;
+    constexpr size_t kVaAlign = r9700::VmmPool::kVirtualReserveAlignment;
+    if (r9700::vmm_virtual_reserve_alignment(kGran) != kVaAlign) {
+        std::cerr << "[FAIL] vmm_virtual_reserve_alignment expected 64 MiB\n";
+        return false;
+    }
+    if (r9700::vmm_align_up(std::numeric_limits<size_t>::max() - 16u, kGran) != 0u) {
+        std::cerr << "[FAIL] vmm_align_up must return 0 on size_t overflow\n";
+        return false;
+    }
+
+    std::vector<r9700::VmmSubRange> ranges;
+    size_t mapped = 0;
+    const std::vector<size_t> reqs = {1024u, 33333u, (3ULL << 20) + 17u, 512u};
+    if (!r9700::vmm_plan_ranges(reqs, 256u, kGran, ranges, mapped)) {
+        std::cerr << "[FAIL] vmm_plan_ranges failed on valid requests\n";
+        return false;
+    }
+    if (ranges.size() != reqs.size() || (mapped % kGran) != 0u ||
+        !r9700::vmm_validate_ranges(ranges, 256u, mapped)) {
+        std::cerr << "[FAIL] vmm_validate_ranges rejected planned ranges\n";
+        return false;
+    }
+
+    // Overflow request must fail cleanly
+    std::vector<r9700::VmmSubRange> bad_ranges;
+    size_t bad_mapped = 0;
+    if (r9700::vmm_plan_ranges({1024u, std::numeric_limits<size_t>::max() - 128u}, 256u, kGran, bad_ranges, bad_mapped)) {
+        std::cerr << "[FAIL] vmm_plan_ranges must reject overflowing cumulative sizes\n";
+        return false;
+    }
+    std::cout << "[PASS] vmm_plan_ranges alignment and overflow checks\n";
+    return true;
+}
+
+bool verify_safetensors_writer_atomic() {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("r9700_st_writer_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    const std::filesystem::path out_path = tmp_dir / "atomic_roundtrip.safetensors";
+
+    auto cleanup = [&]() {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_dir, rm_ec);
+    };
+
+    for (int iter = 0; iter < 3; ++iter) {
+        r9700::SafetensorsWriter writer;
+        writer.add_metadata("format", "pt");
+        writer.add_metadata("iter", std::to_string(iter));
+        const std::vector<float> f32_vals = {1.5f + static_cast<float>(iter), -2.25f, 0.0f, 42.0f};
+        const std::vector<int8_t> i8_vals = {1, -2, 3, -4, 5};
+        std::string err;
+        if (!writer.add_tensor("w_f32", r9700::DType::F32, {2, 2}, f32_vals.data(), true, &err) ||
+            !writer.add_tensor("w_i8", r9700::DType::I8, {5}, i8_vals.data(), true, &err) ||
+            !writer.write_to_file(out_path.string(), &err)) {
+            std::cerr << "[FAIL] SafetensorsWriter round-trip write failed: " << err << "\n";
+            cleanup();
+            return false;
+        }
+
+        r9700::SafetensorsMmap st;
+        if (!st.open(out_path.string(), &err)) {
+            std::cerr << "[FAIL] SafetensorsMmap open failed: " << err << "\n";
+            cleanup();
+            return false;
+        }
+        if (!st.has("w_f32") || !st.has("w_i8")) {
+            std::cerr << "[FAIL] Missing tensors after atomic write\n";
+            cleanup();
+            return false;
+        }
+        const auto& ef = st.at("w_f32");
+        const auto* fp = static_cast<const float*>(ef.host_ptr);
+        if (ef.nbytes() != f32_vals.size() * sizeof(float) ||
+            std::fabs(fp[0] - f32_vals[0]) > 1e-6f || std::fabs(fp[3] - 42.0f) > 1e-6f) {
+            std::cerr << "[FAIL] F32 payload mismatch after atomic write\n";
+            cleanup();
+            return false;
+        }
+        st.close();
+    }
+
+    // Ensure no leftover .tmp.<pid>.<seq> files remain in tmp_dir
+    for (const auto& ent : std::filesystem::directory_iterator(tmp_dir, ec)) {
+        const std::string name = ent.path().filename().string();
+        if (name.find(".tmp.") != std::string::npos) {
+            std::cerr << "[FAIL] Leftover temp file found: " << name << "\n";
+            cleanup();
+            return false;
+        }
+    }
+    cleanup();
+    std::cout << "[PASS] SafetensorsWriter atomic write & round-trip checks\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
+    if (!verify_arena_plan_alloc()) {
+        return 1;
+    }
+    if (!verify_vmm_plan_ranges()) {
+        return 1;
+    }
+    if (!verify_safetensors_writer_atomic()) {
+        return 1;
+    }
+
     const std::string unpruned_path =
         (r9700::default_models_dir() + "/diffusion_models/minimax_h3_ref2va_int8_convrot.safetensors");
     const std::string pruned_path =

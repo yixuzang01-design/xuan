@@ -526,6 +526,9 @@ void PipelinedWeightStreamer::release() noexcept {
     if (!impl_) {
         return;
     }
+    if (impl_->dma_stream != nullptr) {
+        (void)hipStreamSynchronize(impl_->dma_stream);
+    }
     for (int i = 0; i < 2; ++i) {
         if (impl_->host_in_flight[i] && impl_->host_free[i]) {
             (void)hipEventSynchronize(impl_->host_free[i]);

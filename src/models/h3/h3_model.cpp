@@ -371,7 +371,7 @@ void H3Model::release_session() noexcept {
     d_cfg_audio_delta_ = nullptr;
     cfg_delta_valid_ = false;
     if (weights_loaded_ && stream_ != nullptr &&
-        std::abs(opts_.attn_temp_scale - 1.0f) > 1e-6f &&
+        std::abs(applied_q_norm_temp_scale_ - 1.0f) > 1e-6f &&
         !model_mmap_.keys().empty()) {
         for (int l = 0; l < cfg_.num_layers && static_cast<size_t>(l) < blocks_.size(); ++l) {
             const auto keys = block_keys(l);
@@ -382,7 +382,7 @@ void H3Model::release_session() noexcept {
             }
         }
         (void)hipStreamSynchronize(stream_);
-        opts_.attn_temp_scale = 1.0f;
+        applied_q_norm_temp_scale_ = 1.0f;
     }
     if (h_static_kv_ != nullptr) {
         (void)hipHostFree(h_static_kv_);
@@ -505,6 +505,8 @@ void H3Model::release() {
     applied_loras_.clear();
     applied_inplace_loras_.clear();
     applied_bypass_loras_.clear();
+    applied_lora_compat_ = H3LoraCompatMode::Exact;
+    applied_q_norm_temp_scale_ = 1.0f;
     weights_loaded_ = false;
 }
 
@@ -815,7 +817,7 @@ bool H3Model::reconfigure_loras(
         return false;
     }
     std::vector<H3LoraSpec> norm_target = normalize_loras(target_loras);
-    if (loras_equal(norm_target, applied_loras_)) {
+    if (loras_equal(norm_target, applied_loras_) && opts_.lora_compat == applied_lora_compat_) {
         lora_fold_ms_ = 0.0;
         return true;
     }
@@ -862,13 +864,49 @@ bool H3Model::reconfigure_loras(
         applied_loras_.clear();
         applied_inplace_loras_.clear();
         applied_bypass_loras_.clear();
+        applied_lora_compat_ = H3LoraCompatMode::Exact;
     }
 
     if (!norm_target.empty()) {
         if (!apply_loras_inplace(norm_target, err, scratch_arena)) {
+            // P1-2: Roll back any partially folded base weights / bypass tables so resident VRAM stays clean.
+            for (auto& blk : blocks_) {
+                const bool had_fc1_bypass = blk.fc1_lora_bypass().active();
+                blk.clear_lora_bypass();
+                if (had_fc1_bypass) {
+                    (void)blk.set_fc1_interleaved(true, stream_);
+                }
+            }
+            lora_bypass_arena_.release();
+            invalidate_graphs();
+
+            std::vector<std::string> rollback_prefixes;
+            for (const auto& spec : norm_target) {
+                std::vector<std::string> spec_prefixes;
+                if (H3LoRAFolder::collect_touched_module_prefixes(
+                        std::span<const H3LoraSpec>(&spec, 1), spec_prefixes, nullptr)) {
+                    rollback_prefixes.insert(rollback_prefixes.end(), spec_prefixes.begin(), spec_prefixes.end());
+                }
+            }
+            if (!rollback_prefixes.empty()) {
+                std::sort(rollback_prefixes.begin(), rollback_prefixes.end());
+                rollback_prefixes.erase(
+                    std::unique(rollback_prefixes.begin(), rollback_prefixes.end()),
+                    rollback_prefixes.end());
+                (void)restore_base_matrices_from_mmap(rollback_prefixes, nullptr);
+            } else if (non_block_.has_refiner_clean_backup()) {
+                (void)non_block_.restore_refiner_clean_backup(stream_, nullptr);
+            }
+            applied_loras_.clear();
+            applied_inplace_loras_.clear();
+            applied_bypass_loras_.clear();
+            applied_lora_compat_ = H3LoraCompatMode::Exact;
             return false;
         }
         applied_loras_ = std::move(norm_target);
+        applied_lora_compat_ = opts_.lora_compat;
+    } else {
+        applied_lora_compat_ = H3LoraCompatMode::Exact;
     }
     const auto t1 = std::chrono::steady_clock::now();
     lora_fold_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -886,6 +924,16 @@ bool H3Model::load_persistent_weights(
     }
 
     release();
+    struct LoadFailGuard {
+        H3Model* self;
+        bool committed = false;
+        ~LoadFailGuard() {
+            if (!committed) {
+                self->release();
+            }
+        }
+    } load_fail_guard{this, false};
+
     adaln_precomp_ms_ = 0.0;
     lora_fold_ms_ = 0.0;
     peak_vram_mib_ = 0.0;
@@ -1016,7 +1064,8 @@ bool H3Model::load_persistent_weights(
 
     loaded_model_path_ = model_path;
     applied_loras_.clear();
-    weights_loaded_ = true;
+    applied_lora_compat_ = H3LoraCompatMode::Exact;
+    applied_q_norm_temp_scale_ = 1.0f;
 
     if (!non_block_.snapshot_refiner_clean_backup(stream_, err)) {
         return false;
@@ -1027,11 +1076,14 @@ bool H3Model::load_persistent_weights(
             return false;
         }
         applied_loras_ = std::move(norm_loras);
+        applied_lora_compat_ = opts_.lora_compat;
     }
 
     // Release 20-32 GiB safetensors pagecache once persistent weights are resident in VRAM
     // so Stage A <-> Image DiT <-> Video DiT hotswaps keep host RAM flat with Swap == 0 B.
     model_mmap_.advise_file_dontneed();
+    weights_loaded_ = true;
+    load_fail_guard.committed = true;
     return true;
 }
 
@@ -1381,6 +1433,15 @@ bool H3Model::init_session(
         return false;
     }
     release_session();
+    struct SessFailGuard {
+        H3Model* self;
+        bool committed = false;
+        ~SessFailGuard() {
+            if (!committed) {
+                self->release_session();
+            }
+        }
+    } sess_fail_guard{this, false};
 
     opts_.reuse_kv = opts.reuse_kv;
     opts_.lock_audio = opts.lock_audio;
@@ -1802,11 +1863,35 @@ bool H3Model::init_session(
     // v0.5.0 >362f attention temperature entropy compensation (tau = opts_.attn_temp_scale).
     // Scaling Q-RMSNorm weight linearly multiplies Q @ K^T / sqrt(D) by tau across all DiT paths;
     // release_session() restores clean base q_norm_w from model_mmap_.
+    if (std::abs(applied_q_norm_temp_scale_ - 1.0f) > 1e-6f) {
+        if (model_mmap_.keys().empty()) {
+            if (err) *err = "Restoring dirty q_norm_w requires open model_mmap_";
+            return false;
+        }
+        for (int l = 0; l < cfg_.num_layers && static_cast<size_t>(l) < blocks_.size(); ++l) {
+            const auto keys = block_keys(l);
+            const __hip_bfloat16* qw = blocks_[static_cast<size_t>(l)].q_norm_w();
+            if (qw == nullptr || !model_mmap_.has(keys.q_norm_weight)) {
+                continue;
+            }
+            const auto& eq = model_mmap_.at(keys.q_norm_weight);
+            if (!io_stage_.h2d(const_cast<__hip_bfloat16*>(qw), eq.host_ptr, eq.nbytes(), stream_)) {
+                if (err) *err = "Pinned H2D failed restoring base q_norm_w";
+                return false;
+            }
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) {
+            if (err) *err = "hipStreamSynchronize failed after restoring base q_norm_w";
+            return false;
+        }
+        applied_q_norm_temp_scale_ = 1.0f;
+    }
     if (std::abs(opts_.attn_temp_scale - 1.0f) > 1e-6f) {
         if (model_mmap_.keys().empty()) {
             if (err) *err = "attn_temp_scale != 1.0 requires open model_mmap_ to read base q_norm weights";
             return false;
         }
+        applied_q_norm_temp_scale_ = opts_.attn_temp_scale;
         for (int l = 0; l < cfg_.num_layers; ++l) {
             const auto keys = block_keys(l);
             const __hip_bfloat16* qw = blocks_[static_cast<size_t>(l)].q_norm_w();
@@ -2029,6 +2114,7 @@ bool H3Model::init_session(
     reset_all_graphs();
     update_peak_vram();
     session_ready_ = true;
+    sess_fail_guard.committed = true;
     return true;
 }
 

@@ -150,8 +150,19 @@ void* StaticArena::alloc(size_t bytes, size_t alignment) {
     }
     if (!cache_coloring_enabled_) {
         if (alignment == 0) alignment = 1;
-        const size_t aligned = (offset_ + alignment - 1) & ~(alignment - 1);
-        if (aligned + bytes > capacity_) {
+        if (offset_ > capacity_) {
+            return nullptr;
+        }
+        const size_t rem = offset_ % alignment;
+        size_t pad = 0;
+        if (rem != 0) {
+            pad = alignment - rem;
+            if (offset_ > std::numeric_limits<size_t>::max() - pad) {
+                return nullptr;
+            }
+        }
+        const size_t aligned = offset_ + pad;
+        if (aligned > capacity_ || bytes > capacity_ - aligned) {
             return nullptr;
         }
         void* out = base_ + aligned;
@@ -222,10 +233,7 @@ bool GraphRunner::begin_capture(hipStream_t stream) {
 }
 
 bool GraphRunner::end_capture_graph_only(hipStream_t stream) {
-    if (exec_ != nullptr) {
-        (void)hipGraphExecDestroy(exec_);
-        exec_ = nullptr;
-    }
+    reset();
     if (hipStreamEndCapture(stream, &graph_) != hipSuccess || graph_ == nullptr) {
         graph_ = nullptr;
         return false;
