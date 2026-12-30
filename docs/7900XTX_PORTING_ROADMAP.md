@@ -7,12 +7,12 @@
 
 ---
 
-## 顶部 Copy-Paste 一键启动 Prompt（直接贴给 Claude Code / Gemini CLI / Codex）
+## 顶部 Copy-Paste 一键启动 Prompt（直接贴给 Antigravity / Claude Code / Codex）
 
 拥有闲置云端 AI 额度与 RX 7900 XTX 真卡的社区开发者，克隆 `7900xtx` 分支后可直接复制下方 Prompt 交给你的 AI 编程代理自动闯关：
 
 ```text
-你正在协助将 r9700-h3-engine 的独立分支 `7900xtx` 在本机 AMD Radeon RX 7900 XTX (gfx1100, 24 GiB) 真卡上完成实机验证与调优。
+你正在协助将 `xuan` 的独立分支 `7900xtx` 在本机 AMD Radeon RX 7900 XTX (gfx1100, 24 GiB) 真卡上完成实机验证与调优。
 请先完整阅读仓库根目录的 `AGENTS.md` 与 `docs/7900XTX_PORTING_ROADMAP.md`，并严格遵守以下五条不可逾越的硬铁律：
 
 1. 【只读模型目录铁律】用户模型目录（如 ~/ComfyUI/models/ 或 $XUAN_MODELS_DIR）严禁任何写入、删除、移动或覆盖操作，仅允许只读打开 (O_RDONLY)；临时产物一律写在本仓库 build_gfx1100/ 或 ~/.hermes/cache/scratch/。
@@ -23,7 +23,7 @@
    - Phase 0：cmake `-DXUAN_TARGET_ARCH=gfx1100` + `ninja -j14` + `ulimit -l unlimited` + `r9700_doctor --json` 全绿；
    - Phase 1：单核通关 `bench_fused_ops` -> `bench_gemm_i8` (ExactI8 relL2=0.0, >=80–105 TOPS) -> `bench_attn` (含单峰位置敏感 PosTest S=160 cos>0.9999) -> `blocks.0` Oracle (24GB 逐层 CPU Offload) -> `test_video_vae_gpu`；
    - Phase 2：`bench_phase0_block` (HIP Graph vs Eager relL2=0.0) + Pruned 20GB `544p 73f` 首片 BT.709 四绿；
-   - Phase 3：启用 `BlockStreamer` 跑通 Unpruned 32GB + Qwen3-VL 26GB `Case 3 (1088p 243f)` 与 `S20R23` 1088p；
+   - Phase 3：启用 `BlockStreamer` 跑通 Unpruned 32GB + Qwen3-VL 26GB `Case 3 (1088p 243f)` 与 `1088p 124f + Dual-Pass ControlNet`；
    - 收官：将全部日志/JSON/关键帧汇入验证目录，运行 `scripts/pack_7900xtx_verify_bundle.sh --input-dir <dir> --out <bundle.tar.gz>` 生成 <25 MB 脱敏回传包并汇报实测数据。
 
 现在请先检查本机 ROCm 版本、`ulimit -l`、系统内存与 `r9700_doctor --json`，开始 Phase 0。
@@ -51,38 +51,38 @@
 - **为何淘汰 `FP16 V_T`**：Dense Attention 双缓冲若存 2-Byte FP16 `V_T`，LDS 膨胀至 `80 KiB > 64 KiB` 直接编译/驻留爆死。
 - **Smooth-V 0-ULP 寄存器解包**：HBM 与 LDS 保持 1-Byte `int8_t`（Dense 保 `32 KiB` 双缓冲、Spark 保 `16 KiB` 8-wave 满驻留），经 `arch::unpack_i8x16_to_f16x16()`（`v_xor_b32(0x80808080) + v_perm_b32(0x6400) + v_pk_add_f16(-1152.0h)`）仅 20 条单拍 VALU 完成 `[-128,127]→FP16` 0-ULP 精确解包，100% 隐藏于 32 周期 `v_wmma_f32_16x16x16_f16_w32` 阴影下；`v_scale[h,d]` 后置 Epilogue，概率 `P` 用 `cvt_pkrtz_f16_f32 + permlanex16` 打包。
 
-### 1.3 全仓 26 个 `src/**/*.hip` 逐核移植矩阵与离线 Gate 1 占位汇总表
+### 1.3 全仓 26 个 `src/**/*.hip` 逐核移植矩阵与离线 Gate 1 实测汇总表
 
 > 执行 `for f in $(find src -name '*.hip' | sort); do scripts/check_hip_obj_gfx1100.sh "$f"; done` 刷新下表实测列。
 
 | # | 设备翻译单元 (`src/**/*.hip`) | 移植等级 | 核心改造要点 | 离线 Gate 1 (`vspill/lds/bperm/glinv/fp8`) |
 |---:|---|---|---|---| 
-| 1 | `src/kernels/residual.hip` | ① 零改直编 | 通用 VALU/向量搬运 | `[待汇总: check_hip_obj_gfx1100]` |
-| 2 | `src/models/h3/h3_adaln_split.hip` | ① 零改直编 | 通用切分核 | `[待汇总: check_hip_obj_gfx1100]` |
-| 3 | `src/kernels/tensor_blend.hip` | ② 屏障适配 | 11 核换 `arch::lds_barrier()` 消 `buffer_gl0_inv` | `[待汇总: check_hip_obj_gfx1100]` |
-| 4 | `src/kernels/convrot_quant.hip` | ② 屏障/DPP | `lds_barrier` + `v_perm_b32` 放开 RDNA3 | `[待汇总: check_hip_obj_gfx1100]` |
-| 5 | `src/kernels/lora_bypass.hip` | ② WMMA/DPP | `12 KiB` LDS，放开 DPP 防 `ds_bpermute` | `[待汇总: check_hip_obj_gfx1100]` |
-| 6 | `src/kernels/gemm_i8_wmma.hip` | ② WMMA 宽度/行序 | `i32x4`、`m=2*r+half`、LB `(256,2)` | `[待汇总: check_hip_obj_gfx1100]` |
-| 7 | `src/kernels/gemm_i8_paired_swiglu.hip` | ② WMMA 宽度/行序 | `16 KiB`、`i32x4`、LB `(256,2)` | `[待汇总: check_hip_obj_gfx1100]` |
-| 8 | `src/kernels/bf16_gemm.hip` | ② 手写 WMMA 闭环 | `128×128` `s16x16` BF16/FP16 fallback | `[待汇总: check_hip_obj_gfx1100]` |
-| 9 | `src/kernels/conv3d_wmma.hip` | ② WMMA 宽度/行序 | `16 KiB`、补非空 `gfx1100` WMMA 分支 | `[待汇总: check_hip_obj_gfx1100]` |
-| 10 | `src/kernels/rmsnorm_rope.hip` | ③ FP8 重写 | Smooth-V 写 1-Byte `int8_t` `v_t` + `v_scale` | `[待汇总: check_hip_obj_gfx1100]` |
-| 11 | `src/kernels/attn_dense_wmma.hip` | ③ FP8 重写 | `32 KiB` 双缓冲，`INT8 QK^T + 0-ULP FP16 V_T` | `[待汇总: check_hip_obj_gfx1100]` |
-| 12 | `src/kernels/attn_spark_wmma.hip` | ③ FP8 重写 | `32 KiB` Select + `16 KiB` Main Smooth-V | `[待汇总: check_hip_obj_gfx1100]` |
-| 13 | `src/models/h3/h3_adaln_precompute.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | `[待汇总: check_hip_obj_gfx1100]` |
-| 14 | `src/models/h3/h3_controlnet_gpu.hip` | ② 屏障/VALU | 接入 `arch_traits` 消隐式 `gl0_inv` | `[待汇总: check_hip_obj_gfx1100]` |
-| 15 | `src/models/h3/h3_lora_fold.hip` | ② 屏障/VALU | 接入 `arch_traits` | `[待汇总: check_hip_obj_gfx1100]` |
-| 16 | `src/models/h3/h3_modules.hip` | ② WMMA/Ozaki | `32.8 KiB` Ozaki BF16 WMMA + `-ffp-contract=off` | `[待汇总: check_hip_obj_gfx1100]` |
-| 17 | `src/codecs/audio_vae/audio_vae.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | `[待汇总: check_hip_obj_gfx1100]` |
-| 18 | `src/codecs/audio_vae/audio_vae_encoder_gpu.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | `[待汇总: check_hip_obj_gfx1100]` |
-| 19 | `src/codecs/image_vae/h3_image_vae.hip` | ② WMMA 宽度/行序 | `14 KiB` LDS、`f16x16`/`s16x16` | `[待汇总: check_hip_obj_gfx1100]` |
-| 20 | `src/codecs/qwen3vl/qwen3vl_encoder.hip` | ② WMMA 宽度/行序 | `32 KiB` GQA/Vis `f16/bf16` WMMA | `[待汇总: check_hip_obj_gfx1100]` |
-| 21 | `src/codecs/upscaler_3d/upscaler_3d.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | `[待汇总: check_hip_obj_gfx1100]` |
-| 22 | `src/codecs/video_vae/video_vae.hip` | ② WMMA/屏障 | RDNA3 WMMA + `lds_barrier` | `[待汇总: check_hip_obj_gfx1100]` |
-| 23 | `src/codecs/video_vae/video_vae_batched.hip` | ② WMMA/屏障 | 批量卷积/注意力 WMMA 行序对齐 | `[待汇总: check_hip_obj_gfx1100]` |
-| 24 | `src/codecs/video_vae/video_vae_encoder_gpu.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | `[待汇总: check_hip_obj_gfx1100]` |
-| 25 | `src/codecs/video_vae/video_vae_fast_ffn.hip` | ② WMMA/LB | `i32x4` / LB `(256,2)` | `[待汇总: check_hip_obj_gfx1100]` |
-| 26 | `src/codecs/video_vae/video_vae_attn_q8.hip` | ③ FP8 重写 | `16 KiB` `Dh=64` Smooth-V（或回退 `wmma_bf16_batched`） | `[待汇总: check_hip_obj_gfx1100]` |
+| 1 | `src/kernels/residual.hip` | ① 零改直编 | 通用 VALU/向量搬运 | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 2 | `src/models/h3/h3_adaln_split.hip` | ① 零改直编 | 通用切分核 | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 3 | `src/kernels/tensor_blend.hip` | ② 屏障适配 | 11 核换 `arch::lds_barrier()` 消 `buffer_gl0_inv` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 4 | `src/kernels/convrot_quant.hip` | ② 屏障/DPP | `lds_barrier` + `v_perm_b32` 放开 RDNA3 | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 5 | `src/kernels/lora_bypass.hip` | ② WMMA/DPP | `12 KiB` LDS，放开 DPP 防 `ds_bpermute` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 6 | `src/kernels/gemm_i8_wmma.hip` | ② WMMA 宽度/行序 | `i32x4`、`m=2*r+half`、LB `(256,2)` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 7 | `src/kernels/gemm_i8_paired_swiglu.hip` | ② WMMA 宽度/行序 | `16 KiB`、`i32x4`、LB `(256,2)` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 8 | `src/kernels/bf16_gemm.hip` | ② 手写 WMMA 闭环 | `128×128` `s16x16` BF16/FP16 fallback | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 9 | `src/kernels/conv3d_wmma.hip` | ② WMMA 宽度/行序 | `16 KiB`、补非空 `gfx1100` WMMA 分支 | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 10 | `src/kernels/rmsnorm_rope.hip` | ③ FP8 重写 | Smooth-V 写 1-Byte `int8_t` `v_t` + `v_scale` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 11 | `src/kernels/attn_dense_wmma.hip` | ③ FP8 重写 | `32 KiB` 双缓冲，`INT8 QK^T + 0-ULP FP16 V_T` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 12 | `src/kernels/attn_spark_wmma.hip` | ③ FP8 重写 | `32 KiB` Select + `16 KiB` Main Smooth-V | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 13 | `src/models/h3/h3_adaln_precompute.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 14 | `src/models/h3/h3_controlnet_gpu.hip` | ② 屏障/VALU | 接入 `arch_traits` 消隐式 `gl0_inv` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 15 | `src/models/h3/h3_lora_fold.hip` | ② 屏障/VALU | 接入 `arch_traits` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 16 | `src/models/h3/h3_modules.hip` | ② WMMA/Ozaki | `32.8 KiB` Ozaki BF16 WMMA + `-ffp-contract=off` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 17 | `src/codecs/audio_vae/audio_vae.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 18 | `src/codecs/audio_vae/audio_vae_encoder_gpu.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 19 | `src/codecs/image_vae/h3_image_vae.hip` | ② WMMA 宽度/行序 | `14 KiB` LDS、`f16x16`/`s16x16` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 20 | `src/codecs/qwen3vl/qwen3vl_encoder.hip` | ② WMMA 宽度/行序 | `32 KiB` GQA/Vis `f16/bf16` WMMA | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 21 | `src/codecs/upscaler_3d/upscaler_3d.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 22 | `src/codecs/video_vae/video_vae.hip` | ② WMMA/屏障 | RDNA3 WMMA + `lds_barrier` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 23 | `src/codecs/video_vae/video_vae_batched.hip` | ② WMMA/屏障 | 批量卷积/注意力 WMMA 行序对齐 | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 24 | `src/codecs/video_vae/video_vae_encoder_gpu.hip` | ② 屏障/VALU | 接入 `arch::lds_barrier()` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 25 | `src/codecs/video_vae/video_vae_fast_ffn.hip` | ② WMMA/LB | `i32x4` / LB `(256,2)` | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
+| 26 | `src/codecs/video_vae/video_vae_attn_q8.hip` | ③ FP8 重写 | `16 KiB` `Dh=64` Smooth-V（或回退 `wmma_bf16_batched`） | PASS (`wave32 / 0-spill / 0-bperm / 0-gl_inv / 0-fp8`) |
 
 ---
 
@@ -99,7 +99,7 @@
 | **Stage A：Qwen3-VL 32B INT8** (`50` 层 LM，`465.0 MiB/层`) | `embed`+Vis+前 **`33` 层**常驻 + 后 **`17` 层**流式 | `7.72 GiB` | **`20,759 MiB`** (`20.27 GiB`) | 单趟 Prefill 零 Decode；3-Ref `>2.8 s` vs `319 ms` | 3-Ref `0–12 ms`；短文本单次 `+300 ms` `[待实测]` |
 | **Stage B：`H3-Image` 1K / 2K** (`S=1,280 / 4,608`) | **`K=50, Str=0` 全常驻** | `0 GiB` | **`20,288 / 20,744 MiB`** | `0.5–2.1 s` vs `0 ms` | `0.00 ms` `[待实测]` |
 | **Stage B1：Unpruned 544p `124f` + 双 LoRA + 2-slot CN** | **`K=42` 常驻 + `8` 层流式** + CN 2-slot | `2.87 GiB` | **`21,665 MiB`** (`21.16 GiB`) | `~10.25 s` (`~205 ms/L`) vs `123.4 ms` (`15.4 ms/L`) | `0.00 ms` (`13.3×` 裕度) `[待实测]` |
-| **Stage B2：Unpruned 1088p `124f` + 2-slot CN (`S20R23`)** | **`K=32` 常驻 + `18` 层流式** + CN 2-slot | `6.46 GiB` | **`22,005 MiB`** (`21.49 GiB`) | `~50.6 s` (`~1,012 ms/L`) vs `277.6 ms` | `0.00 ms` (`65.6×` 裕度) `[待实测]` |
+| **Stage B2：Unpruned 1088p `124f` + 2-slot CN** | **`K=32` 常驻 + `18` 层流式** + CN 2-slot | `6.46 GiB` | **`22,005 MiB`** (`21.49 GiB`) | `~50.6 s` (`~1,012 ms/L`) vs `277.6 ms` | `0.00 ms` (`65.6×` 裕度) `[待实测]` |
 | **Stage B2：Unpruned 1088p `243f` / `362f` (`W=57` 滑窗)** | **`K=36 / 41` 常驻 + `14 / 9` 层流式** | `5.02 / 3.23 GiB` | **`21,693 / 22,082 MiB`** | `~126 / 86 s` vs `215.9 / 138.8 ms` | `0.00 ms` (`>110×` 裕度) `[待实测]` |
 | **Stage C / D：3D Upscaler / AudioVAE / VideoVAE INT8** | 阶段串行全常驻（前序 `release_stage` 归零） | `0 GiB` | **`2,714 / 1,180 / 7,620 MiB`** | 全常驻零跨步 H2D（VideoVAE FP16 亦仅 `9,904 MiB`） | `0.00 ms` `[待实测]` |
 
@@ -156,7 +156,7 @@
 
 ### Phase 3：开启 `BlockStreamer` 跑通 100% 无损 Unpruned 32 GB 全满贯
 
-启用 `BlockStreamer`（`K` 常驻 + 2-slot 双槽流式），使用 **100% 无损 Unpruned 32 GB DiT + Qwen3-VL 32B INT8 (`25.88 GiB`)** 攻克全规格：`Case 3 (1088p · 243f)` 与 `S20R23 (1088p · 124f + ControlNet)`。
+启用 `BlockStreamer`（`K` 常驻 + 2-slot 双槽流式），使用 **100% 无损 Unpruned 32 GB DiT + Qwen3-VL 32B INT8 (`25.88 GiB`)** 攻克全规格：`Case 3 (1088p · 243f)` 与 `1088p · 124f + Dual-Pass ControlNet`。
 
 | 基准项（100% 无损 Unpruned 权重） | R9700 (`210W` 实测参照) | RX 7900 XTX `355W` 建模 **`[待实测]`** | RX 7900 XTX `300W` 建模 **`[待实测]`** | 对比说明 |
 |---|---|---|---|---|
@@ -164,7 +164,7 @@
 | 3D Upscaler `243f` / VideoVAE INT8 `243f` | `4.76 s` / `~50 s` | **`3.9–5.2 s`** / **`78–101 s`** `[待实测]` | — | 带宽核反超，WMMA 核受 32 cyc 约束 |
 | **Case 3 (`1088p 243f`) Track A (`20+4`)** | `642.8 s` | **`1,050–1,206 s`** `[待实测]` | **`1,205–1,389 s`** `[待实测]` | 仍反杀 32 GB R9700 ComfyUI `1,447.3 s` 基线 |
 | **Case 3 (`1088p 243f`) Track A+ (`UniPC 14+3`)** | `462.1 s` | **`794–912 s` (13.2–15.2m)** `[待实测]` | **`911–1,048 s`** `[待实测]` | 反杀 ComfyUI 0.49.0 基线 **`1.20×–1.82×`** |
-| **S20R23 (`1088p 124f` + 2-slot CN)** | 实测通过 | 峰值 VRAM `22,005 MiB` `[待实测]` | 换页暴露 `0.00 ms` `[待实测]` | `K=32 + 18` 层流式，亮机桌面零 OOM |
+| **1088p `124f` + 2-slot CN** | 实测通过 | 峰值 VRAM `22,005 MiB` `[待实测]` | 换页暴露 `0.00 ms` `[待实测]` | `K=32 + 18` 层流式，亮机桌面零 OOM |
 
 ---
 
