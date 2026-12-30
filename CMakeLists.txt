@@ -463,7 +463,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_codecs_cpu.cpp")
         "${ROCM_PATH}/include"
     )
     target_compile_options(test_video_codecs_cpu PRIVATE
-        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__ -DR9700_H3_IMAGE_VAE_CPU_ONLY=1
         ${R9700_CXX_LTO_COMPILE_FLAGS}
     )
     target_link_options(test_video_codecs_cpu PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})
