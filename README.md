@@ -40,33 +40,42 @@
 
 ## Verified Benchmarks (Single R9700 32GB · 210W Silent Power Cap)
 
-Measured on Ryzen 7 9700X + 64GB DDR5-6000 + AMD Radeon AI PRO R9700 32GB (locked at **210.0 W** silent cap, vs 300.0 W stock, `Swap = 0`), **Ubuntu 26.04.1 LTS (Linux 7.0)**, **ROCm 10.2.0 (HIP 7.17.26434, AMD Clang 24.0.0, hipBLASLt 1.5)**, `--offload-arch=gfx1201 -O3 -mno-wavefrontsize64 -std=c++20` (`-ffp-contract=off` scoped strictly to BF16-emulation reference TUs). The tables below preserve the verified `v0.2` / `v0.3` 210W baseline numbers without extrapolation.
-
-### Core Operator & Single-Stage Benchmarks
-
-| Component / Workload | Weight Precision | v0.2 (`210W`) | **v0.3 (`210W`)** | Speedup / Delta | Parity / Gate |
-|---|---|---|---|---|---|
-| **4-GEMM INT8 WMMA (`S=21,504` / `77,824`)** | INT8 ConvRot | `73.68` / `268.60 ms` (`224.9` / `223.3 TOPS`) | **`71.25` / `258.79 ms`** (**`232.6` / `231.8 TOPS`**) | **+3.4%–3.8% TOPS** | `relL2 = 0.0` vs Exact I8 |
-| **50L DiT · 544p (`S=21,504`, 20 steps: `4D+16S`)** | INT8 ConvRot (unpruned) | `131.87 s` (Spark `118.78 ms/L`) | **`125.44 s`** (est., Spark **`112.38 ms/L`**) | **`2.05×`** vs ComfyUI (`-5.4%` Spark) | `cos=0.99996`, `PF=0` |
-| **50L DiT · 1088p (`S=77,824`, 4 steps: `1D+3S`)** | INT8 ConvRot (unpruned) | `163.92 s` (Spark `612.58 ms/L`) | **`158.80 s`** (est., Spark **`585.32 ms/L`**) | **`1.60×`** vs ComfyUI (`-4.5%` Spark) | `relL2 = 0` Graph==Eager |
-| **Fun-ControlNet Union 2.0 (10-blk, `S=23,168`)** | BF16 streamed (`12.62 GiB`) | N/A | Dense **`307.29`** / Spark **`247.74 ms/blk`** | **`0.000 ms/blk`** exposed H2D stall | `VRAM 4.9 GiB`, `audio=0` |
-| **3D Latent Upscaler (544p → 1088p 2×, 124f)** | BF16 | `2,282.2 ms` | **`2,226.7 ms`** | **`2.51×`** vs PyTorch `5.58 s` | `PSNR=59.71 dB`, `PF=0` |
-| **ViT3D Video VAE Decode (544p / 1088p, 124f)** | INT8 ConvRot | `7.51 s` / `30.51 s` | **`7.33 s` / `29.47 s`** | **`-1.05 s`** on 1088p + async `u8` mux | `PSNR=55.82 / 57.41 dB` |
-| **BigVGAN Audio VAE Decode (32kHz stereo)** | FP32 | `266.9 ms` | **`258.9 ms`** | **`-3.0%`** | `PSNR=125.69 dB`, `PF=0` |
-| **Qwen3-VL 32B Stage A (3 refs, 4788×5120)** | INT8 ConvRot | `3,105 ms` | **`2,903 ms`** (`0.10 s` PromptCache hit) | **`-6.5%`** (`post_free +29.9 MiB`) | `cos=0.99923`, `relL2=0.0396` |
+Measured on Ryzen 7 9700X + 64GB DDR5-6000 + AMD Radeon AI PRO R9700 32GB (locked at **210.0 W** silent cap, vs 300.0 W stock, `Swap = 0`), **Ubuntu 26.04.1 LTS (Linux 7.0)**, **ROCm 10.2.0 (HIP 7.17.26434, AMD Clang 24.0.0, hipBLASLt 1.5)**, `--offload-arch=gfx1201 -O3 -mno-wavefrontsize64 -std=c++20` (`-ffp-contract=off` scoped strictly to BF16-emulation reference TUs). All VRAM figures below are unclamped hardware `card_peak` readings with `PF_DELTA = 0`, `vmm_post_free = 0 MiB`, and `Swap = 0 B`.
 
 ### 100% Identical-Contract Long-Duration E2E Benchmarks (`h3_cli` vs ComfyUI 0.49.0 Spark)
 
-Strict apples-to-apples serial runs on the same **R9700 32GB (210W cap)** using identical weights (`minimax_h3_ref2va_int8_convrot` 34.04 GB unpruned + `minimax_h3_video_vae_int8_convrot` + `minimax_h3_audio_vae_fp32`), identical prompt, `seed=20261220` (`pass2_seed=20261220`), `euler / simple`, `cfg=1.0`, `shift_v=12.0`, `shift_a=3.0`, `spark_topk=0.20`, `reuse_kv=0`, and matched Dense/Spark step splits (`ComfyUI 0.49.0` + `torch 2.13.0+rocm10.0.0` + `comfy-kitchen 0.2.44` + `comfy-aimdo 0.6.2` + `SageAttention 2.2.0` + `BlockSparseAttention spark-attn 20%`).
+Strict apples-to-apples serial runs on the same **R9700 32GB (210W cap)** using identical weights (`minimax_h3_ref2va_int8_convrot` 34.04 GB unpruned + `minimax_h3_video_vae_int8_convrot` + `minimax_h3_audio_vae_fp32`), identical prompt, `seed=20261220` (`pass2_seed=20261220`), `cfg=1.0`, `shift_v=12.0`, `shift_a=3.0`, `spark_topk=0.20`, and matched Dense/Spark step splits (`ComfyUI 0.49.0` + `torch 2.13.0+rocm10.0.0` + `comfy-kitchen 0.2.44` + `comfy-aimdo 0.6.2` + `SageAttention 2.2.0` + `BlockSparseAttention spark-attn 20%`).
 
-| Case | Workload (`seed=20261220`) | ComfyUI 0.49.0 Spark | `xuan v0.2` | **`xuan v0.3`** | `v0.3` vs ComfyUI / `v0.2` | Peak VRAM / Post-Free / PF |
-|---|---|---|---|---|---|---|
-| **Case 0** | `960×544` · `39f` (`1.6s`) · `8` steps (`5D+3S`, Turbo) | `105.74 s` *(Sage NaN)* | `41.93 s` *(warm)* | **`36.95 s`** *(Hit; Cold `52.75 s`)* | **`-11.9%`** vs v0.2 (`A=0.10 s`) | `21.3 GiB` / `0 MiB` / `0` |
-| **Case 1** | `960×544` · `243f` (`10.1s`) · `20` steps (`5D+15S`) | `576.27 s` (`9m 36s`) | `351.55 s` | **`333.78 s`** (`B1 302.2 s, D 16.9 s`) | **`1.73×`** / **`-5.1%`** | `25.4 GiB` / `0 MiB` / `0` |
-| **Case 2** | `960×544` · `362f` (`15.1s`) · `20` steps (`5D+15S`) | `999.03 s` (`16m 39s`) | `585.44 s` | **`556.35 s`** (`B1 517.1 s, D 24.5 s`) | **`1.80×`** / **`-5.0%`** | `26.2 GiB` / `0 MiB` / `0` |
-| **Case 3 (Two-Pass)** | `1920×1088` · `243f` (`10.1s`) · `20(5D+15S)+4(0D+4S)` | `1,447.32 s` (`24m 07s`) | `827.03 s` | **`713.03 s`** *(Track B: **`676.31 s`**)* | **`2.03×`** (`2.14×` B) / **`-13.8%`** | `27.2 GiB` / `0 MiB` / `0` |
-| **Case 4 (Two-Pass)** | `1920×1088` · `362f` (`15.1s`) · `20(5D+15S)+4(0D+4S)` | `2,536.74 s` (`42m 17s`) | `1,418.14 s` | **`1,265.65 s`** (`B2 635.3 s, D 90.3 s`) | **`2.00×`** / **`-10.8%`** | `27.9 GiB` / `0 MiB` / `0` |
-| **`S20R23` ControlNet** | `1920×1088` · `124f` · `25+4` · Union 2.0 Depth (`end=0.40`) | — | N/A | **`512.70 s`** (`8m 33s`, 2 LoRAs + 3 refs) | **New in v0.3** (`0 ms` H2D stall) | `28.2 GiB` / `0 MiB` / `0` |
+| Case | Workload (`210.0 W` Silent Cap) | ComfyUI 0.49.0 Spark | `xuan v0.2` | **`xuan v0.5.x`** | Stage Breakdown (`A/B1/C/B2/D`) | Speedup vs ComfyUI | Peak VRAM / Post-Free / PF |
+|---|---|---:|---:|---:|---|---|---|
+| **Case 3 (Track A Lossless)** | `1920×1088` · `243f` (`10.1s`) · Euler `20+4` | `1,447.32 s` (`24m07s`) | `827.03 s` | **`642.82 s`** (`10m43s`) | `0.10 / 278.51 / 4.76 / 311.54 / 46.87 s` | **`2.25×`** (`-13.4 min`) | `25.93 GiB` / `0 MiB` / `0` |
+| **Case 3 (Track A+ UniPC)** | `1920×1088` · `243f` (`10.1s`) · **UniPC `14+3`** | `1,447.32 s` (`24m07s`) | — | **`462.05 s`** (`7m42s`) | `0.10 / 192.15 / 5.49 / 216.57 / 46.62 s` | **`3.13×`** (`-16.4 min`) | `25.92 GiB` / `0 MiB` / `0` |
+| **Case 4 (Track A Lossless)** | `1920×1088` · `362f` (`15.1s`) · Euler `20+4` | `2,536.74 s` (`42m17s`) | `1,418.14 s` | **`1,221.64 s`** (`20m22s`) | `0.11 / 521.99 / 6.73 / 592.29 / 69.92 s` | **`2.08×`** (`-21.9 min`) | `27.66 GiB` / `0 MiB` / `0` |
+| **20.0s Auto B2 Sliding Window** | `1920×1088` · `481f` (`20.0s`) · UniPC + 4-win B2 | — | — | **`1,134.45 s`** (`18m54s`) | `0.09 / 497.48 / 9.50 / 533.64 / 92.60 s` | `-5.13 GiB` vs full-seq B2 | `24.87 GiB` / `0 MiB` / `0` |
+| **1088p Dual-Pass ControlNet** | `1920×1088` · `124f` (`5.2s`) · `--pass2-controlnet 1` | `639.2 s` *(no CN)* | — | **`382.59 s`** (`6m23s`) | `0.88 / 187.21 / 2.27 / 165.70 / 25.26 s` | **`1.67×`** vs bare ComfyUI (`refine` **`175.51 s`**) | `27.41 GiB` / `0 MiB` / `0` |
+| **Non-2× High-Res Two-Pass** | `1344×768 → 1920×1088` · `124f` (`hd-highres`) | — | — | **`331.56 s`** (`5m32s`) | `0.10 / 209.46 / 2.55 / 92.95 / 25.00 s` | `+98%` base spatial density | `23.84 GiB` / `0 MiB` / `0` |
+
+### Full-Suite Production Benchmarks (`v0.5.1 – v0.5.2` · `210.0 W` Silent Cap)
+
+| Workload | Configuration | Wall Time | Peak VRAM | Parity / Gate |
+|---|---|---:|---:|---|
+| **544p Single-Pass & Multimodal** | `960×544`: T2VA `73f` / FL2VA `73f` / RV2V `39f` / AudioLock `73f` | T2VA Cold `98.52 s` / Warm **`73.29 s`**<br>Multimodal `113.98 / 106.19 / 128.63 s` | `22.0 – 26.8 GiB` | 544p `39f` Turbo + 10L CN **`53.55 s`** (`25.51 GiB`) |
+| **Route B `.latent` v2 Relay + Decode** | `960×544` · 2-seg `90f` (`v0.5.2`) / 4-seg `192f` (`v0.5.1`) | Unified Decode **`6.64 s`** / **`12.73 s`** | **`6.92 GiB`** (`< 15 GiB`) | **`0.000 ms`** AV drift, BT.709 4/4 green |
+| **`H3-Image` 6-Step PDD (`1920×1088`)** | Cold / `h3_server --resident-dit` repeat | Cold `25.94–31.70 s` / Repeat **`5.19–5.32 s`** | `24.81` / **`20.95 GiB`** | 50L `38.95 dB`, ImageVAE `48.73 dB`, Graph==Eager `relL2=0` |
+| **`H3-Image` 3-Ref 2K & Local Inpaint** | `2048×1152` 3-Ref / `1920×1088` `--canvas --mask:16` | 3-Ref 2K **`55.07 s`** (`55.33 s` wall) | `27.43` / `24.80 GiB` | Protected pixels **`MAE == 0.0`** (bit-exact) |
+| **Video ↔ Image Bidirectional Hot-Swap** | `h3_server --resident-dit` (`v0.5.2`) | Video→Img `31.70 s` / Img→Video `40.09 s` | `24.81` / `26.56 GiB` | Teardown `420–485 ms`, `vmm_post_free=0 MiB`, `Swap=0 B` |
+| **Core Operator Peak (R9700 210W)** | Wave32 INT8 GEMM / ViT3D 1088p `124f` INT8 VAE / BigVGAN | `209.7–240.7 TOPS` / **`22.30 s`** / `269.9 ms` | — | `26/26` `.co` `0 spill`, 50L `cos=0.999662` |
+
+> *Note*: Long-duration Case 3 / Case 4 / `481f` / Dual-Pass CN / Non-2× benchmarks were recorded on `v0.5.0`, 3-Ref 2K & 4-seg Route B on `v0.5.1`, and 9-item full regression + hot-swap on `v0.5.2` (where **25/26** production `.co` kernels are byte-identical to `v0.5.1`, with only `audio_vae.hip.co` adding a 0-spill `NaN` clamp guard).
+
+---
+
+## RX 7900 XTX (`gfx1100` / RDNA3) Community Branch
+
+An isolated, zero-pollution porting branch is available for **AMD Radeon RX 7900 XTX 24GB (`gfx1100`)** contributors: [`7900xtx`](https://github.com/yixuzang01-design/xuan/tree/7900xtx).
+
+- **5/5 Offline Hard Gates Pre-Verified** (ROCm 10.2.0 / Clang 24, no GPU required): `26/26` `gfx1201` `.co` 0-diff vs `main`, `26/26` `gfx1100` `.hip` 0-spill (`514` kernels / `4,956` `v_wmma` / `max_lds=32768 B`), `311/311` targets linked with `-DXUAN_TARGET_ARCH=gfx1100`, `30/30` pure-CPU tests including model-agnostic `BlockStreamer` (lossless 34 GB Unpruned DiT on 24 GB VRAM with zero INT4).
+- **Ready for Real-Card Verification & Tuning**: Clone with `git clone -b 7900xtx https://github.com/yixuzang01-design/xuan.git` and see [`docs/7900XTX_PORTING_ROADMAP.md`](https://github.com/yixuzang01-design/xuan/blob/7900xtx/docs/7900XTX_PORTING_ROADMAP.md) (includes a Copy-Paste startup prompt for **Antigravity / Claude Code / Codex** and `scripts/pack_7900xtx_verify_bundle.sh`).
 
 ---
 
