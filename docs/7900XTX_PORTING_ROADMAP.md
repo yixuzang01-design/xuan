@@ -213,3 +213,18 @@ Co-authored-by: <Your Name or Handle> <your-email-or-noreply@users.noreply.githu
 ```
 
 并在项目 `docs/` 真卡实测功勋台账中记录你的实测基线与硬件配置，让 24 GiB RDNA3 旗舰彻底告别云端限额与有损 INT4。
+
+---
+
+## 附录：无卡离线硬闸实测记录（`7900xtx` 分支收口）
+
+以下 5 项离线硬闸已在无卡隔离环境（ROCm 10.2.0 / Clang 24.0.0，`HIP_VISIBLE_DEVICES=`）全部实测通过：
+
+| 离线闸门 | 实测结果 |
+|---|---|
+| **闸 ① `gfx1201` 零变化** | 全量 `26/26` `src_*.co`（`llvm-objdump -d --mcpu=gfx1201`）对照 `main @ v0.5.2` **0 行差异** |
+| **闸 ② `gfx1100` ISA 硬闸** | 全量 `26/26` `src/**/*.hip` PASS（`514` kernels、`4,956` `v_wmma`、`wave32`、`max_vgpr=221`、`max_lds=32768`、`vspill=0`、`sspill=0`、`priv=0`、`ds_bpermute=0`、`gl_inv=0`、`gfx12_fp8=0`） |
+| **闸 ③ `gfx1100` 全目标链接** | `-DXUAN_TARGET_ARCH=gfx1100` 311/311 目标 0 错链接；`h3_cli` / `h3_server` 均内嵌 `26` 份 `gfx1100` offload 目标（`0` 份 `gfx1201`） |
+| **闸 ④ 纯 CPU 单测与打包演练** | `30/30` `test_*_cpu`（含 `test_block_streamer_cpu`、`test_doctor_7900xtx_cpu`）+ `h3_server --self-test` 全 PASS；`pack_7900xtx_verify_bundle.sh` 自检与演练打包 PASS（`0` 泄漏、`0` 权重） |
+| **闸 ⑤ Git 追踪与合规** | 路线图、`arch_traits.hpp`、ISA/打包脚本全部入库；零 INT4；零 H3 模型常量泄漏进 `src/kernels/` 或 `src/runtime/` |
+
