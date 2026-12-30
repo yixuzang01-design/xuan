@@ -1,4 +1,5 @@
 #include "kernels/tensor_blend.hpp"
+#include "r9700/arch_traits.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -42,6 +43,8 @@ __device__ __forceinline__ float clamp01_dev(float x) {
 __device__ __forceinline__ void lds_barrier() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier();
 #else
     __syncthreads();
 #endif

@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/arch_traits.hpp"
 
 #include <algorithm>
 
@@ -48,6 +49,8 @@ struct Frag6 {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier();
 #else
     __syncthreads();
 #endif
@@ -56,6 +59,8 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 __device__ __forceinline__ void wave_lds_fence_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::wave_lds_fence();
 #else
     __syncthreads();
 #endif
@@ -126,7 +131,11 @@ __device__ __forceinline__ void smem_store_tile16_rt(
 // and wave-private BF16x8 coalesced epilogue.
 // Macro-tile: BM=128, BN=64 (64 Gate + 64 Up), BK=64. 8 Wave32s (4 in M x 2 in N).
 template <bool A_TILED, bool B_TILED, bool BOTH_PRESWIZ, bool INTERLEAVED = false, bool NT_STORE = false>
+#if defined(__gfx1100__)
+__global__ __launch_bounds__(256, 2)
+#else
 __global__ __launch_bounds__(256, 4)
+#endif
 void gemm_i8_paired_swiglu_128x64x64_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -170,7 +179,7 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
 
     // 5-instruction scalar early-out for device-side dynamic M (0 VGPR cost)
     if (d_runtime_m != nullptr) {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
         const int32_t rm = __builtin_amdgcn_readfirstlane(*d_runtime_m);
 #else
         const int32_t rm = *d_runtime_m;
@@ -287,6 +296,76 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
     lds_barrier_gfx12();
 
     // Keep only 2 persistent LDS read base offsets (sA_base, sB_base) across K-loop.
+#if defined(__gfx1100__)
+    uint32_t sA_base, sB_base;
+    bool swap_a, swap_b;
+    {
+        const int32_t k_wave  = tid >> 5;
+        const int32_t k_idx16 = tid & 15;
+        const int32_t rA0 = (k_wave >> 1) * 32 + k_idx16;
+        const int32_t rB0 = (k_wave & 1) * 32 + k_idx16;
+        swap_a = ((rA0 >> 1) & 1) != 0;
+        swap_b = ((rB0 >> 1) & 1) != 0;
+        sA_base = static_cast<uint32_t>(rA0 * 64 + (((rA0 >> 2) & 3) << 4));
+        sB_base = static_cast<uint32_t>(rB0 * 64 + (((rB0 >> 2) & 3) << 4));
+    }
+
+    auto mma_step_kk = [&](uint32_t kk) __attribute__((always_inline)) {
+        const uint8_t* smemA  = reinterpret_cast<const uint8_t*>(sh.main.sA);
+        const uint8_t* smemBg = reinterpret_cast<const uint8_t*>(sh.main.sBg);
+        const uint32_t offA = sA_base ^ (kk << 4);
+        const uint32_t offB = sB_base ^ (kk << 4);
+        auto ld_i8x16 = [](const uint8_t* p, bool sw) __attribute__((always_inline)) -> r9700::arch::i32x4 {
+            ulong2 raw = *reinterpret_cast<const ulong2*>(p);
+            if (sw) raw = ulong2{raw.y, raw.x};
+            return __builtin_bit_cast(r9700::arch::i32x4, raw);
+        };
+        const r9700::arch::i32x4 a0  = ld_i8x16(smemA  + offA, swap_a);
+        const r9700::arch::i32x4 a1  = ld_i8x16(smemA  + offA + 1024u, swap_a);
+        const r9700::arch::i32x4 bg0 = ld_i8x16(smemBg + offB, swap_b);
+        const r9700::arch::i32x4 bg1 = ld_i8x16(smemBg + offB + 1024u, swap_b);
+        acc_g[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bg0, acc_g[0][0]);
+        acc_g[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bg1, acc_g[0][1]);
+        acc_g[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bg0, acc_g[1][0]);
+        acc_g[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bg1, acc_g[1][1]);
+        const r9700::arch::i32x4 bu0 = ld_i8x16(smemBg + offB + 4096u, swap_b);
+        const r9700::arch::i32x4 bu1 = ld_i8x16(smemBg + offB + 5120u, swap_b);
+        acc_u[0][0] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bu0, acc_u[0][0]);
+        acc_u[0][1] = r9700::arch::wmma_i32_16x16x16_iu8(a0, bu1, acc_u[0][1]);
+        acc_u[1][0] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bu0, acc_u[1][0]);
+        acc_u[1][1] = r9700::arch::wmma_i32_16x16x16_iu8(a1, bu1, acc_u[1][1]);
+    };
+
+    for (int32_t kt = 0; kt + 1 < num_k_tiles; ++kt) {
+        ulong2 ga0, ga1, gbg, gbu;
+        if constexpr (A_TILED) {
+            a_tile_kt += 8192;
+        }
+        if constexpr (B_TILED) {
+            bg_tile_kt += 8192;
+            bu_tile_kt += 8192;
+        }
+        fetch_a(kt + 1, a_tile_kt, ga0, ga1);
+        __builtin_amdgcn_sched_barrier(0);
+        fetch_b_gu(kt + 1, bg_tile_kt, bu_tile_kt, gbg, gbu);
+        __builtin_amdgcn_sched_barrier(0);
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            mma_step_kk(kk);
+        }
+        r9700::arch::lds_barrier();
+        store_ab_to_lds(ga0, ga1, gbg, gbu);
+        r9700::arch::lds_barrier();
+    }
+
+    if (num_k_tiles > 0) {
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 4u; ++kk) {
+            mma_step_kk(kk);
+        }
+    }
+#else
     uint32_t sA_base, sB_base;
     {
         const int32_t k_wave  = tid >> 5;
@@ -387,13 +466,14 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
         __builtin_amdgcn_sched_barrier(0);
         mma_step(f1);
     }
+#endif
 
     // Ensure all waves finish reading sA/sBg/sBu before reusing LDS for wave-private BF16x8 epilogue.
     lds_barrier_gfx12();
 
     // Derive epilogue wave/lane indices after K-loop so they don't occupy VGPRs across the K-loop.
     int32_t ep_tid = tid;
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     asm volatile("" : "+v"(ep_tid));
 #endif
     const int32_t wave_id = ep_tid >> 5;
@@ -408,7 +488,7 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
     const int32_t tile_n_base = pid_n * 64 + wave_n_base;
     const int32_t cta_m0 = pid_m * 128;
     const bool full_m_tile = (cta_m0 + 128 <= M);
-    const int32_t base_vec8 = (idx16 >> 3) ^ (half << 1);
+    [[maybe_unused]] const int32_t base_vec8 = (idx16 >> 3) ^ (half << 1);
     const int32_t elem_in_vec8 = idx16 & 7;
     const int32_t read_r_off = lane >> 2;   // 0..7
     const int32_t read_c_vec8 = lane & 3;   // 0..3
@@ -428,10 +508,19 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
         float* lds_as = reinterpret_cast<float*>(&wave_lds[0][0]);
         lds_as[lane] = my_a_scale;
         wave_lds_fence_gfx12();
+#if defined(__gfx1100__)
+        float as[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            as[r] = lds_as[wm * 16 + r9700::arch::wmma_acc_row(half, r)];
+        }
+        wave_lds_fence_gfx12();
+#else
         const float4 a0 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8);
         const float4 a1 = *reinterpret_cast<const float4*>(lds_as + wm * 16 + half * 8 + 4);
         wave_lds_fence_gfx12();
         const float as[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#endif
 
         #pragma nounroll
         for (int wn = 0; wn < 2; ++wn) {
@@ -453,6 +542,26 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
 
             const i32x8 cg = acc_g[0][0];
             const i32x8 cu = acc_u[0][0];
+#if defined(__gfx1100__)
+            const int32_t col_vec8 = (idx16 >> 3) ^ (wn << 1);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float sm = as[r];
+                const float g = round_to_bf16_f32(static_cast<float>(cg[r]) * (sm * sg) + zg);
+                const float u = round_to_bf16_f32(static_cast<float>(cu[r]) * (sm * su) + zu);
+                wave_lds[r9700::arch::wmma_acc_row(half, r)][col_vec8].v[elem_in_vec8] =
+                    fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int r = 4; r < 8; ++r) {
+                const float sm = as[r];
+                const float g = round_to_bf16_f32(static_cast<float>(cg[r]) * (sm * sg) + zg);
+                const float u = round_to_bf16_f32(static_cast<float>(cu[r]) * (sm * su) + zu);
+                wave_lds[r9700::arch::wmma_acc_row(half, r)][col_vec8 ^ 2].v[elem_in_vec8] =
+                    fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
+            }
+#else
             const int32_t phys_vec8 = base_vec8 ^ (wn << 1);
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
@@ -471,6 +580,7 @@ void gemm_i8_paired_swiglu_128x64x64_kernel(
                 wave_lds[half * 8 + r][phys_vec8].v[elem_in_vec8] =
                     fast_f32_to_bf16_rne(fast_silu_exact(g) * u);
             }
+#endif
             acc_g[0][0] = acc_g[0][1];
             acc_u[0][0] = acc_u[0][1];
         }

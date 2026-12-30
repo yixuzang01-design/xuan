@@ -53,6 +53,11 @@ __device__ __forceinline__ uint2 pack_8xf32_to_i8_u2(const float (&v)[8], float 
 }
 
 __device__ __forceinline__ int pack_2xf32_to_fp8_lo(float a, float b) {
+#if defined(__gfx1100__)
+    const uint32_t b0 = static_cast<uint32_t>(static_cast<uint8_t>(attn_detail::quant_f32_to_i8(a)));
+    const uint32_t b1 = static_cast<uint32_t>(static_cast<uint8_t>(attn_detail::quant_f32_to_i8(b)));
+    return static_cast<int>(b0 | (b1 << 8));
+#else
     a = fminf(fmaxf(a, -attn_detail::kFp8Max), attn_detail::kFp8Max);
     b = fminf(fmaxf(b, -attn_detail::kFp8Max), attn_detail::kFp8Max);
 #if defined(__gfx1201__) || defined(__gfx1200__)
@@ -62,12 +67,19 @@ __device__ __forceinline__ int pack_2xf32_to_fp8_lo(float a, float b) {
 #else
     return __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
 #endif
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_2xf32_to_fp8_hi(float c, float d, int lo) {
+#if defined(__gfx1100__)
+    const uint32_t b2 = static_cast<uint32_t>(static_cast<uint8_t>(attn_detail::quant_f32_to_i8(c)));
+    const uint32_t b3 = static_cast<uint32_t>(static_cast<uint8_t>(attn_detail::quant_f32_to_i8(d)));
+    return static_cast<uint32_t>(lo) | (b2 << 16) | (b3 << 24);
+#else
     c = fminf(fmaxf(c, -attn_detail::kFp8Max), attn_detail::kFp8Max);
     d = fminf(fmaxf(d, -attn_detail::kFp8Max), attn_detail::kFp8Max);
     return static_cast<uint32_t>(__builtin_amdgcn_cvt_pk_fp8_f32(c, d, lo, true));
+#endif
 }
 
 __device__ __forceinline__ void store_f32x8_lds(float* __restrict__ dst, const float (&v)[8]) {
@@ -1358,11 +1370,19 @@ void kv_reduce_stats_head_slice_d128_kernel(
         const float vm  = vs * inv_s;
         const float dev = fmaxf(fabsf(vm_hi - vm), fabsf(vm_lo - vm));
         out_v_mean[hd_off]  = vm;
+#if defined(__gfx1100__)
+        out_v_scale[hd_off] = fmaxf(dev * kInv127, 1e-6f);
+#else
         out_v_scale[hd_off] = fmaxf(dev * (1.0f / attn_detail::kFp8Max), 1e-6f);
+#endif
     } else {
         const float amax = fmaxf(fabsf(vm_hi), fabsf(vm_lo));
         if (out_v_mean != nullptr) out_v_mean[hd_off] = 0.0f;
+#if defined(__gfx1100__)
+        out_v_scale[hd_off] = fmaxf(amax * kInv127, 1e-6f);
+#else
         out_v_scale[hd_off] = fmaxf(amax * (1.0f / attn_detail::kFp8Max), 1e-6f);
+#endif
     }
 }
 
@@ -2511,11 +2531,19 @@ void v_reduce_stats_d128_kernel(
         const float vm    = vs * inv_s;
         const float dev   = fmaxf(fabsf(vm_hi - vm), fabsf(vm_lo - vm));
         v_mean[hd_off]    = vm;
+#if defined(__gfx1100__)
+        v_scale[hd_off]   = fmaxf((dev * scale_headroom) * kInv127, 1e-6f);
+#else
         v_scale[hd_off]   = fmaxf((dev * scale_headroom) * (1.0f / attn_detail::kFp8Max), 1e-6f);
+#endif
     } else {
         const float amax  = fmaxf(fabsf(vm_hi), fabsf(vm_lo));
         v_mean[hd_off]    = 0.0f;
+#if defined(__gfx1100__)
+        v_scale[hd_off]   = fmaxf((amax * scale_headroom) * kInv127, 1e-6f);
+#else
         v_scale[hd_off]   = fmaxf((amax * scale_headroom) * (1.0f / attn_detail::kFp8Max), 1e-6f);
+#endif
     }
 }
 

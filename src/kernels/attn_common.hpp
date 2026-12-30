@@ -1,5 +1,6 @@
 #pragma once
 #include "r9700/kernels.hpp"
+#include "r9700/arch_traits.hpp"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <cstdint>
@@ -27,6 +28,8 @@ static constexpr float   kPvTauLog2  = -20.0f; // exp2(-20) < 1e-6 whole-wave PV
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier();
 #else
     __syncthreads();
 #endif
@@ -36,6 +39,8 @@ __device__ __forceinline__ void lds_barrier_gfx12() {
 __device__ __forceinline__ void lds_barrier_signal_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier_signal();
 #else
     __syncthreads();
 #endif
@@ -44,6 +49,8 @@ __device__ __forceinline__ void lds_barrier_signal_gfx12() {
 __device__ __forceinline__ void lds_barrier_wait_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier_wait();
 #else
     // already synchronized in lds_barrier_signal_gfx12 fallback
 #endif
@@ -53,6 +60,8 @@ __device__ __forceinline__ void lds_barrier_wait_gfx12() {
 __device__ __forceinline__ void wave_lds_fence_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::wave_lds_fence();
 #else
     __threadfence_block();
 #endif
@@ -64,7 +73,7 @@ __device__ __forceinline__ uint32_t pack_2xf32_to_bf16_u32(float a, float b) {
     const uint32_t ub = __float_as_uint(b);
     const uint32_t ra = ua + 0x7FFFu + ((ua >> 16) & 1u);
     const uint32_t rb = ub + 0x7FFFu + ((ub >> 16) & 1u);
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     return __builtin_amdgcn_perm(rb, ra, 0x07060302u);
 #else
     return (ra >> 16) | (rb & 0xFFFF0000u);
@@ -98,8 +107,17 @@ __host__ __device__ __forceinline__ size_t align256(size_t x) {
     return (x + 255ull) & ~255ull;
 }
 
-// Hardware FP8 E4M3fn pack (2x v_cvt_pk_fp8_f32), verified on gfx1201
+// Hardware FP8 E4M3fn pack (2x v_cvt_pk_fp8_f32), verified on gfx1201.
+// On RDNA3 (gfx1100) without hardware FP8, packs 4 signed int8 bytes (Smooth-V 1B INT8 path).
 __device__ __forceinline__ int pack_4xf32_to_fp8_e4m3(float a, float b, float c, float d) {
+#if defined(__gfx1100__)
+    auto q8 = [](float x) __attribute__((always_inline)) -> uint32_t {
+        int q = static_cast<int>(__builtin_rintf(x));
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
+    };
+    return static_cast<int>(q8(a) | (q8(b) << 8) | (q8(c) << 16) | (q8(d) << 24));
+#else
     a = fminf(fmaxf(a, -kFp8Max), kFp8Max);
     b = fminf(fmaxf(b, -kFp8Max), kFp8Max);
     c = fminf(fmaxf(c, -kFp8Max), kFp8Max);
@@ -112,11 +130,15 @@ __device__ __forceinline__ int pack_4xf32_to_fp8_e4m3(float a, float b, float c,
     int lo = __builtin_amdgcn_cvt_pk_fp8_f32(a, b, 0, false);
     return __builtin_amdgcn_cvt_pk_fp8_f32(c, d, lo, true);
 #endif
+#endif
 }
 
 // Non-negative probability FP8 pack (inputs already >= 0 and <= 256.0f <= 448.0f)
 __device__ __forceinline__ int pack_4xf32_prob_to_fp8_e4m3(float a, float b, float c, float d) {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1100__)
+    (void)a; (void)b; (void)c; (void)d;
+    return 0;
+#elif defined(__gfx1201__) || defined(__gfx1200__)
     int lo;
     asm("v_cvt_pk_fp8_f32 %0, %1, %2" : "=v"(lo) : "v"(a), "v"(b));
     return __builtin_amdgcn_cvt_pk_fp8_f32(c, d, lo, true);
@@ -212,6 +234,112 @@ __device__ __forceinline__ i32x2 load_vt_lds(
     const int32_t ph    = half ^ ((idx16 >> 3) & 1);
     return reinterpret_cast<const i32x2*>(&smem_vt[d_row][pc])[ph];
 }
+
+#if defined(__gfx1100__)
+__device__ __forceinline__ uint32_t swap_half_wave32_u32(uint32_t u) {
+    return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
+}
+
+__device__ __forceinline__ uint4 lds_load_b128_unswiz_gfx11(
+    const uint8_t* lds_base, uint32_t byte_off, bool swap64) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(lds_base + byte_off);
+    return swap64 ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+}
+
+__device__ __forceinline__ r9700::arch::i32x4 load_k_lds_off_gfx11(
+    const uint8_t* k_stage_ptr, uint32_t byte_off, bool swap64) {
+    const uint4 u = lds_load_b128_unswiz_gfx11(k_stage_ptr, byte_off, swap64);
+    r9700::arch::i32x4 out;
+    __builtin_memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+__device__ __forceinline__ r9700::arch::i32x4 load_k_lds_gfx11(
+    const uint4 (&smem_k)[64][8], int32_t ks, int32_t idx16, int32_t ds) {
+    const int32_t row = ks * 16 + idx16;
+    const int32_t pc  = ds ^ (idx16 & 7);
+    const uint4 raw   = smem_k[row][pc];
+    const uint4 u     = ((idx16 & 8) != 0) ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    r9700::arch::i32x4 out;
+    __builtin_memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+__device__ __forceinline__ r9700::arch::f16x16 load_vt_lds_off_gfx11(
+    const uint8_t* vt_stage_ptr, uint32_t byte_off, bool swap64) {
+    const uint4 u = lds_load_b128_unswiz_gfx11(vt_stage_ptr, byte_off, swap64);
+    return r9700::arch::unpack_i8x16_to_f16x16(u.x, u.y, u.z, u.w);
+}
+
+__device__ __forceinline__ r9700::arch::f16x16 load_vt_lds_gfx11(
+    const uint4 (&smem_vt)[128][4], int32_t dt, int32_t idx16, int32_t ks) {
+    const int32_t d_row = dt * 16 + idx16;
+    const int32_t pc    = ks ^ ((idx16 >> 1) & 3);
+    const uint4 raw     = smem_vt[d_row][pc];
+    const uint4 u       = ((idx16 & 8) != 0) ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    return r9700::arch::unpack_i8x16_to_f16x16(u.x, u.y, u.z, u.w);
+}
+
+__device__ __forceinline__ uint32_t pack_2xf32_to_f16_u32_gfx11(float a, float b) {
+    const r9700::arch::f16x2 v = {static_cast<_Float16>(a), static_cast<_Float16>(b)};
+    uint32_t u;
+    __builtin_memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+// Pack Wave32 RDNA3 interleaved probabilities (half=0: even k=0,2..14; half=1: odd k=1,3..15)
+// into full sequential k=0..15 f16x16 replicated on both halves (zero ds_bpermute).
+__device__ __forceinline__ r9700::arch::f16x16 pack_prob8_to_f16x16_gfx11(
+    float p0, float p1, float p2, float p3,
+    float p4, float p5, float p6, float p7,
+    int32_t half) {
+    const uint32_t u0 = pack_2xf32_to_f16_u32_gfx11(p0, p1);
+    const uint32_t u1 = pack_2xf32_to_f16_u32_gfx11(p2, p3);
+    const uint32_t u2 = pack_2xf32_to_f16_u32_gfx11(p4, p5);
+    const uint32_t u3 = pack_2xf32_to_f16_u32_gfx11(p6, p7);
+    const uint32_t o0 = swap_half_wave32_u32(u0);
+    const uint32_t o1 = swap_half_wave32_u32(u1);
+    const uint32_t o2 = swap_half_wave32_u32(u2);
+    const uint32_t o3 = swap_half_wave32_u32(u3);
+    const uint32_t e0 = (half == 0) ? u0 : o0;
+    const uint32_t d0 = (half == 0) ? o0 : u0;
+    const uint32_t e1 = (half == 0) ? u1 : o1;
+    const uint32_t d1 = (half == 0) ? o1 : u1;
+    const uint32_t e2 = (half == 0) ? u2 : o2;
+    const uint32_t d2 = (half == 0) ? o2 : u2;
+    const uint32_t e3 = (half == 0) ? u3 : o3;
+    const uint32_t d3 = (half == 0) ? o3 : u3;
+    uint32_t words[8];
+    words[0] = r9700::arch::v_perm_b32(d0, e0, 0x05040100u);
+    words[1] = r9700::arch::v_perm_b32(d0, e0, 0x07060302u);
+    words[2] = r9700::arch::v_perm_b32(d1, e1, 0x05040100u);
+    words[3] = r9700::arch::v_perm_b32(d1, e1, 0x07060302u);
+    words[4] = r9700::arch::v_perm_b32(d2, e2, 0x05040100u);
+    words[5] = r9700::arch::v_perm_b32(d2, e2, 0x07060302u);
+    words[6] = r9700::arch::v_perm_b32(d3, e3, 0x05040100u);
+    words[7] = r9700::arch::v_perm_b32(d3, e3, 0x07060302u);
+    r9700::arch::f16x16 out;
+    __builtin_memcpy(&out, words, sizeof(out));
+    return out;
+}
+
+// De-interleave RDNA3 WMMA 8x16-bit elements (half=0: {0,2..14}; half=1: {1,3..15})
+// into contiguous uint4 (half=0: {0..7}; half=1: {8..15}) via 2x permlanex16 + 4x v_perm_b32.
+__device__ __forceinline__ uint4 deinterleave_8xu16_to_u4_gfx11(
+    uint32_t u0, uint32_t u1, uint32_t u2, uint32_t u3, int32_t half) {
+    const uint32_t recv0 = swap_half_wave32_u32((half == 0) ? u2 : u0);
+    const uint32_t recv1 = swap_half_wave32_u32((half == 0) ? u3 : u1);
+    const uint32_t even0 = (half == 0) ? u0 : recv0;
+    const uint32_t odd0  = (half == 0) ? recv0 : u2;
+    const uint32_t even1 = (half == 0) ? u1 : recv1;
+    const uint32_t odd1  = (half == 0) ? recv1 : u3;
+    return make_uint4(
+        r9700::arch::v_perm_b32(odd0, even0, 0x05040100u),
+        r9700::arch::v_perm_b32(odd0, even0, 0x07060302u),
+        r9700::arch::v_perm_b32(odd1, even1, 0x05040100u),
+        r9700::arch::v_perm_b32(odd1, even1, 0x07060302u));
+}
+#endif
 
 struct AttnWorkspacePtrs {
     float*    partial_ksum;    // [kStatChunks, H, 128]

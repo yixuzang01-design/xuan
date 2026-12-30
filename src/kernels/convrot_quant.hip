@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/arch_traits.hpp"
 
 #include <cstdio>
 #include <utility>
@@ -18,7 +19,7 @@ struct alignas(16) BF16x8 {
 __device__ __forceinline__ void unpack_bf16x2_nolicm(
     uint32_t packed, int32_t loop_dep, float& lo, float& hi)
 {
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     uint32_t lo_u, hi_u;
     asm volatile(
         "v_lshlrev_b32 %0, 16, %2\n\t"
@@ -148,6 +149,8 @@ __device__ __forceinline__ float wave32_max(float v) {
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
+#elif defined(__gfx1100__)
+    r9700::arch::lds_barrier();
 #else
     __syncthreads();
 #endif
@@ -396,7 +399,7 @@ void fused_convrot_quant_tiled_multirow_kernel(
         for (int r = 0; r < ROWS_PER_CTA; ++r) {
             const int32_t row = row_base + r;
             int32_t mr = (row < S) ? find_segment_mod_row(segments_dev, n_segments, row + row_offset) : -1;
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
             mr = __builtin_amdgcn_readfirstlane(mr);
 #endif
             mod_rows[r] = mr;
@@ -777,7 +780,7 @@ void fused_convrot_quant_tiled_multirow_kernel(
 
     // Derive flush indices after the r-loop so they do not occupy VGPRs across the hot quantization loop.
     int32_t flush_tid = static_cast<int32_t>(threadIdx.x);
-#if defined(__gfx1201__) || defined(__gfx1200__)
+#if defined(__gfx1201__) || defined(__gfx1200__) || defined(__gfx1100__)
     asm volatile("" : "+v"(flush_tid));
 #endif
     const int32_t tid_k    = flush_tid / kVecsPerKTile;
