@@ -226,6 +226,75 @@ int test_h31_dynamic_dim_and_guards(const std::filesystem::path& dir) {
     return 0;
 }
 
+int test_equal_product_transposed_shape_guard(const std::filesystem::path& dir) {
+    using namespace r9700::models::h3;
+    using namespace r9700::app;
+
+    // Regression P1-5: 960x544 (latent 34x60, product 2040) vs 544x960 (latent 60x34, product 2040)
+    const int32_t text_len = 8, text_dim = 4096, t1 = 2, h1 = 34, w1 = 60, ta = 8;
+    const auto text_embeds = make_bf16_pattern(static_cast<size_t>(text_len * text_dim), 0.25f);
+
+    H3CondAssembleInput s1_in;
+    s1_in.seed = 99;
+    s1_in.orig_t = t1;
+    s1_in.orig_h = h1;
+    s1_in.orig_w = w1;
+    s1_in.audio_t = ta;
+    s1_in.text_embeds = text_embeds.data();
+    s1_in.text_len = text_len;
+    s1_in.text_dim = text_dim;
+
+    const std::string s1_cond = (dir / "cond_960x544.safetensors").string();
+    const std::string s1_lat_ok = (dir / "lat_960x544.safetensors").string();
+    const std::string s1_lat_transposed = (dir / "lat_544x960.safetensors").string();
+    std::string err;
+    CHECK(assemble_h3_cond_safetensors(s1_cond, s1_in, &err), err.c_str());
+
+    const auto v1 = make_f32_pattern(static_cast<size_t>(24 * t1 * h1 * w1), 0.1f, 0.0f);
+    const auto a1 = make_f32_pattern(static_cast<size_t>(32 * 2 * ta), 0.2f, 0.0f);
+    CHECK(H3CondIO::save_latent_out(s1_lat_ok, v1.data(), {1, 24, t1, h1, w1}, a1.data(), {1, 32, 2, ta}, {}, &err),
+          err.c_str());
+    // Save equal-product transposed 544x960 Stage-1 video latent [1, 24, T, 60, 34]
+    CHECK(H3CondIO::save_latent_out(s1_lat_transposed, v1.data(), {1, 24, t1, w1, h1}, a1.data(), {1, 32, 2, ta}, {}, &err),
+          err.c_str());
+
+    // 1) Reject equal-product transposed Stage-1 latent (544x960 vs planned 960x544)
+    const auto v2_ok = make_f32_pattern(static_cast<size_t>(24 * t1 * (h1 * 2) * (w1 * 2)), 0.3f, 0.0f);
+    CHECK(!build_stage2_cond_from_stage1(
+              s1_cond, s1_lat_transposed, v2_ok.data(), {1, 24, t1, h1 * 2, w1 * 2},
+              (dir / "out_transposed_s1.safetensors").string(), nullptr, &err),
+          "must reject equal-product transposed 544x960 Stage-1 latent against 960x544 cond");
+
+    // 2) Reject equal-product transposed Stage-C upscaled latent [1, 24, T, 120, 68] vs expected [1, 24, T, 68, 120]
+    CHECK(!build_stage2_cond_from_stage1(
+              s1_cond, s1_lat_ok, v2_ok.data(), {1, 24, t1, w1 * 2, h1 * 2},
+              (dir / "out_transposed_sc.safetensors").string(), nullptr, &err),
+          "must reject equal-product transposed 1088x1920 vs 1920x1088 Stage-C upscaled latent");
+
+    // 3) Verify H3TwoPassLatentBundle preserves per-axis b1_video_shape (distinguishing 960x544 vs 544x960)
+    const std::string bundle_path = (dir / "bundle_544x960.latent.safetensors").string();
+    H3TwoPassLatentBundle out_b{};
+    out_b.meta.mode = "t2va";
+    out_b.meta.width = 544;
+    out_b.meta.height = 960;
+    out_b.meta.frames = 5;
+    out_b.meta.text_tokens = 2;
+    out_b.meta.text_dim = 8;
+    out_b.meta.b1_video_shape = {1, 24, t1, w1, h1};
+    out_b.meta.b1_audio_shape = {1, 32, 2, ta};
+    out_b.b1_video_latent = v1;
+    out_b.b1_audio_latent = a1;
+    out_b.text_embed.assign(16u, 0.5f);
+    CHECK(H3CondIO::save_twopass_latent_bundle(bundle_path, out_b, &err), err.c_str());
+    H3TwoPassLatentBundle loaded_b{};
+    CHECK(H3CondIO::load_twopass_latent_bundle(bundle_path, loaded_b, &err), err.c_str());
+    const std::array<int64_t, 5> expected_960x544 = {1, 24, t1, h1, w1};
+    CHECK(loaded_b.meta.b1_video_shape == out_b.meta.b1_video_shape, "loaded b1_video_shape exact");
+    CHECK(loaded_b.meta.b1_video_shape != expected_960x544,
+          "544x960 b1_video_shape must not alias equal-product 960x544 shape");
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -238,6 +307,10 @@ int main() {
         return 1;
     }
     if (test_h31_dynamic_dim_and_guards(tmp_dir) != 0) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        return 1;
+    }
+    if (test_equal_product_transposed_shape_guard(tmp_dir) != 0) {
         std::filesystem::remove_all(tmp_dir, ec);
         return 1;
     }
