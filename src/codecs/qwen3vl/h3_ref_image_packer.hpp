@@ -115,13 +115,13 @@ bool resize_rgb24_hq_u8(
     std::vector<uint8_t>& out_rgb24);
 
 // Compute aspect-ratio-preserving Qwen3-VL target dimensions:
-//   - out_h, out_w >= patch_grid and strictly divisible by patch_grid (default 28)
+//   - out_h, out_w >= patch_grid and strictly divisible by patch_grid (default 32)
 //   - int64_t(out_h) * out_w <= int64_t(max_equiv_side) * max_equiv_side (default 1024*1024)
 std::pair<int32_t, int32_t> compute_qwen_aligned_dims(
     int32_t src_h,
     int32_t src_w,
     int32_t max_equiv_side = 1024,
-    int32_t patch_grid = 28);
+    int32_t patch_grid = 32);
 
 // Compute aspect-ratio-preserving Image VAE target dimensions:
 //   - out_h, out_w >= align and strictly divisible by align (default 32)
