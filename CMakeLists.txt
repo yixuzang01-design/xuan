@@ -252,6 +252,7 @@ r9700_add_hip_executable(bench_phase0_block
     src/kernels/attn_spark_wmma.hip
     src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
     benches/bench_phase0_block.hip
 )
@@ -285,6 +286,7 @@ r9700_add_hip_executable(test_p1_modules
     src/kernels/attn_spark_wmma.hip
     src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
     src/models/h3/h3_modules.hip
     src/models/h3/h3_modules.cpp
@@ -307,6 +309,7 @@ r9700_add_hip_executable(test_lora_bypass_v031
     src/kernels/attn_spark_wmma.hip
     src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
     src/models/h3/h3_lora_fold.hip
     src/models/h3/h3_lora_fold.cpp
