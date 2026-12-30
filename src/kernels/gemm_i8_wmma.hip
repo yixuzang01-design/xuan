@@ -2,6 +2,7 @@
 #include "r9700/lora_bypass.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace r9700::kernels {
 
@@ -1055,14 +1056,19 @@ void gemm_i8_wmma_128x128x64_lora_cold_kernel(
 
 size_t tiled_weight_i8_bytes(int32_t N, int32_t K) {
     if (N <= 0 || K <= 0) return 0;
-    const size_t n_pad = static_cast<size_t>(((N + kTileN - 1) / kTileN) * kTileN);
-    const size_t k_pad = static_cast<size_t>(((K + kTileK - 1) / kTileK) * kTileK);
-    return n_pad * k_pad;
+    const uint64_t n_pad = ((static_cast<uint64_t>(N) + kTileN - 1ULL) / kTileN) * kTileN;
+    const uint64_t k_pad = ((static_cast<uint64_t>(K) + kTileK - 1ULL) / kTileK) * kTileK;
+    if (k_pad > 0 && n_pad > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / k_pad) {
+        return 0;
+    }
+    return static_cast<size_t>(n_pad * k_pad);
 }
 
 int32_t tiled_a_padded_rows(int32_t M) {
     if (M <= 0) return 0;
-    return ((M + kTileM - 1) / kTileM) * kTileM;
+    const int64_t padded = ((static_cast<int64_t>(M) + kTileM - 1) / kTileM) * kTileM;
+    if (padded > std::numeric_limits<int32_t>::max()) return 0;
+    return static_cast<int32_t>(padded);
 }
 
 void launch_repack_weight_i8_tiled(
@@ -1072,8 +1078,15 @@ void launch_repack_weight_i8_tiled(
     bool preswizzle)
 {
     if (N <= 0 || K <= 0) return;
-    const int32_t num_n_tiles = (N + kTileN - 1) / kTileN;
-    const int32_t num_k_tiles = (K + kTileK - 1) / kTileK;
+    const int64_t num_n_tiles_64 = (static_cast<int64_t>(N) + kTileN - 1) / kTileN;
+    const int64_t num_k_tiles_64 = (static_cast<int64_t>(K) + kTileK - 1) / kTileK;
+    if (num_n_tiles_64 <= 0 || num_k_tiles_64 <= 0 ||
+        num_n_tiles_64 > std::numeric_limits<int32_t>::max() ||
+        num_k_tiles_64 > std::numeric_limits<int32_t>::max()) {
+        return;
+    }
+    const int32_t num_n_tiles = static_cast<int32_t>(num_n_tiles_64);
+    const int32_t num_k_tiles = static_cast<int32_t>(num_k_tiles_64);
     dim3 grid(static_cast<uint32_t>(num_k_tiles), static_cast<uint32_t>(num_n_tiles), 1);
     if (preswizzle) {
         hipLaunchKernelGGL(
@@ -1131,7 +1144,11 @@ void launch_gemm_i8_bf16_lora(
         (M <= 8) &&
         !((a_tiled || w.weight_tiled) && (((w.K & 15) != 0) || (a_tiled && !k_aligned64)));
     if (can_use_gemv) {
-        const uint32_t blocks = static_cast<uint32_t>((w.N + 7) / 8);
+        const int64_t blocks_64 = (static_cast<int64_t>(w.N) + 7) / 8;
+        if (blocks_64 <= 0 || blocks_64 > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+            return;
+        }
+        const uint32_t blocks = static_cast<uint32_t>(blocks_64);
         if (use_fused_res) {
             hipLaunchKernelGGL(
                 (gemv_i8_bf16_kernel<true>),
@@ -1148,10 +1165,23 @@ void launch_gemm_i8_bf16_lora(
         return;
     }
 
-    const int32_t grid_m = (M + kTileM - 1) / kTileM;
-    const int32_t grid_n = (w.N + kTileN - 1) / kTileN;
-    const int32_t num_k_tiles = (w.K + kTileK - 1) / kTileK;
-    const dim3 grid(static_cast<uint32_t>(grid_m * grid_n));
+    const int64_t grid_m_64 = (static_cast<int64_t>(M) + kTileM - 1) / kTileM;
+    const int64_t grid_n_64 = (static_cast<int64_t>(w.N) + kTileN - 1) / kTileN;
+    const int64_t num_k_tiles_64 = (static_cast<int64_t>(w.K) + kTileK - 1) / kTileK;
+    if (grid_m_64 <= 0 || grid_n_64 <= 0 || num_k_tiles_64 <= 0 ||
+        grid_m_64 > std::numeric_limits<int32_t>::max() ||
+        grid_n_64 > std::numeric_limits<int32_t>::max() ||
+        num_k_tiles_64 > std::numeric_limits<int32_t>::max()) {
+        return;
+    }
+    const uint64_t total_ctas = static_cast<uint64_t>(grid_m_64) * static_cast<uint64_t>(grid_n_64);
+    if (total_ctas == 0 || total_ctas > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return;
+    }
+    const int32_t grid_m = static_cast<int32_t>(grid_m_64);
+    const int32_t grid_n = static_cast<int32_t>(grid_n_64);
+    const int32_t num_k_tiles = static_cast<int32_t>(num_k_tiles_64);
+    const dim3 grid(static_cast<uint32_t>(total_ctas));
     const dim3 block(256);
 
     // 192-CTA dimension-aware L3 swizzle parameters + host-precomputed FastDivmod
@@ -1175,8 +1205,12 @@ void launch_gemm_i8_bf16_lora(
     const int32_t rem_m_raw = grid_m % group_m;
     const int32_t tail_group_m = (rem_m_raw == 0) ? group_m : rem_m_raw;
 
+    const uint64_t group_ctas = static_cast<uint64_t>(group_m) * static_cast<uint64_t>(grid_n);
+    if (group_ctas == 0 || group_ctas > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return;
+    }
     CtaSwizzleDesc swizzle{};
-    swizzle.fd_group = FastDivmod::make(static_cast<uint32_t>(group_m * grid_n));
+    swizzle.fd_group = FastDivmod::make(static_cast<uint32_t>(group_ctas));
     swizzle.fd_gm = FastDivmod::make(static_cast<uint32_t>(group_m));
     swizzle.fd_tail_gm = FastDivmod::make(static_cast<uint32_t>(tail_group_m));
     swizzle.group_m = static_cast<uint32_t>(group_m);

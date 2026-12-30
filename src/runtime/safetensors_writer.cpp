@@ -1,5 +1,6 @@
 #include "r9700/safetensors_writer.hpp"
 
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -225,7 +226,9 @@ bool SafetensorsWriter::write_to_file(const std::string& path, std::string* err)
     const size_t header_pad = (8ULL - (header.size() % 8ULL)) % 8ULL;
     header.append(header_pad, ' ');
 
-    const std::string tmp_path = path + ".tmp." + std::to_string(::getpid());
+    static std::atomic<uint64_t> tmp_seq{0};
+    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
     const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         if (err) {

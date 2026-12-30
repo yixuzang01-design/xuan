@@ -712,6 +712,87 @@ bool H3ImageVAE::encode_gpu(const float*, int32_t, int32_t, std::vector<float>&,
 
 namespace detail {
 std::vector<float> unpack_tensor_f32(const void* data, DType dt, size_t count);
+
+static bool ensure_pinned_staging(void*& pinned_staging, size_t& pinned_staging_bytes, std::string* err) {
+    if (pinned_staging != nullptr && pinned_staging_bytes >= kPinnedStagingBytes) {
+        return true;
+    }
+    if (pinned_staging != nullptr) {
+        (void)hipHostFree(pinned_staging);
+        pinned_staging = nullptr;
+        pinned_staging_bytes = 0;
+    }
+    if (hipHostMalloc(&pinned_staging, kPinnedStagingBytes, hipHostMallocDefault) != hipSuccess || !pinned_staging) {
+        pinned_staging = nullptr;
+        pinned_staging_bytes = 0;
+        if (err) *err = "hipHostMalloc failed for 32 MiB pinned staging.";
+        return false;
+    }
+    pinned_staging_bytes = kPinnedStagingBytes;
+    return true;
+}
+
+static bool copy_h2d_pinned(
+    void* dst_dev,
+    const void* src_host,
+    size_t nbytes,
+    void* pinned_staging,
+    size_t pinned_staging_bytes,
+    hipStream_t stream,
+    std::string* err)
+{
+    if (nbytes == 0) return true;
+    if (!dst_dev || !src_host || !pinned_staging || pinned_staging_bytes == 0) {
+        if (err) *err = "copy_h2d_pinned: invalid pointer or uninitialized pinned staging buffer.";
+        return false;
+    }
+    for (size_t off = 0; off < nbytes;) {
+        const size_t chunk = std::min(nbytes - off, pinned_staging_bytes);
+        std::memcpy(pinned_staging, static_cast<const uint8_t*>(src_host) + off, chunk);
+        if (hipMemcpyAsync(static_cast<uint8_t*>(dst_dev) + off, pinned_staging, chunk,
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            if (err) *err = "hipMemcpyAsync H2D failed via pinned staging.";
+            return false;
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            if (err) *err = "hipStreamSynchronize failed after pinned H2D copy.";
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool copy_d2h_pinned(
+    void* dst_host,
+    const void* src_dev,
+    size_t nbytes,
+    void* pinned_staging,
+    size_t pinned_staging_bytes,
+    hipStream_t stream,
+    std::string* err)
+{
+    if (nbytes == 0) return true;
+    if (!dst_host || !src_dev || !pinned_staging || pinned_staging_bytes == 0) {
+        if (err) *err = "copy_d2h_pinned: invalid pointer or uninitialized pinned staging buffer.";
+        return false;
+    }
+    for (size_t off = 0; off < nbytes;) {
+        const size_t chunk = std::min(nbytes - off, pinned_staging_bytes);
+        if (hipMemcpyAsync(pinned_staging, static_cast<const uint8_t*>(src_dev) + off, chunk,
+                           hipMemcpyDeviceToHost, stream) != hipSuccess) {
+            if (err) *err = "hipMemcpyAsync D2H failed via pinned staging.";
+            return false;
+        }
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            if (err) *err = "hipStreamSynchronize failed after pinned D2H copy.";
+            return false;
+        }
+        std::memcpy(static_cast<uint8_t*>(dst_host) + off, pinned_staging, chunk);
+        off += chunk;
+    }
+    return true;
+}
 } // namespace detail
 
 bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pixel_w, hipStream_t stream, std::string* err) {
@@ -724,13 +805,10 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
 
     const auto budget = estimate_vram_budget(max_pixel_h, max_pixel_w, 1);
     if (!pool.allocate_stage(budget.vmm_aligned_bytes, err)) return false;
-    if (hipHostMalloc(&pinned_staging_, kPinnedStagingBytes, hipHostMallocDefault) != hipSuccess || !pinned_staging_) {
-        pinned_staging_ = nullptr;
+    if (!detail::ensure_pinned_staging(pinned_staging_, pinned_staging_bytes_, err)) {
         release_gpu(&pool);
-        if (err) *err = "hipHostMalloc failed for 32 MiB pinned staging.";
         return false;
     }
-    pinned_staging_bytes_ = kPinnedStagingBytes;
 
     auto fail_stage = [&](const std::string& msg) -> bool {
         release_gpu(&pool);
@@ -745,15 +823,7 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
     }
 
     auto upload_raw = [&](const void* src, void* dst, size_t nbytes) -> bool {
-        if (!src || !dst) return false;
-        for (size_t off = 0; off < nbytes;) {
-            const size_t chunk = std::min(nbytes - off, pinned_staging_bytes_);
-            std::memcpy(pinned_staging_, static_cast<const uint8_t*>(src) + off, chunk);
-            if (hipMemcpyAsync(static_cast<uint8_t*>(dst) + off, pinned_staging_, chunk, hipMemcpyHostToDevice, stream) != hipSuccess) return false;
-            if (hipStreamSynchronize(stream) != hipSuccess) return false;
-            off += chunk;
-        }
-        return true;
+        return detail::copy_h2d_pinned(dst, src, nbytes, pinned_staging_, pinned_staging_bytes_, stream, err);
     };
 
     bool stage_ok = true;
@@ -998,8 +1068,12 @@ bool H3ImageVAE::decode_gpu(
     }
     const float* d_z = latents_on_device ? host_or_dev_latents_nchw : d_z_in_;
     if (!latents_on_device) {
+        if (!detail::ensure_pinned_staging(pinned_staging_, pinned_staging_bytes_, err)) return false;
         const size_t zb = static_cast<size_t>(cfg_.embed_dim) * latent_h * latent_w * sizeof(float);
-        if (hipMemcpyAsync(d_z_in_, host_or_dev_latents_nchw, zb, hipMemcpyHostToDevice, stream) != hipSuccess) return false;
+        if (!detail::copy_h2d_pinned(d_z_in_, host_or_dev_latents_nchw, zb,
+                                     pinned_staging_, pinned_staging_bytes_, stream, err)) {
+            return false;
+        }
     }
     const int32_t full_seq = latent_h * latent_w + cfg_.num_register_tokens + 1;
     const bool can_untiled = (full_seq <= staged_max_s_);
@@ -1038,9 +1112,30 @@ bool H3ImageVAE::decode_gpu(
     }
     kernels::launch_finalize_imagenet_to_rgb24(d_canvas_, out_float_chw_01 ? d_out_chw_01_ : nullptr, out_rgb24_hwc ? d_out_rgb24_ : nullptr, 1, full_h, full_w, stream);
     const size_t n_px = static_cast<size_t>(full_h) * full_w * 3;
-    if (out_float_chw_01) { out_float_chw_01->resize(n_px); (void)hipMemcpyAsync(out_float_chw_01->data(), d_out_chw_01_, n_px * 4, hipMemcpyDeviceToHost, stream); }
-    if (out_rgb24_hwc) { out_rgb24_hwc->resize(n_px); (void)hipMemcpyAsync(out_rgb24_hwc->data(), d_out_rgb24_, n_px, hipMemcpyDeviceToHost, stream); }
-    return hipStreamSynchronize(stream) == hipSuccess;
+    if (out_float_chw_01 || out_rgb24_hwc) {
+        if (!detail::ensure_pinned_staging(pinned_staging_, pinned_staging_bytes_, err)) return false;
+    }
+    if (out_float_chw_01) {
+        out_float_chw_01->resize(n_px);
+        if (!detail::copy_d2h_pinned(out_float_chw_01->data(), d_out_chw_01_, n_px * sizeof(float),
+                                     pinned_staging_, pinned_staging_bytes_, stream, err)) {
+            return false;
+        }
+    }
+    if (out_rgb24_hwc) {
+        out_rgb24_hwc->resize(n_px);
+        if (!detail::copy_d2h_pinned(out_rgb24_hwc->data(), d_out_rgb24_, n_px,
+                                     pinned_staging_, pinned_staging_bytes_, stream, err)) {
+            return false;
+        }
+    }
+    if (!out_float_chw_01 && !out_rgb24_hwc) {
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            if (err) *err = "hipStreamSynchronize failed in H3ImageVAE::decode_gpu.";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool H3ImageVAE::stage_encoder_to_vmm(
@@ -1060,13 +1155,10 @@ bool H3ImageVAE::stage_encoder_to_vmm(
 
     const auto budget = estimate_encoder_vram_budget(max_tile_h, max_tile_w);
     if (!pool.allocate_stage(budget.vmm_aligned_bytes, err)) return false;
-    if (hipHostMalloc(&pinned_staging_, kPinnedStagingBytes, hipHostMallocDefault) != hipSuccess || !pinned_staging_) {
-        pinned_staging_ = nullptr;
+    if (!detail::ensure_pinned_staging(pinned_staging_, pinned_staging_bytes_, err)) {
         release_gpu(&pool);
-        if (err) *err = "hipHostMalloc failed for 32 MiB pinned staging (encoder).";
         return false;
     }
-    pinned_staging_bytes_ = kPinnedStagingBytes;
 
     auto fail_stage = [&](const std::string& msg) -> bool {
         release_gpu(&pool);
@@ -1078,15 +1170,7 @@ bool H3ImageVAE::stage_encoder_to_vmm(
     if (!blas_ws) return fail_stage("VmmPool::sub_alloc failed for encoder BLAS workspace.");
 
     auto upload_raw = [&](const void* src, void* dst, size_t nbytes) -> bool {
-        if (!src || !dst) return false;
-        for (size_t off = 0; off < nbytes;) {
-            const size_t chunk = std::min(nbytes - off, pinned_staging_bytes_);
-            std::memcpy(pinned_staging_, static_cast<const uint8_t*>(src) + off, chunk);
-            if (hipMemcpyAsync(static_cast<uint8_t*>(dst) + off, pinned_staging_, chunk, hipMemcpyHostToDevice, stream) != hipSuccess) return false;
-            if (hipStreamSynchronize(stream) != hipSuccess) return false;
-            off += chunk;
-        }
-        return true;
+        return detail::copy_h2d_pinned(dst, src, nbytes, pinned_staging_, pinned_staging_bytes_, stream, err);
     };
 
     bool stage_ok = true;
@@ -1294,9 +1378,10 @@ bool H3ImageVAE::encode_single_tile_moments_gpu(
         return true;
     };
 
+    if (!detail::ensure_pinned_staging(pinned_staging_, pinned_staging_bytes_, err)) return false;
     const size_t in_bytes = static_cast<size_t>(cfg_.encoder_in_channels) * tile_h * tile_w * sizeof(float);
-    if (hipMemcpyAsync(d_enc_tmp_, norm_img_chw, in_bytes, hipMemcpyHostToDevice, stream) != hipSuccess) {
-        if (err) *err = "hipMemcpyAsync H2D failed for encoder tile input.";
+    if (!detail::copy_h2d_pinned(d_enc_tmp_, norm_img_chw, in_bytes,
+                                 pinned_staging_, pinned_staging_bytes_, stream, err)) {
         return false;
     }
 
@@ -1347,9 +1432,8 @@ bool H3ImageVAE::encode_single_tile_moments_gpu(
 
     const size_t out_elems = static_cast<size_t>(d_enc_quant_conv_.out_channels) * oh * ow;
     out_moments_chw.resize(out_elems);
-    if (hipMemcpyAsync(out_moments_chw.data(), d_enc_tmp_, out_elems * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        if (err) *err = "hipMemcpyAsync D2H failed for encoder moments.";
+    if (!detail::copy_d2h_pinned(out_moments_chw.data(), d_enc_tmp_, out_elems * sizeof(float),
+                                 pinned_staging_, pinned_staging_bytes_, stream, err)) {
         return false;
     }
     return true;

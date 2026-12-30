@@ -981,6 +981,102 @@ bool test_11_long_take_multidiffusion_and_b2_lock_audio(const std::filesystem::p
     return true;
 }
 
+bool test_12_v052_hints_aspect_stretch_and_dead_flags(const std::filesystem::path& scratch) {
+    std::string err;
+    // 1. Nearest-valid frame hints (120 -> 107 (4.46s) or 124 (5.17s))
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "120", "--prompt", "test"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err), "frames=120 must fail");
+        CHECK_TRUE(err.find("107 (4.46s) or 124 (5.17s)") != std::string::npos,
+                   "frames=120 error must suggest 107 (4.46s) or 124 (5.17s), got: " + err);
+    }
+    // 2. Nearest-valid 32px width/height hints (1080 -> 1088, 540 -> 544, including H3-Image)
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "540", "--frames", "22", "--prompt", "test"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err), "height=540 must fail");
+        CHECK_TRUE(err.find("544") != std::string::npos, "height=540 must suggest 544, got: " + err);
+    }
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "h3_image", "--width", "1920", "--height", "1080", "--prompt", "test"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err), "H3-Image height=1080 must fail");
+        CHECK_TRUE(err.find("1088") != std::string::npos, "H3-Image height=1080 must suggest 1088, got: " + err);
+    }
+    // 3. --allow-aspect-stretch wiring (CLI + JSON)
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--twopass", "--pass2-width", "1920", "--pass2-height", "1088",
+            "--allow-aspect-stretch", "--prompt", "test"
+        };
+        CHECK_TRUE(parse_and_plan_parity_cli(args, plan, &err), "--allow-aspect-stretch CLI failed: " + err);
+        CHECK_TRUE(plan.request.allow_aspect_stretch && plan.full_spec.twopass.allow_aspect_stretch,
+                   "allow_aspect_stretch must wire to full_spec.twopass");
+    }
+    {
+        FullModeExecutionPlan plan{};
+        const std::string js = R"({"mode":"t2va","width":960,"height":544,"frames":22,"twopass":true,"pass2_width":1920,"pass2_height":1088,"allow_aspect_stretch":true,"prompt":"json"})";
+        CHECK_TRUE(parse_and_plan_server_parity_json(js, plan, &err), "allow_aspect_stretch JSON failed: " + err);
+        CHECK_TRUE(plan.request.allow_aspect_stretch && plan.full_spec.twopass.allow_aspect_stretch,
+                   "JSON allow_aspect_stretch must wire to full_spec.twopass");
+    }
+    // 4. Dead-flag early rejection: --pass2-control-* without --twopass + --pass2-controlnet 1
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--twopass", "--pass2-control-strength", "0.5", "--prompt", "test"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err),
+                   "--pass2-control-strength without --pass2-controlnet 1 must be rejected");
+    }
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--width", "960", "--height", "544", "--frames", "22",
+            "--pass2-controlnet", "1", "--pass2-control-video", (scratch / "ctrl.mp4").string(), "--prompt", "test"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err),
+                   "--pass2-control-video without --twopass must be rejected");
+    }
+    // 5. Dead-flag early rejection: mixing --from-latent with --from-cond or --stage-a-batch
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--from-latent", (scratch / "b1.latent").string(),
+            "--from-cond", (scratch / "c.cond").string(), "--plan-only"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err),
+                   "mixing --from-latent with --from-cond must be rejected");
+    }
+    {
+        FullModeExecutionPlan plan{};
+        const std::vector<std::string> args = {
+            "--mode", "t2va", "--from-latent", (scratch / "b1.latent").string(),
+            "--stage-a-batch", (scratch / "batch.jsonl").string(), "--plan-only"
+        };
+        CHECK_TRUE(!parse_and_plan_parity_cli(args, plan, &err),
+                   "mixing --from-latent with --stage-a-batch must be rejected");
+    }
+    // 6. JSON int32 overflow rejection in parse_server_parity_request_json
+    {
+        FullModeExecutionPlan plan{};
+        const std::string js = R"({"mode":"t2va","width":999999999999,"height":544,"frames":22,"prompt":"overflow"})";
+        CHECK_TRUE(!parse_and_plan_server_parity_json(js, plan, &err), "width int32 overflow must fail");
+    }
+    std::cout << "[PASS 12] v0.5.2 nearest-valid hints, --allow-aspect-stretch, dead-flag & int32 overflow rejection PASSED!\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -999,7 +1095,8 @@ int main() {
               test_8_self_contained_latent_bundle_and_from_latent(scratch) &&
               test_9_latent_media_cache_hit_and_lru(scratch) &&
               test_10_stage2_control_latent_and_pass2_controlnet(scratch) &&
-              test_11_long_take_multidiffusion_and_b2_lock_audio(scratch);
+              test_11_long_take_multidiffusion_and_b2_lock_audio(scratch) &&
+              test_12_v052_hints_aspect_stretch_and_dead_flags(scratch);
 
     std::filesystem::remove_all(scratch, ec);
     if (!ok) return 1;

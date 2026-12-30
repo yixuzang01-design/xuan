@@ -341,7 +341,6 @@ void* VmmPool::allocate_stage(size_t bytes, std::string* err) {
             (void)hipMemRelease(handle);
         }
 
-        using_vmm_ = false;
         const char* hip_msg = hipGetErrorString(st);
         last_status_ = std::string("vmm_map_failed: ") + (hip_msg ? hip_msg : "unknown");
         if (!allow_fallback_) {
@@ -366,7 +365,6 @@ void* VmmPool::allocate_stage(size_t bytes, std::string* err) {
     requested_bytes_ = bytes;
     sub_offset_ = 0;
     stage_is_vmm_ = false;
-    using_vmm_ = false;
     last_status_ = "fallback_hipMalloc";
     return stage_ptr_;
 }

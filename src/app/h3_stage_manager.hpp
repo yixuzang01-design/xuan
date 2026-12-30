@@ -35,7 +35,7 @@ public:
     //     permits residency (DIT_IMAGE / DIT_VIDEO per policy), returns immediately
     //     with out_rec->resident_hit = true.
     //  2) Otherwise, if current_stage_ != IDLE, executes sync_device() ->
-    //     release_vmm_blocks(), measures vmm_post_free_mib = ceil((after - base) / 1MiB),
+    //     release_vmm_blocks(), measures vmm_post_free_mib = floor((after - base) / 1MiB),
     //     records pf_delta and elapsed ms, and enforces vmm_post_free_mib <= max_post_free_leak_mib.
     //  3) Enters target stage and updates active_model_key_.
     bool transition_to(

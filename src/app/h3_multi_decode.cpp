@@ -30,7 +30,7 @@ using r9700::models::h3::kLatentCompatMismatchExitCode;
 using r9700::models::h3::kLatentContainerV2Magic;
 using r9700::models::h3::kLatentContainerV2Version;
 using r9700::models::h3::relay_audio_latents_for_video_span;
-using r9700::models::h3::relay_pixel_frames_4x;
+using r9700::models::h3::relay_pixel_frames_h3;
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr size_t kMaxMetaJsonBytes = 16ULL * 1024ULL * 1024ULL;
@@ -606,7 +606,7 @@ bool probe_v2_header(
     meta.version = hdr.version;
     meta.fps = hdr.fps;
     meta.aud_hz = hdr.aud_hz;
-    meta.pixel_frames = (hdr.pixel_frames > 0) ? hdr.pixel_frames : relay_pixel_frames_4x(hdr.vid_t);
+    meta.pixel_frames = (hdr.pixel_frames > 0) ? hdr.pixel_frames : relay_pixel_frames_h3(hdr.vid_t);
     meta.segment_index = hdr.segment_index;
     meta.sigma_floor = hdr.sigma_floor;
     meta.rope_mode = static_cast<LatentRopeMode>(hdr.rope_mode);
@@ -656,7 +656,7 @@ bool probe_v2_header(
     out_info.is_legacy_safetensors = false;
     out_info.header = hdr;
     if (out_info.header.pixel_frames <= 0) {
-        out_info.header.pixel_frames = relay_pixel_frames_4x(hdr.vid_t);
+        out_info.header.pixel_frames = relay_pixel_frames_h3(hdr.vid_t);
     }
     out_info.meta = std::move(meta);
     return true;
@@ -756,7 +756,7 @@ bool probe_legacy_safetensors(
     hdr.vid_dtype = vdesc.dtype;
     hdr.video_data_offset = data_base + vdesc.begin;
     hdr.video_data_bytes = vid_bytes;
-    hdr.pixel_frames = relay_pixel_frames_4x(vt);
+    hdr.pixel_frames = relay_pixel_frames_h3(vt);
     hdr.aud_c = 32;
     hdr.aud_stereo_ch = 2;
     hdr.aud_t = 0;
@@ -1024,7 +1024,7 @@ bool stitch_latent_segments_pread(
 
         if (has_audio) {
             int32_t a_ov = m.overlap_aud_lat;
-            if (a_ov == 0 && k_ov > 1) {
+            if (a_ov == 0 && k_ov > 0) {
                 a_ov = relay_audio_latents_for_video_span(k_ov, fps, aud_hz);
             }
             if (a_ov < 0 || a_ov >= h.aud_t || a_ov > total_aud_t) {
@@ -1234,17 +1234,17 @@ int execute_multi_segment_decode(
     const int32_t aud_s = aud_shape[1];
     const int32_t total_aud_t = aud_shape[2];
     const uint32_t fps = (req.fps_override > 0) ? req.fps_override : seg_fps;
-    const int32_t total_pixel_frames = relay_pixel_frames_4x(total_vid_t);
+    const int32_t total_pixel_frames = relay_pixel_frames_h3(total_vid_t);
 
     res.segments_merged = static_cast<int32_t>(req.segment_paths.size());
     res.total_vid_latents = total_vid_t;
     res.total_aud_latents = total_aud_t;
     res.total_pixel_frames = total_pixel_frames;
 
-    // Compute exact audio-video duration drift on the causal 4x interval timeline.
+    // Compute exact audio-video duration drift on the MiniMax-H3 {1,4,4,4,4} period-5 timeline.
     const double video_span_ms =
-        (fps > 0 && total_vid_t > 1)
-            ? (1000.0 * static_cast<double>(4LL * (total_vid_t - 1)) / static_cast<double>(fps))
+        (fps > 0 && total_pixel_frames > 0)
+            ? (1000.0 * static_cast<double>(total_pixel_frames) / static_cast<double>(fps))
             : 0.0;
     if (total_aud_t > 0 && aud_hz > 0) {
         const double audio_span_ms = 1000.0 * static_cast<double>(total_aud_t) / static_cast<double>(aud_hz);
@@ -1328,12 +1328,12 @@ int execute_multi_segment_decode(
         if (is_first) {
             t_start = 0;
             t_end = std::min(chunk_limit, total_vid_t);
-            emit_px = relay_pixel_frames_4x(t_end);
+            emit_px = relay_pixel_frames_h3(t_end);
         } else {
-            const int32_t causal_ctx = (chunk_limit >= 2) ? 1 : 0;
+            const int32_t causal_ctx = (chunk_limit >= 2 && covered_t >= 1) ? 1 : 0;
             t_start = covered_t - causal_ctx;
             t_end = std::min(t_start + chunk_limit, total_vid_t);
-            emit_px = 4 * (t_end - covered_t);
+            emit_px = relay_pixel_frames_h3(t_end) - relay_pixel_frames_h3(covered_t);
         }
 
         const int32_t chunk_t = t_end - t_start;

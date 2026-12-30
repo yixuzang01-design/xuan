@@ -133,10 +133,25 @@ bool write_legacy_safetensors(
 
 void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
     std::cout << "[TEST] v2 container streaming I/O, SHA-256, CRC32C tamper & slicing...\n";
-    const std::array<int32_t, 4> vsh = {24, 13, 4, 6}; // 13 latents => 49 px frames, 80 audio latents
-    const std::array<int32_t, 3> ash = {32, 2, 80};
-    const size_t v_numel = 24u * 13u * 4u * 6u;
-    const size_t a_numel = 32u * 2u * 80u;
+    // Exact MiniMax-H3 {1,4,4,4,4} period-5 temporal grid checks
+    static_assert(relay_pixel_frames_h3(2) == 5, "vt=2 -> 5 px");
+    static_assert(relay_pixel_frames_h3(7) == 22, "vt=7 -> 22 px");
+    static_assert(relay_pixel_frames_h3(12) == 39, "vt=12 -> 39 px");
+    static_assert(relay_pixel_frames_h3(22) == 73, "vt=22 -> 73 px");
+    static_assert(relay_pixel_frames_h3(27) == 90, "vt=27 -> 90 px");
+    static_assert(relay_pixel_frames_h3(37) == 124, "vt=37 -> 124 px");
+    static_assert(relay_pixel_frames_h3(57) == 192, "vt=57 -> 192 px");
+    static_assert(relay_audio_latents_for_video_span(7, 24, 40) == 37, "vt=7 -> 37 aud");
+    static_assert(relay_audio_latents_for_video_span(12, 24, 40) == 65, "vt=12 -> 65 aud");
+    static_assert(relay_audio_latents_for_video_span(22, 24, 40) == 122, "vt=22 -> 122 aud");
+    static_assert(relay_audio_latents_for_video_span(27, 24, 40) == 150, "vt=27 -> 150 aud");
+    static_assert(relay_audio_latents_for_video_span(37, 24, 40) == 207, "vt=37 -> 207 aud");
+    static_assert(relay_audio_latents_for_video_span(57, 24, 40) == 320, "vt=57 -> 320 aud");
+
+    const std::array<int32_t, 4> vsh = {24, 12, 4, 6}; // 12 latents => 39 px frames, 65 audio latents
+    const std::array<int32_t, 3> ash = {32, 2, 65};
+    const size_t v_numel = 24u * 12u * 4u * 6u;
+    const size_t a_numel = 32u * 2u * 65u;
 
     std::vector<float> vid(v_numel);
     for (size_t i = 0; i < v_numel; ++i) {
@@ -150,7 +165,7 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
     H3LatentV2Metadata meta{};
     meta.fps = 24;
     meta.aud_hz = 40;
-    meta.pixel_frames = relay_pixel_frames_4x(vsh[1]);
+    meta.pixel_frames = relay_pixel_frames_h3(vsh[1]);
     meta.overlap_k_lat = 0;
     meta.overlap_aud_lat = 0;
     meta.segment_index = 0;
@@ -181,13 +196,13 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
     EXPECT_EQ(std::memcmp(info.header.magic, kLatentContainerV2Magic, 8), 0);
     EXPECT_EQ(info.header.version, 2u);
     EXPECT_EQ(info.header.vid_c, 24);
-    EXPECT_EQ(info.header.vid_t, 13);
+    EXPECT_EQ(info.header.vid_t, 12);
     EXPECT_EQ(info.header.vid_h, 4);
     EXPECT_EQ(info.header.vid_w, 6);
     EXPECT_EQ(info.header.aud_c, 32);
     EXPECT_EQ(info.header.aud_stereo_ch, 2);
-    EXPECT_EQ(info.header.aud_t, 80);
-    EXPECT_EQ(info.header.pixel_frames, 49);
+    EXPECT_EQ(info.header.aud_t, 65);
+    EXPECT_EQ(info.header.pixel_frames, 39);
     EXPECT_EQ(info.header.video_data_offset % 64u, 0u);
     EXPECT_EQ(info.header.audio_data_offset % 64u, 0u);
     EXPECT_EQ(info.meta.seed, 424242);
@@ -212,7 +227,7 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
     H3LatentV2Metadata meta1 = meta;
     meta1.segment_index = 1;
     meta1.overlap_k_lat = 7;
-    meta1.overlap_aud_lat = 40;
+    meta1.overlap_aud_lat = 37;
     meta1.parent_sha256 = sha1;
     const std::string p_f16 = (tmp_dir / "seg1_f16.latent").string();
     EXPECT_TRUE(write_latent_container_v2(
@@ -223,7 +238,7 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
     EXPECT_TRUE(read_latent_segment_streaming(p_f16, vid_f16, aud_f16, info_f16, &err));
     EXPECT_EQ(info_f16.meta.parent_sha256, sha1);
     EXPECT_EQ(info_f16.meta.overlap_k_lat, 7);
-    EXPECT_EQ(info_f16.meta.overlap_aud_lat, 40);
+    EXPECT_EQ(info_f16.meta.overlap_aud_lat, 37);
     for (size_t i = 0; i < v_numel; ++i) {
         EXPECT_NEAR(vid_f16[i], vid[i], 0.005f);
     }
@@ -252,7 +267,7 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
         for (int32_t c = 0; c < 24; ++c) {
             for (int32_t t = 0; t < exp_k; ++t) {
                 for (size_t s = 0; s < spat; ++s) {
-                    const size_t src_idx = (static_cast<size_t>(c) * 13u + static_cast<size_t>(exp_t_start + t)) * spat + s;
+                    const size_t src_idx = (static_cast<size_t>(c) * 12u + static_cast<size_t>(exp_t_start + t)) * spat + s;
                     const size_t dst_idx = (static_cast<size_t>(c) * static_cast<size_t>(exp_k) + static_cast<size_t>(t)) * spat + s;
                     EXPECT_EQ(sv[dst_idx], vid[src_idx]);
                 }
@@ -260,13 +275,14 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
         }
         for (int32_t row = 0; row < 64; ++row) {
             for (int32_t t = 0; t < exp_ka; ++t) {
-                EXPECT_EQ(sa[static_cast<size_t>(row * exp_ka + t)], aud[static_cast<size_t>(row * 80 + exp_a_start + t)]);
+                EXPECT_EQ(sa[static_cast<size_t>(row * exp_ka + t)], aud[static_cast<size_t>(row * 65 + exp_a_start + t)]);
             }
         }
     };
-    check_slice(p_f32 + ":7:tail", 6, 7, 40, 40);
-    check_slice(p_f32 + ":4:head", 0, 4, 0, 20);
-    check_slice(p_f32 + ":7:at=3", 3, 7, 20, 40);
+    check_slice(p_f32 + ":7:tail", 5, 7, 28, 37);
+    check_slice(p_f32 + ":2:head", 0, 2, 0, 8);
+    check_slice(p_f32 + ":7:at=5", 5, 7, 28, 37);
+    check_slice(p_f32 + ":2:at=5", 5, 2, 28, 8);
 
     // CRC32C tamper interception: flip 1 bit in metadata, video, and audio payloads
     auto check_tamper = [&](const std::string& label, uint64_t flip_off) {
@@ -297,8 +313,8 @@ void test_v2_container_io_and_crc(const fs::path& tmp_dir) {
 
 void test_legacy_safetensors_compat(const fs::path& tmp_dir) {
     std::cout << "[TEST] legacy v0.5.0 .latent.safetensors backward compatibility...\n";
-    const size_t v_numel = 24u * 10u * 2u * 3u;
-    const size_t a_numel = 32u * 2u * 60u;
+    const size_t v_numel = 24u * 12u * 2u * 3u;
+    const size_t a_numel = 32u * 2u * 65u;
     std::vector<float> vf(v_numel), af(a_numel);
     for (size_t i = 0; i < v_numel; ++i) vf[i] = static_cast<float>(i % 97) * 0.05f - 2.0f;
     for (size_t i = 0; i < a_numel; ++i) af[i] = static_cast<float>(i % 53) * 0.03f - 0.8f;
@@ -309,8 +325,8 @@ void test_legacy_safetensors_compat(const fs::path& tmp_dir) {
 
     const std::string p_leg1 = (tmp_dir / "legacy_v050.latent.safetensors").string();
     EXPECT_TRUE(write_legacy_safetensors(
-        p_leg1, "video_latent", "F32", {1, 24, 10, 2, 3}, vb,
-        "audio_latent", "F32", {1, 32, 2, 60}, ab,
+        p_leg1, "video_latent", "F32", {1, 24, 12, 2, 3}, vb,
+        "audio_latent", "F32", {1, 32, 2, 65}, ab,
         "{\"fps\":\"24\",\"seed\":\"777\",\"stage\":\"b1\"}"));
 
     H3LatentSegmentInfo info{};
@@ -318,11 +334,11 @@ void test_legacy_safetensors_compat(const fs::path& tmp_dir) {
     EXPECT_TRUE(probe_latent_segment(p_leg1, info, &err));
     EXPECT_TRUE(info.is_legacy_safetensors);
     EXPECT_EQ(info.header.vid_c, 24);
-    EXPECT_EQ(info.header.vid_t, 10);
+    EXPECT_EQ(info.header.vid_t, 12);
     EXPECT_EQ(info.header.vid_h, 2);
     EXPECT_EQ(info.header.vid_w, 3);
-    EXPECT_EQ(info.header.aud_t, 60);
-    EXPECT_EQ(info.header.pixel_frames, 37);
+    EXPECT_EQ(info.header.aud_t, 65);
+    EXPECT_EQ(info.header.pixel_frames, 39);
     EXPECT_EQ(info.meta.seed, 777);
 
     std::vector<float> vrd, ard;
@@ -333,17 +349,17 @@ void test_legacy_safetensors_compat(const fs::path& tmp_dir) {
     for (size_t i = 0; i < a_numel; ++i) EXPECT_EQ(ard[i], af[i]);
 
     ExtendSliceSpec sp{};
-    EXPECT_TRUE(parse_extend_slice_spec(p_leg1 + ":4:tail", sp, &err));
+    EXPECT_TRUE(parse_extend_slice_spec(p_leg1 + ":7:tail", sp, &err));
     std::vector<float> sv, sa;
     std::array<int32_t, 4> svsh{};
     std::array<int32_t, 3> sash{};
     EXPECT_TRUE(read_latent_slice_streaming(p_leg1, sp, sv, svsh, sa, sash, info, &err));
-    EXPECT_EQ(svsh[1], 4);
-    EXPECT_EQ(sash[2], 20);
+    EXPECT_EQ(svsh[1], 7);
+    EXPECT_EQ(sash[2], 37);
     for (size_t s = 0; s < 6; ++s) {
-        EXPECT_EQ(sv[s], vf[6 * 6 + s]);
+        EXPECT_EQ(sv[s], vf[5 * 6 + s]);
     }
-    EXPECT_EQ(sa[0], af[40]);
+    EXPECT_EQ(sa[0], af[28]);
 
     std::vector<uint8_t> vb16(v_numel * 2);
     for (size_t i = 0; i < v_numel; ++i) {
@@ -352,8 +368,8 @@ void test_legacy_safetensors_compat(const fs::path& tmp_dir) {
     }
     const std::string p_leg2 = (tmp_dir / "legacy_bf16.latent.safetensors").string();
     EXPECT_TRUE(write_legacy_safetensors(
-        p_leg2, "video", "BF16", {24, 10, 2, 3}, vb16,
-        "audio", "F32", {32, 2, 60}, ab, ""));
+        p_leg2, "video", "BF16", {24, 12, 2, 3}, vb16,
+        "audio", "F32", {32, 2, 65}, ab, ""));
     std::vector<float> vrd2, ard2;
     EXPECT_TRUE(read_latent_segment_streaming(p_leg2, vrd2, ard2, info, &err));
     EXPECT_TRUE(info.is_legacy_safetensors);
@@ -373,24 +389,29 @@ void test_extend_syntax_and_compatibility() {
     EXPECT_FALSE(sp.was_auto_aligned);
     EXPECT_TRUE(sp.warning_msg.empty());
 
-    EXPECT_TRUE(parse_extend_slice_spec("/data/run:2026:v1/seg1.latent:10:head", sp, &err));
+    EXPECT_TRUE(parse_extend_slice_spec("/data/run:2026:v1/seg1.latent:12:head", sp, &err));
     EXPECT_EQ(sp.path, "/data/run:2026:v1/seg1.latent");
-    EXPECT_EQ(sp.aligned_k_lat, 10);
+    EXPECT_EQ(sp.aligned_k_lat, 12);
     EXPECT_EQ(static_cast<int>(sp.anchor_mode), static_cast<int>(ExtendAnchorMode::Head));
     EXPECT_FALSE(sp.was_auto_aligned);
 
-    EXPECT_TRUE(parse_extend_slice_spec("C:\\proj\\seg1.latent:7:at=12", sp, &err));
+    EXPECT_TRUE(parse_extend_slice_spec("C:\\proj\\seg1.latent:17:at=12", sp, &err));
     EXPECT_EQ(sp.path, "C:\\proj\\seg1.latent");
-    EXPECT_EQ(sp.aligned_k_lat, 7);
+    EXPECT_EQ(sp.aligned_k_lat, 17);
     EXPECT_EQ(static_cast<int>(sp.anchor_mode), static_cast<int>(ExtendAnchorMode::AtIndex));
     EXPECT_EQ(sp.at_index, 12);
+    EXPECT_FALSE(sp.was_auto_aligned);
+
+    EXPECT_TRUE(parse_extend_slice_spec("seg0.latent:2:tail", sp, &err));
+    EXPECT_EQ(sp.aligned_k_lat, 2);
     EXPECT_FALSE(sp.was_auto_aligned);
 
     EXPECT_TRUE(parse_extend_slice_spec("D:/clips/seg0.latent", sp, &err));
     EXPECT_EQ(sp.path, "D:/clips/seg0.latent");
     EXPECT_EQ(sp.aligned_k_lat, 7);
 
-    const std::pair<int32_t, int32_t> cases[] = {{1, 4}, {2, 4}, {3, 4}, {5, 7}, {6, 7}, {8, 10}, {9, 10}};
+    // Non-phase-locked K_lat must snap upward to (K_lat - 2) % 5 == 0 ({2, 7, 12, 17, ...})
+    const std::pair<int32_t, int32_t> cases[] = {{1, 2}, {3, 7}, {4, 7}, {5, 7}, {6, 7}, {8, 12}, {9, 12}, {10, 12}, {11, 12}, {13, 17}};
     for (auto [req_k, exp_k] : cases) {
         EXPECT_TRUE(parse_extend_slice_spec("seg.latent:" + std::to_string(req_k) + ":tail", sp, &err));
         EXPECT_EQ(sp.requested_k_lat, req_k);
@@ -499,23 +520,30 @@ void test_anti_burn_and_4seg_phase_lock() {
     }
     EXPECT_NEAR(w7[3], 0.5f, 1e-6f);
 
-    // 4-segment stitching with K_lat = 7 (K_aud = 40), verify exact 0.0 ms drift
-    constexpr int32_t kSegVidT = 31;
-    constexpr int32_t kSegAudT = relay_audio_latents_for_video_span(kSegVidT, 24, 40);
-    static_assert(kSegAudT == 200, "31 vid latents at 24fps/40Hz must equal 200 audio latents");
+    // 4-segment stitching: vt = 12, 22, 22, 22 with K_lat = 7 (K_aud = 37) => vt=57, 192px, 320a, 0.0ms drift
+    constexpr int32_t kSeg0VidT = 12;
+    constexpr int32_t kSeg0AudT = relay_audio_latents_for_video_span(kSeg0VidT, 24, 40);
+    static_assert(kSeg0AudT == 65, "vt=12 -> 39px -> 65 audio latents");
+    constexpr int32_t kSegNVidT = 22;
+    constexpr int32_t kSegNAudT = relay_audio_latents_for_video_span(kSegNVidT, 24, 40);
+    static_assert(kSegNAudT == 122, "vt=22 -> 73px -> 122 audio latents");
+    constexpr int32_t kOvAud7 = relay_audio_latents_for_video_span(7, 24, 40);
+    static_assert(kOvAud7 == 37, "K_lat=7 -> 22px -> 37 audio latents");
     constexpr int32_t kVidC = 4, kVidH = 2, kVidW = 2, kAudC = 4, kAudCh = 2;
 
     std::vector<LatentSegmentTensor> segs(4);
     for (int s = 0; s < 4; ++s) {
         auto& seg = segs[static_cast<size_t>(s)];
-        seg.vid_shape = {kVidC, kSegVidT, kVidH, kVidW};
-        seg.aud_shape = {kAudC, kAudCh, kSegAudT};
+        const int32_t vt = (s == 0) ? kSeg0VidT : kSegNVidT;
+        const int32_t at = (s == 0) ? kSeg0AudT : kSegNAudT;
+        seg.vid_shape = {kVidC, vt, kVidH, kVidW};
+        seg.aud_shape = {kAudC, kAudCh, at};
         seg.overlap_k_lat = (s == 0) ? 0 : 7;
-        seg.overlap_aud_lat = (s == 0) ? 0 : 40;
+        seg.overlap_aud_lat = (s == 0) ? 0 : kOvAud7;
         seg.fps = 24;
         seg.aud_hz = 40;
-        seg.video_f32.assign(static_cast<size_t>(kVidC * kSegVidT * kVidH * kVidW), static_cast<float>(s + 1));
-        seg.audio_f32.assign(static_cast<size_t>(kAudC * kAudCh * kSegAudT), static_cast<float>(s + 1));
+        seg.video_f32.assign(static_cast<size_t>(kVidC * vt * kVidH * kVidW), static_cast<float>(s + 1));
+        seg.audio_f32.assign(static_cast<size_t>(kAudC * kAudCh * at), static_cast<float>(s + 1));
     }
 
     std::vector<float> out_v, out_a;
@@ -523,39 +551,53 @@ void test_anti_burn_and_4seg_phase_lock() {
     std::array<int32_t, 3> out_ash{};
     int32_t out_px = 0;
     EXPECT_TRUE(stitch_latent_segments_f32(segs, out_v, out_vsh, out_a, out_ash, out_px, &err));
-    EXPECT_EQ(out_vsh[1], 103);
-    EXPECT_EQ(out_ash[2], 680);
-    EXPECT_EQ(out_px, 409);
+    EXPECT_EQ(out_vsh[1], 57);
+    EXPECT_EQ(out_ash[2], 320);
+    EXPECT_EQ(out_px, 192);
     EXPECT_NEAR(compute_av_phase_drift_ms(out_vsh[1], out_ash[2], 24, 40), 0.0, 1e-12);
 
     const size_t sp = kVidH * kVidW;
-    EXPECT_NEAR(out_v[23 * sp], 1.0f, 1e-6f);
+    EXPECT_NEAR(out_v[4 * sp], 1.0f, 1e-6f);
     for (int j = 0; j < 7; ++j) {
-        EXPECT_NEAR(out_v[static_cast<size_t>((24 + j) * sp)], 1.0f + w7[static_cast<size_t>(j)], 1e-6f);
+        EXPECT_NEAR(out_v[static_cast<size_t>((5 + j) * sp)], 1.0f + w7[static_cast<size_t>(j)], 1e-6f);
     }
-    EXPECT_NEAR(out_v[31 * sp], 2.0f, 1e-6f);
+    EXPECT_NEAR(out_v[12 * sp], 2.0f, 1e-6f);
 
-    auto w40 = compute_cosine_sq_blend_weights(40);
-    EXPECT_NEAR(out_a[159], 1.0f, 1e-6f);
-    for (int j = 0; j < 40; ++j) {
-        EXPECT_NEAR(out_a[static_cast<size_t>(160 + j)], 1.0f + w40[static_cast<size_t>(j)], 1e-6f);
+    auto w37 = compute_cosine_sq_blend_weights(37);
+    EXPECT_NEAR(out_a[27], 1.0f, 1e-6f);
+    for (int j = 0; j < 37; ++j) {
+        EXPECT_NEAR(out_a[static_cast<size_t>(28 + j)], 1.0f + w37[static_cast<size_t>(j)], 1e-6f);
     }
-    EXPECT_NEAR(out_a[200], 2.0f, 1e-6f);
+    EXPECT_NEAR(out_a[65], 2.0f, 1e-6f);
 
-    // Mixed phase-locked overlaps across 4 segments: K = 4, 7, 10
-    segs[1].overlap_k_lat = 4;  segs[1].overlap_aud_lat = 0;
-    segs[2].overlap_k_lat = 7;  segs[2].overlap_aud_lat = 0;
-    segs[3].overlap_k_lat = 10; segs[3].overlap_aud_lat = 0;
-    EXPECT_TRUE(stitch_latent_segments_f32(segs, out_v, out_vsh, out_a, out_ash, out_px, &err));
-    EXPECT_EQ(out_vsh[1], 103);
-    EXPECT_EQ(out_ash[2], 680);
+    // Mixed phase-locked overlaps across 4 segments: K = 2, 7, 12 with exact (delta_vt=15, delta_aud=85)
+    std::vector<LatentSegmentTensor> mix_segs(4);
+    const std::array<int32_t, 4> mix_vt = {12, 17, 22, 27};
+    const std::array<int32_t, 4> mix_k  = {0, 2, 7, 12};
+    for (int s = 0; s < 4; ++s) {
+        auto& seg = mix_segs[static_cast<size_t>(s)];
+        const int32_t vt = mix_vt[static_cast<size_t>(s)];
+        const int32_t at = relay_audio_latents_for_video_span(vt, 24, 40);
+        seg.vid_shape = {kVidC, vt, kVidH, kVidW};
+        seg.aud_shape = {kAudC, kAudCh, at};
+        seg.overlap_k_lat = mix_k[static_cast<size_t>(s)];
+        seg.overlap_aud_lat = 0; // auto-derive
+        seg.fps = 24;
+        seg.aud_hz = 40;
+        seg.video_f32.assign(static_cast<size_t>(kVidC * vt * kVidH * kVidW), static_cast<float>(s + 1));
+        seg.audio_f32.assign(static_cast<size_t>(kAudC * kAudCh * at), static_cast<float>(s + 1));
+    }
+    EXPECT_TRUE(stitch_latent_segments_f32(mix_segs, out_v, out_vsh, out_a, out_ash, out_px, &err));
+    EXPECT_EQ(out_vsh[1], 57);
+    EXPECT_EQ(out_ash[2], 320);
+    EXPECT_EQ(out_px, 192);
     EXPECT_NEAR(compute_av_phase_drift_ms(out_vsh[1], out_ash[2], 24, 40), 0.0, 1e-12);
 
-    // Reject non-phase-locked overlap_k_lat and mismatched audio overlap
-    segs[1].overlap_k_lat = 5;
+    // Reject non-phase-locked overlap_k_lat (e.g. 6) and mismatched audio overlap
+    segs[1].overlap_k_lat = 6;
     EXPECT_FALSE(stitch_latent_segments_f32(segs, out_v, out_vsh, out_a, out_ash, out_px, &err));
     segs[1].overlap_k_lat = 7;
-    segs[1].overlap_aud_lat = 39;
+    segs[1].overlap_aud_lat = 36;
     EXPECT_FALSE(stitch_latent_segments_f32(segs, out_v, out_vsh, out_a, out_ash, out_px, &err));
 }
 

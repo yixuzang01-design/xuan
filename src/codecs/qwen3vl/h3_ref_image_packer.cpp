@@ -260,7 +260,7 @@ std::pair<int32_t, int32_t> compute_qwen_aligned_dims(
     int32_t max_equiv_side,
     int32_t patch_grid)
 {
-    const int64_t g = std::max<int64_t>(1, patch_grid);
+    const int64_t g = (patch_grid > 0) ? static_cast<int64_t>(patch_grid) : 32LL;
     const int64_t max_side = std::max<int64_t>(g, max_equiv_side);
     const int64_t max_pixels = max_side * max_side;
     const int64_t sh = std::max<int64_t>(1, src_h);
@@ -473,11 +473,11 @@ bool H3RefImagePacker::pack(
         const int32_t ordinal = (item.spec.ordinal >= 1 && item.spec.ordinal <= 3)
             ? item.spec.ordinal
             : static_cast<int32_t>(i + 1);
-        const int32_t qwen_grid = std::max(1, item.spec.qwen_patch_grid);
-        const int32_t max_qwen_side = std::max(qwen_grid, item.spec.max_qwen_equiv_side);
-        const int32_t vae_align = std::max(1, item.spec.vae_canvas_align);
+        const int32_t qwen_grid = (item.spec.qwen_patch_grid > 0) ? item.spec.qwen_patch_grid : 32;
+        const int32_t max_qwen_side = std::max(qwen_grid, (item.spec.max_qwen_equiv_side > 0) ? item.spec.max_qwen_equiv_side : 1024);
+        const int32_t vae_align = (item.spec.vae_canvas_align > 0) ? item.spec.vae_canvas_align : 32;
         const int32_t temporal_ps = std::max(1, options.temporal_patch_size);
-        int32_t merge_sz = std::max(1, options.spatial_merge_size);
+        int32_t merge_sz = (options.spatial_merge_size > 0) ? options.spatial_merge_size : 2;
         if (qwen_grid % merge_sz != 0) {
             merge_sz = 1;
         }

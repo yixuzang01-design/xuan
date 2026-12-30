@@ -696,13 +696,40 @@ bool execute_parity_pipeline_plan(
         if (!H3CondIO::load_twopass_latent_bundle(plan.request.from_latent_path, bundle, err)) {
             return false;
         }
+        const auto& got_vsh = bundle.meta.b1_video_shape;
+        const auto& exp_vsh = val.video_latent_shape;
+        if (got_vsh[0] != exp_vsh[0] || got_vsh[1] != exp_vsh[1] ||
+            got_vsh[2] != exp_vsh[2] || got_vsh[3] != exp_vsh[3] ||
+            got_vsh[4] != exp_vsh[4]) {
+            std::ostringstream oss;
+            oss << "--from-latent b1_video_shape [" << got_vsh[0] << "," << got_vsh[1] << ","
+                << got_vsh[2] << "," << got_vsh[3] << "," << got_vsh[4]
+                << "] mismatches planned Stage B1 shape [" << exp_vsh[0] << ","
+                << exp_vsh[1] << "," << exp_vsh[2] << "," << exp_vsh[3] << "," << exp_vsh[4] << "]";
+            set_err(err, oss.str());
+            return false;
+        }
         if (bundle.b1_video_latent.size() != b1_v_numel) {
             set_err(err, "--from-latent b1_video_latent size mismatch vs planned Stage B1 shape");
             return false;
         }
-        if (a_numel > 0 && bundle.b1_audio_latent.size() != a_numel) {
-            set_err(err, "--from-latent b1_audio_latent size mismatch vs planned Stage B1 audio shape");
-            return false;
+        if (a_numel > 0) {
+            const auto& got_ash = bundle.meta.b1_audio_shape;
+            const auto& exp_ash = val.audio_latent_shape;
+            if (got_ash[0] != exp_ash[0] || got_ash[1] != exp_ash[1] ||
+                got_ash[2] != exp_ash[2] || got_ash[3] != exp_ash[3]) {
+                std::ostringstream oss;
+                oss << "--from-latent b1_audio_shape [" << got_ash[0] << "," << got_ash[1] << ","
+                    << got_ash[2] << "," << got_ash[3]
+                    << "] mismatches planned Stage B1 audio shape [" << exp_ash[0] << ","
+                    << exp_ash[1] << "," << exp_ash[2] << "," << exp_ash[3] << "]";
+                set_err(err, oss.str());
+                return false;
+            }
+            if (bundle.b1_audio_latent.size() != a_numel) {
+                set_err(err, "--from-latent b1_audio_latent size mismatch vs planned Stage B1 audio shape");
+                return false;
+            }
         }
         unpack_twopass_latent_bundle(bundle, out_result.stage_a, out_result.b1_video_latent, out_result.b1_audio_latent);
         out_result.loaded_from_latent = true;

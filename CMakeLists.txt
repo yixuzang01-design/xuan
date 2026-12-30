@@ -252,6 +252,7 @@ r9700_add_hip_executable(bench_phase0_block
     src/kernels/attn_spark_wmma.hip
     src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
     benches/bench_phase0_block.hip
 )
@@ -285,6 +286,7 @@ r9700_add_hip_executable(test_p1_modules
     src/kernels/attn_spark_wmma.hip
     src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
     src/models/h3/h3_modules.hip
     src/models/h3/h3_modules.cpp
@@ -307,6 +309,7 @@ r9700_add_hip_executable(test_lora_bypass_v031
     src/kernels/attn_spark_wmma.hip
     src/kernels/lora_bypass.hip
     src/models/h3/h3_adaln_split.hip
+    src/models/h3/h3_adaln_precompute.hip
     src/models/h3/h3_block.cpp
     src/models/h3/h3_lora_fold.hip
     src/models/h3/h3_lora_fold.cpp
@@ -460,7 +463,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_codecs_cpu.cpp")
         "${ROCM_PATH}/include"
     )
     target_compile_options(test_video_codecs_cpu PRIVATE
-        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__ -DR9700_H3_IMAGE_VAE_CPU_ONLY=1
         ${R9700_CXX_LTO_COMPILE_FLAGS}
     )
     target_link_options(test_video_codecs_cpu PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})

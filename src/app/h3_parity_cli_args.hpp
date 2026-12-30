@@ -167,6 +167,7 @@ struct ParityCliRequest {
     std::string mask_path;                // --mask <path[:feather=px]>
     int32_t mask_feather_px = 16;
     bool dynamic_shift = false;           // --dynamic-shift for H3-Image 6-step PDD
+    bool allow_aspect_stretch = false;    // --allow-aspect-stretch for Two-Pass non-proportional target aspect
 
     // Explicit flag tracking so user-supplied flags always override --fast-master / --cube-sparse defaults
     bool steps_explicit = false;

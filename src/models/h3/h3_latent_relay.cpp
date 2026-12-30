@@ -1,6 +1,7 @@
 #include "models/h3/h3_latent_relay.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -851,6 +852,9 @@ bool probe_fd_internal(
             }
         }
 
+        if (hdr.pixel_frames <= 0) {
+            hdr.pixel_frames = relay_pixel_frames_h3(hdr.vid_t);
+        }
         H3LatentV2Metadata meta{};
         meta.version = hdr.version;
         meta.fps = hdr.fps;
@@ -974,7 +978,7 @@ bool probe_fd_internal(
     hdr.aud_c = ash[0];
     hdr.aud_stereo_ch = ash[1];
     hdr.aud_t = ash[2];
-    hdr.pixel_frames = relay_pixel_frames_4x(vsh[1]);
+    hdr.pixel_frames = relay_pixel_frames_h3(vsh[1]);
     hdr.vid_dtype = static_cast<uint32_t>(vid_entry->dtype);
     hdr.aud_dtype = static_cast<uint32_t>(aud_dtype);
     hdr.rope_mode = static_cast<uint32_t>(LatentRopeMode::SEGMENT_LOCAL);
@@ -1182,7 +1186,7 @@ bool write_latent_container_v2(
     if (norm_meta.fps == 0) norm_meta.fps = 24;
     if (norm_meta.aud_hz == 0) norm_meta.aud_hz = 40;
     if (norm_meta.pixel_frames <= 0) {
-        norm_meta.pixel_frames = relay_pixel_frames_4x(vid_shape[1]);
+        norm_meta.pixel_frames = relay_pixel_frames_h3(vid_shape[1]);
     }
 
     const std::string meta_json = serialize_v2_metadata_json(norm_meta);
@@ -1218,7 +1222,11 @@ bool write_latent_container_v2(
     hdr.audio_data_offset = aud_off;
     hdr.audio_data_bytes = aud_bytes;
 
-    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long long>(::getpid()));
+    static std::atomic<uint64_t> g_tmp_seq{0};
+    const uint64_t tmp_seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::string tmp_path = path + ".tmp." +
+                                 std::to_string(static_cast<long long>(::getpid())) + "." +
+                                 std::to_string(tmp_seq);
     ScopedFd fd(::open(tmp_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644));
     if (fd.fd < 0) {
         return fail(err, "Failed to open output file '" + tmp_path + "': " + std::strerror(errno));
@@ -1518,16 +1526,14 @@ bool read_latent_slice_streaming(
         int32_t a_start = 0;
         switch (slice_spec.anchor_mode) {
             case ExtendAnchorMode::Tail:
-                a_start = hdr.aud_t - k_aud;
+                a_start = std::max<int32_t>(0, hdr.aud_t - k_aud);
                 break;
             case ExtendAnchorMode::Head:
                 a_start = 0;
                 break;
             case ExtendAnchorMode::AtIndex:
-                a_start = relay_audio_latents_for_video_span(t_start + 1, fps, aud_hz);
-                if (a_start + k_aud > hdr.aud_t) {
-                    a_start = hdr.aud_t - k_aud;
-                }
+                a_start = relay_audio_latents_for_video_span(t_start, fps, aud_hz);
+                a_start = std::clamp<int32_t>(a_start, 0, std::max<int32_t>(0, hdr.aud_t - k_aud));
                 break;
         }
         const auto aud_dt = static_cast<LatentPayloadDType>(hdr.aud_dtype);
@@ -1644,7 +1650,7 @@ bool parse_extend_slice_spec(
         out_spec.was_auto_aligned = true;
         out_spec.warning_msg =
             "Warning: requested K_lat=" + std::to_string(requested_k) +
-            " is not audio-video phase-locked ((K_lat - 1) % 3 == 0 and >= 4); " +
+            " is not audio-video phase-locked ((K_lat - 2) % 5 == 0 and >= 2); " +
             "auto-aligned upward to K_lat=" + std::to_string(snapped) + ".";
     } else {
         out_spec.was_auto_aligned = false;
@@ -1977,7 +1983,7 @@ bool stitch_latent_segments_f32(
         }
     }
 
-    out_total_px_frames = relay_pixel_frames_4x(out_vt);
+    out_total_px_frames = relay_pixel_frames_h3(out_vt);
     return true;
 }
 
@@ -1994,8 +2000,8 @@ double compute_av_phase_drift_ms(
     uint32_t fps,
     uint32_t aud_hz) noexcept
 {
-    if (fps == 0 || aud_hz == 0 || total_vid_t <= 1) return 0.0;
-    const double vid_sec = (4.0 * static_cast<double>(total_vid_t - 1)) / static_cast<double>(fps);
+    if (fps == 0 || aud_hz == 0 || total_vid_t <= 0) return 0.0;
+    const double vid_sec = static_cast<double>(relay_pixel_frames_h3(total_vid_t)) / static_cast<double>(fps);
     const double aud_sec = static_cast<double>(total_aud_t) / static_cast<double>(aud_hz);
     return (aud_sec - vid_sec) * 1000.0;
 }

@@ -394,11 +394,14 @@ bool test_8_v050_cli_and_json_parsing(const fs::path& tmp_dir) {
 // (9) v0.5.0 4-Wave daemon submit/status/approve/reject + cond refcount zero auto-unlink
 bool test_9_v050_waves_refcount_and_unlink(const fs::path& tmp_dir) {
     H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
-    const fs::path cond_file = tmp_dir / "scene01_shot01.cond.safetensors";
-    const fs::path b1_a = tmp_dir / "scene01_shot01_seed0.b1.latent";
-    const fs::path prev_a = tmp_dir / "scene01_shot01_seed0_prev.mp4";
-    const fs::path b1_b = tmp_dir / "scene01_shot01_seed1.b1.latent";
-    const fs::path prev_b = tmp_dir / "scene01_shot01_seed1_prev.mp4";
+    const fs::path out_dir = tmp_dir / "out";
+    std::error_code ec;
+    fs::create_directories(out_dir, ec);
+    const fs::path cond_file = out_dir / "scene01_shot01.cond.safetensors";
+    const fs::path b1_a = out_dir / "scene01_shot01_seed0.b1.latent";
+    const fs::path prev_a = out_dir / "scene01_shot01_seed0_prev.mp4";
+    const fs::path b1_b = out_dir / "scene01_shot01_seed1.b1.latent";
+    const fs::path prev_b = out_dir / "scene01_shot01_seed1_prev.mp4";
     { std::ofstream(cond_file, std::ios::binary) << "COND_PAYLOAD_SHARED"; }
     { std::ofstream(b1_a, std::ios::binary) << "B1_SEED_0"; }
     { std::ofstream(prev_a, std::ios::binary) << "PREV_SEED_0"; }
@@ -477,11 +480,16 @@ bool test_10_v050_waves_backpressure_429(const fs::path& tmp_dir) {
             "{\"shot_id\":\"dyn_over\",\"b1_bytes\":5600000000}");
         CHECK(r_big.status_code == 429 && has_sub(r_big.body, "wave_pool_backpressure"), "dynamic >5.2 GiB must 429");
     }
-    // Case C: >=8.0 GiB total hard cap (static + dynamic) -> 429
+    // Case C: >=8.0 GiB total hard cap -> 429; client static_cache_bytes MUST be ignored (server-owned)
     {
         H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        const auto r_spoof = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"spoof_static\",\"static_cache_bytes\":4000000000,\"b1_bytes\":1024}");
+        CHECK(r_spoof.status_code == 200, "client static_cache_bytes must not spoof server static budget");
+        CHECK(api.wave_pool_status().static_cache_bytes == 0,
+              "server-owned static_cache_bytes must remain 0 despite client JSON");
         const auto r_cap = api.handle("POST", "/v1/waves/submit",
-            "{\"shot_id\":\"cap_over\",\"static_cache_bytes\":4000000000,\"b1_bytes\":4600000000}");
+            "{\"shot_id\":\"cap_over\",\"b1_bytes\":8600000000}");
         CHECK(r_cap.status_code == 429 && has_sub(r_cap.body, "wave_pool_backpressure"), "total >=8.0 GiB must 429");
     }
     std::cout << "[PASS] (10) v0.5.0 4-Wave Backpressure HTTP 429 (>60 shots, >5.2 GiB dynamic, >=8.0 GiB hard cap)\n";
@@ -533,6 +541,128 @@ bool test_11_v050_manifest_audit_fields(const fs::path& tmp_dir) {
     return true;
 }
 
+// (12) v0.5.2 P0-1 sandbox/symlink/reject safety, P1-4 /complete watermark release, static_cache_bytes immutability, JSON depth>64
+bool test_12_v052_sandbox_complete_and_depth_guard(const fs::path& tmp_dir) {
+    std::error_code ec;
+    const fs::path out_dir = tmp_dir / "out";
+    fs::create_directories(out_dir, ec);
+
+    // 12a. Empty out_dir must reject wave paths
+    {
+        auto cfg = make_cpu_test_cfg(tmp_dir);
+        cfg.out_dir.clear();
+        H3ServerParityApi api(cfg);
+        const fs::path f = out_dir / "empty_cfg_test.b1.latent";
+        { std::ofstream(f, std::ios::binary) << "X"; }
+        const auto r = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"e1\",\"b1_latent_path\":\"" + f.string() + "\"}");
+        CHECK(r.status_code == 400, "empty out_dir must reject wave file paths with 400");
+    }
+
+    // 12b. Path outside out_dir and symlink inside out_dir -> outside must be rejected with 400; never unlinked!
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        const fs::path outside_victim = tmp_dir / "outside_victim.txt";
+        { std::ofstream(outside_victim, std::ios::binary) << "DO_NOT_DELETE"; }
+        const fs::path sym_inside = out_dir / "evil_link.b1.latent";
+        fs::remove(sym_inside, ec);
+        fs::create_symlink(outside_victim, sym_inside, ec);
+        CHECK(!ec, "failed to create symlink for test");
+
+        // Direct outside path on submit
+        const auto r_out = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"bad_out\",\"b1_latent_path\":\"" + outside_victim.string() + "\"}");
+        CHECK(r_out.status_code == 400, "outside b1_latent_path must return 400: " + r_out.body);
+
+        // Symlink inside out_dir pointing outside on submit
+        const auto r_sym = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"bad_sym\",\"b1_latent_path\":\"" + sym_inside.string() + "\"}");
+        CHECK(r_sym.status_code == 400, "symlink b1_latent_path must return 400: " + r_sym.body);
+
+        // Valid submit, then bad /approve final_mp4_path (outside + symlink)
+        const fs::path valid_b1 = out_dir / "valid_s.b1.latent";
+        { std::ofstream(valid_b1, std::ios::binary) << "OK"; }
+        const auto r_ok = api.handle("POST", "/v1/waves/submit",
+            "{\"shot_id\":\"ok_s\",\"b1_latent_path\":\"" + valid_b1.string() + "\",\"b1_bytes\":1024}");
+        CHECK(r_ok.status_code == 200, "valid wave submit failed: " + r_ok.body);
+        const auto r_app_out = api.handle("POST", "/v1/jobs/ok_s/approve",
+            "{\"final_mp4_path\":\"" + outside_victim.string() + "\"}");
+        CHECK(r_app_out.status_code == 400, "approve outside final_mp4_path must return 400");
+        const auto r_app_sym = api.handle("POST", "/v1/jobs/ok_s/approve",
+            "{\"final_mp4_path\":\"" + sym_inside.string() + "\"}");
+        CHECK(r_app_sym.status_code == 400, "approve symlink final_mp4_path must return 400");
+
+        // Post-submit symlink swap TOCTOU defense on /reject: replace valid_b1 with symlink to outside_victim
+        fs::remove(valid_b1, ec);
+        fs::create_symlink(outside_victim, valid_b1, ec);
+        const auto r_rej = api.handle("POST", "/v1/jobs/ok_s/reject", "{}");
+        CHECK(r_rej.status_code == 200, "reject should succeed while refusing to unlink symlink");
+        CHECK(has_sub(r_rej.body, "\"unlinked_b1\":false"), "reject must refuse symlink unlink: " + r_rej.body);
+        CHECK(fs::exists(outside_victim), "outside_victim MUST NOT be deleted by /reject");
+        fs::remove(valid_b1, ec);
+        fs::remove(sym_inside, ec);
+        fs::remove(outside_victim, ec);
+    }
+
+    // 12c. POST /v1/jobs/<id>/complete transitions approved -> completed & releases watermark accounting
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        const fs::path c_path = out_dir / "comp_shared.cond";
+        const fs::path b1_path = out_dir / "comp_shot.b1.latent";
+        const fs::path final_path = out_dir / "comp_shot_final.mp4";
+        { std::ofstream(c_path, std::ios::binary) << "C"; }
+        { std::ofstream(b1_path, std::ios::binary) << "B"; }
+        { std::ofstream(final_path, std::ios::binary) << "F"; }
+        const std::string sub = "{\"shot_id\":\"comp_1\",\"cond_path\":\"" + c_path.string() +
+            "\",\"b1_latent_path\":\"" + b1_path.string() +
+            "\",\"cond_bytes\":3000000000,\"b1_bytes\":2000000000}";
+        CHECK(api.handle("POST", "/v1/waves/submit", sub).status_code == 200, "comp_1 submit failed");
+        // Completing while still pending must return 409
+        CHECK(api.handle("POST", "/v1/jobs/comp_1/complete", "{}").status_code == 409,
+              "complete on pending shot must 409");
+        // Another 1 GiB shot would exceed 5.2 GiB dynamic watermark -> 429
+        CHECK(api.handle("POST", "/v1/waves/submit", "{\"shot_id\":\"comp_2\",\"b1_bytes\":1000000000}").status_code == 429,
+              "should backpressure before /complete");
+        // Approve then complete -> watermark accounting released without unlinking files
+        CHECK(api.handle("POST", "/v1/jobs/comp_1/approve", "{}").status_code == 200, "approve comp_1 failed");
+        const auto r_comp = api.handle("POST", "/v1/jobs/comp_1/complete",
+            "{\"final_mp4_path\":\"" + final_path.string() + "\"}");
+        CHECK(r_comp.status_code == 200 && has_sub(r_comp.body, "\"wave_state\":\"completed\""),
+              "complete comp_1 failed: " + r_comp.body);
+        CHECK(fs::exists(c_path) && fs::exists(b1_path) && fs::exists(final_path),
+              "complete must keep files intact on disk");
+        auto st = api.wave_pool_status();
+        CHECK(st.dynamic_pool_bytes == 0 && st.approved_shots == 0 && !st.backpressure_active,
+              "complete must release dynamic_pool_bytes and approved_shots");
+        // Now comp_2 succeeds!
+        CHECK(api.handle("POST", "/v1/waves/submit", "{\"shot_id\":\"comp_2\",\"b1_bytes\":1000000000}").status_code == 200,
+              "comp_2 should succeed after comp_1 /complete released watermark");
+        // Idempotent complete returns 200; approve/reject after complete returns 409
+        CHECK(api.handle("POST", "/v1/jobs/comp_1/complete", "{}").status_code == 200, "idempotent complete must 200");
+        CHECK(api.handle("POST", "/v1/jobs/comp_1/approve", "{}").status_code == 409, "approve completed must 409");
+        CHECK(api.handle("POST", "/v1/jobs/comp_1/reject", "{}").status_code == 409, "reject completed must 409");
+    }
+
+    // 12d. JSON nesting depth > 64 guard on both /v1/h3/plan and /v1/waves/submit
+    {
+        H3ServerParityApi api(make_cpu_test_cfg(tmp_dir));
+        std::string deep_arr = "{\"a\":";
+        for (int i = 0; i < 70; ++i) deep_arr.push_back('[');
+        deep_arr.push_back('1');
+        for (int i = 0; i < 70; ++i) deep_arr.push_back(']');
+        deep_arr.push_back('}');
+        const auto r_plan = api.handle("POST", "/v1/h3/plan", deep_arr);
+        CHECK(r_plan.status_code == 400 && has_sub(r_plan.body, "depth"),
+              "deep JSON on /v1/h3/plan must return 400 depth error: " + r_plan.body);
+        const auto r_wave = api.handle("POST", "/v1/waves/submit", deep_arr);
+        CHECK(r_wave.status_code == 400 && has_sub(r_wave.body, "depth"),
+              "deep JSON on /v1/waves/submit must return 400 depth error: " + r_wave.body);
+    }
+
+    std::cout << "[PASS] (12) v0.5.2 P0-1 wave sandbox/symlink/reject safety, P1-4 /complete watermark release & JSON depth>64 guard\n";
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -564,6 +694,7 @@ int main() {
     ok = ok && test_9_v050_waves_refcount_and_unlink(tmp_dir);
     ok = ok && test_10_v050_waves_backpressure_429(tmp_dir);
     ok = ok && test_11_v050_manifest_audit_fields(tmp_dir);
+    ok = ok && test_12_v052_sandbox_complete_and_depth_guard(tmp_dir);
 
     fs::remove_all(tmp_dir, ec);
     if (!ok) return 1;

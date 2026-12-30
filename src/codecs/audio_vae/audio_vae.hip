@@ -458,7 +458,7 @@ void clamp_f32_kernel(float* __restrict__ dst, float lo, float hi, int64_t n) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
     if (idx < n) {
         float v = dst[idx];
-        v = fminf(fmaxf(v, lo), hi);
+        v = isnan(v) ? 0.0f : fminf(fmaxf(v, lo), hi);
         dst[idx] = v;
     }
 }

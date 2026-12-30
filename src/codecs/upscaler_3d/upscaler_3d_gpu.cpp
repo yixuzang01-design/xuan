@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace r9700::upscaler_3d {
@@ -19,6 +20,14 @@ inline uint16_t f32_to_bf16_rne(float f) {
     }
     u += 0x7FFFu + ((u >> 16) & 1u);
     return static_cast<uint16_t>(u >> 16);
+}
+
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
 }
 
 inline bool check_hip(hipError_t st, const char* what, std::string* err) {
@@ -93,7 +102,12 @@ bool run_conv3d_rows(
     if (conv.k_t == 1 && conv.k_h == 1 && conv.k_w == 1 &&
         conv.pad_t == 0 && conv.pad_h == 0 && conv.pad_w == 0 &&
         residual_ndhwc == nullptr) {
-        const int32_t num_rows = t_count * h * w;
+        const int64_t num_rows_64 = static_cast<int64_t>(t_count) * static_cast<int64_t>(h) * static_cast<int64_t>(w);
+        if (num_rows_64 <= 0 || num_rows_64 > std::numeric_limits<int32_t>::max()) {
+            if (err) *err = "run_conv3d_rows num_rows int32 overflow";
+            return false;
+        }
+        const int32_t num_rows = static_cast<int32_t>(num_rows_64);
         const __hip_bfloat16* src = in_ndhwc + static_cast<int64_t>(t_start) * h * w * conv.c_in;
         if (prof) { prof->begin(stream); ++prof->gemm1x1_calls; }
         bool ok = blas.linear_bf16(src, conv.w_ok, conv.bias, out_ndhwc,
@@ -185,6 +199,19 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
         if (err) *err = "LatentUpscaler3D weights not loaded";
         return false;
     }
+    if (max_batch <= 0 || max_t <= 0 || max_in_h <= 0 || max_in_w <= 0 || max_out_h <= 0 || max_out_w <= 0) {
+        if (err) *err = "LatentUpscaler3D::stage_weights_and_workspace_gpu invalid shape";
+        return false;
+    }
+    const int64_t max_in_hw_64 = static_cast<int64_t>(max_in_h) * static_cast<int64_t>(max_in_w);
+    const int64_t max_out_hw_64 = static_cast<int64_t>(max_out_h) * static_cast<int64_t>(max_out_w);
+    const int64_t max_hw_64 = std::max(max_in_hw_64, max_out_hw_64);
+    const int64_t max_bt_64 = static_cast<int64_t>(max_batch) * static_cast<int64_t>(max_t);
+    if (max_hw_64 <= 0 || max_hw_64 > std::numeric_limits<int32_t>::max() ||
+        max_bt_64 <= 0 || max_bt_64 > std::numeric_limits<int32_t>::max()) {
+        if (err) *err = "LatentUpscaler3D::stage_weights_and_workspace_gpu shape int32 overflow";
+        return false;
+    }
     const UpscalerVramBudget budget =
         estimate_vram_budget(max_batch, max_t, max_in_h, max_in_w, max_out_h, max_out_w);
     if (!pool.has_active_stage() || pool.stage_mapped_bytes() < budget.total_stage_bytes) {
@@ -202,7 +229,7 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
     gpu_ = new GpuState();
 
     const int32_t C = cfg_.model_channels, G = cfg_.num_groups;
-    const int32_t max_hw = std::max(max_in_h * max_in_w, max_out_h * max_out_w);
+    const int32_t max_hw = static_cast<int32_t>(max_hw_64);
     const int32_t halo = std::max(1, cfg_.temporal_kernel / 2);
     const int32_t max_slab_t = std::min(max_t, cfg_.slab_frames + 2 * halo);
     const int32_t total_res = static_cast<int32_t>(in_res_.size() + out_res_.size());
@@ -390,7 +417,24 @@ bool LatentUpscaler3D::upscale_gpu(
     hipStream_t stream, std::string* err)
 {
     if (!gpu_) { if (err) *err = "upscale_gpu called before stage"; return false; }
-    const int32_t C = cfg_.model_channels, in_hw = in_h * in_w, out_hw = out_h * out_w;
+    if (batch <= 0 || t <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0) {
+        if (err) *err = "upscale_gpu received invalid non-positive dimensions";
+        return false;
+    }
+    const int32_t C = cfg_.model_channels;
+    const int64_t in_hw_64 = static_cast<int64_t>(in_h) * static_cast<int64_t>(in_w);
+    const int64_t out_hw_64 = static_cast<int64_t>(out_h) * static_cast<int64_t>(out_w);
+    const int64_t bt_64 = static_cast<int64_t>(batch) * static_cast<int64_t>(t);
+    const int64_t mod_out_64 = static_cast<int64_t>(gpu_->total_res_blocks) * 2LL * static_cast<int64_t>(C);
+    if (in_hw_64 <= 0 || in_hw_64 > std::numeric_limits<int32_t>::max() ||
+        out_hw_64 <= 0 || out_hw_64 > std::numeric_limits<int32_t>::max() ||
+        bt_64 <= 0 || bt_64 > std::numeric_limits<int32_t>::max() ||
+        mod_out_64 <= 0 || mod_out_64 > std::numeric_limits<int32_t>::max()) {
+        if (err) *err = "upscale_gpu shape int32 overflow";
+        return false;
+    }
+    const int32_t in_hw = static_cast<int32_t>(in_hw_64);
+    const int32_t out_hw = static_cast<int32_t>(out_hw_64);
     if (batch > gpu_->max_batch || t > gpu_->max_t || std::max(in_hw, out_hw) > gpu_->max_hw) {
         if (err) *err = "upscale_gpu exceeds staged capacity";
         return false;
@@ -412,7 +456,7 @@ bool LatentUpscaler3D::upscale_gpu(
     if (!gpu_->blas.linear_bf16(gpu_->d_emb_mid, gpu_->d_embed2_w, gpu_->d_embed2_b, gpu_->d_emb_out, 1, embed_2_.out_features, embed_2_.in_features, stream, err))
         return false;
     kernels::launch_silu_bf16(gpu_->d_emb_out, gpu_->d_emb_out, embed_2_.out_features, stream);
-    if (!gpu_->blas.linear_bf16(gpu_->d_emb_out, gpu_->d_all_emb_w, gpu_->d_all_emb_b, gpu_->d_all_mod, 1, gpu_->total_res_blocks * 2 * C, cfg_.emb_channels, stream, err))
+    if (!gpu_->blas.linear_bf16(gpu_->d_emb_out, gpu_->d_all_emb_w, gpu_->d_all_emb_b, gpu_->d_all_mod, 1, static_cast<int32_t>(mod_out_64), cfg_.emb_channels, stream, err))
         return false;
 
     __hip_bfloat16 *d_x = gpu_->d_x_clip, *d_h = gpu_->d_h_clip;
@@ -439,7 +483,7 @@ bool LatentUpscaler3D::upscale_gpu(
                          const std::vector<DevResBlock>& res_v,
                          const std::vector<DevTempBlock>& temp_v,
                          int32_t cur_h, int32_t cur_w) -> bool {
-        const int32_t hw = cur_h * cur_w;
+        const int64_t hw = static_cast<int64_t>(cur_h) * static_cast<int64_t>(cur_w);
         for (const auto& slot : sched) {
             if (slot.kind == UpscalerBlockKind::ResBlockEmb3D) {
                 const DevResBlock& rb = res_v[static_cast<size_t>(slot.sub_index)];
@@ -577,8 +621,26 @@ bool LatentUpscaler3D::upscale_host_to_host(
         if (err) *err = "upscale_host_to_host requires active GPU stage";
         return false;
     }
-    const size_t in_b = static_cast<size_t>(batch) * cfg_.in_channels * t * in_h * in_w * 4;
-    const size_t out_b = static_cast<size_t>(batch) * cfg_.out_channels * t * out_h * out_w * 4;
+    if (batch <= 0 || t <= 0 || in_h <= 0 || in_w <= 0 || out_h <= 0 || out_w <= 0) {
+        if (err) *err = "upscale_host_to_host received invalid non-positive dimensions";
+        return false;
+    }
+    uint64_t in_b_u64 = 0, out_b_u64 = 0;
+    if (!checked_mul_u64(static_cast<uint64_t>(batch), static_cast<uint64_t>(cfg_.in_channels), in_b_u64) ||
+        !checked_mul_u64(in_b_u64, static_cast<uint64_t>(t), in_b_u64) ||
+        !checked_mul_u64(in_b_u64, static_cast<uint64_t>(in_h), in_b_u64) ||
+        !checked_mul_u64(in_b_u64, static_cast<uint64_t>(in_w), in_b_u64) ||
+        !checked_mul_u64(in_b_u64, sizeof(float), in_b_u64) ||
+        !checked_mul_u64(static_cast<uint64_t>(batch), static_cast<uint64_t>(cfg_.out_channels), out_b_u64) ||
+        !checked_mul_u64(out_b_u64, static_cast<uint64_t>(t), out_b_u64) ||
+        !checked_mul_u64(out_b_u64, static_cast<uint64_t>(out_h), out_b_u64) ||
+        !checked_mul_u64(out_b_u64, static_cast<uint64_t>(out_w), out_b_u64) ||
+        !checked_mul_u64(out_b_u64, sizeof(float), out_b_u64)) {
+        if (err) *err = "upscale_host_to_host byte size overflow";
+        return false;
+    }
+    const size_t in_b = static_cast<size_t>(in_b_u64);
+    const size_t out_b = static_cast<size_t>(out_b_u64);
     PinnedStagingBuffer io_stage;
     if (!io_stage.h2d(gpu_->d_io_in, h_in_ncthw, in_b, stream)) {
         if (err) *err = "h2d: pinned H2D failed";
@@ -623,7 +685,14 @@ bool LatentUpscaler3D::upscale_chunked_host_to_host(
         return false;
     }
 
-    const int32_t req_hw = std::max(in_h * in_w, out_h * out_w);
+    const int64_t req_in_hw_64 = static_cast<int64_t>(in_h) * static_cast<int64_t>(in_w);
+    const int64_t req_out_hw_64 = static_cast<int64_t>(out_h) * static_cast<int64_t>(out_w);
+    const int64_t req_hw_64 = std::max(req_in_hw_64, req_out_hw_64);
+    if (req_hw_64 <= 0 || req_hw_64 > std::numeric_limits<int32_t>::max()) {
+        if (err) *err = "upscale_chunked_host_to_host spatial area int32 overflow";
+        return false;
+    }
+    const int32_t req_hw = static_cast<int32_t>(req_hw_64);
     if (t <= window_t) {
         if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < t || gpu_->max_hw < req_hw) {
             if (!stage_to_vmm(pool, batch, t, in_h, in_w, out_h, out_w, stream, err)) {
@@ -634,7 +703,12 @@ bool LatentUpscaler3D::upscale_chunked_host_to_host(
             h_in_ncthw, h_out_ncthw, batch, t, in_h, in_w, out_h, out_w, stream, err);
     }
 
-    const int32_t max_win_t = std::min(t, window_t + 2 * halo_t);
+    const int64_t max_win_t_64 = std::min<int64_t>(t, static_cast<int64_t>(window_t) + 2LL * static_cast<int64_t>(halo_t));
+    if (max_win_t_64 <= 0 || max_win_t_64 > std::numeric_limits<int32_t>::max()) {
+        if (err) *err = "upscale_chunked_host_to_host window_t overflow";
+        return false;
+    }
+    const int32_t max_win_t = static_cast<int32_t>(max_win_t_64);
     if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < max_win_t || gpu_->max_hw < req_hw) {
         if (!stage_to_vmm(pool, batch, max_win_t, in_h, in_w, out_h, out_w, stream, err)) {
             return false;

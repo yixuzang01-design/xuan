@@ -541,6 +541,10 @@ H3ControlNetBlockPacketLayout H3ControlNetGpu::compute_block_packet_layout(
 }
 
 void H3ControlNetGpu::release() noexcept {
+    if (last_compute_stream_ != nullptr) {
+        (void)hipStreamSynchronize(last_compute_stream_);
+        last_compute_stream_ = nullptr;
+    }
     if (ctrl_dma_stream_) {
         (void)hipStreamSynchronize(ctrl_dma_stream_);
     }
@@ -827,6 +831,9 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     size_t expected_branch_vram_bytes)
 {
     release();
+    if (compute_stream != nullptr) {
+        last_compute_stream_ = compute_stream;
+    }
 
     if (safetensors_path.empty()) {
         return true;
@@ -1392,6 +1399,9 @@ bool H3ControlNetGpu::init_control_embed(
     hipStream_t compute_stream,
     std::string* err)
 {
+    if (compute_stream != nullptr) {
+        last_compute_stream_ = compute_stream;
+    }
     if (!enabled_) return true;
     if (!blas.valid() || !control_latent_host_f32 || (c_ctrl != 24 && c_ctrl != 49) ||
         t_lat <= 0 || h_lat <= 0 || w_lat <= 0) {
@@ -1412,25 +1422,52 @@ bool H3ControlNetGpu::init_control_embed(
         return false;
     }
 
-    // Store compact F32 patches [N_vid, control_in_dim_ (196)] (~28-79 MiB) + d_ctrl_zero_bias_ [5376],
-    // eliminating full d_ctrl_embed_ [N_vid, 5376] BF16 VRAM residency (-0.67..-1.92 GiB).
-    embed_arena_.release();
-    d_ctrl_patches_ = nullptr;
-    d_ctrl_embed_ = nullptr;
-    d_ctrl_zero_bias_ = nullptr;
-
+    // P0-6: Store compact F32 patches [N_vid, control_in_dim_ (196)] (~28-79 MiB) + d_ctrl_zero_bias_ [5376].
+    // Reuse embed_arena_ in-place when capacity suffices so captured ControlNet HIP graphs stay valid.
     const size_t patch_bytes = static_cast<size_t>(n_vid) * static_cast<size_t>(control_in_dim_) * sizeof(float);
     const size_t zbias_bytes = static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16);
-    if (!embed_arena_.init(align256(patch_bytes) + align256(zbias_bytes) + 4096ULL)) {
-        set_err(err, "Failed allocating embed_arena_ for compact d_ctrl_patches_");
-        return false;
+    const size_t need_bytes = align256(patch_bytes) + align256(zbias_bytes) + 4096ULL;
+
+    const float* prev_patches = d_ctrl_patches_;
+    const __hip_bfloat16* prev_zbias = d_ctrl_zero_bias_;
+    bool reused_embed_arena = false;
+    if (embed_arena_.capacity() >= need_bytes) {
+        if (compute_stream != nullptr) {
+            (void)hipStreamSynchronize(compute_stream);
+        }
+        embed_arena_.reset(0);
+        reused_embed_arena = true;
+    } else {
+        if (compute_stream != nullptr) {
+            (void)hipStreamSynchronize(compute_stream);
+        }
+        embed_arena_.release();
+        d_ctrl_patches_ = nullptr;
+        d_ctrl_embed_ = nullptr;
+        d_ctrl_zero_bias_ = nullptr;
+        embed_ready_ = false;
+        ++arena_generation_;
+        if (!embed_arena_.init(need_bytes)) {
+            set_err(err, "Failed allocating embed_arena_ for compact d_ctrl_patches_");
+            return false;
+        }
     }
+    d_ctrl_embed_ = nullptr;
     d_ctrl_patches_ = static_cast<float*>(embed_arena_.alloc(patch_bytes, 256));
     d_ctrl_zero_bias_ = static_cast<__hip_bfloat16*>(embed_arena_.alloc(zbias_bytes, 256));
     if (!d_ctrl_patches_ || !d_ctrl_zero_bias_) {
+        embed_arena_.release();
+        d_ctrl_patches_ = nullptr;
+        d_ctrl_zero_bias_ = nullptr;
+        embed_ready_ = false;
+        ++arena_generation_;
         set_err(err, "embed_arena_ alloc failed");
         return false;
     }
+    if (reused_embed_arena && (d_ctrl_patches_ != prev_patches || d_ctrl_zero_bias_ != prev_zbias)) {
+        ++arena_generation_;
+    }
+    embed_ready_ = false;
 
     {
         ScopedEmbedTemp tmp;
@@ -1511,8 +1548,17 @@ bool H3ControlNetGpu::init_branch(
     hipStream_t compute_stream,
     std::string* err)
 {
-    branch.release();
-    if (!enabled_) return true;
+    if (compute_stream != nullptr) {
+        last_compute_stream_ = compute_stream;
+    }
+    if (!enabled_) {
+        if (branch.arena.capacity() > 0) {
+            if (compute_stream != nullptr) (void)hipStreamSynchronize(compute_stream);
+            branch.release();
+            ++arena_generation_;
+        }
+        return true;
+    }
     if (seq_len <= 0 || segments.empty() || num_mod_segments <= 0) {
         set_err(err, "Invalid arguments to H3ControlNetGpu::init_branch");
         return false;
@@ -1520,7 +1566,10 @@ bool H3ControlNetGpu::init_branch(
 
     std::vector<uint8_t> h_non_audio_mask(static_cast<size_t>(seq_len), 1u);
     std::vector<uint8_t> h_row_kind(static_cast<size_t>(seq_len), 0u);
+    std::vector<H3ControlNetRowSpan> new_zero_cond_img_spans;
     bool has_video = false;
+    int32_t new_video_start = 0;
+    int32_t new_video_stop = 0;
     int32_t expected_start = 0;
 
     for (const auto& s : segments) {
@@ -1540,7 +1589,7 @@ bool H3ControlNetGpu::init_branch(
             std::fill_n(h_non_audio_mask.data() + s.start, len, uint8_t{1});
             std::fill_n(h_row_kind.data() + s.start, len, uint8_t{1});
             if (s.stop > s.start) {
-                branch.zero_cond_img_spans.push_back(H3ControlNetRowSpan{s.start, s.stop});
+                new_zero_cond_img_spans.push_back(H3ControlNetRowSpan{s.start, s.stop});
             }
         } else if (kind == H3SegmentKind::Video) {
             if (has_video) {
@@ -1548,8 +1597,8 @@ bool H3ControlNetGpu::init_branch(
                 return false;
             }
             has_video = true;
-            branch.video_start = s.start;
-            branch.video_stop = s.stop;
+            new_video_start = s.start;
+            new_video_stop = s.stop;
             std::fill_n(h_non_audio_mask.data() + s.start, len, uint8_t{1});
             std::fill_n(h_row_kind.data() + s.start, len, uint8_t{2});
         } else {
@@ -1562,42 +1611,80 @@ bool H3ControlNetGpu::init_branch(
         set_err(err, "Segments incomplete or missing target Video segment in H3ControlNetGpu::init_branch");
         return false;
     }
-    if (embed_ready_ && (branch.video_stop - branch.video_start) != n_vid_tokens_) {
+    if (embed_ready_ && (new_video_stop - new_video_start) != n_vid_tokens_) {
         set_err(err, "ControlNet video segment length mismatch against d_ctrl_embed_ token count");
         return false;
     }
 
     // Extract maximal contiguous spans where non_audio_mask == 1 for lossless zero-mask skip.
-    branch.active_non_audio_spans.clear();
-    branch.non_audio_tokens = 0;
+    std::vector<H3ControlNetRowSpan> new_active_non_audio_spans;
+    int32_t new_non_audio_tokens = 0;
     int32_t span_begin = -1;
     for (int32_t r = 0; r < seq_len; ++r) {
         if (h_non_audio_mask[static_cast<size_t>(r)] != 0u) {
             if (span_begin < 0) span_begin = r;
         } else if (span_begin >= 0) {
-            branch.active_non_audio_spans.push_back(H3ControlNetRowSpan{span_begin, r});
-            branch.non_audio_tokens += (r - span_begin);
+            new_active_non_audio_spans.push_back(H3ControlNetRowSpan{span_begin, r});
+            new_non_audio_tokens += (r - span_begin);
             span_begin = -1;
         }
     }
     if (span_begin >= 0) {
-        branch.active_non_audio_spans.push_back(H3ControlNetRowSpan{span_begin, seq_len});
-        branch.non_audio_tokens += (seq_len - span_begin);
+        new_active_non_audio_spans.push_back(H3ControlNetRowSpan{span_begin, seq_len});
+        new_non_audio_tokens += (seq_len - span_begin);
     }
-    branch.last_block_q_row_start = branch.active_non_audio_spans.empty()
+    const int32_t new_last_block_q_row_start = new_active_non_audio_spans.empty()
         ? seq_len
-        : ((branch.active_non_audio_spans.front().start / 128) * 128);
+        : ((new_active_non_audio_spans.front().start / 128) * 128);
 
     const size_t stream_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(hidden_) * sizeof(__hip_bfloat16);
     const size_t mask_bytes = static_cast<size_t>(seq_len) * sizeof(uint8_t);
     const size_t seg_bytes = static_cast<size_t>(num_mod_segments) * sizeof(ModSegment);
     const size_t cap = align256(stream_bytes) + 2ULL * align256(mask_bytes) + align256(seg_bytes) + 4096ULL;
 
-    if (!branch.arena.init(cap)) {
-        set_err(err, "Failed allocating H3ControlNetBranchState device arena");
-        branch.release();
-        return false;
+    // P0-6: Reuse branch.arena, h_mod_segments_pinned, and ring events in-place when capacity
+    // suffices so sliding-window re-init keeps device pointers stable (0 ControlNet graph UAF).
+    bool ring_events_ready = true;
+    for (size_t i = 0; i < H3ControlNetBranchState::kModSegRingSlots; ++i) {
+        if (branch.mod_seg_ring_events[i] == nullptr) {
+            ring_events_ready = false;
+            break;
+        }
     }
+    const bool can_reuse =
+        (branch.arena.capacity() >= cap) &&
+        (branch.h_mod_segments_pinned != nullptr) &&
+        (num_mod_segments <= branch.num_mod_segments) &&
+        ring_events_ready;
+
+    const void* prev_ctrl_stream = branch.d_ctrl_stream;
+    const void* prev_non_audio_mask = branch.d_non_audio_mask;
+    const void* prev_row_kind = branch.d_row_kind;
+    const void* prev_mod_segments = branch.d_mod_segments;
+
+    if (compute_stream != nullptr) {
+        (void)hipStreamSynchronize(compute_stream);
+    }
+    for (size_t i = 0; i < H3ControlNetBranchState::kModSegRingSlots; ++i) {
+        if (branch.mod_seg_ring_events[i] != nullptr && branch.mod_seg_ring_in_flight[i]) {
+            (void)hipEventSynchronize(branch.mod_seg_ring_events[i]);
+            branch.mod_seg_ring_in_flight[i] = false;
+        }
+    }
+
+    if (can_reuse) {
+        branch.arena.reset(0);
+        branch.mod_seg_ring_cursor = 0;
+    } else {
+        branch.release();
+        ++arena_generation_;
+        if (!branch.arena.init(cap)) {
+            set_err(err, "Failed allocating H3ControlNetBranchState device arena");
+            branch.release();
+            return false;
+        }
+    }
+
     branch.d_ctrl_stream = static_cast<__hip_bfloat16*>(branch.arena.alloc(stream_bytes, 256));
     branch.d_non_audio_mask = static_cast<uint8_t*>(branch.arena.alloc(mask_bytes, 256));
     branch.d_row_kind = static_cast<uint8_t*>(branch.arena.alloc(mask_bytes, 256));
@@ -1605,24 +1692,34 @@ bool H3ControlNetGpu::init_branch(
     if (!branch.d_ctrl_stream || !branch.d_non_audio_mask || !branch.d_row_kind || !branch.d_mod_segments) {
         set_err(err, "Branch arena sub-allocation failed");
         branch.release();
+        ++arena_generation_;
         return false;
+    }
+    if (can_reuse &&
+        (branch.d_ctrl_stream != prev_ctrl_stream ||
+         branch.d_non_audio_mask != prev_non_audio_mask ||
+         branch.d_row_kind != prev_row_kind ||
+         branch.d_mod_segments != prev_mod_segments)) {
+        ++arena_generation_;
     }
 
-    void* h_seg = nullptr;
-    const size_t h_seg_ring_bytes = std::max<size_t>(H3ControlNetBranchState::kModSegRingSlots * seg_bytes, 256ULL);
-    if (hipHostMalloc(&h_seg, h_seg_ring_bytes, hipHostMallocDefault) != hipSuccess || !h_seg) {
-        set_err(err, "hipHostMalloc failed for branch h_mod_segments_pinned");
-        branch.release();
-        return false;
-    }
-    branch.h_mod_segments_pinned = static_cast<ModSegment*>(h_seg);
-    branch.mod_seg_ring_cursor = 0;
-    for (size_t i = 0; i < H3ControlNetBranchState::kModSegRingSlots; ++i) {
-        branch.mod_seg_ring_in_flight[i] = false;
-        if (hipEventCreateWithFlags(&branch.mod_seg_ring_events[i], hipEventDisableTiming) != hipSuccess) {
-            set_err(err, "hipEventCreateWithFlags failed for branch mod_seg ring");
+    if (!can_reuse) {
+        void* h_seg = nullptr;
+        const size_t h_seg_ring_bytes = std::max<size_t>(H3ControlNetBranchState::kModSegRingSlots * seg_bytes, 256ULL);
+        if (hipHostMalloc(&h_seg, h_seg_ring_bytes, hipHostMallocDefault) != hipSuccess || !h_seg) {
+            set_err(err, "hipHostMalloc failed for branch h_mod_segments_pinned");
             branch.release();
             return false;
+        }
+        branch.h_mod_segments_pinned = static_cast<ModSegment*>(h_seg);
+        branch.mod_seg_ring_cursor = 0;
+        for (size_t i = 0; i < H3ControlNetBranchState::kModSegRingSlots; ++i) {
+            branch.mod_seg_ring_in_flight[i] = false;
+            if (hipEventCreateWithFlags(&branch.mod_seg_ring_events[i], hipEventDisableTiming) != hipSuccess) {
+                set_err(err, "hipEventCreateWithFlags failed for branch mod_seg ring");
+                branch.release();
+                return false;
+            }
         }
     }
 
@@ -1632,9 +1729,16 @@ bool H3ControlNetGpu::init_branch(
         !stage.h2d(branch.d_row_kind, h_row_kind.data(), mask_bytes, compute_stream)) {
         set_err(err, "Pinned H2D failed uploading ControlNet branch masks");
         branch.release();
+        ++arena_generation_;
         return false;
     }
 
+    branch.zero_cond_img_spans = std::move(new_zero_cond_img_spans);
+    branch.active_non_audio_spans = std::move(new_active_non_audio_spans);
+    branch.video_start = new_video_start;
+    branch.video_stop = new_video_stop;
+    branch.non_audio_tokens = new_non_audio_tokens;
+    branch.last_block_q_row_start = new_last_block_q_row_start;
     branch.seq_len = seq_len;
     branch.num_mod_segments = num_mod_segments;
     branch.ready = true;
@@ -1642,6 +1746,7 @@ bool H3ControlNetGpu::init_branch(
     if (!block0_preloaded_) {
         if (!preload_block0(compute_stream, err)) {
             branch.release();
+            ++arena_generation_;
             return false;
         }
     }
@@ -1742,6 +1847,9 @@ bool H3ControlNetGpu::before_block0(
     std::string* err,
     const int32_t* d_perm_idx_opt)
 {
+    if (compute_stream != nullptr) {
+        last_compute_stream_ = compute_stream;
+    }
     if (!enabled_) return true;
     if (!branch.ready || !embed_ready_ || !d_h_work || !blas.valid()) {
         set_err(err, "H3ControlNetGpu::before_block0 called before init_control_embed/init_branch");
@@ -2790,6 +2898,9 @@ bool H3ControlNetGpu::after_block(
     bool reuse_base_spark_mask)
 {
     (void)blas;
+    if (compute_stream != nullptr) {
+        last_compute_stream_ = compute_stream;
+    }
     if (!enabled_) return true;
     if (!branch.ready || !d_h_work || !d_cos || !d_sin ||
         ctrl_idx < 0 || ctrl_idx >= num_blocks_) {
@@ -2800,6 +2911,10 @@ bool H3ControlNetGpu::after_block(
     const int slot = ctrl_idx & 1;
     const int next_slot = slot ^ 1;
     const int32_t next_k = (ctrl_idx + 1) % num_blocks_;
+    // P1-5: When num_blocks_ is odd, the final block occupies slot 0; wrapping block 0 into
+    // next_slot (slot 1) would misalign the next step's ctrl_idx == 0 (which reads slot 0).
+    // Defer wrap-around block 0 reload into slot 0 until after slot_done_ev_[0] is recorded.
+    const bool odd_last_wrap = (num_blocks_ > 1) && (ctrl_idx == num_blocks_ - 1) && ((num_blocks_ & 1) != 0);
 
     StreamedBlockView bw{};
     if (resident_blocks_mode_) {
@@ -2813,7 +2928,7 @@ bool H3ControlNetGpu::after_block(
                     return false;
                 }
             }
-            if (num_blocks_ > 1) {
+            if (num_blocks_ > 1 && !odd_last_wrap) {
                 if (ctrl_idx == 0) {
                     if (hipEventRecord(dma_fork_ev_, compute_stream) != hipSuccess ||
                         hipStreamWaitEvent(ctrl_dma_stream_, dma_fork_ev_, 0) != hipSuccess) {
@@ -2916,6 +3031,17 @@ bool H3ControlNetGpu::after_block(
         if (hipEventRecord(slot_done_ev_[slot], compute_stream) != hipSuccess) {
             set_err(err, "hipEventRecord(slot_done_ev_) failed");
             return false;
+        }
+        if (odd_last_wrap) {
+            if (hipStreamWaitEvent(ctrl_dma_stream_, slot_done_ev_[0], 0) != hipSuccess ||
+                hipMemcpyAsync(d_slot_[0], pinned_block_ptr(0), block_layout_.total_bytes,
+                               hipMemcpyHostToDevice, ctrl_dma_stream_) != hipSuccess ||
+                hipEventRecord(slot_ready_ev_[0], ctrl_dma_stream_) != hipSuccess) {
+                set_err(err, "Async ControlNet INT8 block 0 wrap-around reload failed");
+                return false;
+            }
+            dma_forked_in_step_ = true;
+            last_prefetched_slot_ = 0;
         }
     }
     return true;
