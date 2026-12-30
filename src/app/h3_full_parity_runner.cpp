@@ -1095,6 +1095,92 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (!H3CondIO::load_cond_artifact(req.from_cond_path, cond_bundle, err)) {
                 return false;
             }
+            // P1-5: Verify .cond metadata compatibility against current execution plan.
+            const auto& cm = cond_bundle.meta;
+            const std::string plan_mode_str = to_string(val.mode);
+            if (!cm.mode.empty() && cm.mode != plan_mode_str) {
+                if (err) {
+                    *err = "--from-cond mode mismatch: artifact has '" + cm.mode +
+                           "', plan expects '" + plan_mode_str + "'";
+                }
+                return false;
+            }
+            if (cm.text_tokens <= 0 || cm.text_dim <= 0) {
+                if (err) {
+                    *err = "--from-cond invalid text embedding metadata (text_tokens=" +
+                           std::to_string(cm.text_tokens) + ", text_dim=" + std::to_string(cm.text_dim) + ")";
+                }
+                return false;
+            }
+            const size_t exp_pos_elems =
+                static_cast<size_t>(cm.text_tokens) * static_cast<size_t>(cm.text_dim);
+            const bool has_pos_bf16 = !cond_bundle.text_embed_bf16.empty();
+            const bool has_pos_f32 = !cond_bundle.text_embed.empty();
+            if ((!has_pos_bf16 && !has_pos_f32) ||
+                (has_pos_bf16 && cond_bundle.text_embed_bf16.size() != exp_pos_elems) ||
+                (has_pos_f32 && cond_bundle.text_embed.size() != exp_pos_elems)) {
+                if (err) {
+                    *err = "--from-cond text embedding tensor size mismatch with metadata (" +
+                           std::to_string(cm.text_tokens) + "x" + std::to_string(cm.text_dim) + ")";
+                }
+                return false;
+            }
+            if (val.cfg_plan.cfg_scale > 1.0f) {
+                if (cm.neg_text_tokens <= 0 || cm.neg_text_dim <= 0 ||
+                    (cond_bundle.neg_text_embed_bf16.empty() && cond_bundle.neg_text_embed.empty())) {
+                    if (err) {
+                        *err = "--from-cond missing negative text embeddings required for cfg=" +
+                               std::to_string(val.cfg_plan.cfg_scale);
+                    }
+                    return false;
+                }
+                if (cm.neg_text_dim != cm.text_dim) {
+                    if (err) {
+                        *err = "--from-cond neg_text_dim (" + std::to_string(cm.neg_text_dim) +
+                               ") != text_dim (" + std::to_string(cm.text_dim) + ")";
+                    }
+                    return false;
+                }
+            }
+            if (cm.frames > 0 && cm.frames != val.temporal.frame_count) {
+                if (err) {
+                    *err = "--from-cond frames mismatch: artifact has " + std::to_string(cm.frames) +
+                           ", plan expects " + std::to_string(val.temporal.frame_count);
+                }
+                return false;
+            }
+            if ((cm.width > 0 && cm.width != val.aligned_width) ||
+                (cm.height > 0 && cm.height != val.aligned_height)) {
+                if (err) {
+                    *err = "--from-cond canvas mismatch: artifact has " +
+                           std::to_string(cm.width) + "x" + std::to_string(cm.height) +
+                           ", plan expects " + std::to_string(val.aligned_width) + "x" +
+                           std::to_string(val.aligned_height);
+                }
+                return false;
+            }
+            if (cm.b1_video_shape[2] > 0 && cm.b1_video_shape != val.video_latent_shape) {
+                if (err) {
+                    *err = "--from-cond b1_video_shape mismatch against execution plan";
+                }
+                return false;
+            }
+            if (cm.b1_audio_shape[3] > 0 && cm.b1_audio_shape != val.audio_latent_shape) {
+                if (err) {
+                    *err = "--from-cond b1_audio_shape mismatch against execution plan";
+                }
+                return false;
+            }
+            if (cond_bundle.has_control_latent) {
+                if (cond_bundle.control_latent_shape[2] != val.video_latent_shape[2] ||
+                    cond_bundle.control_latent_shape[3] != val.video_latent_shape[3] ||
+                    cond_bundle.control_latent_shape[4] != val.video_latent_shape[4]) {
+                    if (err) {
+                        *err = "--from-cond control_latent_shape mismatch against plan video latent grid";
+                    }
+                    return false;
+                }
+            }
             unpack_stage_a_cond_bundle(cond_bundle, io_cond);
             if (trace_sink && io_cond.has_control_latent) trace_sink->controlnet_prepared = true;
             std::fprintf(stderr,
@@ -1779,6 +1865,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             model_ptr = &dit_residency->ensure_model();
         }
         H3Model& model = *model_ptr;
+        model.set_lora_compat(lora_compat_mode);
         if (model.weights_loaded()) {
             if (!model.reconfigure_loras(loras, err)) {
                 dit_residency->release_all();
@@ -2120,6 +2207,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                             float* dst = win_cn.data() + static_cast<size_t>(c) * static_cast<size_t>(w_vt) * hw;
                             std::memcpy(dst, src, static_cast<size_t>(w_vt) * hw * sizeof(float));
                         }
+                        const uint64_t cn_gen0 = ctrl.arena_generation();
                         if (!ctrl.init_control_embed(
                                 model.blas_context(), win_cn.data(), cn_c_full, w_vt, lh, lw,
                                 model.compute_stream(), err) ||
@@ -2133,6 +2221,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                                 model.compute_stream(), err))) {
                             ok = false;
                             break;
+                        }
+                        if (ctrl.arena_generation() != cn_gen0) {
+                            model.release_controlnet_graphs();
                         }
                     }
 
@@ -2714,6 +2805,13 @@ int execute_h3_image_gpu_render(
     const auto& req = plan.request;
     const int32_t target_w = plan.validated.aligned_width;
     const int32_t target_h = plan.validated.aligned_height;
+    if (target_w <= 0 || target_h <= 0 || (target_w % 32) != 0 || (target_h % 32) != 0) {
+        if (err) {
+            *err = "H3-Image target dimensions must be positive multiples of 32 (got " +
+                   std::to_string(target_w) + "x" + std::to_string(target_h) + ")";
+        }
+        return 1;
+    }
 
     // 1) Pre-flight: header-only H3-Image DiT probe (full unpruned AdaLN & zero INT4) + Image VAE probe
     H3ImageCheckpointProbe img_probe{};
@@ -2781,15 +2879,27 @@ int execute_h3_image_gpu_render(
     }
     const auto& tok = *tok_ptr;
 
+    int32_t qwen_patch_grid = 32;
+    if (!req.ref_images.empty()) {
+        codecs::qwen3vl::Qwen3VLEncoder qwen_probe;
+        codecs::qwen3vl::Qwen3VLEncoderLimits probe_lim{};
+        probe_lim.max_seq_len = 128;
+        probe_lim.max_vision_patches = 0;
+        if (qwen_probe.open_and_probe(paths.qwen_path, probe_lim, nullptr)) {
+            const int32_t probed_grid =
+                qwen_probe.config().vision.patch_size * qwen_probe.config().vision.spatial_merge_size;
+            if (probed_grid > 0) qwen_patch_grid = probed_grid;
+        }
+    }
+
     std::vector<video_vae::LoadedRgbImage> loaded_refs(req.ref_images.size());
     std::vector<video_vae::LoadedRgbImage> qwen_resized_refs(req.ref_images.size());
     std::vector<codecs::qwen3vl::H3RefConditionInput> ref_items;
     ref_items.reserve(req.ref_images.size());
     for (size_t i = 0; i < req.ref_images.size(); ++i) {
         if (!video_vae::load_image_rgb_f32_ffmpeg(req.ref_images[i], loaded_refs[i], err)) return 1;
-        // Qwen3-VL 32B uses patch_size=16 * merge_size=2 = 32px grid; cap equiv area at 1024x1024.
         const auto [qh, qw] = codecs::qwen3vl::compute_qwen_aligned_dims(
-            loaded_refs[i].height, loaded_refs[i].width, 1024, 32);
+            loaded_refs[i].height, loaded_refs[i].width, 1024, qwen_patch_grid);
         if (qh == loaded_refs[i].height && qw == loaded_refs[i].width) {
             qwen_resized_refs[i] = loaded_refs[i];
         } else {
@@ -3053,6 +3163,7 @@ int execute_h3_image_gpu_render(
         model_ptr = &dit_residency->ensure_model();
     }
     H3Model& model = *model_ptr;
+    model.set_lora_compat(H3LoraCompatMode::Exact);
     if (!model.weights_loaded()) {
         if (!model.load_persistent_weights(paths.dit_path, {}, err)) {
             dit_residency->release_all();
