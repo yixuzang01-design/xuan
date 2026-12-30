@@ -1,6 +1,8 @@
 # R9700 (`gfx1201`) Native Wave32 WMMA & Attention Reference Notes
 
-Hardware-verified ISA, register-layout, and numerical reference notes for native RDNA4 (`gfx1201`) Wave32 kernels in `xuan` (`--offload-arch=gfx1201 -O3 -ffp-contract=off -mno-wavefrontsize64 -std=c++20`).
+Hardware-verified ISA, register-layout, and numerical reference notes for native RDNA4 (`gfx1201`) Wave32 kernels in `xuan` (`ROCm 10.2.0 / HIP 7.17.26434 / AMD clang 24.0.0 / hipBLASLt 1.5`; `--offload-arch=gfx1201 -O3 -mno-wavefrontsize64 -std=c++20`, with `-ffp-contract=off` scoped strictly to `src/models/h3/h3_modules.hip` and `src/codecs/qwen3vl/qwen3vl_cpu_ref.cpp`).
+
+> **Production Assembly Gate Status (`xuan v0.5.2`)**: **26 / 26 production `src_*.co` modules** (`src/kernels/` × 11, `src/models/h3/` × 5, `src/codecs/` × 10) enforce strict Gate 1 `llvm-objdump` Wave32 invariants: `wavefront_size == 32`, `vgpr_spill_count == 0`, `sgpr_spill_count == 0`, `private_segment_fixed_size == 0`, `ds_bpermute == 0`, `global_inv == 0`.
 
 ## 1. Native RDNA4 Wave32 WMMA Builtins (`16x16x16`)
 
