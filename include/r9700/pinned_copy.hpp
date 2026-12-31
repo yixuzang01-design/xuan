@@ -228,6 +228,73 @@ private:
     int cur_ = 0;
 };
 
+// Process-wide shared pinned host slab pool capped strictly at <= 512 MiB.
+// Eliminates repeated hipHostMalloc / hipHostFree calls across stages while keeping
+// pinned host residency bounded well below system memory limits.
+class PinnedSlabPool {
+public:
+    static constexpr size_t kMaxPoolBytes = 512ULL << 20; // 512 MiB hard cap
+
+    struct Lease {
+        void* ptr = nullptr;
+        size_t bytes = 0;
+        PinnedSlabPool* pool = nullptr;
+
+        Lease() = default;
+        Lease(void* p, size_t b, PinnedSlabPool* pl) noexcept : ptr(p), bytes(b), pool(pl) {}
+        ~Lease() noexcept { reset(); }
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        Lease(Lease&& other) noexcept : ptr(other.ptr), bytes(other.bytes), pool(other.pool) {
+            other.ptr = nullptr;
+            other.bytes = 0;
+            other.pool = nullptr;
+        }
+        Lease& operator=(Lease&& other) noexcept {
+            if (this != &other) {
+                reset();
+                ptr = other.ptr;
+                bytes = other.bytes;
+                pool = other.pool;
+                other.ptr = nullptr;
+                other.bytes = 0;
+                other.pool = nullptr;
+            }
+            return *this;
+        }
+        void reset() noexcept {
+            if (ptr && pool) {
+                pool->return_slab(ptr, bytes);
+            }
+            ptr = nullptr;
+            bytes = 0;
+            pool = nullptr;
+        }
+        explicit operator bool() const noexcept { return ptr != nullptr; }
+    };
+
+    PinnedSlabPool() = default;
+    ~PinnedSlabPool() noexcept;
+    PinnedSlabPool(const PinnedSlabPool&) = delete;
+    PinnedSlabPool& operator=(const PinnedSlabPool&) = delete;
+
+    static PinnedSlabPool& instance();
+
+    Lease acquire(size_t min_bytes);
+    void return_slab(void* ptr, size_t bytes) noexcept;
+    void release_all() noexcept;
+
+    bool set_max_budget_bytes(size_t bytes) noexcept;
+    size_t max_budget_bytes() const noexcept;
+    size_t total_allocated_bytes() const noexcept;
+    size_t in_use_bytes() const noexcept;
+
+private:
+    struct Impl;
+    Impl* ensure_impl() const;
+    mutable Impl* impl_ = nullptr;
+};
+
 // Descriptor for model-agnostic multi-threaded pinned DMA + optional async INT8 B-tile repack.
 struct WeightStreamItem {
     const void* src_host = nullptr;
@@ -237,6 +304,7 @@ struct WeightStreamItem {
     int32_t N = 0;
     int32_t K = 0;
     bool repack_preswizzle = false;
+    bool repack_interleaved_gate_up = false;
 };
 
 using WeightRepackFn = void (*)(
@@ -274,6 +342,7 @@ public:
         WeightRepackFn repack_fn = nullptr);
 
     void set_repack_fn(WeightRepackFn fn) noexcept { repack_fn_ = fn; }
+    void set_repack_interleaved_fn(WeightRepackFn fn) noexcept { repack_interleaved_fn_ = fn; }
 
     bool enqueue(const WeightStreamItem& item, std::string* err = nullptr);
     bool flush(std::string* err = nullptr);
@@ -283,6 +352,7 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
     WeightRepackFn repack_fn_ = nullptr;
+    WeightRepackFn repack_interleaved_fn_ = nullptr;
 };
 
 } // namespace r9700

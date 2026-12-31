@@ -24,6 +24,9 @@ struct LoraBypassView {
     const float*          a_scale = nullptr;    // [R_pad] FP32 combined scale = (absmax(A*H)/127) * (alpha/rank)*strength
     const __hip_bfloat16* b_pad_bf16 = nullptr; // [N, R_pad] row-major 16-col-aligned B (aliases b_bf16 when R == R_pad)
     int32_t               R_pad = 0;            // 16-aligned padded rank: ((R + 15) / 16) * 16
+    // Optional pre-split [Gate, Up] B views for fused Paired-SwiGLU + Multi-LoRA Stage 2:
+    const __hip_bfloat16* b_gate_pad_bf16 = nullptr; // [N/2, R_pad] row-major 16-col aligned
+    const __hip_bfloat16* b_up_pad_bf16   = nullptr; // [N/2, R_pad] row-major 16-col aligned
 
     bool active() const noexcept {
         return ((a_bf16 != nullptr && b_bf16 != nullptr) || rot_i8_active()) &&
@@ -33,6 +36,11 @@ struct LoraBypassView {
     bool rot_i8_active() const noexcept {
         return a_rot_i8 != nullptr && a_scale != nullptr && b_pad_bf16 != nullptr &&
                N > 0 && K > 0 && R > 0 && R_pad > 0 && ((R_pad & 15) == 0);
+    }
+
+    bool paired_rot_i8_active() const noexcept {
+        return rot_i8_active() && b_gate_pad_bf16 != nullptr && b_up_pad_bf16 != nullptr &&
+               (N & 1) == 0;
     }
 };
 
@@ -45,6 +53,19 @@ struct GemmFusedLoraDesc {
 
     __host__ __device__ inline bool active() const noexcept {
         return tmp_bf16 != nullptr && b_bf16 != nullptr && R_pad > 0;
+    }
+};
+
+// Independent descriptor for retired-LDS fused Multi-LoRA Stage 2 inside paired SwiGLU GEMM.
+struct PairedSwiGluLoraDesc {
+    const __hip_bfloat16* tmp_bf16        = nullptr; // [M, R_pad] row-major, 16B-aligned
+    const __hip_bfloat16* b_gate_pad_bf16 = nullptr; // [F, R_pad] row-major, 16B-aligned
+    const __hip_bfloat16* b_up_pad_bf16   = nullptr; // [F, R_pad] row-major, 16B-aligned
+    int32_t               R_pad           = 0;       // multiple of 16
+
+    __host__ __device__ inline bool active() const noexcept {
+        return tmp_bf16 != nullptr && b_gate_pad_bf16 != nullptr &&
+               b_up_pad_bf16 != nullptr && R_pad > 0;
     }
 };
 
@@ -67,7 +88,9 @@ inline LoraBypassView slice_lora_bypass_rows(
         w.a_rot_i8,
         w.a_scale,
         w.b_pad_bf16 ? (w.b_pad_bf16 + static_cast<int64_t>(row_offset) * static_cast<int64_t>(w.R_pad)) : nullptr,
-        w.R_pad
+        w.R_pad,
+        nullptr,
+        nullptr
     };
 }
 
@@ -149,5 +172,22 @@ void launch_gemm_i8_bf16_lora(
     int64_t out_row_stride_elems = 0,
     const GemmFusedLoraDesc* lora_desc = nullptr,
     const int32_t* d_runtime_m = nullptr);
+
+// Paired Gate+Up INT8 WMMA 128x64x64 GEMM + retired-LDS fused Multi-LoRA Stage 2 + SwiGLU -> BF16 [M, F].
+// When lora_desc == nullptr or !lora_desc->active(), dispatches to unmodified launch_gemm_i8_paired_swiglu_bf16.
+void launch_gemm_i8_paired_swiglu_bf16_lora(
+    const int8_t* a_i8,
+    const QuantWeightView& w_gate_up,
+    const float* a_scale_f32,
+    __hip_bfloat16* out_mid_bf16,
+    int32_t M,
+    bool a_tiled,
+    hipStream_t stream,
+    bool a_preswizzled = false,
+    int64_t out_row_stride_elems = 0,
+    bool interleaved_gate_up = false,
+    const int32_t* d_runtime_m = nullptr,
+    bool nt_store_out = false,
+    const PairedSwiGluLoraDesc* lora_desc = nullptr);
 
 } // namespace r9700::kernels
