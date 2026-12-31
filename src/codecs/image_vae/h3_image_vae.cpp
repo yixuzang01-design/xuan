@@ -327,11 +327,21 @@ void H3ImageVAE::release_gpu(VmmPool* pool) {
         pinned_staging_ = nullptr;
         pinned_staging_bytes_ = 0;
     }
-    if (pool) pool->release_stage();
+    if (pool) {
+        if (staged_uses_aperture_) {
+            pool->release_aperture(staged_aperture_);
+        } else if (staged_owns_pool_stage_) {
+            pool->release_stage();
+        }
+    }
 #else
     (void)pool;
 #endif
     gpu_staged_ = false;
+    staged_owns_pool_stage_ = true;
+    staged_uses_aperture_ = false;
+    staged_aperture_ = VmmAperture::Transient;
+    staged_tile_batch_ = 1;
     staged_pool_base_ = nullptr;
     staged_max_h_ = staged_max_w_ = staged_max_s_ = 0;
     d_blocks_.clear();
@@ -687,6 +697,14 @@ bool H3ImageVAE::stage_to_vmm(VmmPool&, int32_t, int32_t, hipStream_t, std::stri
     if (err) *err = "H3ImageVAE compiled with R9700_H3_IMAGE_VAE_CPU_ONLY; GPU staging disabled.";
     return false;
 }
+bool H3ImageVAE::stage_to_vmm_aperture(VmmPool&, VmmAperture, int32_t, int32_t, int32_t, hipStream_t, std::string* err) {
+    if (err) *err = "H3ImageVAE compiled with R9700_H3_IMAGE_VAE_CPU_ONLY; GPU staging disabled.";
+    return false;
+}
+bool H3ImageVAE::stage_to_external_memory(void*, size_t, int32_t, int32_t, int32_t, hipStream_t, std::string* err) {
+    if (err) *err = "H3ImageVAE compiled with R9700_H3_IMAGE_VAE_CPU_ONLY; GPU staging disabled.";
+    return false;
+}
 bool H3ImageVAE::decode_single_tile_gpu(int32_t, int32_t, int32_t, int32_t, const float*, int32_t, int32_t, float*, hipStream_t, std::string* err) {
     if (err) *err = "H3ImageVAE compiled with R9700_H3_IMAGE_VAE_CPU_ONLY; GPU decode disabled.";
     return false;
@@ -795,31 +813,58 @@ static bool copy_d2h_pinned(
 }
 } // namespace detail
 
-bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pixel_w, hipStream_t stream, std::string* err) {
+bool H3ImageVAE::stage_to_external_memory(
+    void* base_ptr,
+    size_t capacity_bytes,
+    int32_t max_pixel_h,
+    int32_t max_pixel_w,
+    int32_t max_tile_batch,
+    hipStream_t stream,
+    std::string* err)
+{
     if (cfg_.decoder_layers <= 0 || cfg_.patch_size <= 0 || max_pixel_h <= 0 || max_pixel_w <= 0 ||
         (max_pixel_h % cfg_.patch_size) != 0 || (max_pixel_w % cfg_.patch_size) != 0) {
-        if (err) *err = "H3ImageVAE not loaded or invalid max_pixel dimensions before stage_to_vmm.";
+        if (err) *err = "H3ImageVAE not loaded or invalid max_pixel dimensions before staging.";
         return false;
     }
-    release_gpu(&pool);
+    if (!base_ptr || capacity_bytes == 0) {
+        if (err) *err = "H3ImageVAE::stage_to_external_memory requires non-null base_ptr and capacity.";
+        return false;
+    }
+    const int32_t eff_tile_batch = std::max<int32_t>(1, max_tile_batch);
+    const auto budget = estimate_vram_budget(max_pixel_h, max_pixel_w, eff_tile_batch);
+    if (capacity_bytes < budget.total_requested_bytes) {
+        if (err) *err = "H3ImageVAE external VRAM capacity is smaller than required budget.";
+        return false;
+    }
+    release_gpu(nullptr);
+    staged_owns_pool_stage_ = false;
+    staged_uses_aperture_ = false;
 
-    const auto budget = estimate_vram_budget(max_pixel_h, max_pixel_w, 1);
-    if (!pool.allocate_stage(budget.vmm_aligned_bytes, err)) return false;
     if (!detail::ensure_pinned_staging(pinned_staging_, pinned_staging_bytes_, err)) {
-        release_gpu(&pool);
+        release_gpu(nullptr);
         return false;
     }
+
+    uint8_t* const ext_base = static_cast<uint8_t*>(base_ptr);
+    size_t ext_offset = 0;
+    auto bump_alloc = [&](size_t nbytes, size_t align = 256) -> void* {
+        const size_t aligned = (ext_offset + align - 1ULL) & ~(align - 1ULL);
+        if (aligned + nbytes > capacity_bytes) return nullptr;
+        ext_offset = aligned + nbytes;
+        return ext_base + aligned;
+    };
 
     auto fail_stage = [&](const std::string& msg) -> bool {
-        release_gpu(&pool);
+        release_gpu(nullptr);
         if (err) *err = msg;
         return false;
     };
 
     // Sub-allocate BLAS workspace up front and reuse it as bounded conversion scratch during weight staging.
-    void* blas_ws = pool.sub_alloc(budget.blas_workspace_bytes, 256);
+    void* blas_ws = bump_alloc(budget.blas_workspace_bytes, 256);
     if (!blas_ws || budget.blas_workspace_bytes == 0) {
-        return fail_stage("VmmPool::sub_alloc failed for H3ImageVAE BLAS workspace.");
+        return fail_stage("Sub-allocation failed for H3ImageVAE BLAS workspace.");
     }
 
     auto upload_raw = [&](const void* src, void* dst, size_t nbytes) -> bool {
@@ -832,7 +877,7 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
             if (v.empty()) stage_ok = false;
             return nullptr;
         }
-        float* p = static_cast<float*>(pool.sub_alloc(v.size() * sizeof(float), 256));
+        float* p = static_cast<float*>(bump_alloc(v.size() * sizeof(float), 256));
         if (!p || !upload_raw(v.data(), p, v.size() * sizeof(float))) {
             if (stage_ok && err) *err = std::string("Failed staging F32 tensor: ") + name;
             stage_ok = false;
@@ -850,7 +895,7 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
             }
             return nullptr;
         }
-        auto* dst = static_cast<__hip_bfloat16*>(pool.sub_alloc(count * sizeof(__hip_bfloat16), 256));
+        auto* dst = static_cast<__hip_bfloat16*>(bump_alloc(count * sizeof(__hip_bfloat16), 256));
         if (!dst) {
             if (err) *err = std::string("VmmPool::sub_alloc exhausted staging tensor: ") + name;
             stage_ok = false;
@@ -947,12 +992,13 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
     d_proj_out_b_ = stage_bf16(dec_proj_out_.bias, dec_proj_out_.bias_dtype, PO, true, "decoder.proj_out.bias");
     if (!stage_ok) {
         std::string saved = err ? *err : std::string();
-        release_gpu(&pool);
+        release_gpu(nullptr);
         if (err) *err = saved.empty() ? "Failed staging H3ImageVAE weights." : saved;
         return false;
     }
 
-    // Bound ViT activation sequence length strictly to tile size (<= 1029 tokens at 512px/16 + 5 suffix).
+    // Bound ViT activation sequence length strictly to tile size (<= 1029 tokens at 512px/16 + 5 suffix)
+    // scaled by eff_tile_batch for B_tile row-batched decoding.
     const size_t P = static_cast<size_t>(std::max<int32_t>(1, cfg_.patch_size));
     const size_t max_lh = static_cast<size_t>(max_pixel_h) / P;
     const size_t max_lw = static_cast<size_t>(max_pixel_w) / P;
@@ -961,28 +1007,29 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
     const size_t tlh = std::max<size_t>(1, std::min<size_t>(static_cast<size_t>(max_pixel_h), tile_px_cap) / P);
     const size_t tlw = std::max<size_t>(1, std::min<size_t>(static_cast<size_t>(max_pixel_w), tile_px_cap) / P);
     const size_t S = tlh * tlw + static_cast<size_t>(cfg_.num_register_tokens) + 1ULL;
+    const size_t M = static_cast<size_t>(eff_tile_batch) * S;
 
     auto sub_checked = [&](size_t nbytes, const char* label) -> void* {
         if (!stage_ok) return nullptr;
-        void* ptr = pool.sub_alloc(std::max<size_t>(nbytes, 16), 256);
+        void* ptr = bump_alloc(std::max<size_t>(nbytes, 16), 256);
         if (!ptr) {
-            if (err) *err = std::string("VmmPool::sub_alloc returned nullptr for ") + label;
+            if (err) *err = std::string("Sub-allocator returned nullptr for ") + label;
             stage_ok = false;
         }
         return ptr;
     };
 
     d_z_in_ = static_cast<float*>(sub_checked(max_lh * max_lw * cfg_.embed_dim * sizeof(float), "d_z_in_"));
-    d_patch_in_ = static_cast<__hip_bfloat16*>(sub_checked(S * cfg_.z_channels * sizeof(__hip_bfloat16), "d_patch_in_"));
-    d_patch_emb_ = static_cast<__hip_bfloat16*>(sub_checked(S * D * sizeof(__hip_bfloat16), "d_patch_emb_"));
-    d_x_seq_ = static_cast<__hip_bfloat16*>(sub_checked(S * D * sizeof(__hip_bfloat16), "d_x_seq_"));
-    d_norm_buf_ = static_cast<__hip_bfloat16*>(sub_checked(S * D * sizeof(__hip_bfloat16), "d_norm_buf_"));
-    d_qkv_buf_ = static_cast<__hip_bfloat16*>(sub_checked(S * 3 * D * sizeof(__hip_bfloat16), "d_qkv_buf_"));
-    d_attn_out_ = static_cast<__hip_bfloat16*>(sub_checked(S * D * sizeof(__hip_bfloat16), "d_attn_out_"));
-    d_ff1_buf_ = static_cast<__hip_bfloat16*>(sub_checked(S * 2 * F * sizeof(__hip_bfloat16), "d_ff1_buf_"));
-    d_ff_mid_buf_ = static_cast<__hip_bfloat16*>(sub_checked(S * F * sizeof(__hip_bfloat16), "d_ff_mid_buf_"));
-    d_proj_buf_ = static_cast<__hip_bfloat16*>(sub_checked(S * D * sizeof(__hip_bfloat16), "d_proj_buf_"));
-    d_unpatch_tok_ = static_cast<__hip_bfloat16*>(sub_checked(S * PO * sizeof(__hip_bfloat16), "d_unpatch_tok_"));
+    d_patch_in_ = static_cast<__hip_bfloat16*>(sub_checked(M * cfg_.z_channels * sizeof(__hip_bfloat16), "d_patch_in_"));
+    d_patch_emb_ = static_cast<__hip_bfloat16*>(sub_checked(M * D * sizeof(__hip_bfloat16), "d_patch_emb_"));
+    d_x_seq_ = static_cast<__hip_bfloat16*>(sub_checked(M * D * sizeof(__hip_bfloat16), "d_x_seq_"));
+    d_norm_buf_ = static_cast<__hip_bfloat16*>(sub_checked(M * D * sizeof(__hip_bfloat16), "d_norm_buf_"));
+    d_qkv_buf_ = static_cast<__hip_bfloat16*>(sub_checked(M * 3 * D * sizeof(__hip_bfloat16), "d_qkv_buf_"));
+    d_attn_out_ = static_cast<__hip_bfloat16*>(sub_checked(M * D * sizeof(__hip_bfloat16), "d_attn_out_"));
+    d_ff1_buf_ = static_cast<__hip_bfloat16*>(sub_checked(M * 2 * F * sizeof(__hip_bfloat16), "d_ff1_buf_"));
+    d_ff_mid_buf_ = static_cast<__hip_bfloat16*>(sub_checked(M * F * sizeof(__hip_bfloat16), "d_ff_mid_buf_"));
+    d_proj_buf_ = static_cast<__hip_bfloat16*>(sub_checked(M * D * sizeof(__hip_bfloat16), "d_proj_buf_"));
+    d_unpatch_tok_ = static_cast<__hip_bfloat16*>(sub_checked(M * PO * sizeof(__hip_bfloat16), "d_unpatch_tok_"));
     d_rope_cos_ = static_cast<float*>(sub_checked(S * (cfg_.rope_rot_dim / 2) * sizeof(float), "d_rope_cos_"));
     d_rope_sin_ = static_cast<float*>(sub_checked(S * (cfg_.rope_rot_dim / 2) * sizeof(float), "d_rope_sin_"));
 
@@ -1001,22 +1048,74 @@ bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pi
 
     if (!stage_ok) {
         std::string saved = err ? *err : std::string();
-        release_gpu(&pool);
-        if (err) *err = saved.empty() ? "VmmPool::sub_alloc failed during H3ImageVAE stage_to_vmm." : saved;
+        release_gpu(nullptr);
+        if (err) *err = saved.empty() ? "Sub-allocation failed during H3ImageVAE staging." : saved;
         return false;
     }
 
     if (!blas_ctx_.init(budget.blas_workspace_bytes, blas_ws, err)) {
         std::string saved = err ? *err : std::string();
-        release_gpu(&pool);
+        release_gpu(nullptr);
         if (err && !saved.empty()) *err = saved;
         return false;
     }
-    staged_pool_base_ = pool.stage_base();
+    staged_pool_base_ = base_ptr;
     staged_max_h_ = max_pixel_h;
     staged_max_w_ = max_pixel_w;
     staged_max_s_ = static_cast<int32_t>(S);
+    staged_tile_batch_ = eff_tile_batch;
+    staged_owns_pool_stage_ = false;
+    staged_uses_aperture_ = false;
     gpu_staged_ = true;
+    return true;
+}
+
+bool H3ImageVAE::stage_to_vmm_aperture(
+    VmmPool& pool,
+    VmmAperture aperture,
+    int32_t max_pixel_h,
+    int32_t max_pixel_w,
+    int32_t max_tile_batch,
+    hipStream_t stream,
+    std::string* err)
+{
+    if (cfg_.decoder_layers <= 0 || cfg_.patch_size <= 0 || max_pixel_h <= 0 || max_pixel_w <= 0 ||
+        (max_pixel_h % cfg_.patch_size) != 0 || (max_pixel_w % cfg_.patch_size) != 0) {
+        if (err) *err = "H3ImageVAE not loaded or invalid max_pixel dimensions before stage_to_vmm_aperture.";
+        return false;
+    }
+    release_gpu(&pool);
+    const int32_t eff_tile_batch = std::max<int32_t>(1, max_tile_batch);
+    const auto budget = estimate_vram_budget(max_pixel_h, max_pixel_w, eff_tile_batch);
+    void* base = pool.allocate_aperture(aperture, budget.vmm_aligned_bytes, err);
+    if (!base) return false;
+    if (!stage_to_external_memory(base, pool.aperture_mapped_bytes(aperture), max_pixel_h, max_pixel_w, eff_tile_batch, stream, err)) {
+        pool.release_aperture(aperture);
+        return false;
+    }
+    staged_owns_pool_stage_ = true;
+    staged_uses_aperture_ = true;
+    staged_aperture_ = aperture;
+    return true;
+}
+
+bool H3ImageVAE::stage_to_vmm(VmmPool& pool, int32_t max_pixel_h, int32_t max_pixel_w, hipStream_t stream, std::string* err) {
+    if (cfg_.decoder_layers <= 0 || cfg_.patch_size <= 0 || max_pixel_h <= 0 || max_pixel_w <= 0 ||
+        (max_pixel_h % cfg_.patch_size) != 0 || (max_pixel_w % cfg_.patch_size) != 0) {
+        if (err) *err = "H3ImageVAE not loaded or invalid max_pixel dimensions before stage_to_vmm.";
+        return false;
+    }
+    release_gpu(&pool);
+    constexpr int32_t kDefaultTileBatch = 10;
+    const auto budget = estimate_vram_budget(max_pixel_h, max_pixel_w, kDefaultTileBatch);
+    void* base = pool.allocate_stage(budget.vmm_aligned_bytes, err);
+    if (!base) return false;
+    if (!stage_to_external_memory(base, pool.stage_mapped_bytes(), max_pixel_h, max_pixel_w, kDefaultTileBatch, stream, err)) {
+        pool.release_stage();
+        return false;
+    }
+    staged_owns_pool_stage_ = true;
+    staged_uses_aperture_ = false;
     return true;
 }
 
@@ -1082,13 +1181,48 @@ bool H3ImageVAE::decode_gpu(
     } else {
         const auto yp = split_spatial_tiles_1d(full_h, cfg_.tile_size, cfg_.tile_overlap_min, P);
         const auto xp = split_spatial_tiles_1d(full_w, cfg_.tile_size, cfg_.tile_overlap_min, P);
-        int32_t canvas_h = 0;
-        for (size_t iy = 0; iy < yp.start_idx.size(); ++iy) {
+        const size_t ny = yp.start_idx.size();
+        const size_t nx = xp.start_idx.size();
+        struct TileJob { size_t iy; size_t ix; int32_t y0_l; int32_t x0_l; int32_t th; int32_t tw; };
+        std::vector<TileJob> jobs;
+        jobs.reserve(ny * nx);
+        for (size_t iy = 0; iy < ny; ++iy) {
             const int32_t th = yp.tile_len[iy], y0_l = yp.start_idx[iy] / P;
-            int32_t cur_w = 0;
-            for (size_t ix = 0; ix < xp.start_idx.size(); ++ix) {
-                const int32_t tw = xp.tile_len[ix], x0_l = xp.start_idx[ix] / P;
-                if (!decode_single_tile_gpu(y0_l, x0_l, th / P, tw / P, d_z, latent_h, latent_w, d_tile_raw_, stream, err)) return false;
+            for (size_t ix = 0; ix < nx; ++ix) {
+                jobs.push_back(TileJob{iy, ix, y0_l, xp.start_idx[ix] / P, th, xp.tile_len[ix]});
+            }
+        }
+
+        const int32_t D = cfg_.decoder_dim, F = cfg_.decoder_ffn_inner, H = cfg_.decoder_heads;
+        const int32_t PO = dec_proj_out_.out_features;
+        const int32_t n_suf = cfg_.num_register_tokens + 1;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(cfg_.decoder_head_dim));
+        const int32_t max_b = std::max<int32_t>(1, staged_tile_batch_);
+
+        int32_t canvas_h = 0;
+        int32_t cur_w = 0;
+        for (size_t j0 = 0; j0 < jobs.size();) {
+            const int32_t th = jobs[j0].th;
+            const int32_t tw = jobs[j0].tw;
+            const int32_t tile_lh = th / P;
+            const int32_t tile_lw = tw / P;
+            const int32_t np = tile_lh * tile_lw;
+            const int32_t S = np + n_suf;
+            if (S > staged_max_s_) {
+                if (err) *err = "H3ImageVAE tile sequence length exceeds bounded S_max.";
+                return false;
+            }
+            size_t j1 = j0 + 1;
+            while (j1 < jobs.size() &&
+                   static_cast<int32_t>(j1 - j0) < max_b &&
+                   jobs[j1].th == th && jobs[j1].tw == tw) {
+                ++j1;
+            }
+            const int32_t B_tile = static_cast<int32_t>(j1 - j0);
+
+            if (B_tile == 1) {
+                if (!decode_single_tile_gpu(jobs[j0].y0_l, jobs[j0].x0_l, tile_lh, tile_lw, d_z, latent_h, latent_w, d_tile_raw_, stream, err)) return false;
+                const size_t iy = jobs[j0].iy, ix = jobs[j0].ix;
                 if (ix == 0) {
                     kernels::launch_copy_subrect_chw_f32(d_tile_raw_, d_strip_, 3, th, tw, 0, 0, th, tw, 0, 0, th, tw, stream);
                     cur_w = tw;
@@ -1098,16 +1232,75 @@ bool H3ImageVAE::decode_gpu(
                     std::swap(d_strip_, d_new_strip_);
                     cur_w = nw;
                 }
-            }
-            if (iy == 0) {
-                kernels::launch_copy_subrect_chw_f32(d_strip_, d_canvas_, 3, th, full_w, 0, 0, th, full_w, 0, 0, th, full_w, stream);
-                canvas_h = th;
+                if (ix + 1 == nx) {
+                    if (iy == 0) {
+                        kernels::launch_copy_subrect_chw_f32(d_strip_, d_canvas_, 3, th, full_w, 0, 0, th, full_w, 0, 0, th, full_w, stream);
+                        canvas_h = th;
+                    } else {
+                        const int32_t ov = yp.overlaps[iy - 1], nh = canvas_h + th - ov;
+                        kernels::launch_feather_blend_2d_chw_f32(d_canvas_, d_strip_, d_blend_tmp_a_, 3, canvas_h, full_w, th, full_w, nh, full_w, ov, 0, stream);
+                        std::swap(d_canvas_, d_blend_tmp_a_);
+                        canvas_h = nh;
+                    }
+                }
             } else {
-                const int32_t ov = yp.overlaps[iy - 1], nh = canvas_h + th - ov;
-                kernels::launch_feather_blend_2d_chw_f32(d_canvas_, d_strip_, d_blend_tmp_a_, 3, canvas_h, full_w, th, full_w, nh, full_w, ov, 0, stream);
-                std::swap(d_canvas_, d_blend_tmp_a_);
-                canvas_h = nh;
+                // Batched ViT decode for B_tile = min(nh*nw, staged_tile_batch_) tiles sharing (th, tw).
+                const int32_t M_tot = B_tile * S;
+                for (int32_t bi = 0; bi < B_tile; ++bi) {
+                    const auto& jb = jobs[j0 + static_cast<size_t>(bi)];
+                    kernels::launch_extract_denorm_post_quant_2d_bf16(
+                        d_z, d_latents_mean_, d_latents_std_, d_post_quant_w_, d_post_quant_b_,
+                        d_patch_in_ + static_cast<size_t>(bi) * np * cfg_.z_channels,
+                        1, cfg_.embed_dim, cfg_.z_channels, latent_h, latent_w,
+                        jb.y0_l, jb.x0_l, tile_lh, tile_lw, stream);
+                }
+                if (!blas_ctx_.linear_bf16(d_patch_in_, d_x_embed_w_, d_x_embed_b_, d_patch_emb_, B_tile * np, D, dec_x_embedder_.in_features, stream, err)) return false;
+                kernels::launch_append_register_and_zero_tokens_bf16(d_patch_emb_, d_register_tokens_, d_x_seq_, B_tile, np, cfg_.num_register_tokens, D, stream);
+                kernels::launch_build_2d_rope_cos_sin(d_rope_cos_, d_rope_sin_, tile_lh, tile_lw, n_suf, cfg_.rope_rot_dim, cfg_.rope_theta, stream);
+                for (const auto& b : d_blocks_) {
+                    kernels::launch_rmsnorm_bf16(d_x_seq_, b.norm1_w, d_norm_buf_, M_tot, D, cfg_.norm_eps, stream);
+                    if (!blas_ctx_.linear_bf16(d_norm_buf_, b.qkv_w, b.qkv_b, d_qkv_buf_, M_tot, 3 * D, D, stream, err)) return false;
+                    kernels::launch_qk_unit_rmsnorm_2d_rope_bf16(d_qkv_buf_, d_rope_cos_, d_rope_sin_, B_tile, S, H, cfg_.decoder_head_dim, cfg_.rope_rot_dim, cfg_.norm_eps, stream);
+                    kernels::launch_image_vit_flash_attn_d64_wmma_bf16(d_qkv_buf_, d_attn_out_, B_tile, S, H, scale, stream);
+                    if (!blas_ctx_.linear_bf16(d_attn_out_, b.out_w, b.out_b, d_proj_buf_, M_tot, D, D, stream, err)) return false;
+                    kernels::launch_scaled_residual_add_bf16(d_x_seq_, d_proj_buf_, b.scale1, M_tot, D, stream);
+                    kernels::launch_rmsnorm_bf16(d_x_seq_, b.norm2_w, d_norm_buf_, M_tot, D, cfg_.norm_eps, stream);
+                    if (!blas_ctx_.linear_bf16(d_norm_buf_, b.ff_w1_w, b.ff_w1_b, d_ff1_buf_, M_tot, 2 * F, D, stream, err)) return false;
+                    kernels::launch_swiglu_bf16(d_ff1_buf_, d_ff_mid_buf_, M_tot, F, stream);
+                    if (!blas_ctx_.linear_bf16(d_ff_mid_buf_, b.ff_w2_w, b.ff_w2_b, d_proj_buf_, M_tot, D, F, stream, err)) return false;
+                    kernels::launch_scaled_residual_add_bf16(d_x_seq_, d_proj_buf_, b.scale2, M_tot, D, stream);
+                }
+                kernels::launch_layernorm_bf16(d_x_seq_, d_norm_out_w_, d_norm_out_b_, d_norm_buf_, M_tot, D, cfg_.norm_eps, stream);
+                if (!blas_ctx_.linear_bf16(d_norm_buf_, d_proj_out_w_, d_proj_out_b_, d_unpatch_tok_, M_tot, PO, D, stream, err)) return false;
+                // Unpatchify & feather-blend each decoded tile in exact sequential row/col order.
+                for (int32_t bi = 0; bi < B_tile; ++bi) {
+                    const auto& jb = jobs[j0 + static_cast<size_t>(bi)];
+                    kernels::launch_unpatchify_2d_chw_f32(
+                        d_unpatch_tok_ + static_cast<size_t>(bi) * S * PO,
+                        d_tile_raw_, 1, S, tile_lh, tile_lw, cfg_.out_channels, P, stream);
+                    if (jb.ix == 0) {
+                        kernels::launch_copy_subrect_chw_f32(d_tile_raw_, d_strip_, 3, th, tw, 0, 0, th, tw, 0, 0, th, tw, stream);
+                        cur_w = tw;
+                    } else {
+                        const int32_t ov = xp.overlaps[jb.ix - 1], nw = cur_w + tw - ov;
+                        kernels::launch_feather_blend_2d_chw_f32(d_strip_, d_tile_raw_, d_new_strip_, 3, th, cur_w, th, tw, th, nw, ov, 1, stream);
+                        std::swap(d_strip_, d_new_strip_);
+                        cur_w = nw;
+                    }
+                    if (jb.ix + 1 == nx) {
+                        if (jb.iy == 0) {
+                            kernels::launch_copy_subrect_chw_f32(d_strip_, d_canvas_, 3, th, full_w, 0, 0, th, full_w, 0, 0, th, full_w, stream);
+                            canvas_h = th;
+                        } else {
+                            const int32_t ov = yp.overlaps[jb.iy - 1], nh = canvas_h + th - ov;
+                            kernels::launch_feather_blend_2d_chw_f32(d_canvas_, d_strip_, d_blend_tmp_a_, 3, canvas_h, full_w, th, full_w, nh, full_w, ov, 0, stream);
+                            std::swap(d_canvas_, d_blend_tmp_a_);
+                            canvas_h = nh;
+                        }
+                    }
+                }
             }
+            j0 = j1;
         }
     }
     kernels::launch_finalize_imagenet_to_rgb24(d_canvas_, out_float_chw_01 ? d_out_chw_01_ : nullptr, out_rgb24_hwc ? d_out_rgb24_ : nullptr, 1, full_h, full_w, stream);

@@ -397,7 +397,9 @@ UpscalerVramBudget LatentUpscaler3D::estimate_vram_budget(
 {
     UpscalerVramBudget b{};
     const int32_t ch = cfg_.model_channels > 0 ? cfg_.model_channels : 512;
-    const int32_t max_hw = std::max(in_h * in_w, out_h * out_w);
+    const int32_t in_hw = in_h * in_w;
+    const int32_t out_hw = out_h * out_w;
+    const int32_t max_hw = std::max(in_hw, out_hw);
     const int32_t halo = std::max(1, cfg_.temporal_kernel / 2);
     const int32_t max_slab_t = std::min(latent_t, cfg_.slab_frames + 2 * halo);
 
@@ -406,9 +408,13 @@ UpscalerVramBudget LatentUpscaler3D::estimate_vram_budget(
 
     // Two clip-sized NDHWC BF16 feature buffers (x and h) at max spatial size:
     // 2 * B * T * max(H*W) * C * 2 bytes. For [1, 31, 68, 120, 512]: ~0.98 GiB.
+    // Input latent buffer sized strictly by in_h * in_w; output buffer by out_h * out_w (fixes 4x d_io_in bloat).
     size_t one_clip_act = static_cast<size_t>(batch) * latent_t * max_hw * ch * sizeof(__hip_bfloat16);
+    const size_t io_in_bytes = static_cast<size_t>(batch) * cfg_.in_channels * latent_t * in_hw * sizeof(float);
+    const size_t io_out_bytes = static_cast<size_t>(batch) * cfg_.out_channels * latent_t * out_hw * sizeof(float);
     b.persistent_act_bytes = 2ULL * align_up_bytes(one_clip_act, 256) +
-                             2ULL * align_up_bytes(static_cast<size_t>(batch) * cfg_.in_channels * latent_t * max_hw * sizeof(float), 256);
+                             align_up_bytes(io_in_bytes, 256) +
+                             align_up_bytes(io_out_bytes, 256);
 
     // Slab temporary buffer (norm_silu output + conv slab output): 2 * B * max_slab_t * max_hw * C * 2 bytes.
     size_t one_slab = static_cast<size_t>(batch) * max_slab_t * max_hw * ch * sizeof(__hip_bfloat16);

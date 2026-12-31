@@ -598,6 +598,136 @@ void k_temporal_dwconv_ndhwc_vec8(
     out_vec[(static_cast<int64_t>(b) * t_valid_len + tv) * hw_cvec64 + idx] = __builtin_bit_cast(uint4, ov);
 }
 
+// Fused GroupNorm + SiLU + Temporal Depthwise Conv1D on NDHWC [B, T_slab, H, W, C].
+// Eliminates intermediate d_slab0 write/read traffic in TemporalConv blocks (0 spill, 0 ds_bpermute).
+__global__ __launch_bounds__(256)
+void k_fused_gn_silu_dwconv_ndhwc(
+    const __hip_bfloat16* __restrict__ x_ndhwc_slab,
+    const __hip_bfloat16* __restrict__ norm_weight,
+    const __hip_bfloat16* __restrict__ norm_bias,
+    const float* __restrict__ clip_mean,
+    const float* __restrict__ clip_rstd,
+    const __hip_bfloat16* __restrict__ dw_weight,
+    const __hip_bfloat16* __restrict__ dw_bias,
+    __hip_bfloat16* __restrict__ out_ndhwc_valid,
+    int32_t batch, int32_t t_slab, int32_t t_valid_offset, int32_t t_valid_len,
+    int32_t h, int32_t w, int32_t channels, int32_t num_groups, int32_t k_t)
+{
+    const int64_t hw = static_cast<int64_t>(h) * w;
+    const int64_t total = static_cast<int64_t>(batch) * t_valid_len * hw * channels;
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    const int32_t c = static_cast<int32_t>(idx % channels);
+    int64_t rem = idx / channels;
+    const int64_t sp = rem % hw;
+    rem /= hw;
+    const int32_t tv = static_cast<int32_t>(rem % t_valid_len);
+    const int32_t b = static_cast<int32_t>(rem / t_valid_len);
+
+    const int32_t c_per_g = channels / num_groups;
+    const int32_t g = c / c_per_g;
+    const float mean = clip_mean[b * num_groups + g];
+    const float rstd = clip_rstd[b * num_groups + g];
+    const float nw = __bfloat162float(norm_weight[c]);
+    const float nb = __bfloat162float(norm_bias[c]);
+
+    const int32_t pad = k_t / 2;
+    const int32_t t_center = t_valid_offset + tv;
+    float acc = dw_bias ? __bfloat162float(dw_bias[c]) : 0.0f;
+    const __hip_bfloat16* in_b = x_ndhwc_slab + static_cast<int64_t>(b) * t_slab * hw * channels;
+    const __hip_bfloat16* w_c = dw_weight + static_cast<int64_t>(c) * k_t;
+
+    for (int32_t kt = 0; kt < k_t; ++kt) {
+        const int32_t ti = t_center + kt - pad;
+        if (ti >= 0 && ti < t_slab) {
+            const float xv = __bfloat162float(in_b[(static_cast<int64_t>(ti) * hw + sp) * channels + c]);
+            const float gn = (xv - mean) * rstd;
+            const float sv = __bfloat162float(__float2bfloat16(fast_silu(fmaf(gn, nw, nb))));
+            acc = fmaf(sv, __bfloat162float(w_c[kt]), acc);
+        }
+    }
+    out_ndhwc_valid[idx] = __float2bfloat16(acc);
+}
+
+template <bool HasBias>
+__global__ __launch_bounds__(256)
+void k_fused_gn_silu_dwconv_ndhwc_vec8(
+    const uint4* __restrict__ x_vec,
+    const uint4* __restrict__ norm_w_vec,
+    const uint4* __restrict__ norm_b_vec,
+    const float* __restrict__ clip_mean,
+    const float* __restrict__ clip_rstd,
+    const __hip_bfloat16* __restrict__ dw_weight,
+    const uint4* __restrict__ dw_bias_vec,
+    uint4* __restrict__ out_vec,
+    int32_t t_slab,
+    int32_t t_valid_offset,
+    int32_t t_valid_len,
+    uint32_t hw_cvec,
+    int32_t num_groups,
+    int32_t k_t,
+    FastDivmod fd_c_vec,
+    FastDivmod fd_c_per_g_vec)
+{
+    const uint32_t idx = blockIdx.x * 256u + threadIdx.x;
+    if (idx >= hw_cvec) return;
+    const int32_t tv = static_cast<int32_t>(blockIdx.y);
+    const int32_t b = static_cast<int32_t>(blockIdx.z);
+
+    uint32_t sp_unused = 0u, cv = 0u;
+    fd_c_vec.divmod(idx, sp_unused, cv);
+    uint32_t g = 0u, cg_unused = 0u;
+    fd_c_per_g_vec.divmod(cv, g, cg_unused);
+    const int32_t c0 = static_cast<int32_t>(cv) << 3;
+
+    const int32_t bg = b * num_groups + static_cast<int32_t>(g);
+    const float mean = clip_mean[bg];
+    const float rstd = clip_rstd[bg];
+    const BF16x8 nw_v = __builtin_bit_cast(BF16x8, norm_w_vec[cv]);
+    const BF16x8 nb_v = __builtin_bit_cast(BF16x8, norm_b_vec[cv]);
+
+    float acc[8];
+    if constexpr (HasBias) {
+        const BF16x8 bv = __builtin_bit_cast(BF16x8, dw_bias_vec[cv]);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = __bfloat162float(bv.v[i]);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc[i] = 0.0f;
+        }
+    }
+
+    const int32_t pad = k_t >> 1;
+    const int32_t t_center = t_valid_offset + tv;
+    const int64_t hw_cvec64 = static_cast<int64_t>(hw_cvec);
+    const uint4* in_b = x_vec + static_cast<int64_t>(b) * t_slab * hw_cvec64;
+
+    for (int32_t kt = 0; kt < k_t; ++kt) {
+        const int32_t ti = t_center + kt - pad;
+        if (ti >= 0 && ti < t_slab) {
+            const BF16x8 xv = __builtin_bit_cast(BF16x8, in_b[static_cast<int64_t>(ti) * hw_cvec64 + idx]);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float gn = (__bfloat162float(xv.v[i]) - mean) * rstd;
+                const float sv = __bfloat162float(__float2bfloat16(fast_silu(fmaf(gn, __bfloat162float(nw_v.v[i]), __bfloat162float(nb_v.v[i])))));
+                const float wv = __bfloat162float(dw_weight[static_cast<int64_t>(c0 + i) * k_t + kt]);
+                acc[i] = fmaf(sv, wv, acc[i]);
+            }
+        }
+    }
+
+    BF16x8 ov{};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        ov.v[i] = __float2bfloat16(acc[i]);
+    }
+    out_vec[(static_cast<int64_t>(b) * t_valid_len + tv) * hw_cvec64 + idx] = __builtin_bit_cast(uint4, ov);
+}
+
 __device__ __forceinline__ void interp_axis_scaled(
     int32_t out_i, int32_t in_len, int32_t out_len, float scale,
     int32_t& i0, int32_t& i1, float& lam)
@@ -1000,12 +1130,16 @@ void launch_group_norm_stats_ndhwc(
     float* group_sq_sum,
     int32_t batch, int32_t t, int32_t h, int32_t w,
     int32_t channels, int32_t num_groups,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool accumulate)
 {
     int32_t total_bg = batch * num_groups;
     if (total_bg <= 0) return;
-    (void)hipMemsetAsync(group_sum, 0, static_cast<size_t>(total_bg) * sizeof(float), stream);
-    (void)hipMemsetAsync(group_sq_sum, 0, static_cast<size_t>(total_bg) * sizeof(float), stream);
+    if (!accumulate) {
+        (void)hipMemsetAsync(group_sum, 0, static_cast<size_t>(total_bg) * sizeof(float), stream);
+        (void)hipMemsetAsync(group_sq_sum, 0, static_cast<size_t>(total_bg) * sizeof(float), stream);
+    }
+    if (t <= 0 || h <= 0 || w <= 0) return;
     int64_t thw = static_cast<int64_t>(t) * h * w;
     int32_t c_per_g = channels / num_groups;
     int64_t group_elems = thw * c_per_g;
@@ -1212,6 +1346,67 @@ void launch_temporal_dwconv_ndhwc(
     hipLaunchKernelGGL(k_temporal_dwconv_ndhwc, grid, block, 0, stream,
                        in_ndhwc_slab, dw_weight, dw_bias, out_ndhwc_valid,
                        batch, t_slab, t_valid_offset, t_valid_len, h, w, channels, k_t);
+}
+
+void launch_fused_gn_silu_dwconv_ndhwc(
+    const __hip_bfloat16* x_ndhwc_slab,
+    const __hip_bfloat16* norm_weight,
+    const __hip_bfloat16* norm_bias,
+    const float* clip_mean,
+    const float* clip_rstd,
+    const __hip_bfloat16* dw_weight,
+    const __hip_bfloat16* dw_bias,
+    __hip_bfloat16* out_ndhwc_valid,
+    int32_t batch, int32_t t_slab, int32_t t_valid_offset, int32_t t_valid_len,
+    int32_t h, int32_t w, int32_t channels, int32_t num_groups, int32_t k_t,
+    hipStream_t stream)
+{
+    const int64_t total = static_cast<int64_t>(batch) * t_valid_len * h * w * channels;
+    if (total <= 0) return;
+    const int32_t c_per_g = channels / num_groups;
+    const int64_t hw_cvec = static_cast<int64_t>(h) * w * (channels >> 3);
+    if ((channels & 7) == 0 && (c_per_g & 7) == 0 &&
+        is_aligned_16b(x_ndhwc_slab) && is_aligned_16b(norm_weight) && is_aligned_16b(norm_bias) &&
+        is_aligned_16b(out_ndhwc_valid) && (!dw_bias || is_aligned_16b(dw_bias)) &&
+        hw_cvec > 0 && hw_cvec <= 0x7FFFFFFFLL && t_valid_len <= 65535 && batch <= 65535) {
+        const dim3 block(256);
+        const dim3 grid(static_cast<uint32_t>((hw_cvec + 255) / 256),
+                        static_cast<uint32_t>(t_valid_len),
+                        static_cast<uint32_t>(batch));
+        const FastDivmod fd_c_vec = FastDivmod::make(static_cast<uint32_t>(channels >> 3));
+        const FastDivmod fd_c_per_g_vec = FastDivmod::make(static_cast<uint32_t>(c_per_g >> 3));
+        if (dw_bias) {
+            hipLaunchKernelGGL(
+                k_fused_gn_silu_dwconv_ndhwc_vec8<true>, grid, block, 0, stream,
+                reinterpret_cast<const uint4*>(x_ndhwc_slab),
+                reinterpret_cast<const uint4*>(norm_weight),
+                reinterpret_cast<const uint4*>(norm_bias),
+                clip_mean, clip_rstd, dw_weight,
+                reinterpret_cast<const uint4*>(dw_bias),
+                reinterpret_cast<uint4*>(out_ndhwc_valid),
+                t_slab, t_valid_offset, t_valid_len, static_cast<uint32_t>(hw_cvec),
+                num_groups, k_t, fd_c_vec, fd_c_per_g_vec);
+        } else {
+            hipLaunchKernelGGL(
+                k_fused_gn_silu_dwconv_ndhwc_vec8<false>, grid, block, 0, stream,
+                reinterpret_cast<const uint4*>(x_ndhwc_slab),
+                reinterpret_cast<const uint4*>(norm_weight),
+                reinterpret_cast<const uint4*>(norm_bias),
+                clip_mean, clip_rstd, dw_weight,
+                nullptr,
+                reinterpret_cast<uint4*>(out_ndhwc_valid),
+                t_slab, t_valid_offset, t_valid_len, static_cast<uint32_t>(hw_cvec),
+                num_groups, k_t, fd_c_vec, fd_c_per_g_vec);
+        }
+        return;
+    }
+    const dim3 block(256);
+    const dim3 grid(static_cast<uint32_t>((total + 255) / 256));
+    hipLaunchKernelGGL(k_fused_gn_silu_dwconv_ndhwc, grid, block, 0, stream,
+                       x_ndhwc_slab, norm_weight, norm_bias, clip_mean, clip_rstd,
+                       dw_weight, dw_bias, out_ndhwc_valid,
+                       batch, t_slab, t_valid_offset, t_valid_len,
+                       h, w, channels, num_groups, k_t);
 }
 
 void launch_trilinear_upsample3d_ndhwc(
