@@ -1,5 +1,6 @@
 #pragma once
 #include "r9700/kernels.hpp"
+#include "r9700/cache_hints.cuh"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <cstdint>

@@ -484,13 +484,14 @@ void launch_attn_preprocess_q_only(
     }
 }
 
-// Main gfx1201 Wave32 WMMA Dense Attention Kernel (v0.5.0 K1 v2: 100% lossless, VGPR <= 192)
+// Main gfx1201 Wave32 WMMA Dense Attention Kernel (v0.6.0 K-01: 100% lossless, VGPR <= 176)
 // D=128, Br=128, Bc=64, 8 Wave32s/CTA (256 threads), 32 KiB double-buffered preswizzled LDS
 // unioned with 32 KiB coalesced BF16x8 epilogue (4 CTAs/WGP = 8 waves/SIMD32 on 128 KiB WGP LDS).
-// 16-CTA clustered lockstep diagonal ring sweep + exact -24.0f (log2) 0-ULP early-out + Smooth-V epilogue.
+// 2-segment diagonal linear sweep [kb_diag, full_nk) -> [0, kb_diag) + peeled final K-block
+// (branchless VMEM prefetch in hot loop) + GFX12 s_setprio + Smooth-V epilogue.
 template <bool Aligned64>
 __global__
-__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 8)))
+R9700_LAUNCH_BOUNDS_W8
 void attn_dense_wmma_kernel(
     const int8_t*  __restrict__ q_i8,
     const float*   __restrict__ q_scale,
@@ -550,16 +551,22 @@ void attn_dense_wmma_kernel(
     const float*   ks_head_base = k_scale + static_cast<size_t>(h) * NK;
     const uint8_t* vt_head_base = v_t_fp8 + static_cast<size_t>(h) * NK * (kAttnD * kAttnBc);
 
-    // Prologue: load kb = 0 into stage 0
+    const int32_t full_nk = S_kv >> 6;
+    const int32_t kb_diag = (full_nk > 0) ? min(max(qb128 * 2, 0), full_nk - 1) : 0;
+    int32_t       kb      = kb_diag;
+
+    // Prologue: load kb = kb_diag into stage 0 (anchors diagonal softmax peak on iter 0)
     {
-        const uint4* k_src4  = reinterpret_cast<const uint4*>(k_head_base);
-        const uint4* vt_src4 = reinterpret_cast<const uint4*>(vt_head_base);
+        const uint4* k_src4  = reinterpret_cast<const uint4*>(
+            k_head_base + static_cast<size_t>(kb) * (64 * kAttnD));
+        const uint4* vt_src4 = reinterpret_cast<const uint4*>(
+            vt_head_base + static_cast<size_t>(kb) * (kAttnD * kAttnBc));
         store_k_lds(smem_k[0],  tid >> 3,        tid & 7, k_src4[tid]);
         store_k_lds(smem_k[0], (tid + 256) >> 3, tid & 7, k_src4[tid + 256]);
         store_vt_lds(smem_vt[0],  tid >> 2,        tid & 3, vt_src4[tid]);
         store_vt_lds(smem_vt[0], (tid + 256) >> 2, tid & 3, vt_src4[tid + 256]);
     }
-    float s_scale = q_row_scale_log2e * ks_head_base[0];
+    float s_scale = q_row_scale_log2e * ks_head_base[kb];
     lds_barrier_gfx12();
 
     const uint8_t* smem_k_u8  = reinterpret_cast<const uint8_t*>(&smem_k[0][0][0]);
@@ -672,15 +679,14 @@ void attn_dense_wmma_kernel(
         }
     };
 
-    const int32_t full_nk = S_kv >> 6;
-
-    // Fast main loop over full 64-token KV blocks (branchless clamped VMEM prefetch overlapped with WMMA)
-    for (int32_t kb = 0; kb < full_nk; ++kb) {
-        const int32_t  cur         = kb & 1;
+    // Hot main loop over full 64-token KV blocks: 2-segment diagonal linear sweep
+    // ([kb_diag, full_nk) then [0, kb_diag)) with final full block peeled so every
+    // hot iteration issues branchless VMEM prefetches & LDS writes (restores s_clause).
+    for (int32_t it = 0; it < full_nk - 1; ++it) {
+        const int32_t  cur         = it & 1;
         const int32_t  nxt         = cur ^ 1;
         const uint32_t stage_bytes = static_cast<uint32_t>(cur) << 13;
-        const bool     has_next    = (kb + 1 < NK);
-        const int32_t  pf_kb       = has_next ? (kb + 1) : kb;
+        const int32_t  pf_kb       = (kb + 1 < full_nk) ? (kb + 1) : 0;
 
         const uint4* next_k4 = reinterpret_cast<const uint4*>(
             k_head_base + static_cast<size_t>(pf_kb) * (64 * kAttnD));
@@ -689,13 +695,13 @@ void attn_dense_wmma_kernel(
         __builtin_amdgcn_sched_barrier(0);
 
         // Pair 0 (ks = 0, 1): 32 WMMAs overlap with next_k global load
+        r9700::cache::set_wave_prio<1>();
         run_pair_full(stage_bytes, 0);
+        r9700::cache::set_wave_prio<0>();
 
         __builtin_amdgcn_sched_barrier(0);
-        if (has_next) {
-            store_k_lds(smem_k[nxt],  tid >> 3,        tid & 7, pf_k0);
-            store_k_lds(smem_k[nxt], (tid + 256) >> 3, tid & 7, pf_k1);
-        }
+        store_k_lds(smem_k[nxt],  tid >> 3,        tid & 7, pf_k0);
+        store_k_lds(smem_k[nxt], (tid + 256) >> 3, tid & 7, pf_k1);
         const uint4* next_vt4 = reinterpret_cast<const uint4*>(
             vt_head_base + static_cast<size_t>(pf_kb) * (kAttnD * kAttnBc));
         const uint4 pf_vt0  = next_vt4[tid];
@@ -704,15 +710,26 @@ void attn_dense_wmma_kernel(
         __builtin_amdgcn_sched_barrier(0);
 
         // Pair 1 (ks = 2, 3): 32 WMMAs overlap with next_vt global load
+        r9700::cache::set_wave_prio<1>();
         run_pair_full(stage_bytes, 2);
+        r9700::cache::set_wave_prio<0>();
 
         __builtin_amdgcn_sched_barrier(0);
-        if (has_next) {
-            store_vt_lds(smem_vt[nxt],  tid >> 2,        tid & 3, pf_vt0);
-            store_vt_lds(smem_vt[nxt], (tid + 256) >> 2, tid & 3, pf_vt1);
-            s_scale = q_row_scale_log2e * next_ks;
-            lds_barrier_gfx12();
-        }
+        store_vt_lds(smem_vt[nxt],  tid >> 2,        tid & 3, pf_vt0);
+        store_vt_lds(smem_vt[nxt], (tid + 256) >> 2, tid & 3, pf_vt1);
+        s_scale = q_row_scale_log2e * next_ks;
+        kb      = pf_kb;
+        lds_barrier_gfx12();
+    }
+
+    // Peeled final full 64-token KV block (zero in-flight VMEM prefetches, zero wasted loads)
+    if (full_nk > 0) {
+        const int32_t  cur         = (full_nk - 1) & 1;
+        const uint32_t stage_bytes = static_cast<uint32_t>(cur) << 13;
+        r9700::cache::set_wave_prio<1>();
+        run_pair_full(stage_bytes, 0);
+        run_pair_full(stage_bytes, 2);
+        r9700::cache::set_wave_prio<0>();
     }
 
     // Optional masked tail KV block when S_kv is not a multiple of 64
@@ -721,6 +738,18 @@ void attn_dense_wmma_kernel(
         const int32_t kb    = full_nk;
         const int32_t cur   = kb & 1;
         const int32_t kb_t0 = kb * 64;
+        if (full_nk > 0) {
+            const uint4* k_src4  = reinterpret_cast<const uint4*>(
+                k_head_base + static_cast<size_t>(kb) * (64 * kAttnD));
+            const uint4* vt_src4 = reinterpret_cast<const uint4*>(
+                vt_head_base + static_cast<size_t>(kb) * (kAttnD * kAttnBc));
+            store_k_lds(smem_k[cur],  tid >> 3,        tid & 7, k_src4[tid]);
+            store_k_lds(smem_k[cur], (tid + 256) >> 3, tid & 7, k_src4[tid + 256]);
+            store_vt_lds(smem_vt[cur],  tid >> 2,        tid & 3, vt_src4[tid]);
+            store_vt_lds(smem_vt[cur], (tid + 256) >> 2, tid & 3, vt_src4[tid + 256]);
+            s_scale = q_row_scale_log2e * ks_head_base[kb];
+            lds_barrier_gfx12();
+        }
         for (int32_t pair = 0; pair < 2; ++pair) {
             float s_f32[2][8];
             float m_local = -1e30f;
