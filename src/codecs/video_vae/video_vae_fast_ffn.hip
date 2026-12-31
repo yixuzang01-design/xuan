@@ -1,4 +1,5 @@
 #include "video_vae.hpp"
+#include "r9700/cache_hints.cuh"
 
 namespace r9700::video_vae::kernels {
 
@@ -54,17 +55,21 @@ __device__ __forceinline__ float fast_silu_exact(float g) {
     return g * inv;
 }
 
-template <int ROWS>
-__device__ __forceinline__ void smem_store_swizzled16(
+template <int ROWS, bool PRE_SWIZZLED>
+__device__ __forceinline__ void smem_store_tile16(
     uint64_t smem[ROWS][8],
     int32_t row,
     int32_t c16,
     ulong2 val)
 {
-    const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
-    const int32_t swap_lo  = (row >> 1) & 1;
-    const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
-    *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+    if constexpr (PRE_SWIZZLED) {
+        *reinterpret_cast<ulong2*>(&smem[row][c16 * 2]) = val;
+    } else {
+        const int32_t phys_c16 = c16 ^ ((row >> 2) & 3);
+        const int32_t swap_lo  = (row >> 1) & 1;
+        const ulong2 sv = swap_lo ? ulong2{val.y, val.x} : val;
+        *reinterpret_cast<ulong2*>(&smem[row][phys_c16 * 2]) = sv;
+    }
 }
 
 union FfnSwigluShared {
@@ -81,8 +86,8 @@ static_assert(sizeof(FfnSwigluShared) == 16384, "FfnSwigluShared must stay exact
 // Single-stage 16 KiB LDS (4 CTAs/WGP = 8 waves/SIMD32 on gfx1201), 24-VGPR ping-pong ds_load,
 // kk=3 WMMA overlap across ds_store_b128, FastDivmod L3 swizzle, and wave-private BF16x8 epilogue.
 // Macro-tile: BM=128, BN=64 (64 gate + 64 up), BK=64. 256 threads (4x2 Wave32s).
-template <bool A_TILED, bool B_TILED>
-__global__ __launch_bounds__(256, 4)
+template <bool A_TILED, bool B_TILED, bool B_PRESWIZZLED, bool INTERLEAVED, bool NT_STORE>
+__global__ R9700_LAUNCH_BOUNDS_W12
 void vit3d_ff1_swiglu_128x64x64_kernel(
     const int8_t* __restrict__ a_i8,
     const int8_t* __restrict__ b_i8,
@@ -119,12 +124,20 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
     const int32_t r1 = r0 + 64;
     const int32_t c0 = tid & 3;
 
-    const int8_t* a_tile_kt = a_i8 + static_cast<int64_t>(pid_m) * num_k_tiles * 8192;
+    const int8_t* a_tile_kt = A_TILED
+        ? (a_i8 + static_cast<int64_t>(pid_m) * num_k_tiles * 8192)
+        : nullptr;
     const int32_t gate_n_blk = pid_n >> 1;
     const int32_t up_n_blk   = (F >> 7) + gate_n_blk;
     const int64_t half_n_off = static_cast<int64_t>(pid_n & 1) * 4096;
-    const int8_t* bg_tile_kt = b_i8 + static_cast<int64_t>(gate_n_blk) * num_k_tiles * 8192 + half_n_off;
-    const int8_t* bu_tile_kt = b_i8 + static_cast<int64_t>(up_n_blk)   * num_k_tiles * 8192 + half_n_off;
+    const int8_t* bg_tile_kt = B_TILED
+        ? (INTERLEAVED
+            ? (b_i8 + static_cast<int64_t>(pid_n) * num_k_tiles * 8192)
+            : (b_i8 + static_cast<int64_t>(gate_n_blk) * num_k_tiles * 8192 + half_n_off))
+        : nullptr;
+    const int8_t* bu_tile_kt = (B_TILED && !INTERLEAVED)
+        ? (b_i8 + static_cast<int64_t>(up_n_blk) * num_k_tiles * 8192 + half_n_off)
+        : nullptr;
 
     auto fetch_a = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
         if constexpr (A_TILED) {
@@ -143,8 +156,13 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
 
     auto fetch_b_gu = [&](int32_t kt, const int8_t* pg_tile, const int8_t* pu_tile, ulong2& vg, ulong2& vu) __attribute__((always_inline)) {
         if constexpr (B_TILED) {
-            vg = *reinterpret_cast<const ulong2*>(pg_tile + v_off);
-            vu = *reinterpret_cast<const ulong2*>(pu_tile + v_off);
+            if constexpr (INTERLEAVED) {
+                vg = *reinterpret_cast<const ulong2*>(pg_tile + v_off);
+                vu = *reinterpret_cast<const ulong2*>(pg_tile + v_off + 4096u);
+            } else {
+                vg = *reinterpret_cast<const ulong2*>(pg_tile + v_off);
+                vu = *reinterpret_cast<const ulong2*>(pu_tile + v_off);
+            }
         } else {
             const int32_t gng = pid_n * 64 + r0;
             const int32_t gnu = F + gng;
@@ -172,10 +190,10 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         __builtin_amdgcn_sched_barrier(0);
         fetch_b_gu(0, bg_tile_kt, bu_tile_kt, bg, bu);
         __builtin_amdgcn_sched_barrier(0);
-        smem_store_swizzled16<128>(sh.main.sA, r0, c0, a0);
-        smem_store_swizzled16<128>(sh.main.sA, r1, c0, a1);
-        smem_store_swizzled16<64>(sh.main.sBg, r0, c0, bg);
-        smem_store_swizzled16<64>(sh.main.sBu, r0, c0, bu);
+        smem_store_tile16<128, false>(sh.main.sA, r0, c0, a0);
+        smem_store_tile16<128, false>(sh.main.sA, r1, c0, a1);
+        smem_store_tile16<64, B_PRESWIZZLED>(sh.main.sBg, r0, c0, bg);
+        smem_store_tile16<64, B_PRESWIZZLED>(sh.main.sBu, r0, c0, bu);
     }
     lds_barrier_gfx12();
 
@@ -225,7 +243,9 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
         }
         if constexpr (B_TILED) {
             bg_tile_kt += 8192;
-            bu_tile_kt += 8192;
+            if constexpr (!INTERLEAVED) {
+                bu_tile_kt += 8192;
+            }
         }
         const int32_t next_kt = kt + 1;
         fetch_a(next_kt, a_tile_kt, ga0, ga1);
@@ -254,10 +274,10 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
 
         // Barrier #1: ensure all waves finished kk=3 ds_load into f1 before overwriting LDS
         lds_barrier_gfx12();
-        smem_store_swizzled16<128>(sh.main.sA, r0, c0, ga0);
-        smem_store_swizzled16<128>(sh.main.sA, r1, c0, ga1);
-        smem_store_swizzled16<64>(sh.main.sBg, r0, c0, gbg);
-        smem_store_swizzled16<64>(sh.main.sBu, r0, c0, gbu);
+        smem_store_tile16<128, false>(sh.main.sA, r0, c0, ga0);
+        smem_store_tile16<128, false>(sh.main.sA, r1, c0, ga1);
+        smem_store_tile16<64, B_PRESWIZZLED>(sh.main.sBg, r0, c0, gbg);
+        smem_store_tile16<64, B_PRESWIZZLED>(sh.main.sBu, r0, c0, gbu);
         __builtin_amdgcn_sched_barrier(0);
         // Overlap kk=3's 8 WMMAs with 4x ds_store_b128 latency
         mma_step(f1);
@@ -380,8 +400,13 @@ void vit3d_ff1_swiglu_128x64x64_kernel(
             const int32_t gm = tile_m_base + row16;
             if (gm < M) {
                 const int32_t sw = (row16 & 3) ^ ((row16 >> 2) & 2);
-                const uint4 pak = *reinterpret_cast<const uint4*>(&wave_lds[row16][read_c4 ^ sw]);
-                *reinterpret_cast<uint4*>(out_mid_bf16 + static_cast<int64_t>(gm) * F + gn_store) = pak;
+                const r9700::cache::u32x4 pak = *reinterpret_cast<const r9700::cache::u32x4*>(&wave_lds[row16][read_c4 ^ sw]);
+                __hip_bfloat16* dst_ptr = out_mid_bf16 + static_cast<int64_t>(gm) * F + gn_store;
+                if constexpr (NT_STORE) {
+                    r9700::cache::store_b128_nt(dst_ptr, pak);
+                } else {
+                    *reinterpret_cast<r9700::cache::u32x4*>(dst_ptr) = pak;
+                }
             }
         }
         if (wm == 0) {
@@ -396,6 +421,7 @@ __device__ __forceinline__ int8_t load_i8_elem(
     int32_t col,
     int32_t K,
     bool tiled,
+    bool preswizzled,
     int32_t tile_rows)
 {
     if (tiled && ((K & 63) == 0)) {
@@ -403,8 +429,17 @@ __device__ __forceinline__ int8_t load_i8_elem(
         const int32_t r_in  = row % tile_rows;
         const int32_t k_blk = col >> 6;
         const int32_t k_in  = col & 63;
+        int32_t phys_k = k_in;
+        if (preswizzled) {
+            const int32_t c16 = k_in >> 4;
+            const int32_t in16 = k_in & 15;
+            const int32_t phys_c16 = c16 ^ ((r_in >> 2) & 3);
+            const int32_t swap_lo = (r_in >> 1) & 1;
+            const int32_t phys_in16 = swap_lo ? (in16 ^ 8) : in16;
+            phys_k = (phys_c16 << 4) | phys_in16;
+        }
         const int32_t num_k_tiles = K >> 6;
-        const int64_t off = (static_cast<int64_t>(r_blk) * num_k_tiles + k_blk) * (tile_rows * 64) + r_in * 64 + k_in;
+        const int64_t off = (static_cast<int64_t>(r_blk) * num_k_tiles + k_blk) * (tile_rows * 64) + r_in * 64 + phys_k;
         return ptr[off];
     }
     return ptr[static_cast<int64_t>(row) * K + col];
@@ -434,7 +469,9 @@ void vit3d_ff1_swiglu_fallback_kernel(
     int32_t F,
     int32_t K,
     bool a_tiled,
-    bool b_tiled)
+    bool b_tiled,
+    bool b_preswizzled,
+    bool interleaved_gate_up)
 {
     const int32_t wave_id = static_cast<int32_t>(threadIdx.x >> 5);
     const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
@@ -444,13 +481,15 @@ void vit3d_ff1_swiglu_fallback_kernel(
 
     const int32_t m = idx / F;
     const int32_t fn = idx % F;
+    const int32_t g_row = (b_tiled && interleaved_gate_up) ? (((fn >> 6) << 7) | (fn & 63)) : fn;
+    const int32_t u_row = (b_tiled && interleaved_gate_up) ? (g_row + 64) : (F + fn);
 
     int32_t acc_g = 0;
     int32_t acc_u = 0;
     for (int32_t k = lane; k < K; k += 32) {
-        const int32_t av = static_cast<int32_t>(load_i8_elem(a_i8, m, k, K, a_tiled, 128));
-        const int32_t wg = static_cast<int32_t>(load_i8_elem(b_i8, fn, k, K, b_tiled, 128));
-        const int32_t wu = static_cast<int32_t>(load_i8_elem(b_i8, F + fn, k, K, b_tiled, 128));
+        const int32_t av = static_cast<int32_t>(load_i8_elem(a_i8, m, k, K, a_tiled, false, 128));
+        const int32_t wg = static_cast<int32_t>(load_i8_elem(b_i8, g_row, k, K, b_tiled, b_preswizzled, 128));
+        const int32_t wu = static_cast<int32_t>(load_i8_elem(b_i8, u_row, k, K, b_tiled, b_preswizzled, 128));
         acc_g += av * wg;
         acc_u += av * wu;
     }
@@ -476,11 +515,16 @@ void launch_vit3d_ff1_swiglu_bf16(
     __hip_bfloat16* out_mid_bf16,
     int32_t M,
     bool a_tiled,
-    hipStream_t stream)
+    hipStream_t stream,
+    bool interleaved_gate_up,
+    bool nt_store_out)
 {
     const int32_t F = w_ff1.N >> 1;
     const int32_t K = w_ff1.K;
     if (M <= 0 || F <= 0 || K <= 0) return;
+
+    const bool b_preswiz = w_ff1.weight_tiled && w_ff1.weight_preswizzled;
+    const bool b_ilv     = w_ff1.weight_tiled && interleaved_gate_up;
 
     if (M > 8 && (w_ff1.N == 2 * F) && ((F & 127) == 0) && ((K & 63) == 0)) {
         const int32_t grid_m = (M + 127) / 128;
@@ -502,30 +546,61 @@ void launch_vit3d_ff1_swiglu_bf16(
         const dim3 grid(static_cast<uint32_t>(grid_m * grid_n));
         const dim3 block(256);
         if (a_tiled && w_ff1.weight_tiled) {
-            hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true>), grid, block, 0, stream,
+            if (b_preswiz && b_ilv) {
+                if (nt_store_out) {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, true, true, true>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                } else {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, true, true, false>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                }
+            } else if (b_preswiz) {
+                if (nt_store_out) {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, true, false, true>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                } else {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, true, false, false>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                }
+            } else if (b_ilv) {
+                if (nt_store_out) {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, false, true, true>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                } else {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, false, true, false>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                }
+            } else {
+                if (nt_store_out) {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, false, false, true>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                } else {
+                    hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, true, false, false, false>), grid, block, 0, stream,
+                        a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
+                        M, F, K, grid_m, num_k_tiles, swizzle);
+                }
+            }
+            return;
+        } else if (!a_tiled && w_ff1.weight_tiled && !b_preswiz && !b_ilv) {
+            hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<false, true, false, false, false>), grid, block, 0, stream,
                 a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
                 M, F, K, grid_m, num_k_tiles, swizzle);
-        } else if (!a_tiled && w_ff1.weight_tiled) {
-            hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<false, true>), grid, block, 0, stream,
-                a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, num_k_tiles, swizzle);
-        } else if (a_tiled && !w_ff1.weight_tiled) {
-            hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<true, false>), grid, block, 0, stream,
-                a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, num_k_tiles, swizzle);
-        } else {
-            hipLaunchKernelGGL((vit3d_ff1_swiglu_128x64x64_kernel<false, false>), grid, block, 0, stream,
-                a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-                M, F, K, grid_m, num_k_tiles, swizzle);
+            return;
         }
-        return;
     }
 
     const int64_t total = static_cast<int64_t>(M) * F;
     const uint32_t blocks = static_cast<uint32_t>((total + 7) / 8);
     hipLaunchKernelGGL(vit3d_ff1_swiglu_fallback_kernel, dim3(blocks), dim3(256), 0, stream,
         a_i8, w_ff1.qdata, a_scale_f32, w_ff1.scale, w_ff1.bias, out_mid_bf16,
-        M, F, K, a_tiled, w_ff1.weight_tiled);
+        M, F, K, a_tiled, w_ff1.weight_tiled, b_preswiz, b_ilv);
 }
 
 } // namespace r9700::video_vae::kernels
