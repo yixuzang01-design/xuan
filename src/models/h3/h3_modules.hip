@@ -612,6 +612,7 @@ void final_modulate_to_f32_kernel(
     const float rstd = rsqrtf(sq / static_cast<float>(hidden) + eps);
 
     for (int32_t c = tid; c < hidden; c += 256) {
+        #pragma clang fp contract(off)
         float v = __bfloat162float(x_row[c]);
         float wf = __bfloat162float(norm_w_bf16[c]);
         // Match FinalLayer._modulate exact BF16 intermediate ops before .to(torch.float32)
@@ -1257,6 +1258,7 @@ void final_modulate_linear_unpatchify_video_v2_bm64_kernel(
                 h3_bf16x8 out_v;
                 #pragma unroll
                 for (int32_t j = 0; j < 8; ++j) {
+                    #pragma clang fp contract(off)
                     const float v = __bfloat162float(x_p[j]);
                     const float wf = __bfloat162float(nw_p[j]);
                     const float sc = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(sc_p[j])));
@@ -1270,6 +1272,7 @@ void final_modulate_linear_unpatchify_video_v2_bm64_kernel(
                 h3_bf16x8 out_v = z8;
                 #pragma unroll
                 for (int32_t j = 0; j < 8; ++j) {
+                    #pragma clang fp contract(off)
                     const int32_t gk = kb + load_c + j;
                     if (gk < hidden) {
                         const float v = __bfloat162float(x_row[gk]);
@@ -1503,6 +1506,7 @@ void final_modulate_linear_unpack_audio_v2_bm64_kernel(
                 h3_bf16x8 out_v;
                 #pragma unroll
                 for (int32_t j = 0; j < 8; ++j) {
+                    #pragma clang fp contract(off)
                     const float v = __bfloat162float(x_p[j]);
                     const float wf = __bfloat162float(nw_p[j]);
                     const float sc = __bfloat162float(__float2bfloat16(1.0f + __bfloat162float(sc_p[j])));
@@ -1516,6 +1520,7 @@ void final_modulate_linear_unpack_audio_v2_bm64_kernel(
                 h3_bf16x8 out_v = z8;
                 #pragma unroll
                 for (int32_t j = 0; j < 8; ++j) {
+                    #pragma clang fp contract(off)
                     const int32_t gk = kb + load_c + j;
                     if (gk < hidden) {
                         const float v = __bfloat162float(x_row[gk]);
@@ -2235,6 +2240,7 @@ void final_modulate_linear_unpatchify_video_kernel(
     const float rstd = rsqrtf(sq / static_cast<float>(hidden) + eps);
 
     for (int32_t c = tid; c < hidden; c += 256) {
+        #pragma clang fp contract(off)
         const float v = __bfloat162float(x_row[c]);
         const float wf = __bfloat162float(norm_w_bf16[c]);
         const float norm_bf16 = __bfloat162float(__float2bfloat16((v * rstd) * wf));
@@ -2344,6 +2350,7 @@ void final_modulate_linear_unpatchify_video_large_kernel(
         const float* w_row = weight_f32 + static_cast<int64_t>(d_out) * hidden;
         float acc = 0.0f;
         for (int32_t c = lane; c < hidden; c += 32) {
+            #pragma clang fp contract(off)
             const float v = __bfloat162float(x_row[c]);
             const float wf = __bfloat162float(norm_w_bf16[c]);
             const float norm_bf16 = __bfloat162float(__float2bfloat16((v * rstd) * wf));
@@ -2419,6 +2426,7 @@ void final_modulate_linear_unpack_audio_kernel(
     const float rstd = rsqrtf(sq / static_cast<float>(hidden) + eps);
 
     for (int32_t c = tid; c < hidden; c += 256) {
+        #pragma clang fp contract(off)
         const float v = __bfloat162float(x_row[c]);
         const float wf = __bfloat162float(norm_w_bf16[c]);
         const float norm_bf16 = __bfloat162float(__float2bfloat16((v * rstd) * wf));
@@ -2495,6 +2503,7 @@ void final_modulate_linear_unpack_audio_large_kernel(
         const float* w_row = weight_f32 + static_cast<int64_t>(d_out) * hidden;
         float acc = 0.0f;
         for (int32_t c = lane; c < hidden; c += 32) {
+            #pragma clang fp contract(off)
             const float v = __bfloat162float(x_row[c]);
             const float wf = __bfloat162float(norm_w_bf16[c]);
             const float norm_bf16 = __bfloat162float(__float2bfloat16((v * rstd) * wf));

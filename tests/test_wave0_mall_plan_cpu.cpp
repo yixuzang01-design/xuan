@@ -21,11 +21,13 @@ void require(bool cond, const char* msg) {
 
 int main() {
     H3Config cfg{};
-    cfg.hidden_size = 3072;
-    cfg.num_heads   = 24;
+    cfg.hidden_size = 5376;
+    cfg.num_heads   = 56;
     cfg.head_dim    = 128;
-    cfg.ffn_size    = 12288;
-    cfg.rot_dim     = 128;
+    cfg.ffn_size    = 14336;
+    cfg.rot_dim     = 96;
+    cfg.adaln_in_dim = 2688;
+    cfg.adaln_out_features = 96768;
     cfg.num_layers  = 50;
 
     constexpr size_t kMiB = 1024ull * 1024ull;

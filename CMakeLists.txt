@@ -226,6 +226,8 @@ r9700_add_hip_executable(bench_fused_ops
     src/kernels/convrot_quant.hip
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
+    src/kernels/attn_dense_wmma.hip
+    src/kernels/attn_spark_wmma.hip
     benches/bench_fused_ops.hip
 )
 

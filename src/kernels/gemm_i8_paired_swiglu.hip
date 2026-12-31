@@ -1012,7 +1012,7 @@ void launch_gemm_i8_paired_swiglu_bf16(
         swizzle.fd_gm = FastDivmod::make(static_cast<uint32_t>(group_m));
         swizzle.fd_tail_gm = FastDivmod::make(static_cast<uint32_t>(tail_group_m));
         swizzle.group_m = static_cast<uint32_t>(group_m);
-        // W0-A: Lower N-strip threshold from 24576 to 12288 on F (so H3 F=14336 enables 4-wide N-strips)
+        // W0-A: Lower N-strip threshold from 24576 to 12288 on F (so F=14336 enables 4-wide N-strips)
         swizzle.n_full_strips = (F >= 12288 && grid_n >= 4) ? (static_cast<uint32_t>(grid_n) & ~3u) : 0u;
 
         auto launch_wmma = [&]<bool ILV, bool NT>() {

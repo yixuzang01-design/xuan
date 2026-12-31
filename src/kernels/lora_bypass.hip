@@ -357,7 +357,7 @@ void lora_inv_rms_kernel(
 // Stage 1: tmp[M, R] = (input(x)[M, K] @ A[R, K]^T) * scale[R]
 // Mode 0: plain BF16 input (with in_stride)
 // Mode 1: SwiGLU input: silu(x[m, k]) * x[m, K + k] (with in_stride)
-// Mode 2: RMSNorm + Segmented AdaLN Mod input
+// Mode 2: RMSNorm + Segmented Modulation input
 // Grid: ((R + 31) / 32, (M + 63) / 64, 1), Block: 256 (8 Wave32 = 4 M-waves x 2 R-waves).
 template <int MODE>
 __global__ __launch_bounds__(256)
