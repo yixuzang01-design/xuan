@@ -1296,12 +1296,13 @@ int execute_multi_segment_decode(
         audio_pcm_ptr = &audio_pcm;
     }
 
-    // 4. Open VideoVAE + StreamingMp4Muxer session if hook is provided.
+    // 4. Open single shared VideoVAE + StreamingMp4Muxer Stage D session (zero per-chunk teardown/re-stage).
+    const int32_t eff_max_chunk = std::min(chunk_limit, std::max<int32_t>(1, total_vid_t));
     bool session_open = false;
     if (hooks.begin_session) {
         if (!hooks.begin_session(
                 req, vid_c, vid_h, vid_w, total_vid_t, total_pixel_frames, fps,
-                chunk_limit, audio_pcm_ptr, &err))
+                eff_max_chunk, audio_pcm_ptr, &err))
         {
             if (hooks.abort_session) hooks.abort_session();
             return finish_with(1, err.empty() ? "multi_decode: begin_session failed" : err);
@@ -1313,7 +1314,9 @@ int execute_multi_segment_decode(
     const size_t hw = static_cast<size_t>(vid_h) * static_cast<size_t>(vid_w);
     const size_t total_vt = static_cast<size_t>(total_vid_t);
     std::vector<float> chunk_buf;
-    chunk_buf.reserve(static_cast<size_t>(vid_c) * static_cast<size_t>(chunk_limit) * hw);
+    if (total_vid_t > eff_max_chunk) {
+        chunk_buf.reserve(static_cast<size_t>(vid_c) * static_cast<size_t>(eff_max_chunk) * hw);
+    }
 
     int32_t covered_t = 0;
     int32_t emitted_px = 0;
@@ -1339,17 +1342,24 @@ int execute_multi_segment_decode(
         const int32_t chunk_t = t_end - t_start;
         const bool is_last = (t_end >= total_vid_t);
 
-        // Pack contiguous [C_v, chunk_t, H_lat, W_lat] slice for VideoVAE GPU chunk decode.
-        chunk_buf.resize(static_cast<size_t>(vid_c) * static_cast<size_t>(chunk_t) * hw);
-        for (int32_t c = 0; c < vid_c; ++c) {
-            const float* src_c = stitched_video.data() +
-                                 (static_cast<size_t>(c) * total_vt + static_cast<size_t>(t_start)) * hw;
-            float* dst_c = chunk_buf.data() + static_cast<size_t>(c) * static_cast<size_t>(chunk_t) * hw;
-            std::memcpy(dst_c, src_c, static_cast<size_t>(chunk_t) * hw * sizeof(float));
+        // Pack contiguous [C_v, chunk_t, H_lat, W_lat] slice for VideoVAE GPU chunk decode
+        // (zero-copy pass-through when a single chunk covers the entire stitched timeline).
+        const float* chunk_ptr = nullptr;
+        if (t_start == 0 && t_end == total_vid_t) {
+            chunk_ptr = stitched_video.data();
+        } else {
+            chunk_buf.resize(static_cast<size_t>(vid_c) * static_cast<size_t>(chunk_t) * hw);
+            for (int32_t c = 0; c < vid_c; ++c) {
+                const float* src_c = stitched_video.data() +
+                                     (static_cast<size_t>(c) * total_vt + static_cast<size_t>(t_start)) * hw;
+                float* dst_c = chunk_buf.data() + static_cast<size_t>(c) * static_cast<size_t>(chunk_t) * hw;
+                std::memcpy(dst_c, src_c, static_cast<size_t>(chunk_t) * hw * sizeof(float));
+            }
+            chunk_ptr = chunk_buf.data();
         }
 
         MultiDecodeVideoChunk chunk{};
-        chunk.video_cthw_f32 = chunk_buf.data();
+        chunk.video_cthw_f32 = chunk_ptr;
         chunk.channels = vid_c;
         chunk.chunk_t = chunk_t;
         chunk.height = vid_h;
@@ -1379,9 +1389,11 @@ int execute_multi_segment_decode(
             " != expected " + std::to_string(total_pixel_frames));
     }
 
-    // 6. Finalize MP4 muxer & VMM release.
+    // 6. Finalize single shared Stage D MP4 muxer & VMM release.
     if (hooks.finish_session) {
-        if (!hooks.finish_session(&err)) {
+        const bool ok = hooks.finish_session(&err);
+        session_open = false;
+        if (!ok) {
             if (hooks.abort_session) hooks.abort_session();
             return finish_with(1, err.empty() ? "multi_decode: finish_session failed" : err);
         }

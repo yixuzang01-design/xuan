@@ -688,6 +688,9 @@ bool execute_parity_pipeline_plan(
     const size_t a_numel = numel_4d(val.audio_latent_shape);
     const bool from_latent = !plan.request.from_latent_path.empty();
 
+    const float* b1_d_video_latent = nullptr;
+    const float* final_d_video_latent = nullptr;
+
     if (from_latent) {
         if (!plan.is_twopass || !val.twopass_plan.has_value()) {
             set_err(err, "--from-latent requires a two-pass execution plan (Stage C -> B2 -> D)");
@@ -806,10 +809,16 @@ bool execute_parity_pipeline_plan(
                 &out_result.stage_a, use_reinject_b1 ? &reinject_b1 : nullptr, nullptr, b1_v_numel, b1_audio_init, a_numel};
             DitPassResult b1_res{};
             if (!hooks.run_dit_pass(plan, b1_ctx, b1_res, err)) return false;
-            if (b1_res.video_latent.size() != b1_v_numel || b1_res.audio_latent.size() != a_numel) {
+            const bool b1_has_dev = (b1_res.device_relay_valid && b1_res.d_video_latent != nullptr);
+            const bool b1_need_host = !plan.request.save_latent_path.empty() || !b1_has_dev;
+            if ((b1_need_host && b1_res.video_latent.size() != b1_v_numel) ||
+                (!b1_res.video_latent.empty() && b1_res.video_latent.size() != b1_v_numel) ||
+                b1_res.audio_latent.size() != a_numel) {
                 set_err(err, "Stage B1 output latent size mismatch");
                 return false;
             }
+            b1_d_video_latent = b1_has_dev ? b1_res.d_video_latent : nullptr;
+            final_d_video_latent = b1_d_video_latent;
             out_result.b1_video_latent = std::move(b1_res.video_latent);
             out_result.b1_audio_latent = std::move(b1_res.audio_latent);
             out_result.b1_model_evals = b1_res.model_evals;
@@ -844,8 +853,15 @@ bool execute_parity_pipeline_plan(
         {
             StageVmmScopeGuard vmm_guard{2, hooks, out_result};
             const auto t0 = std::chrono::steady_clock::now();
-            Upscale3DInvokeContext c_ctx{tp.stage1_video_latent_shape, tp.stage2_video_latent_shape,
-                                         out_result.b1_video_latent.data(), b1_v_numel, plan.full_spec.twopass.upscaler_3d_path};
+            Upscale3DInvokeContext c_ctx{};
+            c_ctx.input_shape = tp.stage1_video_latent_shape;
+            c_ctx.target_shape = tp.stage2_video_latent_shape;
+            c_ctx.input_video_latent = out_result.b1_video_latent.empty() ? nullptr : out_result.b1_video_latent.data();
+            c_ctx.input_numel = b1_v_numel;
+            c_ctx.upscaler_path = plan.full_spec.twopass.upscaler_3d_path;
+            c_ctx.d_input_video_latent = b1_d_video_latent;
+            c_ctx.d_output_video_latent = nullptr;
+            c_ctx.use_device_relay = (b1_d_video_latent != nullptr);
             if (!hooks.run_upscaler_3d(plan, c_ctx, out_result.c_upscaled_video_latent, err)) return false;
             if (out_result.c_upscaled_video_latent.size() != b2_v_numel) {
                 set_err(err, "Stage C upscaled latent size mismatch");
@@ -902,10 +918,15 @@ bool execute_parity_pipeline_plan(
                 a_numel > 0 ? out_result.b1_audio_latent.data() : nullptr, a_numel};
             DitPassResult b2_res{};
             if (!hooks.run_dit_pass(plan, b2_ctx, b2_res, err)) return false;
-            if (b2_res.video_latent.size() != b2_v_numel || b2_res.audio_latent.size() != a_numel) {
+            const bool b2_has_dev = (b2_res.device_relay_valid && b2_res.d_video_latent != nullptr);
+            const bool b2_need_host = !plan.request.save_latent_path.empty() || !b2_has_dev;
+            if ((b2_need_host && b2_res.video_latent.size() != b2_v_numel) ||
+                (!b2_res.video_latent.empty() && b2_res.video_latent.size() != b2_v_numel) ||
+                b2_res.audio_latent.size() != a_numel) {
                 set_err(err, "Stage B2 output latent size mismatch");
                 return false;
             }
+            final_d_video_latent = b2_has_dev ? b2_res.d_video_latent : nullptr;
             if (a_numel > 0 && std::memcmp(b2_res.audio_latent.data(), out_result.b1_audio_latent.data(), a_numel * sizeof(float)) != 0) {
                 set_err(err, "Stage B2 violated lock_audio bit-exact invariance");
                 return false;
@@ -998,10 +1019,21 @@ bool execute_parity_pipeline_plan(
     if (plan.request.decode_enabled) {
         StageVmmScopeGuard vmm_guard{4, hooks, out_result};
         const auto t0 = std::chrono::steady_clock::now();
-        VaeMuxInvokeContext d_ctx{final_w, final_h, val.temporal.frame_count, plan.is_twopass || val.sample_cfg.lock_audio,
-                                  final_v_shape, val.audio_latent_shape, final_video->data(), final_video->size(),
-                                  a_numel > 0 ? final_audio->data() : nullptr, a_numel, plan.request.out_path,
-                                  plan.request.mux_rgb24};
+        VaeMuxInvokeContext d_ctx{};
+        d_ctx.width = final_w;
+        d_ctx.height = final_h;
+        d_ctx.frame_count = val.temporal.frame_count;
+        d_ctx.audio_locked_from_b1 = plan.is_twopass || val.sample_cfg.lock_audio;
+        d_ctx.video_shape = final_v_shape;
+        d_ctx.audio_shape = val.audio_latent_shape;
+        d_ctx.video_latent = (final_video && !final_video->empty()) ? final_video->data() : nullptr;
+        d_ctx.video_numel = (final_video && !final_video->empty()) ? final_video->size() : numel_5d(final_v_shape);
+        d_ctx.audio_latent = (a_numel > 0 && final_audio && !final_audio->empty()) ? final_audio->data() : nullptr;
+        d_ctx.audio_numel = a_numel;
+        d_ctx.out_path = plan.request.out_path;
+        d_ctx.mux_rgb24 = plan.request.mux_rgb24;
+        d_ctx.d_video_latent = final_d_video_latent;
+        d_ctx.use_device_relay = (final_d_video_latent != nullptr);
         if (!hooks.run_vae_mux(plan, d_ctx, err)) return false;
         out_result.muxed_output_path = plan.request.out_path;
         const double dt_d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

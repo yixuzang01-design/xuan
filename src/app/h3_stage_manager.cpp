@@ -2,8 +2,14 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 
 namespace r9700::app {
@@ -361,7 +367,10 @@ std::string H3StageManager::status_json() const {
         << "\"max_post_free_leak_mib\":" << policy_.max_post_free_leak_mib << ","
         << "\"allow_dit_image_residency\":" << (policy_.allow_dit_image_residency ? "true" : "false") << ","
         << "\"allow_dit_video_residency\":" << (policy_.allow_dit_video_residency ? "true" : "false") << ","
-        << "\"cond_lru_capacity\":" << policy_.cond_lru_capacity
+        << "\"cond_lru_capacity\":" << policy_.cond_lru_capacity << ","
+        << "\"standby_pagecache_cap_bytes\":" << policy_.standby_pagecache_cap_bytes << ","
+        << "\"min_non_cache_headroom_bytes\":" << policy_.min_non_cache_headroom_bytes << ","
+        << "\"psi_evict_threshold_avg10\":" << policy_.psi_evict_threshold_avg10
         << "},"
         << "\"last_transition\":{"
         << "\"from_stage\":\"" << to_string(last_transition_.from_stage) << "\","
@@ -376,6 +385,194 @@ std::string H3StageManager::status_json() const {
         << "\"transition_ms\":" << last_transition_.transition_ms
         << "}}";
     return oss.str();
+}
+
+namespace {
+
+bool parse_meminfo_kb_field(const std::string& line, const char* prefix, uint64_t& out_bytes) noexcept {
+    const size_t plen = std::strlen(prefix);
+    if (line.size() <= plen || line.compare(0, plen, prefix) != 0) {
+        return false;
+    }
+    const char* p = line.c_str() + plen;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    char* endp = nullptr;
+    const unsigned long long val_kb = std::strtoull(p, &endp, 10);
+    if (endp == p) {
+        return false;
+    }
+    out_bytes = static_cast<uint64_t>(val_kb) * 1024ULL;
+    return true;
+}
+
+bool fadvise_dontneed_file(const std::string& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    (void)::close(fd);
+    return true;
+}
+
+} // namespace
+
+HostMemoryGuardSnapshot H3StageManager::probe_host_memory_guard() noexcept {
+    HostMemoryGuardSnapshot snap{};
+    try {
+        uint64_t shmem_bytes = 0;
+        uint64_t sunreclaim_bytes = 0;
+        uint64_t page_tables_bytes = 0;
+        uint64_t kernel_stack_bytes = 0;
+        uint64_t swap_total_bytes = 0;
+        uint64_t swap_free_bytes = 0;
+        bool has_anon_pages = false;
+
+        std::ifstream meminfo("/proc/meminfo");
+        if (meminfo.is_open()) {
+            std::string line;
+            while (std::getline(meminfo, line)) {
+                if (parse_meminfo_kb_field(line, "MemTotal:", snap.mem_total_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "MemFree:", snap.mem_free_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "Buffers:", snap.buffers_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "Cached:", snap.cached_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "AnonPages:", snap.anon_pages_bytes)) {
+                    has_anon_pages = true;
+                    continue;
+                }
+                if (parse_meminfo_kb_field(line, "Shmem:", shmem_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "SUnreclaim:", sunreclaim_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "PageTables:", page_tables_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "KernelStack:", kernel_stack_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "SwapTotal:", swap_total_bytes)) continue;
+                if (parse_meminfo_kb_field(line, "SwapFree:", swap_free_bytes)) continue;
+            }
+        }
+
+        if (swap_total_bytes > swap_free_bytes) {
+            snap.swap_used_bytes = swap_total_bytes - swap_free_bytes;
+        } else {
+            snap.swap_used_bytes = 0;
+        }
+
+        // Red-Team Ban #19: NEVER treat Linux MemAvailable as non-cache headroom.
+        // Compute true non-cache headroom from MemTotal - (AnonPages + Shmem + SUnreclaim + PageTables + KernelStack).
+        if (snap.mem_total_bytes > 0) {
+            if (has_anon_pages) {
+                uint64_t non_cache_used = snap.anon_pages_bytes;
+                auto add_sat = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+                    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+                };
+                non_cache_used = add_sat(non_cache_used, shmem_bytes);
+                non_cache_used = add_sat(non_cache_used, sunreclaim_bytes);
+                non_cache_used = add_sat(non_cache_used, page_tables_bytes);
+                non_cache_used = add_sat(non_cache_used, kernel_stack_bytes);
+                snap.non_cache_free_bytes =
+                    (snap.mem_total_bytes > non_cache_used) ? (snap.mem_total_bytes - non_cache_used) : 0ULL;
+            } else {
+                snap.non_cache_free_bytes = snap.mem_free_bytes;
+            }
+            snap.valid = true;
+        }
+
+        // Parse /proc/pressure/memory for "some avg10=<val>"
+        std::ifstream psi("/proc/pressure/memory");
+        if (psi.is_open()) {
+            std::string line;
+            while (std::getline(psi, line)) {
+                if (line.compare(0, 4, "some") == 0) {
+                    const size_t pos = line.find("avg10=");
+                    if (pos != std::string::npos) {
+                        const char* p = line.c_str() + pos + 6;
+                        char* endp = nullptr;
+                        const double val = std::strtod(p, &endp);
+                        if (endp != p && val >= 0.0) {
+                            snap.psi_some_avg10 = val;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+    } catch (...) {
+        snap.valid = false;
+    }
+    return snap;
+}
+
+bool H3StageManager::should_evict_standby_pagecache(const HostMemoryGuardSnapshot& snap) const noexcept {
+    try {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!snap.valid) {
+            return true;
+        }
+        if (snap.swap_used_bytes > 0) {
+            return true;
+        }
+        if (snap.psi_some_avg10 > policy_.psi_evict_threshold_avg10) {
+            return true;
+        }
+        if (snap.non_cache_free_bytes < policy_.min_non_cache_headroom_bytes) {
+            return true;
+        }
+        return false;
+    } catch (...) {
+        return true;
+    }
+}
+
+bool H3StageManager::advise_standby_backbone_policy(
+    const std::string& active_model_path,
+    const std::string& standby_model_path,
+    uint64_t standby_file_bytes,
+    std::string* action_out) const
+{
+    // Always evict active backbone pagecache once its weights are resident in VRAM.
+    if (!active_model_path.empty()) {
+        (void)fadvise_dontneed_file(active_model_path);
+    }
+
+    uint64_t standby_cap_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        standby_cap_bytes = policy_.standby_pagecache_cap_bytes;
+    }
+
+    if (standby_model_path.empty() || standby_model_path == active_model_path) {
+        if (action_out) {
+            *action_out = "evict_active_only";
+        }
+        return true;
+    }
+
+    uint64_t eff_standby_bytes = standby_file_bytes;
+    if (eff_standby_bytes == 0) {
+        struct stat st{};
+        if (::stat(standby_model_path.c_str(), &st) == 0 && st.st_size > 0) {
+            eff_standby_bytes = static_cast<uint64_t>(st.st_size);
+        }
+    }
+
+    const HostMemoryGuardSnapshot snap = probe_host_memory_guard();
+    const bool exceeds_cap = (eff_standby_bytes > standby_cap_bytes);
+    const bool must_evict = exceeds_cap || should_evict_standby_pagecache(snap);
+
+    if (must_evict) {
+        (void)fadvise_dontneed_file(standby_model_path);
+        if (action_out) {
+            *action_out = "evict_active_and_standby";
+        }
+    } else {
+        if (action_out) {
+            *action_out = "evict_active_keep_standby";
+        }
+    }
+    return true;
 }
 
 } // namespace r9700::app
