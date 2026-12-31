@@ -540,6 +540,75 @@ H3ControlNetBlockPacketLayout H3ControlNetGpu::compute_block_packet_layout(
     return l;
 }
 
+H3ControlNetResidencyPlan H3ControlNetGpu::plan_safe_residency(
+    int32_t seq_len,
+    int32_t num_blocks,
+    size_t block_packet_bytes,
+    size_t current_used_vram_bytes,
+    size_t expected_branch_vram_bytes,
+    size_t hard_ceiling_bytes) noexcept
+{
+    H3ControlNetResidencyPlan plan{};
+    if (num_blocks <= 0 || block_packet_bytes == 0) {
+        return plan;
+    }
+
+    const size_t aligned_pkt = align256(block_packet_bytes);
+    const size_t base_vram = current_used_vram_bytes + expected_branch_vram_bytes;
+    const size_t avail_budget = (hard_ceiling_bytes > base_vram)
+        ? (hard_ceiling_bytes - base_vram)
+        : 0ULL;
+
+    // Red-Team Ban #20: 3-tier strict residency boundaries under 29.00 GiB (29,696 MiB) ceiling.
+    //   Tier 1 (S <= 84,000 / 124f):   K_res <= 10 (full residency -> 0 B Pinned)
+    //   Tier 2 (84k < S <= 160k / 243f): hard lock K_res <= 1 (1 resident + 2 streaming slots)
+    //   Tier 3 (S > 160,000 / 362f):   hard lock K_res == 0 (pure 2-slot + crop_active_stream=true)
+    if (seq_len > 160000) {
+        plan.k_resident_blocks = 0;
+        plan.streaming_slots = 2;
+        plan.crop_active_stream = true;
+        plan.estimated_vram_bytes = base_vram + 2ULL * aligned_pkt + 4096ULL;
+        return plan;
+    }
+
+    const int32_t tier_max_k = (seq_len > 84000)
+        ? std::min<int32_t>(num_blocks, 1)
+        : std::min<int32_t>(num_blocks, 10);
+
+    // Check full residency first when tier allows all blocks to stay resident (0 streaming slots, 0 B Pinned).
+    if (tier_max_k >= num_blocks) {
+        const size_t full_bytes = static_cast<size_t>(num_blocks) * aligned_pkt + 4096ULL;
+        if (full_bytes <= avail_budget) {
+            plan.k_resident_blocks = num_blocks;
+            plan.streaming_slots = 0;
+            plan.crop_active_stream = false;
+            plan.estimated_vram_bytes = base_vram + full_bytes;
+            return plan;
+        }
+    }
+
+    // Hybrid residency: K_res resident blocks + 2 streaming slots (or 1 if only 1 block streams).
+    const int32_t max_hybrid_k = std::min<int32_t>(tier_max_k, num_blocks - 1);
+    for (int32_t k = max_hybrid_k; k >= 1; --k) {
+        const int32_t slots = ((num_blocks - k) == 1) ? 1 : 2;
+        const size_t need_bytes = static_cast<size_t>(k + slots) * aligned_pkt + 4096ULL;
+        if (need_bytes <= avail_budget) {
+            plan.k_resident_blocks = k;
+            plan.streaming_slots = slots;
+            plan.crop_active_stream = false;
+            plan.estimated_vram_bytes = base_vram + need_bytes;
+            return plan;
+        }
+    }
+
+    // Pure 2-slot streaming fallback.
+    plan.k_resident_blocks = 0;
+    plan.streaming_slots = std::min<int32_t>(num_blocks, 2);
+    plan.crop_active_stream = false;
+    plan.estimated_vram_bytes = base_vram + static_cast<size_t>(plan.streaming_slots) * aligned_pkt + 4096ULL;
+    return plan;
+}
+
 void H3ControlNetGpu::release() noexcept {
     if (last_compute_stream_ != nullptr) {
         (void)hipStreamSynchronize(last_compute_stream_);
@@ -668,6 +737,7 @@ void H3ControlNetGpu::release() noexcept {
     enabled_ = false;
     embed_ready_ = false;
     resident_blocks_mode_ = false;
+    k_resident_blocks_ = 0;
     pinned_blocks_mode_ = false;
     fc1_interleaved_ = false;
     block0_preloaded_ = false;
@@ -1171,13 +1241,12 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     stats_.resident_weight_bytes = resident_arena_.used();
 
     // -------------------------------------------------------------------------
-    // 3. Red-team VRAM guardrail: adaptive 10-block INT8 VRAM residency (~3.95 GiB)
-    //    vs automatic 2-slot INT8 streaming fallback (~790 MiB VRAM).
-    //    Respects force_streaming_slots (1088p Stage B2 ALWAYS uses 2-slot stream)
-    //    and expected_branch_vram_bytes so global peak stays strictly < 30 GiB.
+    // 3. Red-team VRAM guardrail (Ban #20): 3-tier safe residency under 29.00 GiB.
+    //    - S <= 84k (124f):      K_res <= 10 (full resident => 0 B Pinned)
+    //    - 84k < S <= 160k (243f): K_res <= 1 (1 resident + 2 streaming slots)
+    //    - S > 160k (362f):      K_res == 0 (pure 2-slot + crop_active_stream)
     // -------------------------------------------------------------------------
-    const size_t full_10_cap = static_cast<size_t>(num_blocks_) * align256(block_layout_.total_bytes) + 4096ULL;
-    const size_t two_slot_cap = 2ULL * align256(block_layout_.total_bytes) + 4096ULL;
+    const size_t aligned_pkt = align256(block_layout_.total_bytes);
 
     size_t vram_free = 0;
     size_t vram_total = 0;
@@ -1185,19 +1254,52 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     // Safety headroom covers post-load allocations: init_control_embed + init_branch + safety margin.
     // (DiT weight_arena, lora_bypass_arena, and act_arena are already reflected in steady_used.)
     constexpr size_t kSafetyHeadroomBytes = (1ULL << 30) + (256ULL << 20); // 1.25 GiB floor
-    constexpr size_t kGlobalPeakCeiling   = (28ULL << 30) + (512ULL << 20); // 28.5 GiB guardrail (< 30 GiB R9700)
+    constexpr size_t kGlobalPeakCeiling   = 29696ULL * 1024ULL * 1024ULL;  // 29.00 GiB hard ceiling (Ban #20)
     const size_t effective_headroom =
         std::max<size_t>(kSafetyHeadroomBytes, expected_branch_vram_bytes + (512ULL << 20));
     const size_t used_now = (got_vram && vram_total >= vram_free) ? (vram_total - vram_free) : 0ULL;
     const size_t transient_qscratch = qscratch.dev_arena.capacity();
     const size_t steady_used = (used_now > transient_qscratch) ? (used_now - transient_qscratch) : 0ULL;
+
+    // Estimate sequence tier from caller hints (expected_branch_vram_bytes & force_streaming_slots).
+    int32_t est_seq_len = 84000;
+    if (expected_branch_vram_bytes > 0) {
+        const size_t row_bytes = static_cast<size_t>(std::max<int32_t>(hidden_, 1)) * sizeof(__hip_bfloat16);
+        const size_t stream_est_b = (expected_branch_vram_bytes > (256ULL << 20))
+            ? (expected_branch_vram_bytes - (256ULL << 20))
+            : expected_branch_vram_bytes;
+        const size_t est_rows = stream_est_b / std::max<size_t>(row_bytes, 1ULL);
+        if (est_rows > 160000ULL) {
+            est_seq_len = 160001;
+        } else if (est_rows > 84000ULL) {
+            est_seq_len = 120000;
+        }
+    }
+    if (force_streaming_slots && est_seq_len <= 84000) {
+        est_seq_len = 120000;
+    }
+
+    H3ControlNetResidencyPlan res_plan = got_vram
+        ? plan_safe_residency(
+              est_seq_len, num_blocks_, block_layout_.total_bytes,
+              steady_used, effective_headroom, kGlobalPeakCeiling)
+        : H3ControlNetResidencyPlan{0, 2, false, 0};
+    if (force_streaming_slots && res_plan.k_resident_blocks >= num_blocks_) {
+        res_plan = plan_safe_residency(
+            std::max<int32_t>(est_seq_len, 120000), num_blocks_, block_layout_.total_bytes,
+            steady_used, effective_headroom, kGlobalPeakCeiling);
+    }
     const bool allow_full_resident =
         !force_streaming_slots &&
         got_vram &&
-        (vram_free >= full_10_cap + effective_headroom) &&
-        ((steady_used + full_10_cap + effective_headroom) <= kGlobalPeakCeiling);
+        (res_plan.k_resident_blocks == num_blocks_) &&
+        (res_plan.streaming_slots == 0) &&
+        (vram_free >= static_cast<size_t>(num_blocks_) * aligned_pkt + 4096ULL + effective_headroom);
+
+    const size_t full_10_cap = static_cast<size_t>(num_blocks_) * aligned_pkt + 4096ULL;
 
     resident_blocks_mode_ = false;
+    k_resident_blocks_ = 0;
     pinned_blocks_mode_ = false;
     stats_.convrot_i8_mode = true;
 
@@ -1224,6 +1326,7 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         }
         qscratch.release();
         resident_blocks_mode_ = true;
+        k_resident_blocks_ = num_blocks_;
         block0_preloaded_ = true;
         stats_.resident_blocks_mode = true;
         stats_.pinned_blocks_mode = false;
@@ -1231,9 +1334,15 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         stats_.quant_vram_bytes = slot_arena_.used();
         stats_.pinned_host_bytes = 0;
     } else {
-        // Automatic 2-slot INT8 streaming fallback (~790 MiB VRAM).
+        // Hybrid (K_res resident + 2 streaming slots) OR pure 2-slot INT8 streaming fallback.
         slot_arena_.release();
         d_resident_blocks_.clear();
+
+        const int32_t target_k_res = (got_vram && res_plan.k_resident_blocks > 0 && res_plan.k_resident_blocks < num_blocks_)
+            ? res_plan.k_resident_blocks
+            : 0;
+        const size_t hybrid_cap = static_cast<size_t>(target_k_res + 2) * aligned_pkt + 4096ULL;
+        const size_t two_slot_cap = 2ULL * aligned_pkt + 4096ULL;
 
         const size_t total_host_bytes = static_cast<size_t>(num_blocks_) * block_layout_.total_bytes;
         const size_t mem_avail = query_host_mem_available_bytes();
@@ -1289,7 +1398,7 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         }
 
         if (!pinned_blocks_mode_ || pinned_cache_hit) {
-            // Free qscratch (441 MiB) BEFORE allocating slot_arena_ (790 MiB) when no block quantization needed.
+            // Free qscratch (441 MiB) BEFORE allocating slot_arena_ when no block quantization needed.
             if (hipStreamSynchronize(compute_stream) != hipSuccess) {
                 set_err(err, "hipStreamSynchronize failed before ControlNet slot allocation");
                 release();
@@ -1298,10 +1407,30 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
             qscratch.release();
         }
 
-        if (!slot_arena_.init(two_slot_cap)) {
-            set_err(err, "Failed allocating 2-slot ControlNet INT8 device arena (~790 MiB)");
-            release();
-            return false;
+        int32_t actual_k_res = 0;
+        if (target_k_res > 0 && slot_arena_.init(hybrid_cap)) {
+            actual_k_res = target_k_res;
+        } else {
+            slot_arena_.release();
+            if (!slot_arena_.init(two_slot_cap)) {
+                set_err(err, "Failed allocating 2-slot ControlNet INT8 device arena (~790 MiB)");
+                release();
+                return false;
+            }
+            actual_k_res = 0;
+        }
+        k_resident_blocks_ = actual_k_res;
+        if (actual_k_res > 0) {
+            d_resident_blocks_.assign(static_cast<size_t>(actual_k_res), nullptr);
+            for (int32_t k = 0; k < actual_k_res; ++k) {
+                d_resident_blocks_[static_cast<size_t>(k)] =
+                    static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
+                if (!d_resident_blocks_[static_cast<size_t>(k)]) {
+                    set_err(err, "ControlNet hybrid resident block arena alloc failed");
+                    release();
+                    return false;
+                }
+            }
         }
         d_slot_[0] = static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
         d_slot_[1] = static_cast<uint8_t*>(slot_arena_.alloc(block_layout_.total_bytes, 256));
@@ -1314,17 +1443,32 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
         stats_.quant_vram_bytes = slot_arena_.used();
 
         if (pinned_blocks_mode_) {
-            if (!pinned_cache_hit) {
+            if (pinned_cache_hit) {
+                for (int32_t k = 0; k < actual_k_res; ++k) {
+                    if (hipMemcpyAsync(d_resident_blocks_[static_cast<size_t>(k)], pinned_block_ptr(k),
+                                       block_layout_.total_bytes, hipMemcpyHostToDevice, compute_stream) != hipSuccess) {
+                        set_err(err, "H2D copy failed populating hybrid resident ControlNet block " + std::to_string(k));
+                        release();
+                        return false;
+                    }
+                }
+                if (actual_k_res > 0 && hipStreamSynchronize(compute_stream) != hipSuccess) {
+                    set_err(err, "hipStreamSynchronize failed after hybrid resident ControlNet H2D");
+                    release();
+                    return false;
+                }
+            } else {
                 for (int32_t k = 0; k < num_blocks_; ++k) {
+                    uint8_t* dst_dev = (k < actual_k_res) ? d_resident_blocks_[static_cast<size_t>(k)] : d_slot_[0];
                     if (!quantize_block_to_gpu_packet(
                             st, k, hidden_, inner_, ffn_, schema_.fc1_swiglu_swapped,
                             fc1_interleaved_, block_layout_, qscratch.stage, qscratch.d_bf16, qscratch.d_q_rm,
-                            d_slot_[0], compute_stream, err)) {
+                            dst_dev, compute_stream, err)) {
                         release();
                         return false;
                     }
                     uint8_t* dst_pkt = h_blocks_pinned_ + static_cast<size_t>(k) * block_layout_.total_bytes;
-                    if (hipMemcpyAsync(dst_pkt, d_slot_[0], block_layout_.total_bytes,
+                    if (hipMemcpyAsync(dst_pkt, dst_dev, block_layout_.total_bytes,
                                        hipMemcpyDeviceToHost, compute_stream) != hipSuccess ||
                         hipStreamSynchronize(compute_stream) != hipSuccess) {
                         set_err(err, "D2H copy failed staging INT8 ControlNet block " + std::to_string(k));
@@ -1342,6 +1486,22 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
                 set_err(err, "Failed initializing ControlNet INT8 fallback staging buffer");
                 release();
                 return false;
+            }
+            if (actual_k_res > 0) {
+                for (int32_t k = 0; k < actual_k_res; ++k) {
+                    if (!stage_block_to_slot_fallback(k, 0, compute_stream, err) ||
+                        hipMemcpyAsync(d_resident_blocks_[static_cast<size_t>(k)], d_slot_[0],
+                                       block_layout_.total_bytes, hipMemcpyDeviceToDevice, compute_stream) != hipSuccess) {
+                        set_err(err, "Fallback hybrid resident quantization failed for block " + std::to_string(k));
+                        release();
+                        return false;
+                    }
+                }
+                if (hipStreamSynchronize(compute_stream) != hipSuccess) {
+                    set_err(err, "hipStreamSynchronize failed after fallback hybrid resident block staging");
+                    release();
+                    return false;
+                }
             }
             stats_.pinned_host_bytes = 2ULL * fallback_stage_.slot_capacity();
             stats_.pinned_blocks_mode = false;
@@ -1369,7 +1529,9 @@ bool H3ControlNetGpu::load_and_precompute_adaln(
     size_t post_vram_total = 0;
     const bool got_post_vram =
         (hipMemGetInfo(&post_vram_free, &post_vram_total) == hipSuccess && post_vram_total > 0);
-    const char* mode_str = resident_blocks_mode_ ? "10-block-INT8-resident" : "2-slot-INT8-stream";
+    const char* mode_str = resident_blocks_mode_
+        ? "10-block-INT8-resident"
+        : (k_resident_blocks_ > 0 ? "hybrid-res+2slot-INT8-stream" : "2-slot-INT8-stream");
     const char* host_str = resident_blocks_mode_
         ? "none"
         : (pinned_blocks_mode_ ? "pinned_host" : "chunked_stream");
@@ -1512,7 +1674,7 @@ bool H3ControlNetGpu::init_control_embed(
 
 bool H3ControlNetGpu::preload_block0(hipStream_t compute_stream, std::string* err) {
     if (!enabled_) return true;
-    if (resident_blocks_mode_) {
+    if (resident_blocks_mode_ || k_resident_blocks_ >= num_blocks_) {
         block0_preloaded_ = true;
         dma_forked_in_step_ = false;
         last_prefetched_slot_ = 0;
@@ -1521,15 +1683,16 @@ bool H3ControlNetGpu::preload_block0(hipStream_t compute_stream, std::string* er
     if (dma_forked_in_step_) {
         if (!join_dma_on_compute_stream(compute_stream, err)) return false;
     }
+    const int32_t first_stream_k = std::max<int32_t>(0, k_resident_blocks_);
     if (pinned_blocks_mode_) {
-        if (hipMemcpyAsync(d_slot_[0], pinned_block_ptr(0), block_layout_.total_bytes,
+        if (hipMemcpyAsync(d_slot_[0], pinned_block_ptr(first_stream_k), block_layout_.total_bytes,
                            hipMemcpyHostToDevice, ctrl_dma_stream_) != hipSuccess ||
             hipStreamSynchronize(ctrl_dma_stream_) != hipSuccess) {
-            set_err(err, "Failed preloading control_blocks[0] into slot[0]");
+            set_err(err, "Failed preloading first streaming ControlNet block into slot[0]");
             return false;
         }
     } else {
-        if (!stage_block_to_slot_fallback(0, 0, ctrl_dma_stream_, err) ||
+        if (!stage_block_to_slot_fallback(first_stream_k, 0, ctrl_dma_stream_, err) ||
             hipStreamSynchronize(ctrl_dma_stream_) != hipSuccess) {
             return false;
         }
@@ -2908,28 +3071,37 @@ bool H3ControlNetGpu::after_block(
         return false;
     }
 
-    const int slot = ctrl_idx & 1;
+    const bool block_is_resident = resident_blocks_mode_ || is_block_resident(ctrl_idx);
+    const int32_t first_stream_k = std::max<int32_t>(0, k_resident_blocks_);
+    const int32_t stream_count = std::max<int32_t>(0, num_blocks_ - first_stream_k);
+    const int32_t s_idx = block_is_resident ? 0 : (ctrl_idx - first_stream_k);
+    const int slot = s_idx & 1;
     const int next_slot = slot ^ 1;
-    const int32_t next_k = (ctrl_idx + 1) % num_blocks_;
-    // P1-5: When num_blocks_ is odd, the final block occupies slot 0; wrapping block 0 into
-    // next_slot (slot 1) would misalign the next step's ctrl_idx == 0 (which reads slot 0).
-    // Defer wrap-around block 0 reload into slot 0 until after slot_done_ev_[0] is recorded.
-    const bool odd_last_wrap = (num_blocks_ > 1) && (ctrl_idx == num_blocks_ - 1) && ((num_blocks_ & 1) != 0);
+    const int32_t next_s_idx = (stream_count > 0) ? ((s_idx + 1) % stream_count) : 0;
+    const int32_t next_k = first_stream_k + next_s_idx;
+    // P1-5: When stream_count is odd, the final streaming block occupies slot 0; wrapping
+    // first_stream_k into next_slot (slot 1) would misalign the next step's slot 0.
+    // Defer wrap-around reload of first_stream_k into slot 0 until after slot_done_ev_[0] is recorded.
+    const bool odd_last_wrap = !block_is_resident && (stream_count > 1) &&
+                               (s_idx == stream_count - 1) && ((stream_count & 1) != 0);
 
     StreamedBlockView bw{};
-    if (resident_blocks_mode_) {
-        // All 10 INT8 blocks are resident in VRAM: 0 DMA, 0 stream fork/join, 0 PCIe power draw.
+    if (block_is_resident) {
+        // Resident INT8 block in VRAM: 0 DMA, 0 stream fork/join, 0 PCIe power draw.
         bw = resident_block_view(ctrl_idx);
     } else {
         if (pinned_blocks_mode_) {
-            if (ctrl_idx > 0) {
+            // When dma_forked_in_step_ is false (first streaming block of step OR after segment-boundary
+            // join_dma_on_compute_stream), compute_stream is already synchronized with slot[slot].
+            const bool need_wait_ready = (s_idx > 0) && dma_forked_in_step_;
+            if (need_wait_ready) {
                 if (hipStreamWaitEvent(compute_stream, slot_ready_ev_[slot], 0) != hipSuccess) {
                     set_err(err, "hipStreamWaitEvent(slot_ready_ev_) failed");
                     return false;
                 }
             }
-            if (num_blocks_ > 1 && !odd_last_wrap) {
-                if (ctrl_idx == 0) {
+            if (stream_count > 1 && !odd_last_wrap) {
+                if (!dma_forked_in_step_ || s_idx == 0) {
                     if (hipEventRecord(dma_fork_ev_, compute_stream) != hipSuccess ||
                         hipStreamWaitEvent(ctrl_dma_stream_, dma_fork_ev_, 0) != hipSuccess) {
                         set_err(err, "Failed forking ctrl_dma_stream_ from compute_stream");
@@ -2951,12 +3123,12 @@ bool H3ControlNetGpu::after_block(
                 last_prefetched_slot_ = next_slot;
             }
         } else {
-            if (ctrl_idx > 0 || !block0_preloaded_) {
+            if (s_idx > 0 || !block0_preloaded_) {
                 if (!stage_block_to_slot_fallback(ctrl_idx, slot, compute_stream, err)) {
                     return false;
                 }
                 if (slot == 0) {
-                    block0_preloaded_ = (ctrl_idx == 0);
+                    block0_preloaded_ = (s_idx == 0);
                 }
             }
         }
@@ -3027,17 +3199,17 @@ bool H3ControlNetGpu::after_block(
         }
     }
 
-    if (!resident_blocks_mode_ && pinned_blocks_mode_) {
+    if (!block_is_resident && pinned_blocks_mode_) {
         if (hipEventRecord(slot_done_ev_[slot], compute_stream) != hipSuccess) {
             set_err(err, "hipEventRecord(slot_done_ev_) failed");
             return false;
         }
         if (odd_last_wrap) {
             if (hipStreamWaitEvent(ctrl_dma_stream_, slot_done_ev_[0], 0) != hipSuccess ||
-                hipMemcpyAsync(d_slot_[0], pinned_block_ptr(0), block_layout_.total_bytes,
+                hipMemcpyAsync(d_slot_[0], pinned_block_ptr(first_stream_k), block_layout_.total_bytes,
                                hipMemcpyHostToDevice, ctrl_dma_stream_) != hipSuccess ||
                 hipEventRecord(slot_ready_ev_[0], ctrl_dma_stream_) != hipSuccess) {
-                set_err(err, "Async ControlNet INT8 block 0 wrap-around reload failed");
+                set_err(err, "Async ControlNet INT8 first-stream block wrap-around reload failed");
                 return false;
             }
             dma_forked_in_step_ = true;
