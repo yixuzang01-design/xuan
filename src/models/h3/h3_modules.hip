@@ -32,6 +32,15 @@ __device__ __forceinline__ float wave32_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float wave32_max(float v) {
+    v = fmaxf(v, lane_xor1(v));
+    v = fmaxf(v, lane_xor2(v));
+    v = fmaxf(v, lane_xor4(v));
+    v = fmaxf(v, lane_xor8(v));
+    v = fmaxf(v, lane_xor16(v));
+    return v;
+}
+
 __device__ __forceinline__ void lds_barrier_gfx12() {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     asm volatile("s_wait_dscnt 0x0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory");
@@ -4454,6 +4463,205 @@ void compute_3d_laplacian_brick_priority(
     }
 }
 
+namespace {
+
+__global__
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+void compute_3d_laplacian_brick_energy_kernel(
+    const float* __restrict__ d_z_up_ncthw,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    int32_t h_tok,
+    int32_t w_tok,
+    int32_t ph,
+    int32_t pw,
+    const int32_t* __restrict__ d_perm_idx,
+    int32_t vid_seg_start,
+    int32_t vid_tokens,
+    int32_t total_nk,
+    float* __restrict__ d_out_brick_priority)
+{
+    const int32_t kb = static_cast<int32_t>(blockIdx.x);
+    if (kb >= total_nk) return;
+    const int32_t tid = static_cast<int32_t>(threadIdx.x); // 0..63
+    const int32_t wave_id = tid >> 5;                      // 0..1
+    const int32_t lane = tid & 31;
+    const int32_t p = kb * 64 + tid;
+
+    float tok_e = 0.0f;
+    int32_t valid = 0;
+    if (p >= vid_seg_start && p < vid_seg_start + vid_tokens) {
+        int32_t lin = p - vid_seg_start;
+        if (d_perm_idx != nullptr) {
+            const int32_t raw = d_perm_idx[p];
+            if (vid_seg_start > 0 && raw >= vid_seg_start && raw < vid_seg_start + vid_tokens) {
+                lin = raw - vid_seg_start;
+            } else {
+                lin = raw;
+            }
+        }
+        const int32_t hw_tok = h_tok * w_tok;
+        const int32_t grid_tokens = T * hw_tok;
+        if (lin >= 0 && lin < grid_tokens) {
+            const int32_t t = lin / hw_tok;
+            const int32_t rem = lin - t * hw_tok;
+            const int32_t ht = rem / w_tok;
+            const int32_t wt = rem - ht * w_tok;
+            const int32_t tm = (t > 0) ? (t - 1) : 0;
+            const int32_t tp = (t + 1 < T) ? (t + 1) : (T - 1);
+            const int64_t hw = static_cast<int64_t>(H) * W;
+            const int64_t thw = static_cast<int64_t>(T) * hw;
+            const float inv_c = 1.0f / static_cast<float>(C);
+
+            float patch_sum = 0.0f;
+            int32_t patch_cnt = 0;
+            for (int32_t dy = 0; dy < ph; ++dy) {
+                const int32_t y = (ht * ph + dy) % H;
+                const int32_t ym = (y > 0) ? (y - 1) : 0;
+                const int32_t yp = (y + 1 < H) ? (y + 1) : (H - 1);
+                for (int32_t dx = 0; dx < pw; ++dx) {
+                    const int32_t x = (wt * pw + dx) % W;
+                    const int32_t xm = (x > 0) ? (x - 1) : 0;
+                    const int32_t xp = (x + 1 < W) ? (x + 1) : (W - 1);
+                    const int64_t off_t = static_cast<int64_t>(t) * hw;
+                    const int64_t off_tm = static_cast<int64_t>(tm) * hw;
+                    const int64_t off_tp = static_cast<int64_t>(tp) * hw;
+                    const int64_t off_yx = static_cast<int64_t>(y) * W + x;
+                    const int64_t off_ymx = static_cast<int64_t>(ym) * W + x;
+                    const int64_t off_ypx = static_cast<int64_t>(yp) * W + x;
+                    const int64_t off_yxm = static_cast<int64_t>(y) * W + xm;
+                    const int64_t off_yxp = static_cast<int64_t>(y) * W + xp;
+                    float sq = 0.0f;
+                    for (int32_t c = 0; c < C; ++c) {
+                        const int64_t c_base = static_cast<int64_t>(c) * thw;
+                        const float z0 = d_z_up_ncthw[c_base + off_t + off_yx];
+                        const float lap =
+                            (d_z_up_ncthw[c_base + off_tm + off_yx] +
+                             d_z_up_ncthw[c_base + off_tp + off_yx] +
+                             d_z_up_ncthw[c_base + off_t + off_ymx] +
+                             d_z_up_ncthw[c_base + off_t + off_ypx] +
+                             d_z_up_ncthw[c_base + off_t + off_yxm] +
+                             d_z_up_ncthw[c_base + off_t + off_yxp]) -
+                            6.0f * z0;
+                        sq = fmaf(lap, lap, sq);
+                    }
+                    const float rms = sqrtf(fmaxf(sq * inv_c, 0.0f));
+                    if (isfinite(rms)) {
+                        patch_sum += rms;
+                        ++patch_cnt;
+                    }
+                }
+            }
+            if (patch_cnt > 0) {
+                tok_e = patch_sum / static_cast<float>(patch_cnt);
+                valid = 1;
+            }
+        }
+    }
+
+    __shared__ float s_sum[2];
+    __shared__ float s_cnt[2];
+    const float w_sum = wave32_sum(tok_e);
+    const float w_cnt = wave32_sum(static_cast<float>(valid));
+    if (lane == 0) {
+        s_sum[wave_id] = w_sum;
+        s_cnt[wave_id] = w_cnt;
+    }
+    lds_barrier_gfx12();
+    if (tid == 0) {
+        const float tot_sum = s_sum[0] + s_sum[1];
+        const float tot_cnt = s_cnt[0] + s_cnt[1];
+        float mean_e = (tot_cnt > 0.0f) ? (tot_sum / tot_cnt) : 0.0f;
+        if (!(mean_e > 0.0f) || !isfinite(mean_e)) mean_e = 0.0f;
+        d_out_brick_priority[kb] = mean_e;
+    }
+}
+
+__global__
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+void normalize_3d_laplacian_brick_priority_kernel(
+    float* __restrict__ d_out_brick_priority,
+    int32_t total_nk)
+{
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t wave_id = tid >> 5;
+    const int32_t lane = tid & 31;
+
+    float local_max = 0.0f;
+    for (int32_t kb = tid; kb < total_nk; kb += 256) {
+        const float v = d_out_brick_priority[kb];
+        if (isfinite(v) && v > local_max) local_max = v;
+    }
+    local_max = wave32_max(local_max);
+    __shared__ float s_max[8];
+    if (lane == 0) s_max[wave_id] = local_max;
+    lds_barrier_gfx12();
+    float wv = (lane < 8) ? s_max[lane] : 0.0f;
+    wv = fmaxf(wv, lane_xor1(wv));
+    wv = fmaxf(wv, lane_xor2(wv));
+    wv = fmaxf(wv, lane_xor4(wv));
+    const float global_max = __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, wv)));
+
+    if (global_max > 1e-12f) {
+        const float inv_max = 1.0f / global_max;
+        for (int32_t kb = tid; kb < total_nk; kb += 256) {
+            const float v = d_out_brick_priority[kb];
+            const float n = (isfinite(v) && v > 0.0f) ? fminf(v * inv_max, 1.0f) : 0.0f;
+            d_out_brick_priority[kb] = n;
+        }
+    } else {
+        for (int32_t kb = tid; kb < total_nk; kb += 256) {
+            d_out_brick_priority[kb] = 0.0f;
+        }
+    }
+}
+
+} // namespace
+
+void launch_compute_3d_laplacian_brick_priority(
+    const float* d_z_up_ncthw,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    const int32_t* d_perm_idx,
+    int32_t vid_seg_start,
+    int32_t vid_tokens,
+    int32_t total_nk,
+    float* d_out_brick_priority,
+    hipStream_t stream)
+{
+    if (!d_out_brick_priority || total_nk <= 0) return;
+    if (!d_z_up_ncthw || C <= 0 || T <= 0 || H <= 0 || W <= 0 || vid_tokens <= 0) {
+        (void)hipMemsetAsync(
+            d_out_brick_priority, 0, static_cast<size_t>(total_nk) * sizeof(float), stream);
+        return;
+    }
+
+    int32_t ph = 1;
+    int32_t pw = 1;
+    int32_t h_tok = H;
+    int32_t w_tok = W;
+    if (static_cast<int64_t>(T) * H * W != vid_tokens) {
+        const int32_t h2 = (H + 1) / 2;
+        const int32_t w2 = (W + 1) / 2;
+        if (static_cast<int64_t>(T) * h2 * w2 == vid_tokens) {
+            ph = 2;
+            pw = 2;
+            h_tok = h2;
+            w_tok = w2;
+        }
+    }
+
+    compute_3d_laplacian_brick_energy_kernel<<<static_cast<uint32_t>(total_nk), 64, 0, stream>>>(
+        d_z_up_ncthw, C, T, H, W, h_tok, w_tok, ph, pw,
+        d_perm_idx, vid_seg_start, vid_tokens, total_nk, d_out_brick_priority);
+    normalize_3d_laplacian_brick_priority_kernel<<<1, 256, 0, stream>>>(
+        d_out_brick_priority, total_nk);
+}
+
 void build_phase_aligned_4x4x4_cube_permutation(
     int32_t t_tok,
     int32_t h_tok,
@@ -4669,6 +4877,112 @@ void build_full_sequence_cube_permutation(
         if (static_cast<int32_t>(seg_perm.size()) == seg_len) {
             for (int32_t k = 0; k < seg_len; ++k) {
                 out_perm_idx[static_cast<size_t>(seg.start + k)] = seg_perm[static_cast<size_t>(k)];
+            }
+        }
+    }
+
+    if (out_inv_perm_idx) {
+        out_inv_perm_idx->assign(static_cast<size_t>(seq_len), -1);
+        for (int32_t p = 0; p < seq_len; ++p) {
+            const int32_t lin = out_perm_idx[static_cast<size_t>(p)];
+            if (lin >= 0 && lin < seq_len) {
+                (*out_inv_perm_idx)[static_cast<size_t>(lin)] = p;
+            }
+        }
+    }
+}
+
+void build_full_sequence_cube_permutation_v2(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    const H3CubePermV2Config& cfg,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx,
+    std::vector<int32_t>* out_temporal_halo_prev_next,
+    int32_t* out_anchor_qb_start,
+    int32_t* out_anchor_qb_end)
+{
+    out_perm_idx.clear();
+    if (out_inv_perm_idx) out_inv_perm_idx->clear();
+    if (out_temporal_halo_prev_next) out_temporal_halo_prev_next->clear();
+    if (out_anchor_qb_start) *out_anchor_qb_start = 0;
+    if (out_anchor_qb_end) *out_anchor_qb_end = 0;
+    if (seq_len <= 0) return;
+
+    out_perm_idx.resize(static_cast<size_t>(seq_len));
+    for (int32_t i = 0; i < seq_len; ++i) {
+        out_perm_idx[static_cast<size_t>(i)] = i;
+    }
+
+    const int32_t nq = (seq_len + 63) / 64;
+    if (out_temporal_halo_prev_next) {
+        out_temporal_halo_prev_next->assign(static_cast<size_t>(nq) * 2u, -1);
+    }
+
+    std::vector<int32_t> seg_perm;
+    std::vector<H3TemporalHaloNeighbors> seg_halo;
+    for (const auto& seg : segments) {
+        if (!seg.is_visual) continue;
+        if (seg.start < 0 || seg.stop <= seg.start || seg.stop > seq_len) continue;
+        const int32_t seg_len = seg.stop - seg.start;
+        if (seg.t_tok <= 0 || seg.h_tok <= 0 || seg.w_tok <= 0) continue;
+        if (static_cast<int64_t>(seg.t_tok) * seg.h_tok * seg.w_tok != seg_len) continue;
+        if (!seg.is_target_video && seg_len < 64) continue;
+
+        const bool want_halo = seg.is_target_video && (out_temporal_halo_prev_next != nullptr);
+        build_phase_aligned_4x4x4_cube_permutation_v2(
+            seg.t_tok,
+            seg.h_tok,
+            seg.w_tok,
+            /*seg_offset=*/seg.start,
+            /*base_linear_index=*/seg.start,
+            cfg,
+            seg_perm,
+            nullptr,
+            want_halo ? &seg_halo : nullptr);
+        if (static_cast<int32_t>(seg_perm.size()) == seg_len) {
+            for (int32_t k = 0; k < seg_len; ++k) {
+                out_perm_idx[static_cast<size_t>(seg.start + k)] = seg_perm[static_cast<size_t>(k)];
+            }
+        }
+
+        if (want_halo) {
+            const int32_t qb_lo = seg.start / 64;
+            const int32_t qb_hi = std::min(nq, static_cast<int32_t>(seg_halo.size()));
+            for (int32_t qb = qb_lo; qb < qb_hi; ++qb) {
+                const auto& nh = seg_halo[static_cast<size_t>(qb)];
+                const int32_t pqb = (nh.prev_qb >= 0 && nh.prev_qb < nq) ? nh.prev_qb : -1;
+                const int32_t nqb = (nh.next_qb >= 0 && nh.next_qb < nq) ? nh.next_qb : -1;
+                (*out_temporal_halo_prev_next)[static_cast<size_t>(qb) * 2u + 0u] = pqb;
+                (*out_temporal_halo_prev_next)[static_cast<size_t>(qb) * 2u + 1u] = nqb;
+            }
+        }
+
+        if (seg.is_target_video && cfg.isolate_causal_t0 && seg.t_tok >= 1 &&
+            (out_anchor_qb_start || out_anchor_qb_end)) {
+            const int32_t h8 = (seg.h_tok / 8) * 8;
+            const int32_t w8 = (seg.w_tok / 8) * 8;
+            const int32_t t0_anchor_tokens = h8 * w8;
+            if (t0_anchor_tokens > 0 && static_cast<int32_t>(seg_perm.size()) == seg_len) {
+                int32_t first_p = -1;
+                const int32_t hw_tok = seg.h_tok * seg.w_tok;
+                for (int32_t k = 0; k < seg_len; ++k) {
+                    const int32_t lin = seg_perm[static_cast<size_t>(k)] - seg.start;
+                    if (lin >= 0 && lin < hw_tok) {
+                        const int32_t h = lin / seg.w_tok;
+                        const int32_t w = lin - h * seg.w_tok;
+                        if (h < h8 && w < w8) {
+                            first_p = k;
+                            break;
+                        }
+                    }
+                }
+                if (first_p >= 0) {
+                    const int32_t a_start = (seg.start + first_p) / 64;
+                    const int32_t a_end = (seg.start + first_p + t0_anchor_tokens + 63) / 64;
+                    if (out_anchor_qb_start) *out_anchor_qb_start = a_start;
+                    if (out_anchor_qb_end) *out_anchor_qb_end = std::min(nq, a_end);
+                }
             }
         }
     }
