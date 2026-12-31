@@ -244,7 +244,6 @@ public:
     bool is_block_resident(int32_t ctrl_idx) const noexcept {
         return ctrl_idx >= 0 && ctrl_idx < k_resident_blocks_;
     }
-    hipStream_t dma_stream() const noexcept { return ctrl_dma_stream_; }
     hipEvent_t dma_fork_event() const noexcept { return dma_fork_ev_; }
     hipEvent_t slot_ready_event(int slot) const noexcept {
         return (slot >= 0 && slot < 2) ? slot_ready_ev_[slot] : nullptr;
