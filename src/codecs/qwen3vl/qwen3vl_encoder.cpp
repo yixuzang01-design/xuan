@@ -29,6 +29,7 @@ void launch_ab_gqa_causal_attn_f32(const __hip_bfloat16* q_bf16, const __hip_bfl
 void launch_ab_layernorm_bf16(const __hip_bfloat16* x, const __hip_bfloat16* w, const __hip_bfloat16* b, __hip_bfloat16* out, int32_t N, int32_t D, float eps, hipStream_t stream);
 void launch_ab_gelu_bf16(const __hip_bfloat16* x, __hip_bfloat16* out, int64_t n_elems, bool approx, hipStream_t stream);
 void launch_ab_vis_qkv_rope_bf16(__hip_bfloat16* qkv_bf16, const float* cos_f32, const float* sin_f32, int32_t N, int32_t num_heads, int32_t head_dim, hipStream_t stream);
+void launch_f16_to_bf16_copy(const void* src_f16, __hip_bfloat16* dst_bf16, int64_t n_elems, hipStream_t stream);
 }
 #endif
 namespace {
@@ -139,8 +140,11 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     const size_t min_repack_stage_bytes = limits.tile_int8_weights
         ? std::max<size_t>(out_ledger.repack_staging_bytes, static_cast<size_t>(2) * align_up_sz(64ULL << 20, 256))
         : out_ledger.repack_staging_bytes;
+    const size_t max_k_groups = (max_k + 255ULL) / 256ULL;
+    const size_t qkv_dim = static_cast<size_t>(cfg.q_dim) + 2ULL * static_cast<size_t>(cfg.kv_dim);
     out_ledger.lm_activation_bytes = std::max(min_repack_stage_bytes, sum256({
-        S * cfg.hidden_size * 4, S * cfg.hidden_size * 2, M_pad * max_k, M_pad * 4,
+        S * cfg.hidden_size * 4, S * cfg.hidden_size * 2, M_pad * max_k, M_pad * max_k_groups * 4,
+        S * qkv_dim * 2,
         S * cfg.q_dim * 2, S * cfg.kv_dim * 2, S * cfg.kv_dim * 2, S * cfg.q_dim * 2, S * cfg.hidden_size * 2,
         S * 2 * cfg.intermediate_size * 2, S * cfg.intermediate_size * 2,
         S * 4, S * 4, 3 * S * 8, S * (cfg.head_dim / 2) * 4, S * (cfg.head_dim / 2) * 4}));
@@ -199,7 +203,7 @@ void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
     d_embed_tokens_ = d_vis_patch_w_ = d_vis_patch_b_ = d_vis_pos_w_ = nullptr;
     d_vis_merger_ = {}; d_deepstack_mergers_.clear(); d_vis_blocks_.clear(); d_lm_layers_.clear(); d_deepstack_feats_.clear();
     d_hidden_f32_ = nullptr;
-    d_norm_buf_ = d_q_ = d_k_ = d_v_ = d_attn_out_ = d_proj_out_ = d_mlp_gate_ = d_mlp_up_ = d_mlp_act_ = nullptr;
+    d_norm_buf_ = d_qkv_fused_ = d_q_ = d_k_ = d_v_ = d_attn_out_ = d_proj_out_ = d_mlp_gate_ = d_mlp_up_ = d_mlp_act_ = nullptr;
     d_quant_a_ = nullptr; d_quant_scale_ = d_rope_cos_ = d_rope_sin_ = d_vis_cos_ = d_vis_sin_ = nullptr;
     d_token_ids_ = d_vis_positions_ = d_vis_cu_seqlens_ = nullptr; d_pos_ids_3xs_ = nullptr; d_attn_workspace_ = nullptr;
     d_vis_w_f32_ = d_vis_b_f32_ = d_vis_in_f32_ = d_vis_x_f32_ = d_vis_norm_f32_ = d_vis_qkv_f32_ = d_vis_mlp_mid_f32_ = d_vis_merged_ = nullptr;
@@ -218,11 +222,15 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
 #else
     if (!probed_) { if (err) *err = "open_and_probe must succeed before load_stage_a"; return false; }
     release_stage_a(pool);
-    st_.advise(POSIX_MADV_WILLNEED);
+    st_.advise(POSIX_MADV_SEQUENTIAL);
     if (!pool.allocate_stage(ledger_.total_requested_bytes, err)) return false;
     auto sub_raw = [&](size_t nb) -> void* { return pool.sub_alloc(align_up_sz(nb, 256), 256); };
 
-    std::vector<WeightStreamItem> upload_items;
+    struct StagedUploadItem {
+        WeightStreamItem item;
+        size_t data_off_begin = 0;
+    };
+    std::vector<StagedUploadItem> upload_items;
     upload_items.reserve(static_cast<size_t>(ledger_.bound_tensor_count));
     bool alloc_ok = true;
     auto alloc_raw = [&](const std::string& k) -> const void* {
@@ -234,7 +242,7 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
         item.dst_dev = d;
         item.nbytes = e.nbytes();
         item.repack_i8_btiled = false;
-        upload_items.push_back(item);
+        upload_items.push_back(StagedUploadItem{item, static_cast<size_t>(e.data_offset_begin)});
         return d;
     };
     auto up_bf16 = [&](const std::string& k) { return static_cast<const __hip_bfloat16*>(alloc_raw(k)); };
@@ -262,11 +270,33 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
             item.N = qv.N;
             item.K = qv.K;
             item.repack_preswizzle = qv.weight_preswizzled;
-            upload_items.push_back(item);
+            upload_items.push_back(StagedUploadItem{item, static_cast<size_t>(we.data_offset_begin)});
         };
-        enqueue_qw(lk.q_proj, ly.q_proj, nullptr);
-        enqueue_qw(lk.k_proj, ly.k_proj, nullptr);
-        enqueue_qw(lk.v_proj, ly.v_proj, nullptr);
+        // Allocate q_proj, k_proj, v_proj contiguously in one slab for single-launch fused qkv_proj GEMM.
+        const auto& q_we = st_.at(lk.q_proj.weight);
+        const auto& k_we = st_.at(lk.k_proj.weight);
+        const auto& v_we = st_.at(lk.v_proj.weight);
+        const bool qkv_contig_ok = (q_we.shape.size() == 2 && k_we.shape.size() == 2 && v_we.shape.size() == 2 &&
+            q_we.shape[1] == k_we.shape[1] && q_we.shape[1] == v_we.shape[1] &&
+            (!limits_.tile_int8_weights || (((q_we.shape[0] & 127) == 0) && ((k_we.shape[0] & 127) == 0) && ((v_we.shape[0] & 127) == 0))));
+        if (qkv_contig_ok) {
+            const size_t q_b = calc_tiled_i8_bytes(static_cast<int32_t>(q_we.shape[0]), static_cast<int32_t>(q_we.shape[1]), limits_.tile_int8_weights);
+            const size_t k_b = calc_tiled_i8_bytes(static_cast<int32_t>(k_we.shape[0]), static_cast<int32_t>(k_we.shape[1]), limits_.tile_int8_weights);
+            const size_t v_b = calc_tiled_i8_bytes(static_cast<int32_t>(v_we.shape[0]), static_cast<int32_t>(v_we.shape[1]), limits_.tile_int8_weights);
+            uint8_t* qkv_base = static_cast<uint8_t*>(sub_raw(q_b + k_b + v_b));
+            if (!qkv_base) { alloc_ok = false; }
+            enqueue_qw(lk.q_proj, ly.q_proj, qkv_base);
+            enqueue_qw(lk.k_proj, ly.k_proj, qkv_base ? (qkv_base + q_b) : nullptr);
+            enqueue_qw(lk.v_proj, ly.v_proj, qkv_base ? (qkv_base + q_b + k_b) : nullptr);
+            if (qkv_base) {
+                ly.qkv_proj = ly.q_proj;
+                ly.qkv_proj.N = ly.q_proj.N + ly.k_proj.N + ly.v_proj.N;
+            }
+        } else {
+            enqueue_qw(lk.q_proj, ly.q_proj, nullptr);
+            enqueue_qw(lk.k_proj, ly.k_proj, nullptr);
+            enqueue_qw(lk.v_proj, ly.v_proj, nullptr);
+        }
         enqueue_qw(lk.o_proj, ly.o_proj, nullptr);
         // Allocate gate_proj and up_proj back-to-back in one contiguous slab for PairedSwiGLU.
         const auto& g_we = st_.at(lk.gate_proj.weight);
@@ -292,7 +322,35 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
         const auto lk = lm_layer_keys(i); auto& ly = d_lm_layers_[i];
         ly.input_layernorm_w = up_bf16(lk.input_layernorm_weight); ly.post_attention_layernorm_w = up_bf16(lk.post_attention_layernorm_weight);
         ly.q_norm_w = up_bf16(lk.q_norm_weight); ly.k_norm_w = up_bf16(lk.k_norm_weight);
-        ly.q_proj.scale = up_f32(lk.q_proj.weight_scale); ly.k_proj.scale = up_f32(lk.k_proj.weight_scale); ly.v_proj.scale = up_f32(lk.v_proj.weight_scale);
+        // Allocate q_proj, k_proj, v_proj scales contiguously [q_dim + 2*kv_dim] for fused qkv_proj.
+        const auto& qs_e = st_.at(lk.q_proj.weight_scale);
+        const auto& ks_e = st_.at(lk.k_proj.weight_scale);
+        const auto& vs_e = st_.at(lk.v_proj.weight_scale);
+        if (ly.qkv_proj.qdata != nullptr &&
+            qs_e.nbytes() == static_cast<size_t>(ly.q_proj.N) * sizeof(float) &&
+            ks_e.nbytes() == static_cast<size_t>(ly.k_proj.N) * sizeof(float) &&
+            vs_e.nbytes() == static_cast<size_t>(ly.v_proj.N) * sizeof(float)) {
+            uint8_t* qkv_sc = static_cast<uint8_t*>(sub_raw(qs_e.nbytes() + ks_e.nbytes() + vs_e.nbytes()));
+            if (!qkv_sc) {
+                alloc_ok = false;
+            } else {
+                WeightStreamItem iq{qs_e.host_ptr, qkv_sc, qs_e.nbytes(), false, 0, 0, false};
+                WeightStreamItem ik{ks_e.host_ptr, qkv_sc + qs_e.nbytes(), ks_e.nbytes(), false, 0, 0, false};
+                WeightStreamItem iv{vs_e.host_ptr, qkv_sc + qs_e.nbytes() + ks_e.nbytes(), vs_e.nbytes(), false, 0, 0, false};
+                upload_items.push_back(StagedUploadItem{iq, static_cast<size_t>(qs_e.data_offset_begin)});
+                upload_items.push_back(StagedUploadItem{ik, static_cast<size_t>(ks_e.data_offset_begin)});
+                upload_items.push_back(StagedUploadItem{iv, static_cast<size_t>(vs_e.data_offset_begin)});
+                ly.q_proj.scale = reinterpret_cast<const float*>(qkv_sc);
+                ly.k_proj.scale = reinterpret_cast<const float*>(qkv_sc + qs_e.nbytes());
+                ly.v_proj.scale = reinterpret_cast<const float*>(qkv_sc + qs_e.nbytes() + ks_e.nbytes());
+                ly.qkv_proj.scale = ly.q_proj.scale;
+            }
+        } else {
+            ly.q_proj.scale = up_f32(lk.q_proj.weight_scale);
+            ly.k_proj.scale = up_f32(lk.k_proj.weight_scale);
+            ly.v_proj.scale = up_f32(lk.v_proj.weight_scale);
+            ly.qkv_proj = {};
+        }
         ly.o_proj.scale = up_f32(lk.o_proj.weight_scale);
         // Allocate gate_proj and up_proj scales contiguously [2*F] so gate_up_proj.scale works for PairedSwiGLU.
         const auto& gs_e = st_.at(lk.gate_proj.weight_scale);
@@ -305,8 +363,8 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
             } else {
                 WeightStreamItem ig{gs_e.host_ptr, gu_sc, gs_e.nbytes(), false, 0, 0, false};
                 WeightStreamItem iu{us_e.host_ptr, gu_sc + gs_e.nbytes(), us_e.nbytes(), false, 0, 0, false};
-                upload_items.push_back(ig);
-                upload_items.push_back(iu);
+                upload_items.push_back(StagedUploadItem{ig, static_cast<size_t>(gs_e.data_offset_begin)});
+                upload_items.push_back(StagedUploadItem{iu, static_cast<size_t>(us_e.data_offset_begin)});
                 ly.gate_proj.scale = reinterpret_cast<const float*>(gu_sc);
                 ly.up_proj.scale = reinterpret_cast<const float*>(gu_sc + gs_e.nbytes());
                 ly.gate_up_proj.scale = ly.gate_proj.scale;
@@ -351,8 +409,11 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     if (!act_base) { if (err) *err = "Stage A activation sub_alloc failed"; return false; }
     size_t ac = 0;
     auto bump = [&](size_t nb) -> void* { ac = align_up_sz(ac, 256); void* p = act_base + ac; ac += nb; return p; };
+    const size_t max_k_groups = (max_k + 255ULL) / 256ULL;
+    const size_t qkv_dim = static_cast<size_t>(cfg_.q_dim) + 2ULL * static_cast<size_t>(cfg_.kv_dim);
     d_hidden_f32_ = static_cast<float*>(bump(S * cfg_.hidden_size * 4)); d_norm_buf_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.hidden_size * 2));
-    d_quant_a_ = static_cast<int8_t*>(bump(M_pad * max_k)); d_quant_scale_ = static_cast<float*>(bump(M_pad * 4));
+    d_quant_a_ = static_cast<int8_t*>(bump(M_pad * max_k)); d_quant_scale_ = static_cast<float*>(bump(M_pad * max_k_groups * 4));
+    d_qkv_fused_ = static_cast<__hip_bfloat16*>(bump(S * qkv_dim * 2));
     d_q_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.q_dim * 2)); d_k_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.kv_dim * 2)); d_v_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.kv_dim * 2));
     d_attn_out_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.q_dim * 2)); d_proj_out_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.hidden_size * 2));
     d_mlp_gate_ = static_cast<__hip_bfloat16*>(bump(S * 2 * cfg_.intermediate_size * 2)); d_mlp_up_ = d_mlp_gate_ + S * cfg_.intermediate_size; d_mlp_act_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.intermediate_size * 2));
@@ -382,8 +443,8 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     // Sort ALL weight uploads strictly by ascending safetensors physical offset (src_host)
     // to eliminate 737 backward seeks and the 22.6 GB layer 9->10 seek.
     std::sort(upload_items.begin(), upload_items.end(),
-              [](const WeightStreamItem& a, const WeightStreamItem& b) noexcept {
-                  return reinterpret_cast<uintptr_t>(a.src_host) < reinterpret_cast<uintptr_t>(b.src_host);
+              [](const StagedUploadItem& a, const StagedUploadItem& b) noexcept {
+                  return reinterpret_cast<uintptr_t>(a.item.src_host) < reinterpret_cast<uintptr_t>(b.item.src_host);
               });
 
     // True dual-stream H2D + Repack overlap: prefer caller dma_stream or persistent gpu_backend_dma_stream_0().
@@ -415,10 +476,30 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
             &kernels::launch_repack_weight_i8_tiled)) {
         return false;
     }
-    for (const WeightStreamItem& item : upload_items) {
-        if (!streamer.enqueue(item, err)) return false;
+    // 256 MiB rolling page-cache eviction window to protect host RAM during Stage A weight streaming.
+    constexpr size_t kEvictWindowBytes = 256ULL << 20;
+    size_t window_uploaded_bytes = 0;
+    size_t evicted_offset = 0;
+    for (size_t idx = 0; idx < upload_items.size(); ++idx) {
+        const StagedUploadItem& entry = upload_items[idx];
+        if (!streamer.enqueue(entry.item, err)) return false;
+        window_uploaded_bytes += entry.item.nbytes;
+        if (window_uploaded_bytes >= kEvictWindowBytes) {
+            if (!streamer.flush(err)) return false;
+            const size_t safe_end = (idx + 1 < upload_items.size())
+                ? upload_items[idx + 1].data_off_begin
+                : (entry.data_off_begin + entry.item.nbytes);
+            if (safe_end > evicted_offset) {
+                st_.advise_range_dontneed(evicted_offset, safe_end - evicted_offset);
+                evicted_offset = safe_end;
+            }
+            window_uploaded_bytes = 0;
+        }
     }
     if (!streamer.flush(err)) return false;
+    if (st_.file_size_bytes() > evicted_offset) {
+        st_.advise_range_dontneed(evicted_offset, st_.file_size_bytes() - evicted_offset);
+    }
     streamer.release();
     return (stage_loaded_ = true);
 #endif
@@ -476,6 +557,7 @@ bool Qwen3VLEncoder::run_vision_span_gpu(
         !hip_ok(hipStreamSynchronize(stream), "vis_h2d_sync", err)) return false;
 
     const bool ab_bf16_vis_wmma = (std::getenv("H3_AB_BF16_VIS_WMMA") != nullptr);
+    const bool ab_fp32_vis_gemm = (std::getenv("H3_AB_FP32_VIS_GEMM") != nullptr);
     const bool ab_bf16_vis = (std::getenv("H3_AB_BF16_VIS") != nullptr);
     const bool ab_f32_vis_attn = (std::getenv("H3_AB_FP32_ATTN") != nullptr);
     __hip_bfloat16* ab_vis_x_bf = nullptr;
@@ -506,8 +588,12 @@ bool Qwen3VLEncoder::run_vision_span_gpu(
             kernels_qwen3vl::launch_vis_linear_bf16_wmma_f32(x_f32, w_bf16, b_bf16, out_f32, M, N, K, stream);
             return true;
         }
-        // Default lossless FP32 Vision GEMM (dequantize BF16 weights -> FP32 + hipBLASLt FP32)
-        // to prevent 27-layer single-BF16 drift triggering LM L43 head-44 sink flips.
+        if (!ab_fp32_vis_gemm) {
+            // Default v0.6.0 Wave 2: 3-Term Ozaki BF16 WMMA Linear (FP32 precision parity at native WMMA throughput).
+            kernels_qwen3vl::launch_vis_linear_ozaki3_wmma_f32(x_f32, w_bf16, b_bf16, out_f32, M, N, K, stream);
+            return true;
+        }
+        // Fallback FP32 Vision GEMM (dequantize BF16 weights -> FP32 + hipBLASLt FP32) for A/B debug.
         kernels_qwen3vl::launch_bf16_to_f32(w_bf16, d_vis_w_f32_, static_cast<int64_t>(N) * K, stream);
         if (b_bf16) {
             kernels_qwen3vl::launch_bf16_to_f32(b_bf16, d_vis_b_f32_, static_cast<int64_t>(N), stream);
@@ -813,9 +899,14 @@ bool Qwen3VLEncoder::encode(
         kernels_qwen3vl::launch_bf16_to_f32(d_proj_out_, d_hidden_f32_, n_el, stream);
     };
     round_hidden_bf16();
+    const bool use_g256 = (!ab_bf16_gemm && !ab_tensorwise && gs == 256);
     auto quant_act = [&](const __hip_bfloat16* x_in, int32_t K, bool preswiz) {
         if (ab_bf16_gemm) {
             kernels_qwen3vl::launch_ab_convrot_bf16(x_in, ab_x_bf16, q_len, K, gs, stream);
+            return;
+        }
+        if (use_g256) {
+            kernels_qwen3vl::launch_convrot_quant_bf16_g256_i8(x_in, d_quant_a_, d_quant_scale_, q_len, K, a_tiled, stream, preswiz);
             return;
         }
         kernels::launch_convrot_quant_i8(x_in, d_quant_a_, d_quant_scale_, q_len, K, gs, false, a_tiled, stream, 0, preswiz);
@@ -825,6 +916,10 @@ bool Qwen3VLEncoder::encode(
         if (ab_bf16_gemm) {
             kernels_qwen3vl::launch_ab_dequant_i8_to_bf16(w.qdata, w.scale, ab_w_bf16, w.N, w.K, w_per_chan, stream);
             (void)blas_.linear_bf16(ab_x_bf16, ab_w_bf16, nullptr, y_out, q_len, w.N, w.K, stream, err);
+            return;
+        }
+        if (use_g256) {
+            kernels_qwen3vl::launch_gemm_i8_g256_bf16(d_quant_a_, w, d_quant_scale_, y_out, q_len, a_tiled, stream, a_preswiz);
             return;
         }
         kernels::launch_gemm_i8_bf16(d_quant_a_, w, d_quant_scale_, y_out, q_len, a_tiled, stream, nullptr, a_preswiz);
@@ -848,19 +943,37 @@ bool Qwen3VLEncoder::encode(
             prof_begin(kProfConvRot);
             quant_act(d_norm_buf_, cfg_.hidden_size, false);
             prof_end();
+        } else if (use_g256) {
+            prof_begin(kProfConvRot);
+            kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_g256_i8(d_hidden_f32_, ly.input_layernorm_w, d_quant_a_, d_quant_scale_, q_len, cfg_.hidden_size, cfg_.rms_norm_eps, a_tiled, stream, qkv_preswiz);
+            prof_end();
         } else {
             prof_begin(kProfConvRot);
             kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_i8(d_hidden_f32_, ly.input_layernorm_w, d_quant_a_, d_quant_scale_, q_len, cfg_.hidden_size, gs, cfg_.rms_norm_eps, a_tiled, stream, qkv_preswiz);
             prof_end();
         }
-        prof_begin(kProfGemm);
-        run_qw_gemm(ly.q_proj, d_q_, qkv_preswiz);
-        run_qw_gemm(ly.k_proj, d_k_, qkv_preswiz);
-        run_qw_gemm(ly.v_proj, d_v_, qkv_preswiz);
-        prof_end();
-        prof_begin(kProfNormRope);
-        kernels_qwen3vl::launch_qk_rmsnorm_mrope_bf16(d_q_, d_k_, ly.q_norm_w, ly.k_norm_w, d_rope_cos_, d_rope_sin_, q_len, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, stream);
-        prof_end();
+        const bool use_fused_qkv_f16 = (!ab_bf16_gemm && !ab_f32_lm_attn &&
+            ly.qkv_proj.qdata != nullptr && ly.qkv_proj.scale != nullptr && d_qkv_fused_ != nullptr &&
+            ly.qkv_proj.N == cfg_.q_dim + 2 * cfg_.kv_dim && cfg_.head_dim == 128);
+        if (use_fused_qkv_f16) {
+            prof_begin(kProfGemm);
+            run_qw_gemm(ly.qkv_proj, d_qkv_fused_, qkv_preswiz);
+            prof_end();
+            prof_begin(kProfNormRope);
+            kernels_qwen3vl::launch_qk_rmsnorm_mrope_to_f16(
+                d_qkv_fused_, ly.q_norm_w, ly.k_norm_w, d_rope_cos_, d_rope_sin_,
+                d_q_, d_k_, d_v_, q_len, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, stream);
+            prof_end();
+        } else {
+            prof_begin(kProfGemm);
+            run_qw_gemm(ly.q_proj, d_q_, qkv_preswiz);
+            run_qw_gemm(ly.k_proj, d_k_, qkv_preswiz);
+            run_qw_gemm(ly.v_proj, d_v_, qkv_preswiz);
+            prof_end();
+            prof_begin(kProfNormRope);
+            kernels_qwen3vl::launch_qk_rmsnorm_mrope_bf16(d_q_, d_k_, ly.q_norm_w, ly.k_norm_w, d_rope_cos_, d_rope_sin_, q_len, cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, stream);
+            prof_end();
+        }
         if (store_prefix_kv) {
             if (prefix_len > 0) {
                 const size_t pfx_kv_bytes = static_cast<size_t>(prefix_len) * static_cast<size_t>(cfg_.kv_dim) * sizeof(uint16_t);
@@ -870,22 +983,36 @@ bool Qwen3VLEncoder::encode(
                 }
             }
             const int32_t new_kv_tokens = store_prefix_len - prefix_len;
-            const size_t new_kv_bytes = static_cast<size_t>(new_kv_tokens) * static_cast<size_t>(cfg_.kv_dim) * sizeof(uint16_t);
+            const size_t new_kv_elems = static_cast<size_t>(new_kv_tokens) * static_cast<size_t>(cfg_.kv_dim);
+            const size_t new_kv_bytes = new_kv_elems * sizeof(uint16_t);
             const size_t dst_off_elems = static_cast<size_t>(prefix_len) * static_cast<size_t>(cfg_.kv_dim);
-            if (!hip_ok(hipMemcpyAsync(prefix_kv_cache_.store_layer_k_ptr(l) + dst_off_elems, d_k_, new_kv_bytes, hipMemcpyDeviceToDevice, stream), "prefix_k_d2d", err) ||
-                !hip_ok(hipMemcpyAsync(prefix_kv_cache_.store_layer_v_ptr(l) + dst_off_elems, d_v_, new_kv_bytes, hipMemcpyDeviceToDevice, stream), "prefix_v_d2d", err)) {
+            if (use_fused_qkv_f16) {
+                kernels_qwen3vl::launch_f16_to_bf16_copy(d_k_, prefix_kv_cache_.store_layer_k_ptr(l) + dst_off_elems, static_cast<int64_t>(new_kv_elems), stream);
+            } else {
+                if (!hip_ok(hipMemcpyAsync(prefix_kv_cache_.store_layer_k_ptr(l) + dst_off_elems, d_k_, new_kv_bytes, hipMemcpyDeviceToDevice, stream), "prefix_k_d2d", err)) {
+                    return false;
+                }
+            }
+            if (!hip_ok(hipMemcpyAsync(prefix_kv_cache_.store_layer_v_ptr(l) + dst_off_elems, d_v_, new_kv_bytes, hipMemcpyDeviceToDevice, stream), "prefix_v_d2d", err)) {
                 return false;
             }
         }
         prof_begin(kProfAttn);
-        if (ab_f32_lm_attn)
+        if (ab_f32_lm_attn) {
             kernels_qwen3vl::launch_ab_gqa_causal_attn_f32(d_q_, d_k_, d_v_, d_attn_out_, q_len, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, stream);
-        else
+        } else if (use_fused_qkv_f16) {
+            kernels_qwen3vl::launch_gqa_causal_attn_wmma_f16(
+                d_q_, d_k_, d_v_, d_attn_out_, q_len, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, true, stream,
+                (prefix_len > 0) ? prefix_kv_cache_.layer_k_ptr(l) : nullptr,
+                (prefix_len > 0) ? prefix_kv_cache_.layer_v_ptr(l) : nullptr,
+                prefix_len);
+        } else {
             kernels_qwen3vl::launch_gqa_causal_attn_wmma_bf16(
                 d_q_, d_k_, d_v_, d_attn_out_, q_len, cfg_.num_heads, cfg_.num_kv_heads, attn_scale, true, stream,
                 (prefix_len > 0) ? prefix_kv_cache_.layer_k_ptr(l) : nullptr,
                 (prefix_len > 0) ? prefix_kv_cache_.layer_v_ptr(l) : nullptr,
                 prefix_len);
+        }
         prof_end();
         q_gemm(d_attn_out_, cfg_.q_dim, ly.o_proj, d_proj_out_);
         prof_begin(kProfOther);
@@ -899,6 +1026,10 @@ bool Qwen3VLEncoder::encode(
             prof_end();
             prof_begin(kProfConvRot);
             quant_act(d_norm_buf_, cfg_.hidden_size, false);
+            prof_end();
+        } else if (use_g256) {
+            prof_begin(kProfConvRot);
+            kernels_qwen3vl::launch_rmsnorm_f32_convrot_quant_g256_i8(d_hidden_f32_, ly.post_attention_layernorm_w, d_quant_a_, d_quant_scale_, q_len, cfg_.hidden_size, cfg_.rms_norm_eps, a_tiled, stream, mlp_preswiz);
             prof_end();
         } else {
             prof_begin(kProfConvRot);
@@ -924,8 +1055,13 @@ bool Qwen3VLEncoder::encode(
             } else {
                 const bool down_preswiz = a_preswizzle && ly.down_proj.weight_preswizzled;
                 prof_begin(kProfConvRot);
-                kernels_qwen3vl::launch_swiglu_concat_convrot_quant_i8(
-                    d_mlp_gate_, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, gs, a_tiled, stream, down_preswiz);
+                if (use_g256) {
+                    kernels_qwen3vl::launch_swiglu_convrot_quant_g256_i8(
+                        d_mlp_gate_, nullptr, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, a_tiled, stream, down_preswiz);
+                } else {
+                    kernels_qwen3vl::launch_swiglu_concat_convrot_quant_i8(
+                        d_mlp_gate_, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, gs, a_tiled, stream, down_preswiz);
+                }
                 prof_end();
                 prof_begin(kProfGemm);
                 run_qw_gemm(ly.down_proj, d_proj_out_, down_preswiz);
@@ -944,7 +1080,13 @@ bool Qwen3VLEncoder::encode(
             } else {
                 const bool down_preswiz = a_preswizzle && ly.down_proj.weight_preswizzled;
                 prof_begin(kProfConvRot);
-                kernels_qwen3vl::launch_swiglu_convrot_quant_i8(d_mlp_gate_, d_mlp_up_, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, gs, a_tiled, stream, down_preswiz);
+                if (use_g256) {
+                    kernels_qwen3vl::launch_swiglu_convrot_quant_g256_i8(
+                        d_mlp_gate_, d_mlp_up_, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, a_tiled, stream, down_preswiz);
+                } else {
+                    kernels_qwen3vl::launch_swiglu_convrot_quant_i8(
+                        d_mlp_gate_, d_mlp_up_, d_quant_a_, d_quant_scale_, q_len, cfg_.intermediate_size, gs, a_tiled, stream, down_preswiz);
+                }
                 prof_end();
                 prof_begin(kProfGemm);
                 run_qw_gemm(ly.down_proj, d_proj_out_, down_preswiz);

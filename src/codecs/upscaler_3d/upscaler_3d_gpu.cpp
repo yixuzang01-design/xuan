@@ -169,7 +169,7 @@ void compute_clip_stats(
 
 struct LatentUpscaler3D::GpuState {
     ::r9700::kernels::BlasLtContext blas;
-    int32_t max_batch = 0, max_t = 0, max_hw = 0, max_slab_t = 0, total_res_blocks = 0;
+    int32_t max_batch = 0, max_t = 0, max_hw = 0, max_in_hw = 0, max_out_hw = 0, max_slab_t = 0, total_res_blocks = 0;
     size_t col_cap_bytes = 0;
     float *d_latents_mean = nullptr, *d_latents_std = nullptr;
     std::vector<float> cached_mean, cached_std;
@@ -229,12 +229,15 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
     gpu_ = new GpuState();
 
     const int32_t C = cfg_.model_channels, G = cfg_.num_groups;
+    const int32_t max_in_hw = static_cast<int32_t>(max_in_hw_64);
+    const int32_t max_out_hw = static_cast<int32_t>(max_out_hw_64);
     const int32_t max_hw = static_cast<int32_t>(max_hw_64);
     const int32_t halo = std::max(1, cfg_.temporal_kernel / 2);
     const int32_t max_slab_t = std::min(max_t, cfg_.slab_frames + 2 * halo);
     const int32_t total_res = static_cast<int32_t>(in_res_.size() + out_res_.size());
 
-    gpu_->max_batch = max_batch; gpu_->max_t = max_t; gpu_->max_hw = max_hw;
+    gpu_->max_batch = max_batch; gpu_->max_t = max_t;
+    gpu_->max_hw = max_hw; gpu_->max_in_hw = max_in_hw; gpu_->max_out_hw = max_out_hw;
     gpu_->max_slab_t = max_slab_t;
     const size_t max_conv_w_bytes = max_conv_weight_bytes();
     gpu_->total_res_blocks = total_res;
@@ -270,8 +273,8 @@ bool LatentUpscaler3D::stage_weights_and_workspace_gpu(
         if (err) *err = "VmmPool sub_alloc failed for Upscaler3D buffers";
         return false;
     }
-    gpu_->d_io_in = alloc_f32(static_cast<size_t>(max_batch) * cfg_.in_channels * max_t * max_hw);
-    gpu_->d_io_out = alloc_f32(static_cast<size_t>(max_batch) * cfg_.out_channels * max_t * max_hw);
+    gpu_->d_io_in = alloc_f32(static_cast<size_t>(max_batch) * cfg_.in_channels * max_t * max_in_hw);
+    gpu_->d_io_out = alloc_f32(static_cast<size_t>(max_batch) * cfg_.out_channels * max_t * max_out_hw);
     gpu_->d_gn_sum = alloc_f32(static_cast<size_t>(max_batch) * G);
     gpu_->d_gn_sq = alloc_f32(static_cast<size_t>(max_batch) * G);
     gpu_->d_gn_mean = alloc_f32(static_cast<size_t>(max_batch) * G);
@@ -538,24 +541,20 @@ bool LatentUpscaler3D::upscale_gpu(
                     const int32_t ts = s.b - s.a, toff = s.t0 - s.a, tlen = s.t1 - s.t0;
                     for (int32_t bi = 0; bi < batch; ++bi) {
                         prof.begin(stream);
-                        kernels::launch_fused_group_norm_mod_silu_ndhwc(
-                            d_x + (static_cast<int64_t>(bi) * t + s.a) * hw * C, tc.norm.weight, tc.norm.bias,
+                        kernels::launch_fused_gn_silu_dwconv_ndhwc(
+                            d_x + (static_cast<int64_t>(bi) * t + s.a) * hw * C,
+                            tc.norm.weight, tc.norm.bias,
                             gpu_->d_gn_mean + bi * tc.norm.num_groups, gpu_->d_gn_rstd + bi * tc.norm.num_groups,
-                            nullptr, nullptr, gpu_->d_slab0, 1, ts, cur_h, cur_w, C, tc.norm.num_groups, stream);
-                        prof.end(stream, prof.gn_silu_ms);
-                        prof.begin(stream);
-                        kernels::launch_temporal_dwconv_ndhwc(
-                            gpu_->d_slab0, tc.dw_weight, tc.dw_bias, gpu_->d_slab1, 1, ts, toff, tlen, cur_h, cur_w, C, tc.dw_kt, stream);
+                            tc.dw_weight, tc.dw_bias, gpu_->d_slab1,
+                            1, ts, toff, tlen, cur_h, cur_w, C, tc.norm.num_groups, tc.dw_kt, stream);
                         prof.end(stream, prof.dwconv_ms);
+                        __hip_bfloat16* x_t0 = d_x + (static_cast<int64_t>(bi) * t + s.t0) * hw * C;
                         if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab1, tc.pw_conv,
-                                             d_h + (static_cast<int64_t>(bi) * t + s.t0) * hw * C, nullptr,
+                                             x_t0, x_t0,
                                              tlen, cur_h, cur_w, 0, tlen, stream, err, &prof))
                             return false;
                     }
                 }
-                prof.begin(stream);
-                kernels::launch_residual_add_slab_ndhwc(d_x, d_h, 0, 0, batch * t, batch * t, batch * t, cur_h, cur_w, C, stream);
-                prof.end(stream, prof.res_add_ms);
             }
         }
         return true;
@@ -639,6 +638,12 @@ bool LatentUpscaler3D::upscale_host_to_host(
         if (err) *err = "upscale_host_to_host byte size overflow";
         return false;
     }
+    if (batch > gpu_->max_batch || t > gpu_->max_t ||
+        static_cast<int64_t>(in_h) * in_w > gpu_->max_in_hw ||
+        static_cast<int64_t>(out_h) * out_w > gpu_->max_out_hw) {
+        if (err) *err = "upscale_host_to_host exceeds staged I/O capacity";
+        return false;
+    }
     const size_t in_b = static_cast<size_t>(in_b_u64);
     const size_t out_b = static_cast<size_t>(out_b_u64);
     PinnedStagingBuffer io_stage;
@@ -692,9 +697,27 @@ bool LatentUpscaler3D::upscale_chunked_host_to_host(
         if (err) *err = "upscale_chunked_host_to_host spatial area int32 overflow";
         return false;
     }
+    const int32_t req_in_hw = static_cast<int32_t>(req_in_hw_64);
+    const int32_t req_out_hw = static_cast<int32_t>(req_out_hw_64);
     const int32_t req_hw = static_cast<int32_t>(req_hw_64);
-    if (t <= window_t) {
-        if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < t || gpu_->max_hw < req_hw) {
+    // v0.6.0 Wave 2: Single-pass direct execution for t <= window_t (default window_t=192)
+    // eliminates t=64 GroupNorm boundary discontinuities and 22%-34% halo recomputation.
+    // If VMM budget forces windowing, adapt window_t downward to fit free budget.
+    int32_t eff_window_t = window_t;
+    if (t <= eff_window_t) {
+        const UpscalerVramBudget full_budget = estimate_vram_budget(batch, t, in_h, in_w, out_h, out_w);
+        const size_t avail = pool.initialized() ? pool.free_budget_bytes() : 0;
+        if (avail > 0 && full_budget.vmm_aligned_bytes > avail + pool.stage_mapped_bytes() && t > 32) {
+            const size_t max_budget = avail + pool.stage_mapped_bytes();
+            while (eff_window_t > 32 &&
+                   estimate_vram_budget(batch, std::min(t, eff_window_t + 2 * halo_t), in_h, in_w, out_h, out_w).vmm_aligned_bytes > max_budget) {
+                eff_window_t = std::max(32, eff_window_t / 2);
+            }
+        }
+    }
+    if (t <= eff_window_t) {
+        if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < t ||
+            gpu_->max_hw < req_hw || gpu_->max_in_hw < req_in_hw || gpu_->max_out_hw < req_out_hw) {
             if (!stage_to_vmm(pool, batch, t, in_h, in_w, out_h, out_w, stream, err)) {
                 return false;
             }
@@ -703,19 +726,20 @@ bool LatentUpscaler3D::upscale_chunked_host_to_host(
             h_in_ncthw, h_out_ncthw, batch, t, in_h, in_w, out_h, out_w, stream, err);
     }
 
-    const int64_t max_win_t_64 = std::min<int64_t>(t, static_cast<int64_t>(window_t) + 2LL * static_cast<int64_t>(halo_t));
+    const int64_t max_win_t_64 = std::min<int64_t>(t, static_cast<int64_t>(eff_window_t) + 2LL * static_cast<int64_t>(halo_t));
     if (max_win_t_64 <= 0 || max_win_t_64 > std::numeric_limits<int32_t>::max()) {
         if (err) *err = "upscale_chunked_host_to_host window_t overflow";
         return false;
     }
     const int32_t max_win_t = static_cast<int32_t>(max_win_t_64);
-    if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < max_win_t || gpu_->max_hw < req_hw) {
+    if (!gpu_ || !pool.has_active_stage() || gpu_->max_batch < batch || gpu_->max_t < max_win_t ||
+        gpu_->max_hw < req_hw || gpu_->max_in_hw < req_in_hw || gpu_->max_out_hw < req_out_hw) {
         if (!stage_to_vmm(pool, batch, max_win_t, in_h, in_w, out_h, out_w, stream, err)) {
             return false;
         }
     }
 
-    const std::vector<TemporalSlab> slabs = build_temporal_slabs(t, halo_t, window_t);
+    const std::vector<TemporalSlab> slabs = build_temporal_slabs(t, halo_t, eff_window_t);
     const size_t c_in = static_cast<size_t>(cfg_.in_channels);
     const size_t c_out = static_cast<size_t>(cfg_.out_channels);
     const size_t in_hw = static_cast<size_t>(in_h) * static_cast<size_t>(in_w);
