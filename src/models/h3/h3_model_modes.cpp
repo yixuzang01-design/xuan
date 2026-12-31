@@ -220,6 +220,7 @@ void H3Model::release_uncond_branch() {
     uncond_.expanded_spans.clear();
     uncond_.expanded_spans.shrink_to_fit();
     uncond_ = UncondSessionState{};
+    graph_lru_pool_.invalidate_mismatching_epoch(session_arena_epoch_digest());
 }
 
 bool H3Model::init_uncond_branch(const H3CondPackage& uncond_pkg, std::string* err) {
@@ -1484,6 +1485,21 @@ bool H3Model::sample_mode_runtime(
         return false;
     }
 
+    // Keep final denoised latents resident in d_video_out_ / d_audio_out_ for zero-copy Stage C/D accessors.
+    if (video_numel_ > 0 && d_video_out_ != nullptr && d_video_out_ != d_video_x) {
+        if (hipMemcpyAsync(d_video_out_, d_video_x, video_numel_ * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            if (err) *err = "D2D mirror final video latent to d_video_out_ failed";
+            return false;
+        }
+    }
+    if (audio_numel_ > 0 && !audio_preembedded && d_audio_out_ != nullptr && d_audio_out_ != d_audio_x) {
+        if (hipMemcpyAsync(d_audio_out_, d_audio_x, audio_numel_ * sizeof(float),
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+            if (err) *err = "D2D mirror final audio latent to d_audio_out_ failed";
+            return false;
+        }
+    }
     if (video_numel_ > 0) {
         if (!io_stage_.d2h(video_out, d_video_x, video_numel_ * sizeof(float), stream_)) {
             if (err) *err = "Pinned D2H final video_out failed";

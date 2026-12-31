@@ -246,11 +246,22 @@ void H3Model::release_controlnet_graphs() noexcept {
     graph_ctrl_spark_.reset();
     mega_graph_ctrl_dense_.reset();
     mega_graph_ctrl_spark_.reset();
+    for (auto& g : seg_cn_graphs_dense_) {
+        g.reset();
+    }
+    seg_cn_graphs_dense_.clear();
+    for (auto& g : seg_cn_graphs_spark_) {
+        g.reset();
+    }
+    seg_cn_graphs_spark_.clear();
+    captured_cn_arena_gen_ = 0;
     uncond_.graph_ctrl_dense.reset();
     uncond_.graph_ctrl_spark.reset();
+    graph_lru_pool_.clear();
 }
 
 void H3Model::reset_all_graphs() noexcept {
+    graph_lru_pool_.clear();
     graph_dense_.reset();
     graph_spark_.reset();
     graph_ctrl_dense_.reset();
@@ -259,6 +270,15 @@ void H3Model::reset_all_graphs() noexcept {
     mega_graph_spark_.reset();
     mega_graph_ctrl_dense_.reset();
     mega_graph_ctrl_spark_.reset();
+    for (auto& g : seg_cn_graphs_dense_) {
+        g.reset();
+    }
+    seg_cn_graphs_dense_.clear();
+    for (auto& g : seg_cn_graphs_spark_) {
+        g.reset();
+    }
+    seg_cn_graphs_spark_.clear();
+    captured_cn_arena_gen_ = 0;
     for (auto& g : child_block_graphs_dense_) {
         g.reset();
     }
@@ -319,7 +339,183 @@ bool H3Model::update_pdd_video_head(
         if (err) *err = "H3Model::update_pdd_video_head called before weights loaded";
         return false;
     }
-    return non_block_.update_pdd_video_head(block_weights, num_weights, stream_, &io_stage_, err);
+    if (!non_block_.update_pdd_video_head(block_weights, num_weights, stream_, &io_stage_, err)) {
+        return false;
+    }
+    if (h_step_desc_pinned_ != nullptr && d_step_desc_ != nullptr && stream_ != nullptr) {
+        const int32_t n_copy = std::min<int32_t>(std::max<int32_t>(num_weights, 0), 16);
+        for (size_t s = 0; s < kStepCtrlRingSlots; ++s) {
+            h_step_desc_pinned_[s].pdd_num_weights = n_copy;
+            for (int32_t i = 0; i < 16; ++i) {
+                h_step_desc_pinned_[s].pdd_block_weights[i] =
+                    (i < n_copy && block_weights != nullptr) ? block_weights[i] : 0.0f;
+            }
+        }
+        (void)hipMemcpyAsync(d_step_desc_, h_step_desc_pinned_, sizeof(H3DeviceStepDescriptor),
+                             hipMemcpyHostToDevice, stream_);
+    }
+    return true;
+}
+
+bool H3Model::precompute_joint_adaln(
+    const std::vector<float>& combined_unique_t,
+    std::string* err)
+{
+    if (!weights_loaded_) {
+        if (err) *err = "H3Model::precompute_joint_adaln requires load_persistent_weights() first";
+        return false;
+    }
+    if (combined_unique_t.empty()) {
+        clear_joint_adaln_cache();
+        return true;
+    }
+    std::vector<float> uniq = combined_unique_t;
+    std::sort(uniq.begin(), uniq.end());
+    std::vector<float> dedup;
+    dedup.reserve(uniq.size());
+    for (float t : uniq) {
+        if (dedup.empty() || std::abs(t - dedup.back()) > 1e-6f) {
+            dedup.push_back(t);
+        }
+    }
+    if (has_joint_adaln_for(dedup)) {
+        return true;
+    }
+    clear_joint_adaln_cache();
+
+    const auto& dims = non_block_.dims();
+    const int32_t m_joint = static_cast<int32_t>(dedup.size());
+    const int32_t n_mod = cfg_.adaln_is_pruned ? 3 : (cfg_.adaln_out_features / (6 * cfg_.hidden_size));
+    const size_t adaln_bytes = H3AdalnTable::required_bytes(
+        cfg_.num_layers, m_joint, n_mod, cfg_.hidden_size) + 4096ull;
+    if (!joint_adaln_arena_.init(adaln_bytes)) {
+        if (err) *err = "Failed allocating joint_adaln_arena_";
+        return false;
+    }
+
+    const size_t ut_bytes = align256(static_cast<size_t>(m_joint) * sizeof(float));
+    const size_t t_emb_bytes = align256(static_cast<size_t>(m_joint) * dims.time_embed_dim * sizeof(__hip_bfloat16));
+    const size_t t_emb_f32_bytes = dims.use_adaln_curves
+        ? align256(static_cast<size_t>(m_joint) * dims.time_embed_dim * sizeof(float))
+        : 0ull;
+    const size_t te_ws_bytes =
+        align256(static_cast<size_t>(m_joint) * (dims.time_freq_dim + dims.time_hidden_dim + dims.time_embed_dim) * sizeof(float)) +
+        align256(static_cast<size_t>(m_joint) * (dims.time_embed_dim + dims.final_modalities * 2 * dims.hidden_size) * sizeof(__hip_bfloat16)) +
+        align256(static_cast<size_t>(2 * dims.hidden_size + 4 * dims.num_heads * dims.head_dim + 3 * dims.ffn_size) * sizeof(__hip_bfloat16)) +
+        (4ull << 20);
+    StaticArena tmp_arena;
+    if (!tmp_arena.init(ut_bytes + t_emb_bytes + t_emb_f32_bytes + te_ws_bytes + (4ull << 20))) {
+        clear_joint_adaln_cache();
+        if (err) *err = "Failed allocating temporary TimeEmbedder arena for precompute_joint_adaln";
+        return false;
+    }
+    auto* d_ut = static_cast<float*>(tmp_arena.alloc(ut_bytes, 256));
+    auto* d_t_emb = static_cast<__hip_bfloat16*>(tmp_arena.alloc(t_emb_bytes, 256));
+    float* d_t_emb_f32 = (t_emb_f32_bytes > 0)
+        ? static_cast<float*>(tmp_arena.alloc(t_emb_f32_bytes, 256))
+        : nullptr;
+    H3ModulesWorkspace te_ws{};
+    if (!d_ut || !d_t_emb || (t_emb_f32_bytes > 0 && !d_t_emb_f32) ||
+        !non_block_.allocate_workspace(tmp_arena, m_joint, 1, 1, 1, te_ws, err,
+                                       /*alloc_legacy_proj_scratch=*/false)) {
+        clear_joint_adaln_cache();
+        return false;
+    }
+    if (!io_stage_.h2d(d_ut, dedup.data(), static_cast<size_t>(m_joint) * sizeof(float), stream_)) {
+        clear_joint_adaln_cache();
+        if (err) *err = "Pinned H2D failed for joint_adaln unique_t";
+        return false;
+    }
+    if (!non_block_.forward_time_embedder(blas_, d_ut, m_joint, d_t_emb, d_t_emb_f32, te_ws, stream_, err)) {
+        clear_joint_adaln_cache();
+        return false;
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        clear_joint_adaln_cache();
+        if (err) *err = "hipStreamSynchronize failed after joint TimeEmbedder";
+        return false;
+    }
+    if (d_t_emb_f32 != nullptr) {
+        joint_adaln_t_emb_f32_host_.resize(static_cast<size_t>(m_joint) * dims.time_embed_dim);
+        if (!io_stage_.d2h(joint_adaln_t_emb_f32_host_.data(), d_t_emb_f32,
+                           joint_adaln_t_emb_f32_host_.size() * sizeof(float), stream_)) {
+            clear_joint_adaln_cache();
+            if (err) *err = "Pinned D2H failed for joint_adaln_t_emb_f32_host_";
+            return false;
+        }
+    }
+
+    const auto t_pre0 = std::chrono::steady_clock::now();
+    H3AdalnPrecomputer precomp;
+    precomp.set_pack_threads(12);
+    if (!precomp.precompute(model_mmap_, cfg_, d_t_emb, m_joint,
+                            joint_adaln_arena_, joint_adaln_table_, stream_, err, nullptr, d_t_emb_f32)) {
+        clear_joint_adaln_cache();
+        return false;
+    }
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        clear_joint_adaln_cache();
+        if (err) *err = "hipStreamSynchronize failed after joint AdaLN precompute";
+        return false;
+    }
+    const auto t_pre1 = std::chrono::steady_clock::now();
+    adaln_precomp_ms_ = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+    joint_adaln_unique_t_ = std::move(dedup);
+    update_peak_vram();
+    return true;
+}
+
+bool H3Model::has_joint_adaln_for(const std::vector<float>& unique_t) const noexcept {
+    if (joint_adaln_table_.base_ptr == nullptr || joint_adaln_unique_t_.empty() || unique_t.empty()) {
+        return false;
+    }
+    for (float t : unique_t) {
+        bool found = false;
+        for (float jt : joint_adaln_unique_t_) {
+            if (std::abs(jt - t) <= 1e-5f) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void H3Model::clear_joint_adaln_cache() noexcept {
+    if (stream_ != nullptr) {
+        (void)hipStreamSynchronize(stream_);
+    }
+    joint_adaln_arena_.release();
+    joint_adaln_table_ = H3AdalnTable{};
+    joint_adaln_unique_t_.clear();
+    joint_adaln_unique_t_.shrink_to_fit();
+    joint_adaln_t_emb_f32_host_.clear();
+    joint_adaln_t_emb_f32_host_.shrink_to_fit();
+}
+
+void H3Model::set_graph_capture_allowed(bool allow) noexcept {
+    graph_lru_pool_.set_allow_capture(allow);
+    if (!allow) {
+        reset_all_graphs();
+    }
+}
+
+uint64_t H3Model::session_arena_epoch_digest() const noexcept {
+    uint64_t digest = 0x9e3779b97f4a7c15ULL;
+    digest ^= weight_arena_.epoch_digest();
+    digest = graph_key_mix(digest, lora_bypass_arena_.epoch_digest());
+    digest = graph_key_mix(digest, adaln_arena_.epoch_digest());
+    digest = graph_key_mix(digest, act_arena_.epoch_digest());
+    if (uncond_.ready) {
+        digest = graph_key_mix(digest, uncond_.arena.epoch_digest());
+    }
+    if (ctrl_ != nullptr) {
+        digest = graph_key_mix(digest, ctrl_->arena_generation());
+    }
+    return digest;
 }
 
 void H3Model::release_session() noexcept {
@@ -348,6 +544,11 @@ void H3Model::release_session() noexcept {
         (void)hipHostFree(h_final_mod_rows_pinned_);
         h_final_mod_rows_pinned_ = nullptr;
     }
+    if (h_step_desc_pinned_ != nullptr) {
+        (void)hipHostFree(h_step_desc_pinned_);
+        h_step_desc_pinned_ = nullptr;
+    }
+    d_step_desc_ = nullptr;
     for (size_t i = 0; i < kStepCtrlRingSlots; ++i) {
         if (ctrl_ring_events_[i] != nullptr) {
             (void)hipEventDestroy(ctrl_ring_events_[i]);
@@ -475,6 +676,7 @@ void H3Model::invalidate_graphs() {
 
 void H3Model::release() {
     release_session();
+    clear_joint_adaln_cache();
     ctrl_ = nullptr;
     io_stage_.release();
     lora_bypass_arena_.release();
@@ -823,6 +1025,125 @@ bool H3Model::reconfigure_loras(
     }
 
     const auto t0 = std::chrono::steady_clock::now();
+
+    // v0.6.0 Wave 2: Independent diff for inplace vs runtime BF16 bypass LoRAs.
+    // When applied_inplace_loras_ is unchanged, skip restoring/re-folding 20 GiB INT8 base matrices (<12 ms).
+    std::vector<H3LoraSpec> target_inplace;
+    std::vector<H3LoraSpec> target_bypass;
+    if (!norm_target.empty()) {
+        if (!H3LoRAFolder::partition_loras_for_bypass(norm_target, target_inplace, target_bypass, err)) {
+            return false;
+        }
+    }
+    const bool inplace_unchanged = loras_equal(target_inplace, applied_inplace_loras_);
+    if (inplace_unchanged) {
+        const auto& dims = non_block_.dims();
+        const auto& ref_layers = non_block_.refiner_layers();
+        std::vector<std::string> refiner_prefixes;
+        refiner_prefixes.reserve(ref_layers.size() * 4);
+        for (size_t rl = 0; rl < ref_layers.size(); ++rl) {
+            const std::string rp = "token_refiner.blocks." + std::to_string(rl) + ".";
+            refiner_prefixes.push_back(rp + "attn.qkv_proj");
+            refiner_prefixes.push_back(rp + "attn.out_proj");
+            refiner_prefixes.push_back(rp + "mlp.fc1");
+            refiner_prefixes.push_back(rp + "mlp.fc2");
+        }
+
+        // Check whether either old or new bypass LoRAs touch BF16 token_refiner layers.
+        std::vector<std::string> refiner_restore_prefixes;
+        auto collect_refiner_touches = [&](const std::vector<H3LoraSpec>& specs) -> bool {
+            if (specs.empty()) return true;
+            std::vector<std::string> pfxs;
+            if (!H3LoRAFolder::collect_touched_module_prefixes(specs, pfxs, err)) {
+                return false;
+            }
+            for (const auto& p : pfxs) {
+                if (p.rfind("token_refiner.", 0) == 0) {
+                    refiner_restore_prefixes.push_back(p);
+                }
+            }
+            return true;
+        };
+        if (!collect_refiner_touches(applied_bypass_loras_) || !collect_refiner_touches(target_bypass)) {
+            return false;
+        }
+
+        for (auto& blk : blocks_) {
+            const bool had_fc1_bypass = blk.fc1_lora_bypass().active();
+            blk.clear_lora_bypass();
+            if (had_fc1_bypass) {
+                (void)blk.set_fc1_interleaved(true, stream_);
+            }
+        }
+        lora_bypass_arena_.release();
+        invalidate_graphs();
+
+        if (!target_bypass.empty()) {
+            std::vector<H3BlockLoraBypass> bypass_tables;
+            if (!H3LoRAFolder::build_block_bypass_tables_compat(
+                    target_bypass, cfg_, lora_bypass_arena_, bypass_tables, stream_,
+                    opts_.lora_compat, &model_mmap_, err, refiner_prefixes)) {
+                lora_bypass_arena_.release();
+                applied_bypass_loras_.clear();
+                applied_loras_ = applied_inplace_loras_;
+                return false;
+            }
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const auto& bt = bypass_tables[static_cast<size_t>(l)];
+                if (bt.fc1.active()) {
+                    (void)blocks_[static_cast<size_t>(l)].set_fc1_interleaved(false, stream_);
+                }
+                blocks_[static_cast<size_t>(l)].set_lora_bypass(bt.qkv, bt.out, bt.fc1, bt.fc2);
+            }
+        }
+
+        if (!refiner_restore_prefixes.empty()) {
+            if (non_block_.has_refiner_clean_backup()) {
+                if (!non_block_.restore_refiner_clean_backup(stream_, err)) {
+                    return false;
+                }
+            } else {
+                std::sort(refiner_restore_prefixes.begin(), refiner_restore_prefixes.end());
+                refiner_restore_prefixes.erase(
+                    std::unique(refiner_restore_prefixes.begin(), refiner_restore_prefixes.end()),
+                    refiner_restore_prefixes.end());
+                if (!restore_base_matrices_from_mmap(refiner_restore_prefixes, err)) {
+                    return false;
+                }
+            }
+            if (!norm_target.empty()) {
+                for (size_t rl = 0; rl < ref_layers.size(); ++rl) {
+                    const std::string rp = "token_refiner.blocks." + std::to_string(rl) + ".";
+                    const auto& rw = ref_layers[rl];
+                    const int32_t inner = dims.num_heads * dims.head_dim;
+                    if (!H3LoRAFolder::fold_bf16_weight_inplace(
+                            norm_target, blas_, rp + "attn.qkv_proj",
+                            const_cast<__hip_bfloat16*>(rw.qkv_w), 3 * inner, dims.hidden_size,
+                            stream_, err, scratch_arena)) return false;
+                    if (!H3LoRAFolder::fold_bf16_weight_inplace(
+                            norm_target, blas_, rp + "attn.out_proj",
+                            const_cast<__hip_bfloat16*>(rw.out_w), dims.hidden_size, inner,
+                            stream_, err, scratch_arena)) return false;
+                    if (!H3LoRAFolder::fold_bf16_weight_inplace(
+                            norm_target, blas_, rp + "mlp.fc1",
+                            const_cast<__hip_bfloat16*>(rw.fc1_w), 2 * dims.ffn_size, dims.hidden_size,
+                            stream_, err, scratch_arena)) return false;
+                    if (!H3LoRAFolder::fold_bf16_weight_inplace(
+                            norm_target, blas_, rp + "mlp.fc2",
+                            const_cast<__hip_bfloat16*>(rw.fc2_w), dims.hidden_size, dims.ffn_size,
+                            stream_, err, scratch_arena)) return false;
+                }
+            }
+        }
+
+        applied_bypass_loras_ = std::move(target_bypass);
+        applied_loras_ = std::move(norm_target);
+        applied_lora_compat_ = applied_loras_.empty() ? H3LoraCompatMode::Exact : opts_.lora_compat;
+        const auto t1 = std::chrono::steady_clock::now();
+        lora_fold_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return true;
+    }
+
     if (!applied_loras_.empty()) {
         // Release any active runtime bypass tables immediately and restore PairedSwiGLU fc1 interleaving.
         for (auto& blk : blocks_) {
@@ -1444,6 +1765,183 @@ bool H3Model::init_session(
         if (err) *err = "H3Model::init_session requires load_persistent_weights() first";
         return false;
     }
+
+    const bool eff_dc_fbcache = opts.is_pass2_stage ? false : opts.dc_fbcache;
+    const float eff_tvd_beta = (std::isfinite(opts.tvd_beta) && opts.tvd_beta > 0.0f) ? opts.tvd_beta : 0.0f;
+    const float eff_attn_temp = (std::isfinite(opts.attn_temp_scale) && opts.attn_temp_scale > 0.0f)
+                                    ? opts.attn_temp_scale
+                                    : 1.0f;
+    // v0.6.0 Wave 2: Keep session arenas & captured graphs warm across matching requests (e.g. H3-Image).
+    const bool can_warm_reuse =
+        session_ready_ && opts.keep_session_arena_warm &&
+        seq_len_ == pkg.seq_len &&
+        text_len_ == pkg.text_len &&
+        unique_t_count_ == static_cast<int32_t>(sched.unique_t.size()) &&
+        vid_t_ == static_cast<int32_t>(pkg.video_shape[2]) &&
+        vid_h_ == static_cast<int32_t>(pkg.video_shape[3]) &&
+        vid_w_ == static_cast<int32_t>(pkg.video_shape[4]) &&
+        aud_t_ == static_cast<int32_t>(pkg.audio_shape[3]) &&
+        video_numel_ == pkg.video_numel &&
+        audio_numel_ == pkg.audio_numel &&
+        opts_.reuse_kv == opts.reuse_kv &&
+        opts_.lock_audio == opts.lock_audio &&
+        opts_.mlp_chunk_tokens == opts.mlp_chunk_tokens &&
+        opts_.spark_layer_mask_reuse == opts.spark_layer_mask_reuse &&
+        opts_.cube_sparse == opts.cube_sparse &&
+        opts_.sink_decouple == opts.sink_decouple &&
+        opts_.outlier_layer_protect == opts.outlier_layer_protect &&
+        opts_.ctrl_active == opts.ctrl_active &&
+        opts_.dc_fbcache == eff_dc_fbcache &&
+        std::abs(opts_.attn_temp_scale - eff_attn_temp) <= 1e-6f &&
+        !opts.cube_sparse && (reuse_rows_ == 0) &&
+        (d_t_emb_all_ != nullptr) && (d_final_adaln_table_ != nullptr) &&
+        (d_h_static_ != nullptr) && (d_h_work_ != nullptr) &&
+        (d_step_desc_ != nullptr) && (h_step_desc_pinned_ != nullptr);
+
+    if (can_warm_reuse) {
+        const size_t prev_n_mod_segs = expanded_spans_.size();
+        if (build_expanded_mod_spans(pkg.segments, pkg.text_token_tags, text_len_, seq_len_, err) &&
+            expanded_spans_.size() == prev_n_mod_segs) {
+            (void)hipStreamSynchronize(stream_);
+            release_uncond_branch();
+            opts_.enable_step_megagraph = opts.enable_step_megagraph;
+            opts_.cfg_cache = opts.cfg_cache;
+            opts_.tvd_beta = eff_tvd_beta;
+            opts_.enable_segmented_cn_graph = opts.enable_segmented_cn_graph;
+            opts_.keep_session_arena_warm = opts.keep_session_arena_warm;
+            opts_.graph_lru_capacity = opts.graph_lru_capacity;
+            graph_lru_pool_.set_capacity(static_cast<size_t>(std::max<int32_t>(0, opts_.graph_lru_capacity)));
+
+            const auto& dims = non_block_.dims();
+            const int32_t hidden = dims.hidden_size;
+            const int32_t n_mod = cfg_.adaln_is_pruned ? 3 : (cfg_.adaln_out_features / (6 * cfg_.hidden_size));
+            const size_t warm_stage_mark = act_arena_.mark();
+            auto* d_ut = static_cast<float*>(act_arena_.alloc(static_cast<size_t>(unique_t_count_) * sizeof(float), 256));
+            H3ModulesWorkspace te_ws{};
+            bool warm_ok = (d_ut != nullptr) &&
+                           non_block_.allocate_workspace(act_arena_, unique_t_count_, 1, 1, 1, te_ws, err,
+                                                         /*alloc_legacy_proj_scratch=*/false) &&
+                           io_stage_.h2d(d_ut, sched.unique_t.data(),
+                                         static_cast<size_t>(unique_t_count_) * sizeof(float), stream_) &&
+                           non_block_.forward_time_embedder(blas_, d_ut, unique_t_count_, d_t_emb_all_,
+                                                            d_t_emb_all_f32_, te_ws, stream_, err) &&
+                           (hipStreamSynchronize(stream_) == hipSuccess);
+            act_arena_.reset(warm_stage_mark);
+            if (warm_ok) {
+                const auto t_pre0 = std::chrono::steady_clock::now();
+                if (has_joint_adaln_for(sched.unique_t)) {
+                    std::vector<int32_t> src_idx(static_cast<size_t>(unique_t_count_), -1);
+                    for (int32_t m = 0; m < unique_t_count_; ++m) {
+                        for (size_t j = 0; j < joint_adaln_unique_t_.size(); ++j) {
+                            if (std::abs(joint_adaln_unique_t_[j] - sched.unique_t[static_cast<size_t>(m)]) <= 1e-5f) {
+                                src_idx[static_cast<size_t>(m)] = static_cast<int32_t>(j);
+                                break;
+                            }
+                        }
+                    }
+                    const size_t row_group_elems = static_cast<size_t>(n_mod) * static_cast<size_t>(hidden);
+                    for (int l = 0; warm_ok && l < cfg_.num_layers; ++l) {
+                        const auto src_ptrs = joint_adaln_table_.layer_ptrs(l);
+                        const auto dst_ptrs = adaln_table_.layer_ptrs(l);
+                        for (int k = 0; warm_ok && k < 6; ++k) {
+                            int32_t m = 0;
+                            while (m < unique_t_count_) {
+                                int32_t run = 1;
+                                while (m + run < unique_t_count_ &&
+                                       src_idx[static_cast<size_t>(m + run)] == src_idx[static_cast<size_t>(m)] + run) {
+                                    ++run;
+                                }
+                                const size_t copy_bytes = static_cast<size_t>(run) * row_group_elems * sizeof(__hip_bfloat16);
+                                if (hipMemcpyAsync(dst_ptrs[k] + static_cast<size_t>(m) * row_group_elems,
+                                                   src_ptrs[k] + static_cast<size_t>(src_idx[static_cast<size_t>(m)]) * row_group_elems,
+                                                   copy_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                                    warm_ok = false;
+                                    break;
+                                }
+                                m += run;
+                            }
+                        }
+                    }
+                    if (warm_ok && hipStreamSynchronize(stream_) != hipSuccess) {
+                        warm_ok = false;
+                    }
+                } else {
+                    adaln_arena_.reset(0);
+                    H3AdalnPrecomputer precomp;
+                    precomp.set_pack_threads(12);
+                    warm_ok = precomp.precompute(model_mmap_, cfg_, d_t_emb_all_, unique_t_count_,
+                                                 adaln_arena_, adaln_table_, stream_, err, nullptr, d_t_emb_all_f32_);
+                    if (warm_ok) {
+                        for (int l = 0; l < cfg_.num_layers; ++l) {
+                            adaln_table_.bind_layer_to_workspace(l, block_ws_[static_cast<size_t>(l)]);
+                        }
+                    }
+                }
+                const auto t_pre1 = std::chrono::steady_clock::now();
+                adaln_precomp_ms_ = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+            }
+            if (warm_ok) {
+                warm_ok = non_block_.precompute_final_adaln_table(
+                    blas_, d_t_emb_all_, unique_t_count_, d_final_adaln_table_,
+                    mod_ws_.final_tsilu_bf16, stream_, err, d_t_emb_all_f32_);
+            }
+            if (warm_ok) {
+                auto* d_pos = static_cast<double*>(act_arena_.alloc(static_cast<size_t>(seq_len_) * 3 * sizeof(double), 256));
+                warm_ok = (d_pos != nullptr) &&
+                          io_stage_.h2d(d_pos, pkg.position_ids, static_cast<size_t>(seq_len_) * 3 * sizeof(double), stream_) &&
+                          non_block_.forward_rope_from_f64(d_pos, seq_len_, d_cos_, d_sin_, stream_) &&
+                          (hipStreamSynchronize(stream_) == hipSuccess);
+                act_arena_.reset(warm_stage_mark);
+            }
+            if (warm_ok) {
+                for (const auto& s : pkg.segments) {
+                    const auto kind = static_cast<H3SegmentKind>(s.kind_code);
+                    if (kind == H3SegmentKind::Video || kind == H3SegmentKind::Audio) {
+                        continue;
+                    }
+                    __hip_bfloat16* dst_seg = d_h_static_ + static_cast<size_t>(s.start) * hidden;
+                    if (kind == H3SegmentKind::Text) {
+                        const int32_t seg_len = s.stop - s.start;
+                        const size_t txt_bytes = static_cast<size_t>(seg_len) * static_cast<size_t>(pkg.text_dim) * sizeof(__hip_bfloat16);
+                        if (pkg.text_dim == dims.text_dim) {
+                            auto* d_txt = static_cast<__hip_bfloat16*>(act_arena_.alloc(txt_bytes, 256));
+                            warm_ok = (d_txt != nullptr) &&
+                                      io_stage_.h2d(d_txt, pkg.text_embeds, txt_bytes, stream_) &&
+                                      non_block_.forward_token_refiner(blas_, d_txt, seg_len, dst_seg, mod_ws_, stream_, err) &&
+                                      (hipStreamSynchronize(stream_) == hipSuccess);
+                        } else if (pkg.text_dim == hidden) {
+                            warm_ok = io_stage_.h2d(dst_seg, pkg.text_embeds, txt_bytes, stream_) &&
+                                      (hipStreamSynchronize(stream_) == hipSuccess);
+                        } else {
+                            warm_ok = false;
+                        }
+                        act_arena_.reset(warm_stage_mark);
+                    } else {
+                        warm_ok = false;
+                    }
+                    if (!warm_ok) break;
+                }
+            }
+            if (warm_ok) {
+                const auto& m0 = sched.step_maps[0];
+                fill_step_mod_segments(m0.idx_v, m0.idx_a, m0.idx_vcond, m0.idx_acond, h_mod_segments_pinned_);
+                h_final_mod_rows_pinned_[0] = m0.idx_v;
+                h_final_mod_rows_pinned_[1] = (m0.idx_a >= 0) ? m0.idx_a : 0;
+                warm_ok = (hipMemcpyAsync(d_mod_segments_, h_mod_segments_pinned_,
+                                          expanded_spans_.size() * sizeof(ModSegment), hipMemcpyHostToDevice, stream_) == hipSuccess) &&
+                          (hipMemcpyAsync(d_final_mod_rows_, h_final_mod_rows_pinned_,
+                                          2ull * sizeof(int32_t), hipMemcpyHostToDevice, stream_) == hipSuccess) &&
+                          (hipMemsetAsync(d_nan_flag_, 0, sizeof(uint32_t), stream_) == hipSuccess) &&
+                          (hipStreamSynchronize(stream_) == hipSuccess);
+            }
+            if (warm_ok) {
+                graph_lru_pool_.invalidate_mismatching_epoch(session_arena_epoch_digest());
+                update_peak_vram();
+                return true;
+            }
+        }
+    }
+
     release_session();
     struct SessFailGuard {
         H3Model* self;
@@ -1473,11 +1971,13 @@ bool H3Model::init_session(
     opts_.cfg_cache = opts.cfg_cache;
     opts_.is_pass2_stage = opts.is_pass2_stage;
     // Red-team hard lock: Stage B2 (is_pass2_stage == true) strictly disables DC-FBCache (+0 B VRAM).
-    opts_.dc_fbcache = opts.is_pass2_stage ? false : opts.dc_fbcache;
-    opts_.tvd_beta = (std::isfinite(opts.tvd_beta) && opts.tvd_beta > 0.0f) ? opts.tvd_beta : 0.0f;
-    opts_.attn_temp_scale = (std::isfinite(opts.attn_temp_scale) && opts.attn_temp_scale > 0.0f)
-                                ? opts.attn_temp_scale
-                                : 1.0f;
+    opts_.dc_fbcache = eff_dc_fbcache;
+    opts_.tvd_beta = eff_tvd_beta;
+    opts_.attn_temp_scale = eff_attn_temp;
+    opts_.enable_segmented_cn_graph = opts.enable_segmented_cn_graph;
+    opts_.keep_session_arena_warm = opts.keep_session_arena_warm;
+    opts_.graph_lru_capacity = opts.graph_lru_capacity;
+    graph_lru_pool_.set_capacity(static_cast<size_t>(std::max<int32_t>(0, opts_.graph_lru_capacity)));
 
     const auto& dims = non_block_.dims();
     seq_len_ = pkg.seq_len;
@@ -1737,11 +2237,58 @@ bool H3Model::init_session(
         }
         act_arena_.reset(after_temb_mark);
 
-        H3AdalnPrecomputer precomp;
-        precomp.set_pack_threads(12);
-        if (!precomp.precompute(model_mmap_, cfg_, d_t_emb_all_, unique_t_count_,
-                                adaln_arena_, adaln_table_, stream_, err, &act_arena_, d_t_emb_all_f32_)) {
-            return false;
+        if (has_joint_adaln_for(sched.unique_t)) {
+            if (!adaln_table_.allocate(adaln_arena_, cfg_.num_layers, unique_t_count_, n_mod, cfg_.hidden_size)) {
+                if (err) *err = "Failed allocating adaln_table_ from adaln_arena_ during joint slice copy";
+                return false;
+            }
+            std::vector<int32_t> src_idx(static_cast<size_t>(unique_t_count_), -1);
+            for (int32_t m = 0; m < unique_t_count_; ++m) {
+                for (size_t j = 0; j < joint_adaln_unique_t_.size(); ++j) {
+                    if (std::abs(joint_adaln_unique_t_[j] - sched.unique_t[static_cast<size_t>(m)]) <= 1e-5f) {
+                        src_idx[static_cast<size_t>(m)] = static_cast<int32_t>(j);
+                        break;
+                    }
+                }
+                if (src_idx[static_cast<size_t>(m)] < 0) {
+                    if (err) *err = "Joint AdaLN index lookup failed";
+                    return false;
+                }
+            }
+            const size_t row_group_elems = static_cast<size_t>(n_mod) * static_cast<size_t>(cfg_.hidden_size);
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const auto src_ptrs = joint_adaln_table_.layer_ptrs(l);
+                const auto dst_ptrs = adaln_table_.layer_ptrs(l);
+                for (int k = 0; k < 6; ++k) {
+                    int32_t m = 0;
+                    while (m < unique_t_count_) {
+                        int32_t run = 1;
+                        while (m + run < unique_t_count_ &&
+                               src_idx[static_cast<size_t>(m + run)] == src_idx[static_cast<size_t>(m)] + run) {
+                            ++run;
+                        }
+                        const size_t copy_bytes = static_cast<size_t>(run) * row_group_elems * sizeof(__hip_bfloat16);
+                        if (hipMemcpyAsync(dst_ptrs[k] + static_cast<size_t>(m) * row_group_elems,
+                                           src_ptrs[k] + static_cast<size_t>(src_idx[static_cast<size_t>(m)]) * row_group_elems,
+                                           copy_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                            if (err) *err = "GPU D2D slice copy from joint_adaln_table_ failed";
+                            return false;
+                        }
+                        m += run;
+                    }
+                }
+            }
+            if (hipStreamSynchronize(stream_) != hipSuccess) {
+                if (err) *err = "hipStreamSynchronize failed after joint AdaLN D2D slice copy";
+                return false;
+            }
+        } else {
+            H3AdalnPrecomputer precomp;
+            precomp.set_pack_threads(12);
+            if (!precomp.precompute(model_mmap_, cfg_, d_t_emb_all_, unique_t_count_,
+                                    adaln_arena_, adaln_table_, stream_, err, &act_arena_, d_t_emb_all_f32_)) {
+                return false;
+            }
         }
         act_arena_.reset(after_temb_mark);
         const auto t_pre1 = std::chrono::steady_clock::now();
@@ -1762,6 +2309,7 @@ bool H3Model::init_session(
     d_spark_topk_ratio_ = static_cast<float*>(act_arena_.alloc(sizeof(float), 256));
     d_outlier_spark_topk_ratio_ = static_cast<float*>(act_arena_.alloc(sizeof(float), 256));
     d_final_mod_rows_ = static_cast<int32_t*>(act_arena_.alloc(2ull * sizeof(int32_t), 256));
+    d_step_desc_ = static_cast<H3DeviceStepDescriptor*>(act_arena_.alloc(sizeof(H3DeviceStepDescriptor), 256));
     d_nan_flag_ = static_cast<uint32_t*>(act_arena_.alloc(sizeof(uint32_t), 256));
     if (opts_.cube_sparse) {
         d_perm_idx_ = static_cast<int32_t*>(act_arena_.alloc(static_cast<size_t>(seq_len_) * sizeof(int32_t), 256));
@@ -1774,7 +2322,7 @@ bool H3Model::init_session(
 
     if (!d_final_adaln_table_ || !d_cos_ || !d_sin_ || !d_h_static_ || !d_h_work_ ||
         !d_mod_segments_ || !d_spark_topk_ratio_ || !d_outlier_spark_topk_ratio_ ||
-        !d_final_mod_rows_ || !d_nan_flag_ ||
+        !d_final_mod_rows_ || !d_step_desc_ || !d_nan_flag_ ||
         (opts_.cube_sparse && (!d_perm_idx_ || !d_inv_perm_idx_)) ||
         !d_video_in_ || !d_video_out_ || !d_audio_in_ || !d_audio_out_) {
         if (err) *err = "act_arena OOM carving persistent session buffers";
@@ -1853,6 +2401,8 @@ bool H3Model::init_session(
                       kStepCtrlRingSlots * sizeof(float)) != hipSuccess ||
         hipHostMalloc(reinterpret_cast<void**>(&h_final_mod_rows_pinned_),
                       kStepCtrlRingSlots * 2ull * sizeof(int32_t)) != hipSuccess ||
+        hipHostMalloc(reinterpret_cast<void**>(&h_step_desc_pinned_),
+                      kStepCtrlRingSlots * sizeof(H3DeviceStepDescriptor)) != hipSuccess ||
         hipHostMalloc(reinterpret_cast<void**>(&h_nan_flag_pinned_),
                       sizeof(uint32_t)) != hipSuccess) {
         if (err) *err = "hipHostMalloc failed for pinned step control mirrors";
@@ -1871,6 +2421,9 @@ bool H3Model::init_session(
     h_final_mod_rows_pinned_[0] = 0;
     h_final_mod_rows_pinned_[1] = 0;
     *h_nan_flag_pinned_ = 0u;
+    for (size_t i = 0; i < kStepCtrlRingSlots; ++i) {
+        h_step_desc_pinned_[i] = H3DeviceStepDescriptor{};
+    }
 
     // v0.5.0 >362f attention temperature entropy compensation (tau = opts_.attn_temp_scale).
     // Scaling Q-RMSNorm weight linearly multiplies Q @ K^T / sqrt(D) by tau across all DiT paths;
@@ -2234,6 +2787,20 @@ bool H3Model::run_step_branch_device(
     h_final_rows_slot[0] = ctx.tmap.idx_v;
     h_final_rows_slot[1] = (ctx.tmap.idx_a >= 0) ? ctx.tmap.idx_a : 0;
 
+    if (h_step_desc_pinned_ != nullptr && d_step_desc_ != nullptr) {
+        H3DeviceStepDescriptor& desc = h_step_desc_pinned_[ctrl_slot];
+        desc.step_idx = ctx.step;
+        desc.vid_mod_row = ctx.tmap.idx_v;
+        desc.aud_mod_row = (ctx.tmap.idx_a >= 0) ? ctx.tmap.idx_a : 0;
+        desc.spark_topk = effective_topk;
+        desc.outlier_spark_topk = std::max(effective_topk, opts_.outlier_b2_topk);
+        desc.vid_t_len = vid_t_;
+        desc.window_id = 0;
+        desc.flags = (ctx.use_spark ? 1u : 0u) |
+                     (is_uncond ? 2u : 0u) |
+                     (ctrl_active ? 4u : 0u) |
+                     (ctx.lock_audio ? 8u : 0u);
+    }
     if (hipMemcpyAsync(d_mod_segs, h_mod_segs_slot,
                        n_mod_segs * sizeof(ModSegment), hipMemcpyHostToDevice, stream_) != hipSuccess ||
         hipMemcpyAsync(d_spark_topk_ratio_, h_topk_slot,
@@ -2241,7 +2808,10 @@ bool H3Model::run_step_branch_device(
         hipMemcpyAsync(d_outlier_spark_topk_ratio_, h_outlier_topk_slot,
                        sizeof(float), hipMemcpyHostToDevice, stream_) != hipSuccess ||
         hipMemcpyAsync(d_final_mod_rows_, h_final_rows_slot,
-                       2ull * sizeof(int32_t), hipMemcpyHostToDevice, stream_) != hipSuccess) {
+                       2ull * sizeof(int32_t), hipMemcpyHostToDevice, stream_) != hipSuccess ||
+        (h_step_desc_pinned_ != nullptr && d_step_desc_ != nullptr &&
+         hipMemcpyAsync(d_step_desc_, &h_step_desc_pinned_[ctrl_slot],
+                        sizeof(H3DeviceStepDescriptor), hipMemcpyHostToDevice, stream_) != hipSuccess)) {
         if (err) *err = "hipMemcpyAsync step control scalars failed";
         return false;
     }
@@ -2286,9 +2856,35 @@ bool H3Model::run_step_branch_device(
     // Path 1: Full-step HIP Graph (S <= 96k, no KV reuse, ControlNet graph-safe)
     // Captures: static D2D + PatchEmbed + [ControlNet] + 50L DiT + FinalLayer.
     // -------------------------------------------------------------------------
-    const bool can_use_full_graph = !use_chunked_attn && !kv_reuse_session &&
+    const uint64_t cur_epoch_digest = session_arena_epoch_digest();
+    graph_lru_pool_.invalidate_mismatching_epoch(cur_epoch_digest);
+    if (ctrl_active && ctrl_->arena_generation() != captured_cn_arena_gen_) {
+        for (auto& g : seg_cn_graphs_dense_) g.reset();
+        seg_cn_graphs_dense_.clear();
+        for (auto& g : seg_cn_graphs_spark_) g.reset();
+        seg_cn_graphs_spark_.clear();
+        captured_cn_arena_gen_ = ctrl_->arena_generation();
+    }
+    const bool graph_capture_allowed = graph_lru_pool_.allow_capture();
+    const bool can_use_full_graph = graph_capture_allowed && !use_chunked_attn && !kv_reuse_session &&
                                     (!ctrl_active || ctrl_->supports_graph_capture());
     if (can_use_full_graph) {
+        uint64_t shape_h = 0xcbf29ce484222325ULL;
+        shape_h = graph_key_mix(shape_h, static_cast<uint64_t>(S));
+        shape_h = graph_key_mix(shape_h, (static_cast<uint64_t>(vid_t_) << 32) | static_cast<uint32_t>(vid_h_));
+        shape_h = graph_key_mix(shape_h, (static_cast<uint64_t>(vid_w_) << 32) | static_cast<uint32_t>(aud_t_));
+        shape_h = graph_key_mix(shape_h, (static_cast<uint64_t>(n_mod_segs) << 32) | static_cast<uint32_t>(spark_layer_mask_reuse_));
+        const uint32_t vflags =
+            (is_uncond ? (1u << 0) : 0u) |
+            (ctrl_active ? (1u << 1) : 0u) |
+            (ctx.use_spark ? (1u << 2) : 0u) |
+            (do_aud_vel ? (1u << 3) : 0u) |
+            (do_aud_embed ? (1u << 4) : 0u) |
+            (do_locked_aud_copy ? (1u << 5) : 0u) |
+            (cube_perm_vid ? (1u << 6) : 0u) |
+            ((opts_.enable_step_megagraph && !is_uncond) ? (1u << 7) : 0u) |
+            ((ctrl_active && ctrl_->resident_blocks_mode()) ? (1u << 8) : 0u);
+        const GraphPoolKey pool_key{shape_h, cur_epoch_digest, vflags, 0u};
         if (d_video_x != d_video_in_ && video_numel_ > 0) {
             if (hipMemcpyAsync(d_video_in_, d_video_x, video_numel_ * sizeof(float),
                                hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
@@ -2302,6 +2898,29 @@ bool H3Model::run_step_branch_device(
                 if (err) *err = "D2D audio_x -> d_audio_in_ failed";
                 return false;
             }
+        }
+        auto copy_outputs_fast = [&]() -> bool {
+            if (d_v_pred_video != d_video_out_ && video_numel_ > 0) {
+                if (hipMemcpyAsync(d_v_pred_video, d_video_out_, video_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "D2D d_video_out_ -> d_v_pred_video failed";
+                    return false;
+                }
+            }
+            if (do_aud_vel && d_v_pred_audio != d_audio_out_ && audio_numel_ > 0) {
+                if (hipMemcpyAsync(d_v_pred_audio, d_audio_out_, audio_numel_ * sizeof(float),
+                                   hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "D2D d_audio_out_ -> d_v_pred_audio failed";
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (GraphRunner* lru_hit = graph_lru_pool_.find(pool_key); lru_hit != nullptr && lru_hit->valid()) {
+            if (lru_hit->launch(stream_)) {
+                return copy_outputs_fast();
+            }
+            graph_lru_pool_.erase(pool_key);
         }
 
         bool& cap_full = is_uncond ? uncond_.captured_full_step : captured_graph_full_step_;
@@ -2658,8 +3277,15 @@ bool H3Model::run_step_branch_device(
                 }
             }
 
-            if (mega_ok && mega_runner.launch(stream_)) {
-                return copy_outputs_if_needed();
+            if (mega_ok) {
+                if (graph_lru_pool_.capacity() > 0) {
+                    if (GraphRunner* slot = graph_lru_pool_.emplace(pool_key, std::move(mega_runner));
+                        slot != nullptr && slot->valid() && slot->launch(stream_)) {
+                        return copy_outputs_if_needed();
+                    }
+                } else if (mega_runner.launch(stream_)) {
+                    return copy_outputs_if_needed();
+                }
             }
             // Cleanly fall back to legacy flat graph_*_ on ChildGraph failure
             mega_runner.reset();
@@ -2748,6 +3374,16 @@ bool H3Model::run_step_branch_device(
             }
         }
 
+        if (graph_lru_pool_.capacity() > 0) {
+            if (GraphRunner* slot = graph_lru_pool_.emplace(pool_key, std::move(runner));
+                slot != nullptr && slot->valid()) {
+                if (!slot->launch(stream_)) {
+                    if (err) *err = "Full-step HIP Graph (LRU) launch failed";
+                    return false;
+                }
+                return copy_outputs_if_needed();
+            }
+        }
         if (!runner.launch(stream_)) {
             if (err) *err = "Full-step HIP Graph launch failed";
             return false;
@@ -2911,7 +3547,7 @@ bool H3Model::run_step_branch_device(
                 return false;
             }
         }
-    } else if (use_chunked_attn && !ctrl_active) {
+    } else if (graph_capture_allowed && use_chunked_attn && !ctrl_active) {
         int32_t& cap_mr = is_uncond ? uncond_.captured_spark_mask_reuse : captured_spark_mask_reuse_;
         bool& cap_aud   = is_uncond ? uncond_.captured_include_audio : captured_graph_include_audio_;
         auto& runners = is_uncond
@@ -2937,48 +3573,231 @@ bool H3Model::run_step_branch_device(
             }
         }
     } else {
-        if (ctrl_active) {
-            const H3BlockWorkspace bws0 = get_layer_ws(0);
-            if (!ctrl_->before_block0(is_uncond, d_h_work, bws0, blas_, stream_, err,
-                                      opts_.cube_sparse ? d_perm_idx : nullptr)) {
-                return false;
+        // v0.6.0 Wave 2: 12-Seg SuperBlock HIP Graph chain for S > 48k + ControlNet.
+        // Splits 50 DiT layers + 10 CN injections into <= 5-layer segments (<= 3,000 nodes/seg),
+        // supporting both resident CN and streaming CN (explicit cross-stream Event rejoin per segment).
+        // Gracefully falls back to Eager on any capture or launch error.
+        bool ran_seg_cn_graph = false;
+        if (graph_capture_allowed && use_chunked_attn && ctrl_active && !is_uncond &&
+            opts_.enable_segmented_cn_graph && ctrl_->supports_graph_capture()) {
+            if (captured_spark_mask_reuse_ != spark_layer_mask_reuse_ ||
+                captured_graph_include_audio_ != do_aud_vel ||
+                captured_cn_arena_gen_ != ctrl_->arena_generation()) {
+                for (auto& g : seg_cn_graphs_dense_) g.reset();
+                seg_cn_graphs_dense_.clear();
+                for (auto& g : seg_cn_graphs_spark_) g.reset();
+                seg_cn_graphs_spark_.clear();
+                captured_spark_mask_reuse_ = spark_layer_mask_reuse_;
+                captured_graph_include_audio_ = do_aud_vel;
+                captured_cn_arena_gen_ = ctrl_->arena_generation();
             }
-        }
-        for (int l = 0; l < cfg_.num_layers; ++l) {
-            const H3BlockWorkspace lws = get_layer_ws(l);
-            bool layer_use_spark = ctx.use_spark;
-            float layer_topk = effective_topk;
-            kernels::SparkExecOpts sopts{};
-            configure_layer_spark(
-                l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
-                spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
-            int32_t layer_q_start = 0;
-            int32_t layer_q_end = -1;
-            resolve_layer_active_rows(l, layer_q_start, layer_q_end);
-            if (!blocks_[static_cast<size_t>(l)].forward_body(
-                    d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
-                    layer_use_spark, layer_topk, stream_, layer_q_start,
-                    /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
-                if (err) *err = "forward_body failed at layer " + std::to_string(l);
-                return false;
-            }
-            if (ctrl_active) {
-                const int32_t ci = ctrl_->control_index_for_base_layer(l);
-                if (ci >= 0) {
-                    const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                  !lws.chunked_attn && lws.preserve_spark_mask;
-                    if (!ctrl_->after_block(
-                            ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
-                            ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
-                            stream_, err, d_spark_topk_ratio_, share_spark_mask)) {
-                        return false;
+            auto& seg_runners = ctx.use_spark ? seg_cn_graphs_spark_ : seg_cn_graphs_dense_;
+            bool seg_ready = !seg_runners.empty();
+            if (seg_ready) {
+                for (const auto& g : seg_runners) {
+                    if (!g.valid()) {
+                        seg_ready = false;
+                        break;
                     }
                 }
             }
+            if (!seg_ready) {
+                for (auto& g : seg_runners) g.reset();
+                seg_runners.clear();
+                std::string seg_err;
+
+                // Partition [0, cfg_.num_layers) at ControlNet injection points (<= 5 layers/segment).
+                struct CnSegSpan {
+                    int start_layer = 0;
+                    int end_layer = 0;         // exclusive
+                    int32_t pre_ctrl_idx = -1; // optional CN after_block executed at segment start
+                    bool run_before_block0 = false;
+                };
+                std::vector<CnSegSpan> seg_plans;
+                seg_plans.reserve(14);
+                std::vector<int> inj_layers;
+                for (int l = 0; l < cfg_.num_layers; ++l) {
+                    if (ctrl_->control_index_for_base_layer(l) >= 0) {
+                        inj_layers.push_back(l);
+                    }
+                }
+                int cur_l = 0;
+                if (!inj_layers.empty()) {
+                    int first_end = inj_layers[0] + 1;
+                    if (first_end - cur_l <= 5) {
+                        seg_plans.push_back(CnSegSpan{cur_l, first_end, -1, true});
+                        cur_l = first_end;
+                    } else {
+                        seg_plans.push_back(CnSegSpan{0, 0, -1, true});
+                        while (cur_l < first_end) {
+                            const int nxt = std::min(first_end, cur_l + 5);
+                            seg_plans.push_back(CnSegSpan{cur_l, nxt, -1, false});
+                            cur_l = nxt;
+                        }
+                    }
+                    for (size_t idx = 0; idx < inj_layers.size(); ++idx) {
+                        const int32_t ci = ctrl_->control_index_for_base_layer(inj_layers[idx]);
+                        const int next_end = (idx + 1 < inj_layers.size()) ? (inj_layers[idx + 1] + 1) : cfg_.num_layers;
+                        const int seg_end = std::min(next_end, cur_l + 5);
+                        seg_plans.push_back(CnSegSpan{cur_l, seg_end, ci, false});
+                        cur_l = seg_end;
+                        while (cur_l < next_end) {
+                            const int nxt = std::min(next_end, cur_l + 5);
+                            seg_plans.push_back(CnSegSpan{cur_l, nxt, -1, false});
+                            cur_l = nxt;
+                        }
+                    }
+                } else {
+                    seg_plans.push_back(CnSegSpan{0, 0, -1, true});
+                    while (cur_l < cfg_.num_layers) {
+                        const int nxt = std::min(cfg_.num_layers, cur_l + 5);
+                        seg_plans.push_back(CnSegSpan{cur_l, nxt, -1, false});
+                        cur_l = nxt;
+                    }
+                }
+
+                seg_runners.resize(seg_plans.size());
+                bool cap_ok = !seg_plans.empty();
+                for (size_t si = 0; cap_ok && si < seg_plans.size(); ++si) {
+                    const auto& sp = seg_plans[si];
+                    auto& gr = seg_runners[si];
+                    if (!gr.begin_capture(stream_)) {
+                        cap_ok = false;
+                        break;
+                    }
+                    auto abort_seg = [&]() {
+                        (void)gr.end_capture_and_instantiate(stream_);
+                        gr.reset();
+                    };
+                    if (sp.run_before_block0) {
+                        const H3BlockWorkspace bws0 = get_layer_ws(0);
+                        if (!ctrl_->before_block0(is_uncond, d_h_work, bws0, blas_, stream_, &seg_err,
+                                                  opts_.cube_sparse ? d_perm_idx : nullptr)) {
+                            abort_seg();
+                            cap_ok = false;
+                            break;
+                        }
+                    }
+                    if (sp.pre_ctrl_idx >= 0) {
+                        const int inj_l = (sp.start_layer > 0) ? (sp.start_layer - 1) : 0;
+                        const H3BlockWorkspace lws = get_layer_ws(inj_l);
+                        bool layer_use_spark = ctx.use_spark;
+                        float layer_topk = effective_topk;
+                        kernels::SparkExecOpts sopts{};
+                        configure_layer_spark(
+                            inj_l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                            spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+                        const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
+                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                        if (!ctrl_->after_block(
+                                sp.pre_ctrl_idx, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
+                                ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
+                                stream_, &seg_err, d_spark_topk_ratio_, share_spark_mask)) {
+                            abort_seg();
+                            cap_ok = false;
+                            break;
+                        }
+                    }
+                    for (int l = sp.start_layer; cap_ok && l < sp.end_layer; ++l) {
+                        const H3BlockWorkspace lws = get_layer_ws(l);
+                        bool layer_use_spark = ctx.use_spark;
+                        float layer_topk = effective_topk;
+                        kernels::SparkExecOpts sopts{};
+                        configure_layer_spark(
+                            l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                            spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+                        int32_t layer_q_start = 0;
+                        int32_t layer_q_end = -1;
+                        resolve_layer_active_rows(l, layer_q_start, layer_q_end);
+                        if (!blocks_[static_cast<size_t>(l)].forward_body(
+                                d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
+                                layer_use_spark, layer_topk, stream_, layer_q_start,
+                                /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
+                            abort_seg();
+                            cap_ok = false;
+                            break;
+                        }
+                    }
+                    if (cap_ok && !ctrl_->join_dma_on_compute_stream(stream_, &seg_err)) {
+                        abort_seg();
+                        cap_ok = false;
+                        break;
+                    }
+                    if (cap_ok && !gr.end_capture_and_instantiate(stream_)) {
+                        gr.reset();
+                        cap_ok = false;
+                        break;
+                    }
+                }
+                if (!cap_ok) {
+                    for (auto& g : seg_runners) g.reset();
+                    seg_runners.clear();
+                    (void)ctrl_->preload_block0(stream_, nullptr);
+                } else {
+                    seg_ready = true;
+                    captured_cn_arena_gen_ = ctrl_->arena_generation();
+                }
+            }
+            if (seg_ready) {
+                bool launch_ok = true;
+                for (const auto& g : seg_runners) {
+                    if (!g.launch(stream_)) {
+                        launch_ok = false;
+                        break;
+                    }
+                }
+                if (launch_ok) {
+                    ran_seg_cn_graph = true;
+                } else {
+                    for (auto& g : seg_runners) g.reset();
+                    seg_runners.clear();
+                }
+            }
         }
-        if (ctrl_active) {
-            if (!ctrl_->join_dma_on_compute_stream(stream_, err)) {
-                return false;
+        if (!ran_seg_cn_graph) {
+            if (ctrl_active) {
+                const H3BlockWorkspace bws0 = get_layer_ws(0);
+                if (!ctrl_->before_block0(is_uncond, d_h_work, bws0, blas_, stream_, err,
+                                          opts_.cube_sparse ? d_perm_idx : nullptr)) {
+                    return false;
+                }
+            }
+            for (int l = 0; l < cfg_.num_layers; ++l) {
+                const H3BlockWorkspace lws = get_layer_ws(l);
+                bool layer_use_spark = ctx.use_spark;
+                float layer_topk = effective_topk;
+                kernels::SparkExecOpts sopts{};
+                configure_layer_spark(
+                    l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                    spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+                int32_t layer_q_start = 0;
+                int32_t layer_q_end = -1;
+                resolve_layer_active_rows(l, layer_q_start, layer_q_end);
+                if (!blocks_[static_cast<size_t>(l)].forward_body(
+                        d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
+                        layer_use_spark, layer_topk, stream_, layer_q_start,
+                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
+                    if (err) *err = "forward_body failed at layer " + std::to_string(l);
+                    return false;
+                }
+                if (ctrl_active) {
+                    const int32_t ci = ctrl_->control_index_for_base_layer(l);
+                    if (ci >= 0) {
+                        const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
+                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                        if (!ctrl_->after_block(
+                                ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
+                                ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
+                                stream_, err, d_spark_topk_ratio_, share_spark_mask)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (ctrl_active) {
+                if (!ctrl_->join_dma_on_compute_stream(stream_, err)) {
+                    return false;
+                }
             }
         }
     }
