@@ -516,6 +516,7 @@ r9700_add_hip_executable(test_video_vae_gpu
     src/kernels/bf16_gemm.hip
     src/kernels/convrot_quant.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/codecs/video_vae/video_vae.hip
     src/codecs/video_vae/video_vae_batched.hip

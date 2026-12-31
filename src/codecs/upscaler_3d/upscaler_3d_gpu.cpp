@@ -548,13 +548,16 @@ bool LatentUpscaler3D::upscale_gpu(
                             tc.dw_weight, tc.dw_bias, gpu_->d_slab1,
                             1, ts, toff, tlen, cur_h, cur_w, C, tc.norm.num_groups, tc.dw_kt, stream);
                         prof.end(stream, prof.dwconv_ms);
-                        __hip_bfloat16* x_t0 = d_x + (static_cast<int64_t>(bi) * t + s.t0) * hw * C;
+                        const int64_t slab_off = (static_cast<int64_t>(bi) * t + s.t0) * hw * C;
+                        __hip_bfloat16* x_t0 = d_x + slab_off;
+                        __hip_bfloat16* h_t0 = d_h + slab_off;
                         if (!run_conv3d_rows(gpu_->blas, gpu_->d_slab1, tc.pw_conv,
-                                             x_t0, x_t0,
+                                             h_t0, x_t0,
                                              tlen, cur_h, cur_w, 0, tlen, stream, err, &prof))
                             return false;
                     }
                 }
+                std::swap(d_x, d_h);
             }
         }
         return true;
