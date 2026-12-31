@@ -22,6 +22,8 @@ namespace r9700::codecs::qwen3vl {
 inline constexpr size_t kStageAVramBudgetBytes = 29ULL * 1024ULL * 1024ULL * 1024ULL;
 // ComfyUI Qwen3VL_8BConfig / Qwen3VL_32BConfig rope_theta = 5,000,000.0.
 inline constexpr float kQwen3VLMropeTheta = 5000000.0f;
+// v0.6.0 Wave 2 Decision #1: Wave-Local G=256 grouped activation quantization cache tag.
+inline constexpr const char* kQwen3VLPromptCacheQuantTagV2 = "q3vl_g256_v2";
 
 struct Qwen3VLEncoderLimits {
     int32_t max_seq_len = 6144;
@@ -68,6 +70,7 @@ struct Qwen3VLLayerDeviceViews {
     QuantWeightView q_proj{};
     QuantWeightView k_proj{};
     QuantWeightView v_proj{};
+    QuantWeightView qkv_proj{};     // Fused [q_dim + 2*kv_dim, hidden] single-launch view
     QuantWeightView o_proj{};
     QuantWeightView gate_proj{};
     QuantWeightView up_proj{};
@@ -417,6 +420,93 @@ void launch_vis_varlen_attn_wmma_f16_to_f32(
     float scale,
     hipStream_t stream);
 
+// v0.6.0 Wave 2: Wave-Local G=256 grouped activation quantization & WMMA GEMM (eliminates Sink compression).
+void launch_rmsnorm_f32_convrot_quant_g256_i8(
+    const float* x_f32,                 // [S, K]
+    const __hip_bfloat16* norm_w,       // [K]
+    int8_t* out_q_i8,                   // [M_pad, K]
+    float* out_group_scale_f32,         // [S, K / 256]
+    int32_t S,
+    int32_t K,
+    float eps,
+    bool tiled_a,
+    hipStream_t stream,
+    bool preswizzle_a = false);
+
+void launch_swiglu_convrot_quant_g256_i8(
+    const __hip_bfloat16* gate_bf16,
+    const __hip_bfloat16* up_bf16,
+    int8_t* out_q_i8,
+    float* out_group_scale_f32,         // [S, K / 256]
+    int32_t S,
+    int32_t K,
+    bool tiled_a,
+    hipStream_t stream,
+    bool preswizzle_a = false);
+
+void launch_convrot_quant_bf16_g256_i8(
+    const __hip_bfloat16* x_bf16,
+    int8_t* out_q_i8,
+    float* out_group_scale_f32,         // [S, K / 256]
+    int32_t S,
+    int32_t K,
+    bool tiled_a,
+    hipStream_t stream,
+    bool preswizzle_a = false);
+
+void launch_gemm_i8_g256_bf16(
+    const int8_t* a_i8,
+    const QuantWeightView& w,
+    const float* a_group_scale_f32,     // [M, K / 256]
+    __hip_bfloat16* out_bf16,
+    int32_t M,
+    bool a_tiled,
+    hipStream_t stream,
+    bool a_preswizzled = false);
+
+// Direct FP16 QK-RMSNorm + M-RoPE output + <=144 VGPR (10w/SIMD32) GQA Causal Attention.
+void launch_qk_rmsnorm_mrope_to_f16(
+    const __hip_bfloat16* qkv_in,
+    const __hip_bfloat16* q_norm_w,
+    const __hip_bfloat16* k_norm_w,
+    const float* cos_f32,
+    const float* sin_f32,
+    void* q_f16_out,
+    void* k_f16_out,
+    __hip_bfloat16* v_bf16_out,
+    int32_t S,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    float eps,
+    hipStream_t stream);
+
+void launch_gqa_causal_attn_wmma_f16(
+    const void* q_f16,
+    const void* k_f16,
+    const __hip_bfloat16* v_bf16,
+    __hip_bfloat16* out_bf16,
+    int32_t S,
+    int32_t num_heads,
+    int32_t num_kv_heads,
+    float scale,
+    bool causal,
+    hipStream_t stream,
+    const __hip_bfloat16* k_prefix_bf16 = nullptr,
+    const __hip_bfloat16* v_prefix_bf16 = nullptr,
+    int32_t prefix_len = 0);
+
+// 27L ViT 3-Term Ozaki BF16 WMMA Linear (FP32 input/output precision parity with native WMMA throughput).
+void launch_vis_linear_ozaki3_wmma_f32(
+    const float* x_f32,
+    const __hip_bfloat16* w_bf16,
+    const __hip_bfloat16* b_bf16,
+    float* out_f32,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    hipStream_t stream);
+
 } // namespace kernels_qwen3vl
 
 // ============================================================================
@@ -706,7 +796,8 @@ private:
     float* d_hidden_f32_ = nullptr;            // [max_seq, hidden] FP32 residual stream
     __hip_bfloat16* d_norm_buf_ = nullptr;     // [max_seq, hidden]
     int8_t* d_quant_a_ = nullptr;              // [M_pad, max(hidden, q_dim, intermediate)]
-    float* d_quant_scale_ = nullptr;           // [M_pad]
+    float* d_quant_scale_ = nullptr;           // [M_pad] or [M_pad * (max_K / 256)] for G=256 grouped quant
+    __hip_bfloat16* d_qkv_fused_ = nullptr;    // [max_seq, q_dim + 2 * kv_dim] fused QKV output
     __hip_bfloat16* d_q_ = nullptr;            // [max_seq, q_dim]
     __hip_bfloat16* d_k_ = nullptr;            // [max_seq, kv_dim]
     __hip_bfloat16* d_v_ = nullptr;            // [max_seq, kv_dim]

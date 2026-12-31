@@ -80,6 +80,7 @@ add_library(r9700_runtime STATIC
     src/runtime/vmm_pool.cpp
     src/runtime/pinned_copy.cpp
     src/runtime/lifetime_planner.cpp
+    src/runtime/graph_lru_pool.cpp
 )
 target_include_directories(r9700_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -230,6 +231,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vmm_lifetime_planner_cpu.cpp")
     )
     target_link_options(test_vmm_lifetime_planner_cpu PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})
     target_link_libraries(test_vmm_lifetime_planner_cpu PRIVATE r9700_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_graph_lru_pool_cpu.cpp")
+    add_executable(test_graph_lru_pool_cpu tests/test_graph_lru_pool_cpu.cpp)
+    target_compile_options(test_graph_lru_pool_cpu PRIVATE
+        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+        ${R9700_CXX_LTO_COMPILE_FLAGS}
+    )
+    target_link_options(test_graph_lru_pool_cpu PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})
+    target_link_libraries(test_graph_lru_pool_cpu PRIVATE r9700_runtime)
 endif()
 
 # T1: Fused ConvRot / RMSNorm+Mod / QK-RoPE / Segmented Residual

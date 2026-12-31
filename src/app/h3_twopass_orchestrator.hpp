@@ -84,6 +84,10 @@ struct DitPassResult {
     int32_t model_evals = 0;
     int32_t cond_evals = 0;
     int32_t uncond_evals = 0;
+    // v0.6.0 Wave 2: Optional device-resident RelaySlot pointers (zero-copy B1->C->B2->D handoff)
+    const float* d_video_latent = nullptr;
+    const float* d_audio_latent = nullptr;
+    bool device_relay_valid = false;
 };
 
 struct Upscale3DInvokeContext {
@@ -92,6 +96,9 @@ struct Upscale3DInvokeContext {
     const float* input_video_latent = nullptr;
     size_t input_numel = 0;
     std::string upscaler_path;
+    const float* d_input_video_latent = nullptr;
+    float* d_output_video_latent = nullptr;
+    bool use_device_relay = false;
 };
 
 struct VaeMuxInvokeContext {
@@ -107,6 +114,8 @@ struct VaeMuxInvokeContext {
     size_t audio_numel = 0;
     std::string out_path;
     bool mux_rgb24 = false; // v0.5.0: false -> GPU BT.709 left-chroma yuv420p; true -> RGB24 frame-audit path
+    const float* d_video_latent = nullptr;
+    bool use_device_relay = false;
 };
 
 struct TwoPassStageMetric {

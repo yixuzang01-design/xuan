@@ -69,6 +69,15 @@ public:
     // for h3_server /health or /v1/status exposure.
     std::string status_json() const;
 
+    // v0.6.0 Wave 2: True non-cache host memory guard (/proc/meminfo + PSI) for Swap == 0 B.
+    static HostMemoryGuardSnapshot probe_host_memory_guard() noexcept;
+    bool should_evict_standby_pagecache(const HostMemoryGuardSnapshot& snap) const noexcept;
+    bool advise_standby_backbone_policy(
+        const std::string& active_model_path,
+        const std::string& standby_model_path,
+        uint64_t standby_file_bytes,
+        std::string* action_out = nullptr) const;
+
 private:
     bool is_residency_allowed_locked(ActiveStage stage) const noexcept;
     void trim_cond_lru_locked();

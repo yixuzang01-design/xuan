@@ -1,6 +1,7 @@
 #pragma once
 
 #include "r9700/arena.hpp"
+#include "r9700/graph_lru_pool.hpp"
 #include "r9700/bf16_gemm.hpp"
 #include "r9700/kernels.hpp"
 #include "r9700/pinned_copy.hpp"
@@ -52,6 +53,25 @@ struct H3ModelLoadOptions {
     bool is_pass2_stage = false;         // True in Stage B2 (hard-locks dc_fbcache OFF -> +0 B VRAM)
     float tvd_beta = 0.0f;               // Opt-in 24-ch voxel isotropic soft TVD gate
     float attn_temp_scale = 1.0f;        // >362f entropy compensation tau = 1 + 0.07*ln(S/S_362)
+    // v0.6.0 Wave 2 Mega-Graph v2 options (100% lossless Track A)
+    bool enable_segmented_cn_graph = true;  // 12-Seg SuperBlock HIP Graph chain for S>48k + CN
+    bool keep_session_arena_warm = false;   // Keep H3-Image session arena & graphs warm across requests
+    int32_t graph_lru_capacity = 8;         // Dual-shape / multi-variant GraphExecLruPool capacity
+};
+
+// Device-side compact step control descriptor (< 33 KiB) shared across Graph & Eager launches.
+struct alignas(64) H3DeviceStepDescriptor {
+    int32_t step_idx = 0;
+    int32_t vid_mod_row = 0;
+    int32_t aud_mod_row = 0;
+    int32_t pdd_num_weights = 0;
+    float spark_topk = 0.0f;
+    float outlier_spark_topk = 0.0f;
+    int32_t vid_t_len = 0;
+    int32_t window_id = 0;
+    uint32_t flags = 0;
+    uint32_t reserved0 = 0;
+    float pdd_block_weights[16]{};
 };
 
 struct H3OracleStepInputs {
@@ -163,6 +183,25 @@ public:
         const float* block_weights,
         int32_t num_weights,
         std::string* err = nullptr);
+
+    // v0.6.0 Wave 2: B1+B2 joint single-pass AdaLN precomputation (reads 12.4 GB AdaLN weights once).
+    bool precompute_joint_adaln(
+        const std::vector<float>& combined_unique_t,
+        std::string* err = nullptr);
+    bool has_joint_adaln_for(const std::vector<float>& unique_t) const noexcept;
+    void clear_joint_adaln_cache() noexcept;
+
+    // v0.6.0 Wave 2: GraphExecLruPool master switch (cross-gen v0.7.0 Eager pass-through gate).
+    void set_graph_capture_allowed(bool allow) noexcept;
+    bool graph_capture_allowed() const noexcept { return graph_lru_pool_.allow_capture(); }
+    size_t graph_pool_size() const noexcept { return graph_lru_pool_.size(); }
+    uint64_t session_arena_epoch_digest() const noexcept;
+
+    // v0.6.0 Wave 2: Zero-copy device output accessors (valid until release_session() / next pass).
+    const float* last_video_out_device() const noexcept { return d_video_out_; }
+    const float* last_audio_out_device() const noexcept { return d_audio_out_; }
+    size_t video_numel() const noexcept { return video_numel_; }
+    size_t audio_numel() const noexcept { return audio_numel_; }
 
     // Execute one Dual-Clock DiT forward step predicting (-out) velocities on host buffers.
     bool run_step(
@@ -504,6 +543,17 @@ private:
     std::vector<GraphRunner> child_block_graphs_spark_;
     std::vector<GraphRunner> chunked_graphs_dense_;
     std::vector<GraphRunner> chunked_graphs_spark_;
+    // v0.6.0 Wave 2: GraphExecLruPool + 12-Seg CN SuperBlock graph chain + device step descriptor + joint AdaLN cache
+    GraphExecLruPool graph_lru_pool_{8, true};
+    std::vector<GraphRunner> seg_cn_graphs_dense_;
+    std::vector<GraphRunner> seg_cn_graphs_spark_;
+    uint64_t captured_cn_arena_gen_ = 0;
+    H3DeviceStepDescriptor* d_step_desc_ = nullptr;
+    H3DeviceStepDescriptor* h_step_desc_pinned_ = nullptr;
+    StaticArena joint_adaln_arena_;
+    H3AdalnTable joint_adaln_table_{};
+    std::vector<float> joint_adaln_unique_t_;
+    std::vector<float> joint_adaln_t_emb_f32_host_;
     // v0.5.0 Opt-in 544p B1 DC-FBCache dynamic dual-slot [2, N_va, H] BF16 (B2 always nullptr/+0 B)
     __hip_bfloat16* d_fbcache_dyn_[2] = {nullptr, nullptr};
     H3DcFbCacheGateMetrics* d_fbcache_metrics_ = nullptr;

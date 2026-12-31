@@ -39,6 +39,22 @@ struct StageResidencyPolicy {
     bool allow_dit_image_residency     = true;
     bool allow_dit_video_residency     = true;
     uint32_t cond_lru_capacity         = 32;
+    // v0.6.0 Wave 2: Single standby backbone <= 20.0 GiB & true non-cache guard >= 24.0 GiB (Swap == 0 B)
+    uint64_t standby_pagecache_cap_bytes  = 20ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t min_non_cache_headroom_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+    double psi_evict_threshold_avg10      = 0.0;
+};
+
+struct HostMemoryGuardSnapshot {
+    uint64_t mem_total_bytes = 0;
+    uint64_t mem_free_bytes = 0;
+    uint64_t buffers_bytes = 0;
+    uint64_t cached_bytes = 0;
+    uint64_t anon_pages_bytes = 0;
+    uint64_t swap_used_bytes = 0;
+    uint64_t non_cache_free_bytes = 0; // MemTotal - AnonPages - Shmem - Kernel/Slab (~true non-cache headroom)
+    double psi_some_avg10 = 0.0;
+    bool valid = false;
 };
 
 struct StageTransitionRecord {
