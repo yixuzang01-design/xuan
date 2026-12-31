@@ -1,5 +1,7 @@
 #include "r9700/arena.hpp"
+#include "r9700/lifetime_planner.hpp"
 #include "r9700/paths.hpp"
+#include "r9700/pinned_copy.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/safetensors_writer.hpp"
 #include "r9700/vmm_pool.hpp"
@@ -261,6 +263,72 @@ bool verify_safetensors_writer_atomic() {
     return true;
 }
 
+bool verify_vmm_v2_and_runtime_primitives() {
+    // 1. VmmPool hybrid 64M+2M planner
+    constexpr size_t kGran = r9700::VmmPool::kDefaultGranularity;
+    constexpr size_t kHuge = r9700::VmmPool::kVirtualReserveAlignment;
+    const size_t req_243f = 243ULL * 10ULL * (1ULL << 20) + 777777ULL;
+    const auto hp = r9700::vmm_plan_hybrid_64m_2m(req_243f, kGran, kHuge);
+    if (hp.huge_64m_count * kHuge + hp.tail_2m_count * kGran != hp.total_mapped_bytes ||
+        hp.total_mapped_bytes < req_243f || (hp.total_mapped_bytes - req_243f) >= kGran) {
+        std::cerr << "[FAIL] vmm_plan_hybrid_64m_2m failed in test_runtime_cpu\n";
+        return false;
+    }
+
+    // 2. Lifetime planner sanity
+    const std::vector<r9700::TensorLifetimeReq> lreqs = {
+        {1u, 16ULL << 20, 256u, 0, 2, true},
+        {2u, 20ULL << 20, 256u, 1, 3, true},
+        {3u, 16ULL << 20, 256u, 3, 5, true},
+    };
+    const auto lplan = r9700::plan_tensor_lifetimes(lreqs, 0x20000000ULL);
+    if (!lplan.ok || !r9700::validate_lifetime_plan(lreqs, lplan) ||
+        lplan.placements[0].gl2_color == lplan.placements[1].gl2_color) {
+        std::cerr << "[FAIL] plan_tensor_lifetimes failed in test_runtime_cpu\n";
+        return false;
+    }
+
+    // 3. StaticArena external view & epoch_digest
+    std::vector<uint8_t> buf(4ULL << 20, 0u);
+    r9700::StaticArena ext;
+    if (!ext.init_external_view(buf.data(), buf.size(), false) || ext.owns_memory() ||
+        ext.epoch_digest() == 0u || ext.alloc(1ULL << 20, 256u) == nullptr) {
+        std::cerr << "[FAIL] StaticArena::init_external_view failed in test_runtime_cpu\n";
+        return false;
+    }
+    const uint64_t ep = ext.epoch_digest();
+    ext.release();
+    if (ext.epoch_digest() == ep) {
+        std::cerr << "[FAIL] StaticArena::release did not advance epoch_digest\n";
+        return false;
+    }
+
+    // 4. PinnedSlabPool <= 512 MiB cap
+    r9700::PinnedSlabPool pool;
+    if (pool.set_max_budget_bytes((512ULL << 20) + 1u) ||
+        !pool.set_max_budget_bytes(4ULL << 20)) {
+        std::cerr << "[FAIL] PinnedSlabPool budget cap check failed\n";
+        return false;
+    }
+    {
+        auto a = pool.acquire(2ULL << 20);
+        auto b = pool.acquire(2ULL << 20);
+        auto c = pool.acquire(1ULL << 20);
+        if (!a || !b || c || pool.total_allocated_bytes() > (4ULL << 20)) {
+            std::cerr << "[FAIL] PinnedSlabPool acquire cap enforcement failed\n";
+            return false;
+        }
+    }
+    pool.release_all();
+    if (pool.total_allocated_bytes() != 0u || pool.in_use_bytes() != 0u) {
+        std::cerr << "[FAIL] PinnedSlabPool release_all failed\n";
+        return false;
+    }
+
+    std::cout << "[PASS] VmmPool v2, LifetimePlanner, StaticArena external view, and PinnedSlabPool checks\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -271,6 +339,9 @@ int main() {
         return 1;
     }
     if (!verify_safetensors_writer_atomic()) {
+        return 1;
+    }
+    if (!verify_vmm_v2_and_runtime_primitives()) {
         return 1;
     }
 
