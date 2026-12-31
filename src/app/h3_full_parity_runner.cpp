@@ -207,8 +207,10 @@ std::string build_encoded_prompt_extra_tag(
     const codecs::qwen3vl::H3EncodedPrompt& ep,
     const char* branch_label) {
     std::string buf;
-    buf.reserve(256);
-    buf += "v03_qwen3vl_branch=";
+    buf.reserve(288);
+    buf += "v06_qwen3vl_quant=";
+    buf += codecs::qwen3vl::kQwen3VLPromptCacheQuantTagV2;
+    buf += ";branch=";
     buf += branch_label;
     buf += ";ids=";
     buf += codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(
@@ -229,8 +231,74 @@ std::string build_encoded_prompt_extra_tag(
         buf += codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(
             sp.patch_data.flatten_patches.data(), sp.patch_data.flatten_patches.size() * sizeof(float));
     }
-    return codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(buf);
+    return std::string(codecs::qwen3vl::kQwen3VLPromptCacheQuantTagV2) + ":" +
+           codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(buf);
 }
+
+std::string resolve_standby_backbone_path(const std::string& models_dir, bool active_is_image) {
+    const fs::path base(models_dir.empty() ? r9700::models::h3::default_models_dir() : models_dir);
+    std::error_code ec;
+    if (active_is_image) {
+        const fs::path vid = base / "diffusion_models/minimax_h3_ref2va_int8_convrot.safetensors";
+        return fs::exists(vid, ec) ? vid.string() : std::string{};
+    }
+    const fs::path img_i8 = base / "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors";
+    if (fs::exists(img_i8, ec)) return img_i8.string();
+    const fs::path img_bf16 = base / "diffusion_models/minimax_h3_image_pruned_bf16.safetensors";
+    if (fs::exists(img_bf16, ec)) return img_bf16.string();
+    return {};
+}
+
+uint64_t query_file_size_bytes(const std::string& path) noexcept {
+    if (path.empty()) return 0ULL;
+    std::error_code ec;
+    const auto sz = fs::file_size(path, ec);
+    return ec ? 0ULL : static_cast<uint64_t>(sz);
+}
+
+struct HandoffRelaySlots {
+    float* d_slot0 = nullptr; // Stage B1 output / Stage C input
+    size_t slot0_bytes = 0;
+    float* d_slot1 = nullptr; // Stage C output / Stage B2 output / Stage D input
+    size_t slot1_bytes = 0;
+    size_t total_bytes = 0;
+
+    static size_t align256(size_t n) noexcept { return (n + 255ULL) & ~255ULL; }
+
+    bool ensure_slots(VmmPool& pool, size_t s0_bytes, size_t s1_bytes, std::string* err = nullptr) {
+        const size_t a0 = align256(std::max<size_t>(s0_bytes, 256ULL));
+        const size_t a1 = (s1_bytes > 0) ? align256(s1_bytes) : 0ULL;
+        const size_t need = a0 + a1;
+        void* base = pool.aperture_base(VmmAperture::Handoff);
+        if (!base || pool.aperture_mapped_bytes(VmmAperture::Handoff) < need) {
+            base = pool.allocate_aperture(VmmAperture::Handoff, need, err);
+            if (!base) {
+                reset_ptrs();
+                return false;
+            }
+        }
+        auto* b = static_cast<uint8_t*>(base);
+        d_slot0 = reinterpret_cast<float*>(b);
+        slot0_bytes = s0_bytes;
+        d_slot1 = (a1 > 0) ? reinterpret_cast<float*>(b + a0) : nullptr;
+        slot1_bytes = s1_bytes;
+        total_bytes = need;
+        return true;
+    }
+
+    void release(VmmPool& pool) noexcept {
+        pool.release_aperture(VmmAperture::Handoff, VmmReleasePolicy::ReleaseToOs);
+        reset_ptrs();
+    }
+
+    void reset_ptrs() noexcept {
+        d_slot0 = nullptr;
+        slot0_bytes = 0;
+        d_slot1 = nullptr;
+        slot1_bytes = 0;
+        total_bytes = 0;
+    }
+};
 
 }  // namespace
 
@@ -242,6 +310,12 @@ struct ParityWarmContext::Impl {
     std::unique_ptr<codecs::qwen3vl::Qwen3VLPromptCache> prompt_cache;
     std::unique_ptr<H3Model> resident_dit;
     uint64_t resident_dit_bytes = 0;
+    // v0.6.0 Wave 2 Decision #5: Co-resident H3ImageVAE in VmmAperture::Transient (<3.0s H3-Image)
+    std::unique_ptr<image_vae::H3ImageVAE> resident_image_vae;
+    std::string resident_image_vae_path;
+    int32_t resident_image_vae_max_h = 0;
+    int32_t resident_image_vae_max_w = 0;
+    uint64_t resident_image_vae_bytes = 0;
     H3StageManager stage_manager{};
 
     codecs::qwen3vl::Qwen3VLPromptCache* ensure_prompt_cache(const std::string& dir) {
@@ -251,6 +325,20 @@ struct ParityWarmContext::Impl {
             resolved_cache_dir = dir;
         }
         return prompt_cache.get();
+    }
+
+    void release_image_vae(VmmPool* pool = nullptr) noexcept {
+        if (resident_image_vae) {
+            resident_image_vae->release_gpu(nullptr);
+            resident_image_vae.reset();
+        }
+        if (pool) {
+            pool->release_aperture(VmmAperture::Transient, VmmReleasePolicy::ReleaseToOs);
+        }
+        resident_image_vae_path.clear();
+        resident_image_vae_max_h = 0;
+        resident_image_vae_max_w = 0;
+        resident_image_vae_bytes = 0;
     }
 
     void release_dit() noexcept {
@@ -289,8 +377,10 @@ ParityWarmContext::ParityWarmContext(Options opts) : impl_(std::make_unique<Impl
         return true;
     };
     sh.release_vmm_blocks = [impl = impl_.get()]() {
+        VmmPool& pool = gpu_backend_vmm_pool();
+        impl->release_image_vae(&pool);
         impl->release_dit();
-        gpu_backend_vmm_pool().release_stage();
+        pool.release_to_idle();
         (void)hipDeviceGraphMemTrim(0);
         hipMemPool_t dp = nullptr;
         if (hipDeviceGetDefaultMemPool(&dp, 0) == hipSuccess && dp != nullptr) {
@@ -333,7 +423,10 @@ void ParityWarmContext::release_gpu_residency() noexcept {
     if (impl_->stage_manager.current_stage() != ActiveStage::IDLE) {
         (void)impl_->stage_manager.release_to_idle(nullptr, nullptr);
     } else {
+        VmmPool& pool = gpu_backend_vmm_pool();
+        impl_->release_image_vae(&pool);
         impl_->release_dit();
+        pool.release_to_idle();
     }
 }
 
@@ -492,9 +585,10 @@ bool encode_qwen_prompts_gpu(
         return true;
     }
 
-    // On cache miss, evict any warm resident DiT weights so Qwen3-VL 32B has full 32 GiB VRAM.
-    if (warm_ctx && warm_ctx->dit_currently_resident()) {
-        std::fprintf(stderr, "[STAGE-A-CACHE] Prompt cache MISS with resident DiT; evicting DiT before Qwen3-VL\n");
+    // On cache miss, evict any warm resident DiT / H3ImageVAE weights so Qwen3-VL 32B has full 32 GiB VRAM.
+    if (warm_ctx && (warm_ctx->dit_currently_resident() ||
+                     (warm_ctx->impl() && warm_ctx->impl()->resident_image_vae != nullptr))) {
+        std::fprintf(stderr, "[STAGE-A-CACHE] Prompt cache MISS with resident DiT/ImageVAE; evicting before Qwen3-VL\n");
         warm_ctx->release_gpu_residency();
     }
 
@@ -1076,6 +1170,28 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         dit_residency = std::make_shared<SharedDitResidency>();
         dit_residency->warm_ctx = warm_ctx;
     }
+    auto relay_slots = std::make_shared<HandoffRelaySlots>();
+    auto release_intermediate_keep_warm = [dit_residency](const std::string& stage_code) -> uint64_t {
+        VmmPool& pool = gpu_backend_vmm_pool();
+        (void)hipDeviceSynchronize();
+        pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
+        const uint64_t expected_base =
+            gpu_backend_vram_base_bytes() +
+            gpu_backend_retained_vram_bytes() +
+            pool.mapped_total_bytes() +
+            pool.warm_slab_bytes();
+        const uint64_t used = gpu_backend_read_vram_bytes();
+        const uint64_t delta_mib = (used > expected_base) ? ((used - expected_base) >> 20) : 0ULL;
+        std::fprintf(stderr,
+                     "[VRAM-GATE-WARM] stage=%s retained=%llu MiB handoff_transient=%llu MiB warm_slabs=%llu MiB post_used=%llu MiB delta=%llu MiB\n",
+                     stage_code.c_str(),
+                     static_cast<unsigned long long>(gpu_backend_retained_vram_bytes() >> 20),
+                     static_cast<unsigned long long>(pool.mapped_total_bytes() >> 20),
+                     static_cast<unsigned long long>(pool.warm_slab_bytes() >> 20),
+                     static_cast<unsigned long long>(used >> 20),
+                     static_cast<unsigned long long>(delta_mib));
+        return delta_mib;
+    };
 
     hooks.run_stage_a = [trace_sink, telem, warm_ctx, control_video_encode_fn, control_video_encode_u8_fn](
         const FullModeExecutionPlan& plan, StageACondArtifacts& io_cond, std::string* err) -> bool {
@@ -1592,7 +1708,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.run_dit_pass = [trace_sink, telem, dit_residency, warm_ctx, extend_ctx](
+    hooks.run_dit_pass = [trace_sink, telem, dit_residency, warm_ctx, extend_ctx, relay_slots](
         const FullModeExecutionPlan& plan, const DitPassInvokeContext& ctx, DitPassResult& out_res, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -1854,6 +1970,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                      lo.outlier_layer_protect ? 1 : 0);
 
         if (warm_ctx && warm_ctx->impl()) {
+            if (warm_ctx->impl()->resident_image_vae) {
+                warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
+            }
             StageTransitionRecord trec{};
             if (!warm_ctx->impl()->stage_manager.transition_to(ActiveStage::DIT_VIDEO, paths.dit_path, &trec, err)) {
                 dit_residency->release_all();
@@ -1877,6 +1996,56 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 dit_residency->release_all();
                 return false;
             }
+        }
+        // v0.6.0 Wave 2: Single-pass B1+B2 joint AdaLN precomputation + Swap==0B standby pagecache policy
+        if (ctx.pass_index == 1 && plan.is_twopass && plan.validated.twopass_plan.has_value()) {
+            const auto& tp = *plan.validated.twopass_plan;
+            H3DualPassScheduleConfig b2_sc = H3DualPassScheduler::make_stage_b2_config(
+                tp.stage2_sample_cfg.steps, tp.stage2_sample_cfg.denoise, tp.stage2_cfg_plan.cfg_scale,
+                true, tp.stage2_sample_cfg.shift_v, tp.stage2_sample_cfg.shift_a);
+            b2_sc.dense_steps = tp.stage2_sample_cfg.dense_steps;
+            b2_sc.spark_topk = tp.stage2_sample_cfg.spark_topk;
+            b2_sc.reuse_kv = tp.stage2_sample_cfg.reuse_kv;
+            b2_sc.use_abm32 = (plan.request.solver == "abm32");
+            b2_sc.use_unipc = (plan.request.solver == "unipc");
+            b2_sc.use_pass2_curvature_grid = plan.request.pass2_curvature_grid;
+            b2_sc.abm32_gamma = plan.request.pass2_abm32_gamma;
+            b2_sc.abm32_max_order = 3;
+            const float eff_p2_cn_strength = plan.request.effective_pass2_control_strength();
+            const float eff_p2_cn_end = plan.request.effective_pass2_control_end();
+            if ((b2_sc.use_abm32 || b2_sc.use_unipc) && plan.validated.controlnet_active && plan.request.pass2_controlnet &&
+                eff_p2_cn_strength > 0.0f && eff_p2_cn_end > 0.0f && eff_p2_cn_end < 1.0f) {
+                b2_sc.abm32_knot_pin_b.push_back(1.0f - eff_p2_cn_end);
+            }
+            H3DualPassScheduleTable b2_tbl{};
+            if (H3DualPassScheduler::build_schedule(b2_sc, b2_tbl, nullptr)) {
+                std::vector<float> combined_t = t_sched.unique_t;
+                for (const auto& sp2 : b2_tbl.steps) {
+                    combined_t.push_back(1.0f - sp2.sigma_v);
+                    combined_t.push_back(1.0f - sp2.sigma_a);
+                }
+                std::sort(combined_t.begin(), combined_t.end());
+                std::vector<float> dedup_t;
+                dedup_t.reserve(combined_t.size());
+                for (float tv : combined_t) {
+                    if (dedup_t.empty() || std::fabs(dedup_t.back() - tv) > 1e-6f) {
+                        dedup_t.push_back(tv);
+                    }
+                }
+                if (!dedup_t.empty() && !model.has_joint_adaln_for(dedup_t)) {
+                    if (!model.precompute_joint_adaln(dedup_t, err)) {
+                        dit_residency->release_all();
+                        return false;
+                    }
+                }
+            }
+        }
+        model.evict_model_pagecache();
+        if (warm_ctx && warm_ctx->impl()) {
+            const std::string standby_path = resolve_standby_backbone_path(paths.models_dir, /*active_is_image=*/false);
+            std::string policy_action;
+            (void)warm_ctx->impl()->stage_manager.advise_standby_backbone_policy(
+                paths.dit_path, standby_path, query_file_size_bytes(standby_path), &policy_action);
         }
         const bool use_b2_sliding_window =
             (ctx.pass_index == 2) && (vt > kLongTakeB2MaxGlobalLatentT) && (ctx.video_numel > 0);
@@ -2281,7 +2450,35 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         ++out_res.cond_evals;
                         ++out_res.model_evals;
                     }
-                    if (telem) telem->record_peak(1, false);
+                    if (ok && ctx.video_numel > 0) {
+            const bool next_is_stage_c = (ctx.pass_index == 1 && plan.is_twopass && plan.validated.twopass_plan.has_value());
+            const bool next_is_stage_d = (!next_is_stage_c && plan.request.decode_enabled);
+            if (next_is_stage_c || next_is_stage_d) {
+                VmmPool& pool = gpu_backend_vmm_pool();
+                hipStream_t rs = gpu_backend_compute_stream();
+                const size_t cur_bytes = ctx.video_numel * sizeof(float);
+                if (next_is_stage_c) {
+                    const auto& sh2 = plan.validated.twopass_plan->stage2_video_latent_shape;
+                    const size_t b2_numel = static_cast<size_t>(std::max<int64_t>(1, sh2[0])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[1])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[2])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[3])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[4]));
+                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, b2_numel * sizeof(float), nullptr) &&
+                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
+                        out_res.d_video_latent = relay_slots->d_slot0;
+                        out_res.device_relay_valid = true;
+                    }
+                } else if (next_is_stage_d) {
+                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, 0ULL, nullptr) &&
+                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
+                        out_res.d_video_latent = relay_slots->d_slot0;
+                        out_res.device_relay_valid = true;
+                    }
+                }
+            }
+        }
+        if (telem) telem->record_peak(1, false);
                 }
                 if (!ok) break;
 
@@ -2534,6 +2731,34 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 a_noise.data(), ctx.audio_init, out_res.audio_latent.data(),
                 ctx.reinject_engine, &out_res.model_evals, &out_res.cond_evals, &out_res.uncond_evals, err);
         }
+        if (ok && ctx.video_numel > 0) {
+            const bool next_is_stage_c = (ctx.pass_index == 1 && plan.is_twopass && plan.validated.twopass_plan.has_value());
+            const bool next_is_stage_d = (!next_is_stage_c && plan.request.decode_enabled);
+            if (next_is_stage_c || next_is_stage_d) {
+                VmmPool& pool = gpu_backend_vmm_pool();
+                hipStream_t rs = gpu_backend_compute_stream();
+                const size_t cur_bytes = ctx.video_numel * sizeof(float);
+                if (next_is_stage_c) {
+                    const auto& sh2 = plan.validated.twopass_plan->stage2_video_latent_shape;
+                    const size_t b2_numel = static_cast<size_t>(std::max<int64_t>(1, sh2[0])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[1])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[2])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[3])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[4]));
+                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, b2_numel * sizeof(float), nullptr) &&
+                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
+                        out_res.d_video_latent = relay_slots->d_slot0;
+                        out_res.device_relay_valid = true;
+                    }
+                } else if (next_is_stage_d) {
+                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, 0ULL, nullptr) &&
+                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
+                        out_res.d_video_latent = relay_slots->d_slot0;
+                        out_res.device_relay_valid = true;
+                    }
+                }
+            }
+        }
         if (telem) telem->record_peak(1, false);
         if (cn_guard.active) {
             model.detach_controlnet();
@@ -2574,7 +2799,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.run_upscaler_3d = [trace_sink, telem](
+    hooks.run_upscaler_3d = [trace_sink, telem, relay_slots](
         const FullModeExecutionPlan& plan, const Upscale3DInvokeContext& ctx, std::vector<float>& out_up, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -2590,10 +2815,20 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (err) *err = "Persistent compute stream is null in run_upscaler_3d";
             return false;
         }
-        out_up.assign(static_cast<size_t>(B) * C * T * oH * oW, 0.0f);
+        const size_t out_numel = static_cast<size_t>(B) * C * T * oH * oW;
+        out_up.assign(out_numel, 0.0f);
         VmmPool& pool = gpu_backend_vmm_pool();
         bool ok = false;
-        if (T > kLongTakeStageCWindowT) {
+        const bool can_d2d = (ctx.use_device_relay && ctx.d_input_video_latent != nullptr &&
+                              relay_slots->d_slot1 != nullptr &&
+                              relay_slots->slot1_bytes >= out_numel * sizeof(float) &&
+                              T <= kLongTakeStageCWindowT);
+        if (can_d2d) {
+            ok = up.stage_to_vmm(pool, B, T, H, W, oH, oW, s, err) &&
+                 up.upscale_device_to_device(ctx.d_input_video_latent, relay_slots->d_slot1, B, T, H, W, oH, oW, s, err) &&
+                 pinned_d2h_once(out_up.data(), relay_slots->d_slot1, out_numel * sizeof(float), s) &&
+                 sync_persistent_streams();
+        } else if (T > kLongTakeStageCWindowT) {
             std::fprintf(stderr,
                          "[STAGE-C-UP3D] Long-take chunked 3D upscale T=%d (>%d) window=%d halo=%d %dx%d->%dx%d\n",
                          T, kLongTakeStageCWindowT, kLongTakeStageCWindowT, kLongTakeStageCHaloT, W, H, oW, oH);
@@ -2608,7 +2843,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                  sync_persistent_streams();
         }
         if (telem) telem->record_peak(2, gpu_backend_retained_vram_bytes() > 0);
-        up.release_gpu(&pool);
+        up.release_gpu(nullptr);
+        pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
         if (telem) telem->add_pf_delta(2, pf0, gpu_backend_read_pf_count());
         if (ok && telem && telem->total_card_peak_mib > kMaxStageVramSafeMiB) {
             if (err) {
@@ -2621,7 +2857,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return ok;
     };
 
-    hooks.run_vae_mux = [trace_sink, telem, dit_residency](
+    hooks.run_vae_mux = [trace_sink, telem, dit_residency, relay_slots](
         const FullModeExecutionPlan& plan, const VaeMuxInvokeContext& ctx, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -2668,7 +2904,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                   pinned_d2h_once(pcm.data(), daout, aout, s) && sync_persistent_streams();
             if (telem) telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
             avae.release_device();
-            pool.release_stage();
+            pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
             if (!aok) {
                 if (telem) telem->add_pf_delta(3, pf0, gpu_backend_read_pf_count());
                 return false;
@@ -2759,15 +2995,18 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
 
         video_vae::VideoVaeGpuSession sess;
         int32_t nf = 0, oh = 0, ow = 0;
+        const bool use_dev_z = (ctx.use_device_relay && ctx.d_video_latent != nullptr);
+        const float* z_ptr = use_dev_z ? ctx.d_video_latent : ctx.video_latent;
         bool vok = video_vae::stage_video_vae_decoder_gpu(vae, pool, sess, 7, vae.config().tile_size, vae.config().tile_size, s, err) &&
                    video_vae::decode_video_vae_latents_u8_stream_gpu(
-                       sess, ctx.video_latent, vz_b, vz_c, vz_t, vz_h, vz_w,
-                       expected_out_frames, muxer, nf, oh, ow, s, err) &&
+                       sess, z_ptr, vz_b, vz_c, vz_t, vz_h, vz_w,
+                       expected_out_frames, muxer, nf, oh, ow, s, err, use_dev_z) &&
                    sync_persistent_streams() &&
                    muxer.wait_all_d2h(err);
         if (telem) telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
         video_vae::release_video_vae_decoder_gpu(sess);
-        pool.release_stage();
+        relay_slots->release(pool);
+        pool.release_to_idle();
         if (!vok) {
             muxer.abort();
             if (telem) telem->add_pf_delta(3, pf0, gpu_backend_read_pf_count());
@@ -2782,8 +3021,18 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.release_stage_vmm = [](H3PipelineStageId, const std::string& stage_code, uint64_t* out_d, std::string*) -> bool {
-        const uint64_t d = gpu_backend_release_and_measure_delta_mib(stage_code);
+    hooks.release_stage_vmm = [relay_slots, release_intermediate_keep_warm](
+        H3PipelineStageId stage_id, const std::string& stage_code, uint64_t* out_d, std::string*) -> bool {
+        const bool is_final_release = (stage_id == H3PipelineStageId::StageD_DecodeMux || stage_code == "D");
+        if (is_final_release) {
+            VmmPool& pool = gpu_backend_vmm_pool();
+            relay_slots->release(pool);
+            pool.release_to_idle();
+            const uint64_t d = gpu_backend_release_and_measure_delta_mib(stage_code);
+            if (out_d) *out_d = d;
+            return true;
+        }
+        const uint64_t d = release_intermediate_keep_warm(stage_code);
         if (out_d) *out_d = d;
         return true;
     };
@@ -2819,10 +3068,32 @@ int execute_h3_image_gpu_render(
     if (!probe_h3_image_checkpoint(paths.dit_path, img_probe, err)) {
         return 1;
     }
-    image_vae::H3ImageVAE img_vae;
-    if (!img_vae.load_and_probe(paths.image_vae_path, err)) {
-        return 1;
+    image_vae::H3ImageVAE local_img_vae;
+    const bool want_resident_image_vae =
+        (warm_ctx != nullptr && warm_ctx->impl() != nullptr &&
+         warm_ctx->resident_dit_enabled() && warm_ctx->impl()->opts.keep_image_vae_resident);
+    image_vae::H3ImageVAE* img_vae_ptr = &local_img_vae;
+    if (want_resident_image_vae) {
+        auto* wimpl = warm_ctx->impl();
+        if (!wimpl->resident_image_vae || wimpl->resident_image_vae_path != paths.image_vae_path) {
+            wimpl->release_image_vae(&gpu_backend_vmm_pool());
+            auto v = std::make_unique<image_vae::H3ImageVAE>();
+            if (!v->load_and_probe(paths.image_vae_path, err)) {
+                return 1;
+            }
+            wimpl->resident_image_vae = std::move(v);
+            wimpl->resident_image_vae_path = paths.image_vae_path;
+        }
+        img_vae_ptr = wimpl->resident_image_vae.get();
+    } else {
+        if (warm_ctx && warm_ctx->impl() && warm_ctx->impl()->resident_image_vae) {
+            warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
+        }
+        if (!local_img_vae.load_and_probe(paths.image_vae_path, err)) {
+            return 1;
+        }
     }
+    image_vae::H3ImageVAE& img_vae = *img_vae_ptr;
     const int32_t sc = std::max<int32_t>(1, img_vae.config().patch_size);
     const int32_t lat_c = std::max<int32_t>(1, img_vae.config().z_channels > 0 ? img_vae.config().z_channels : img_vae.config().embed_dim);
     if ((target_h % sc) != 0 || (target_w % sc) != 0) {
@@ -2946,60 +3217,110 @@ int execute_h3_image_gpu_render(
     };
 
     if (!loaded_refs.empty() || !req.canvas_path.empty()) {
-        if (warm_ctx && warm_ctx->dit_currently_resident()) {
-            size_t free_b = 0, total_b = 0;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
-                warm_ctx->release_gpu_residency();
-            }
-        }
-        bool enc_ok = img_vae.stage_encoder_to_vmm(pool, 256, 256, s, err);
-        if (enc_ok) {
-            for (size_t i = 0; i < loaded_refs.size(); ++i) {
-                const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
-                    loaded_refs[i].height, loaded_refs[i].width, 32, std::min(1024, std::max(target_h, target_w)));
-                video_vae::LoadedRgbImage rsz{};
-                if (vh == loaded_refs[i].height && vw == loaded_refs[i].width) {
-                    rsz = loaded_refs[i];
-                } else if (!video_vae::resize_rgb_hwc_lanczos_f32(loaded_refs[i], vw, vh, rsz, err)) {
-                    enc_ok = false;
-                    break;
-                }
-                const std::vector<float> chw = hwc01_to_chw_neg1_1(rsz.rgb_hwc.data(), vh, vw);
-                std::vector<float> rlat;
-                if (!img_vae.encode_gpu(chw.data(), vh, vw, rlat, false, false, nullptr, true, s, err)) {
-                    enc_ok = false;
-                    break;
-                }
-                ref_lat_shapes.emplace_back(vh / sc, vw / sc);
-                ref_latents.push_back(std::move(rlat));
-            }
-        }
-        if (enc_ok && !req.canvas_path.empty()) {
-            video_vae::LoadedRgbImage canvas_raw{}, canvas_fit{};
-            if (!video_vae::load_image_rgb_f32_ffmpeg(req.canvas_path, canvas_raw, err)) {
-                enc_ok = false;
+        LatentMediaCache img_ref_cache({}, r9700::kDefaultCacheMaxBytes, !req.no_prompt_cache);
+        const int32_t max_ref_dim = std::min(1024, std::max(target_h, target_w));
+        std::vector<std::string> ref_cache_keys(loaded_refs.size());
+        std::vector<uint8_t> ref_cache_hits(loaded_refs.size(), 0u);
+        ref_latents.resize(loaded_refs.size());
+        ref_lat_shapes.resize(loaded_refs.size(), {0, 0});
+        bool need_gpu_ref_enc = !req.canvas_path.empty();
+
+        for (size_t i = 0; i < loaded_refs.size(); ++i) {
+            const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
+                loaded_refs[i].height, loaded_refs[i].width, 32, max_ref_dim);
+            LatentMediaCacheKeyInput rkin{};
+            rkin.media_kind = "h3_image_ref";
+            rkin.media_path = req.ref_images[i];
+            rkin.vae_path = paths.image_vae_path;
+            rkin.target_width = vw;
+            rkin.target_height = vh;
+            rkin.target_frames = 1;
+            rkin.extract_audio = false;
+            rkin.extra_tag = "h3_image_vae_fp16";
+            EncodedRefVideoPayload cached{};
+            if (img_ref_cache.enabled() &&
+                LatentMediaCache::compute_key(rkin, ref_cache_keys[i], nullptr) &&
+                img_ref_cache.get_video(ref_cache_keys[i], cached, nullptr) &&
+                cached.video_shape[3] == (vh / sc) && cached.video_shape[4] == (vw / sc) &&
+                !cached.video_latent.empty()) {
+                ref_lat_shapes[i] = {static_cast<int32_t>(cached.video_shape[3]),
+                                     static_cast<int32_t>(cached.video_shape[4])};
+                ref_latents[i] = std::move(cached.video_latent);
+                ref_cache_hits[i] = 1u;
+                std::fprintf(stderr, "[H3-IMAGE-CACHE] LatentMediaCache HIT ref[%zu] [1,%lld,1,%lld,%lld]\n",
+                             i,
+                             static_cast<long long>(cached.video_shape[1]),
+                             static_cast<long long>(cached.video_shape[3]),
+                             static_cast<long long>(cached.video_shape[4]));
             } else {
-                if (canvas_raw.width == target_w && canvas_raw.height == target_h) {
-                    canvas_fit = std::move(canvas_raw);
-                } else if (!video_vae::resize_rgb_hwc_lanczos_f32(canvas_raw, target_w, target_h, canvas_fit, err)) {
-                    enc_ok = false;
-                }
-            }
-            if (enc_ok) {
-                const size_t rgb_elems = static_cast<size_t>(target_h) * static_cast<size_t>(target_w) * 3ULL;
-                canvas_rgb24_u8.resize(rgb_elems);
-                for (size_t i = 0; i < rgb_elems; ++i) {
-                    const float v = std::clamp(canvas_fit.rgb_hwc[i], 0.0f, 1.0f);
-                    canvas_rgb24_u8[i] = static_cast<uint8_t>(std::lround(v * 255.0f));
-                }
-                const std::vector<float> chw = hwc01_to_chw_neg1_1(canvas_fit.rgb_hwc.data(), target_h, target_w);
-                enc_ok = img_vae.encode_gpu(chw.data(), target_h, target_w, z_canvas_clean, false, false, nullptr, true, s, err);
+                need_gpu_ref_enc = true;
             }
         }
-        (void)sync_persistent_streams();
-        telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
-        img_vae.release_encoder_gpu(&pool);
-        if (!enc_ok) return 1;
+
+        if (need_gpu_ref_enc) {
+            if (warm_ctx && warm_ctx->dit_currently_resident()) {
+                size_t free_b = 0, total_b = 0;
+                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
+                    warm_ctx->release_gpu_residency();
+                }
+            }
+            bool enc_ok = img_vae.stage_encoder_to_vmm(pool, 256, 256, s, err);
+            if (enc_ok) {
+                for (size_t i = 0; i < loaded_refs.size(); ++i) {
+                    if (ref_cache_hits[i]) continue;
+                    const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
+                        loaded_refs[i].height, loaded_refs[i].width, 32, max_ref_dim);
+                    video_vae::LoadedRgbImage rsz{};
+                    if (vh == loaded_refs[i].height && vw == loaded_refs[i].width) {
+                        rsz = loaded_refs[i];
+                    } else if (!video_vae::resize_rgb_hwc_lanczos_f32(loaded_refs[i], vw, vh, rsz, err)) {
+                        enc_ok = false;
+                        break;
+                    }
+                    const std::vector<float> chw = hwc01_to_chw_neg1_1(rsz.rgb_hwc.data(), vh, vw);
+                    std::vector<float> rlat;
+                    if (!img_vae.encode_gpu(chw.data(), vh, vw, rlat, false, false, nullptr, true, s, err)) {
+                        enc_ok = false;
+                        break;
+                    }
+                    ref_lat_shapes[i] = {vh / sc, vw / sc};
+                    ref_latents[i] = std::move(rlat);
+                    if (img_ref_cache.enabled() && !ref_cache_keys[i].empty()) {
+                        EncodedRefVideoPayload put_val{};
+                        put_val.video_shape = {1, lat_c, 1, vh / sc, vw / sc};
+                        put_val.video_latent = ref_latents[i];
+                        put_val.has_audio = false;
+                        (void)img_ref_cache.put_video(ref_cache_keys[i], put_val, nullptr);
+                    }
+                }
+            }
+            if (enc_ok && !req.canvas_path.empty()) {
+                video_vae::LoadedRgbImage canvas_raw{}, canvas_fit{};
+                if (!video_vae::load_image_rgb_f32_ffmpeg(req.canvas_path, canvas_raw, err)) {
+                    enc_ok = false;
+                } else {
+                    if (canvas_raw.width == target_w && canvas_raw.height == target_h) {
+                        canvas_fit = std::move(canvas_raw);
+                    } else if (!video_vae::resize_rgb_hwc_lanczos_f32(canvas_raw, target_w, target_h, canvas_fit, err)) {
+                        enc_ok = false;
+                    }
+                }
+                if (enc_ok) {
+                    const size_t rgb_elems = static_cast<size_t>(target_h) * static_cast<size_t>(target_w) * 3ULL;
+                    canvas_rgb24_u8.resize(rgb_elems);
+                    for (size_t i = 0; i < rgb_elems; ++i) {
+                        const float v = std::clamp(canvas_fit.rgb_hwc[i], 0.0f, 1.0f);
+                        canvas_rgb24_u8[i] = static_cast<uint8_t>(std::lround(v * 255.0f));
+                    }
+                    const std::vector<float> chw = hwc01_to_chw_neg1_1(canvas_fit.rgb_hwc.data(), target_h, target_w);
+                    enc_ok = img_vae.encode_gpu(chw.data(), target_h, target_w, z_canvas_clean, false, false, nullptr, true, s, err);
+                }
+            }
+            (void)sync_persistent_streams();
+            telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
+            img_vae.release_encoder_gpu(&pool);
+            if (!enc_ok) return 1;
+        }
     }
 
     if (has_mask_inpaint) {
@@ -3178,10 +3499,19 @@ int execute_h3_image_gpu_render(
         }
     }
 
+    const bool keep_image_session_warm = dit_residency->persist_across_jobs();
     H3ModelLoadOptions lo{};
     lo.model_path = paths.dit_path;
     lo.lock_audio = true;
     lo.enable_step_megagraph = true;
+    lo.keep_session_arena_warm = keep_image_session_warm;
+    model.evict_model_pagecache();
+    if (warm_ctx && warm_ctx->impl()) {
+        const std::string standby_path = resolve_standby_backbone_path(paths.models_dir, /*active_is_image=*/true);
+        std::string policy_action;
+        (void)warm_ctx->impl()->stage_manager.advise_standby_backbone_policy(
+            paths.dit_path, standby_path, query_file_size_bytes(standby_path), &policy_action);
+    }
     if (!model.init_session(lo, cond_pkg, t_sched, err)) {
         dit_residency->release_all();
         return 1;
@@ -3268,15 +3598,21 @@ int execute_h3_image_gpu_render(
     }
     telem->record_peak(1, false);
     if (dit_ok && dit_residency->persist_across_jobs()) {
-        model.release_session();
+        if (!keep_image_session_warm) {
+            model.release_session();
+            (void)hipDeviceGraphMemTrim(0);
+        }
         (void)sync_persistent_streams();
         (void)hipDeviceSynchronize();
-        (void)hipDeviceGraphMemTrim(0);
         const uint64_t used_now = gpu_backend_read_vram_bytes();
         const uint64_t base_now = gpu_backend_vram_base_bytes();
         const uint64_t actual_above_base = (used_now > base_now) ? (used_now - base_now) : 0ULL;
         const uint64_t w_bytes = static_cast<uint64_t>(model.weight_arena_bytes());
-        const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(w_bytes, actual_above_base), w_bytes + (256ULL << 20));
+        const uint64_t vae_res_bytes = (warm_ctx && warm_ctx->impl()) ? warm_ctx->impl()->resident_image_vae_bytes : 0ULL;
+        const uint64_t warm_cap = keep_image_session_warm
+            ? (w_bytes + vae_res_bytes + (4ULL << 30))
+            : (w_bytes + vae_res_bytes + (256ULL << 20));
+        const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(w_bytes + vae_res_bytes, actual_above_base), warm_cap);
         dit_residency->sync_retained_to_backend(retained);
     } else {
         dit_residency->release_all();
@@ -3311,19 +3647,63 @@ int execute_h3_image_gpu_render(
     FrameQaReport frame_qa{};
     frame_qa.passed = true;
     if (req.decode_enabled) {
-        if (dit_residency->persist_across_jobs() && gpu_backend_retained_vram_bytes() > 0) {
-            size_t free_b = 0, total_b = 0;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
-                dit_residency->release_all();
-            }
-        }
         std::vector<uint8_t> out_rgb24;
-        bool dec_ok = img_vae.stage_to_vmm(pool, target_h, target_w, s, err) &&
-                      img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
-                      sync_persistent_streams();
-        telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
-        img_vae.release_gpu(&pool);
-        delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+        bool dec_ok = false;
+        if (want_resident_image_vae && warm_ctx && warm_ctx->impl()) {
+            auto* wimpl = warm_ctx->impl();
+            const int32_t stage_h = std::max(target_h, 2048);
+            const int32_t stage_w = std::max(target_w, 2048);
+            const bool need_stage =
+                !img_vae.is_gpu_staged() ||
+                pool.aperture_base(VmmAperture::Transient) == nullptr ||
+                wimpl->resident_image_vae_max_h < target_h ||
+                wimpl->resident_image_vae_max_w < target_w;
+            if (need_stage) {
+                img_vae.release_gpu(nullptr);
+                pool.release_aperture(VmmAperture::Transient, VmmReleasePolicy::ReleaseToOs);
+                dec_ok = img_vae.stage_to_vmm_aperture(
+                    pool, VmmAperture::Transient, stage_h, stage_w, /*max_tile_batch=*/10, s, err);
+                if (dec_ok) {
+                    wimpl->resident_image_vae_max_h = stage_h;
+                    wimpl->resident_image_vae_max_w = stage_w;
+                    wimpl->resident_image_vae_bytes = pool.aperture_mapped_bytes(VmmAperture::Transient);
+                }
+            } else {
+                dec_ok = true;
+            }
+            if (dec_ok) {
+                dec_ok = img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
+                         sync_persistent_streams();
+            }
+            telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
+            if (dec_ok) {
+                const uint64_t used_now = gpu_backend_read_vram_bytes();
+                const uint64_t base_now = gpu_backend_vram_base_bytes();
+                const uint64_t actual_above_base = (used_now > base_now) ? (used_now - base_now) : 0ULL;
+                const uint64_t min_ret = static_cast<uint64_t>(model.weight_arena_bytes()) + wimpl->resident_image_vae_bytes;
+                const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(min_ret, actual_above_base), min_ret + (4ULL << 30));
+                dit_residency->sync_retained_to_backend(retained);
+                delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+            } else {
+                wimpl->release_image_vae(&pool);
+                pool.release_to_idle();
+                delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+            }
+        } else {
+            if (dit_residency->persist_across_jobs() && gpu_backend_retained_vram_bytes() > 0) {
+                size_t free_b = 0, total_b = 0;
+                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
+                    dit_residency->release_all();
+                }
+            }
+            dec_ok = img_vae.stage_to_vmm(pool, target_h, target_w, s, err) &&
+                     img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
+                     sync_persistent_streams();
+            telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
+            img_vae.release_gpu(&pool);
+            pool.release_to_idle();
+            delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+        }
         telem->add_pf_delta(3, pf_d0, gpu_backend_read_pf_count());
         if (!dec_ok) return 1;
 
@@ -3770,9 +4150,13 @@ int execute_full_h3_parity_render(
     };
 
     const int64_t pf_before_all = gpu_backend_read_pf_count();
+    if (warm_ctx && warm_ctx->impl() && warm_ctx->impl()->resident_image_vae) {
+        warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
+    }
     Tier1ParityBridge bridge(std::move(bcfg));
     const bool exec_ok = bridge.execute_plan(plan, res, err);
     H3ControlNetGpu::release_shared_pinned_cache();
+    gpu_backend_vmm_pool().release_to_idle();
     const int64_t pf_after_all = gpu_backend_read_pf_count();
     const uint64_t total_pf_delta = (pf_after_all > pf_before_all)
         ? static_cast<uint64_t>(pf_after_all - pf_before_all)
@@ -4924,7 +5308,7 @@ int execute_multi_segment_decode_gpu(
               sync_persistent_streams();
         track_peak();
         avae.release_device();
-        pool.release_stage();
+        pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
         if (!aok) {
             res.exit_code = 1;
             if (err) res.error = *err;
@@ -4985,7 +5369,7 @@ int execute_multi_segment_decode_gpu(
                muxer.wait_all_d2h(err);
     track_peak();
     video_vae::release_video_vae_decoder_gpu(sess);
-    pool.release_stage();
+    pool.release_to_idle();
     const uint64_t post_free_mib = gpu_backend_release_and_measure_delta_mib("MULTI_DECODE");
     const int64_t pf1 = gpu_backend_read_pf_count();
     const int64_t pf_delta = (pf1 > pf0) ? (pf1 - pf0) : 0;
