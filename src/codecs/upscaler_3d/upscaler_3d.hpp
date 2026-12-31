@@ -458,19 +458,6 @@ public:
         hipStream_t stream,
         std::string* err = nullptr);
 
-    // v0.6.0 Wave 2: Zero-copy Stage B1 -> C -> B2 device-to-device upscaling entrypoint.
-    bool upscale_device_to_device(
-        const float* d_in_ncthw,
-        float* d_out_ncthw,
-        int32_t batch,
-        int32_t t,
-        int32_t in_h,
-        int32_t in_w,
-        int32_t out_h,
-        int32_t out_w,
-        hipStream_t stream,
-        std::string* err = nullptr);
-
     // Zero-host-roundtrip device-to-device 3D Latent Upscaler forward.
     //   d_in_ncthw:  F32 [batch, 24, t, in_h, in_w] (device pointer)
     //   d_out_ncthw: F32 [batch, 24, t, out_h, out_w] (device pointer)
