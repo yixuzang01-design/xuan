@@ -1079,9 +1079,6 @@ bool H3Model::load_persistent_weights(
         applied_lora_compat_ = opts_.lora_compat;
     }
 
-    // Release 20-32 GiB safetensors pagecache once persistent weights are resident in VRAM
-    // so Stage A <-> Image DiT <-> Video DiT hotswaps keep host RAM flat with Swap == 0 B.
-    model_mmap_.advise_file_dontneed();
     weights_loaded_ = true;
     load_fail_guard.committed = true;
     return true;
@@ -1381,6 +1378,7 @@ bool H3Model::capture_chunked_layer_graphs(
     const int32_t spark_sink_kv1 = compute_spark_sink_kv1(has_vid, vid_seg, first_vis_start);
     const int32_t spark_boundary_qb = compute_spark_boundary_qb(has_vid, vid_seg, first_vis_start);
 
+    const bool do_aud_vel = is_uncond ? uncond_.captured_include_audio : captured_graph_include_audio_;
     for (int l = 0; l < cfg_.num_layers; ++l) {
         H3BlockWorkspace lws = (is_uncond && uncond_.use_custom_bws)
                                    ? uncond_.custom_bws
@@ -1394,6 +1392,20 @@ bool H3Model::capture_chunked_layer_graphs(
         configure_layer_spark(
             l, S, use_spark, spark_topk, has_aud, aud_seg,
             spark_boundary_qb, /*ctrl_active=*/false, layer_use_spark, layer_topk, sopts);
+        int32_t layer_q_start = 0;
+        int32_t layer_q_end = -1;
+        if (l == cfg_.num_layers - 1 && has_vid) {
+            int32_t s0 = vid_seg.start;
+            int32_t s1 = vid_seg.stop;
+            if (do_aud_vel && has_aud && aud_seg.stop > aud_seg.start) {
+                s0 = std::min(s0, aud_seg.start);
+                s1 = std::max(s1, aud_seg.stop);
+            }
+            if (s0 >= 0 && s0 < s1 && s1 <= S) {
+                layer_q_start = s0;
+                layer_q_end = s1;
+            }
+        }
 
         auto& gr = runners[static_cast<size_t>(l)];
         if (!gr.begin_capture(stream_)) {
@@ -1404,8 +1416,8 @@ bool H3Model::capture_chunked_layer_graphs(
         }
         if (!blocks_[static_cast<size_t>(l)].forward_body(
                 d_h_work, d_mod_segs, n_mod_segs, d_cos, d_sin, S, lws,
-                layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
-                /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                layer_use_spark, layer_topk, stream_, layer_q_start,
+                /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
             (void)gr.end_capture_and_instantiate(stream_);
             for (auto& x : runners) x.reset();
             runners.clear();
@@ -2252,6 +2264,23 @@ bool H3Model::run_step_branch_device(
         }
         return block_ws_[static_cast<size_t>(l)];
     };
+    auto resolve_layer_active_rows = [&](int l, int32_t& q_start, int32_t& q_end) {
+        q_start = 0;
+        q_end = -1;
+        if (l != cfg_.num_layers - 1 || ctrl_active || !has_vid) {
+            return;
+        }
+        int32_t s0 = vid_seg.start;
+        int32_t s1 = vid_seg.stop;
+        if (do_aud_vel && has_aud && aud_seg.stop > aud_seg.start) {
+            s0 = std::min(s0, aud_seg.start);
+            s1 = std::max(s1, aud_seg.stop);
+        }
+        if (s0 >= 0 && s0 < s1 && s1 <= S) {
+            q_start = s0;
+            q_end = s1;
+        }
+    };
 
     // -------------------------------------------------------------------------
     // Path 1: Full-step HIP Graph (S <= 96k, no KV reuse, ControlNet graph-safe)
@@ -2491,10 +2520,13 @@ bool H3Model::run_step_branch_device(
                                 configure_layer_spark(
                                     l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
                                     spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+                                int32_t layer_q_start = 0;
+                                int32_t layer_q_end = -1;
+                                resolve_layer_active_rows(l, layer_q_start, layer_q_end);
                                 if (!blocks_[static_cast<size_t>(l)].forward_body(
                                         d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
-                                        layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
-                                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                                        layer_use_spark, layer_topk, stream_, layer_q_start,
+                                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
                                     abort_child(backbone_ctrl_child);
                                     build_ok = false;
                                     break;
@@ -2553,10 +2585,13 @@ bool H3Model::run_step_branch_device(
                                     build_ok = false;
                                     break;
                                 }
+                                int32_t layer_q_start = 0;
+                                int32_t layer_q_end = -1;
+                                resolve_layer_active_rows(l, layer_q_start, layer_q_end);
                                 if (!blocks_[static_cast<size_t>(l)].forward_body(
                                         d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
-                                        layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
-                                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                                        layer_use_spark, layer_topk, stream_, layer_q_start,
+                                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
                                     abort_child(layer_child);
                                     build_ok = false;
                                     break;
@@ -2668,10 +2703,13 @@ bool H3Model::run_step_branch_device(
                 configure_layer_spark(
                     l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
                     spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+                int32_t layer_q_start = 0;
+                int32_t layer_q_end = -1;
+                resolve_layer_active_rows(l, layer_q_start, layer_q_end);
                 if (!blocks_[static_cast<size_t>(l)].forward_body(
                         d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
-                        layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
-                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                        layer_use_spark, layer_topk, stream_, layer_q_start,
+                        /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
                     abort_capture();
                     if (err) *err = "forward_body failed capturing full-step graph at layer " + std::to_string(l);
                     return false;
@@ -2875,15 +2913,17 @@ bool H3Model::run_step_branch_device(
         }
     } else if (use_chunked_attn && !ctrl_active) {
         int32_t& cap_mr = is_uncond ? uncond_.captured_spark_mask_reuse : captured_spark_mask_reuse_;
+        bool& cap_aud   = is_uncond ? uncond_.captured_include_audio : captured_graph_include_audio_;
         auto& runners = is_uncond
                             ? (ctx.use_spark ? uncond_.chunked_graphs_spark : uncond_.chunked_graphs_dense)
                             : (ctx.use_spark ? chunked_graphs_spark_ : chunked_graphs_dense_);
-        if (cap_mr != spark_layer_mask_reuse_) {
+        if (cap_mr != spark_layer_mask_reuse_ || cap_aud != do_aud_vel) {
             for (auto& g : (is_uncond ? uncond_.chunked_graphs_dense : chunked_graphs_dense_)) g.reset();
             for (auto& g : (is_uncond ? uncond_.chunked_graphs_spark : chunked_graphs_spark_)) g.reset();
             (is_uncond ? uncond_.chunked_graphs_dense : chunked_graphs_dense_).clear();
             (is_uncond ? uncond_.chunked_graphs_spark : chunked_graphs_spark_).clear();
             cap_mr = spark_layer_mask_reuse_;
+            cap_aud = do_aud_vel;
         }
         if (runners.size() != static_cast<size_t>(cfg_.num_layers) || !runners[0].valid()) {
             if (!capture_chunked_layer_graphs(runners, is_uncond, ctx.use_spark, effective_topk, err)) {
@@ -2912,10 +2952,13 @@ bool H3Model::run_step_branch_device(
             configure_layer_spark(
                 l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
                 spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
+            int32_t layer_q_start = 0;
+            int32_t layer_q_end = -1;
+            resolve_layer_active_rows(l, layer_q_start, layer_q_end);
             if (!blocks_[static_cast<size_t>(l)].forward_body(
                     d_h_work, d_mod_segs, n_mod_segs_i32, d_cos, d_sin, S, lws,
-                    layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
-                    /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                    layer_use_spark, layer_topk, stream_, layer_q_start,
+                    /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts, layer_q_end)) {
                 if (err) *err = "forward_body failed at layer " + std::to_string(l);
                 return false;
             }

@@ -2551,6 +2551,13 @@ void launch_attn_dense_wmma_qchunk_head_outer(
 
     auto kv_ws = attn_detail::bind_attn_kv_workspace(
         const_cast<void*>(kv_workspace), S_kv, H, D, /*sparse=*/false, nullptr);
+    const bool smooth_v = (exec_opts == nullptr) || exec_opts->smooth_v;
+    int32_t q_sub_step = (exec_opts != nullptr && exec_opts->ho_q_sub_chunk > 0 && exec_opts->ho_q_sub_chunk < S_q)
+                             ? ((exec_opts->ho_q_sub_chunk / 128) * 128)
+                             : S_q;
+    if (q_sub_step < 128) q_sub_step = std::min<int32_t>(S_q, 128);
+    if (skip_q) q_sub_step = S_q;
+    const int32_t half_rot = rot_dim / 2;
 
     const int32_t h_batch = (exec_opts != nullptr && exec_opts->ho_head_batch > 1)
                                 ? std::min<int32_t>(exec_opts->ho_head_batch, H)
@@ -2558,17 +2565,27 @@ void launch_attn_dense_wmma_qchunk_head_outer(
     for (int32_t hb = 0; hb < H; hb += h_batch) {
         const int32_t hc = std::min<int32_t>(h_batch, H - hb);
         auto kv_hb = attn_detail::slice_kv_workspace_head(kv_ws, S_kv, D, hb);
-        auto ws_hb = attn_detail::bind_attn_q_chunk_workspace(
-            ho_single_head_workspace, kv_hb, S_q, S_kv, hc, D, /*sparse=*/false, 0);
-        if (!skip_q) {
-            attn_detail::launch_ho_preprocess_q_head_batch(
-                q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32, rot_dim, qk_norm_eps,
-                ws_hb, S_q, hb, hc, /*write_q_blk_mean=*/false, stream);
-        }
-        for (int32_t dh = 0; dh < hc; ++dh) {
-            auto ws_1 = attn_detail::slice_q_chunk_workspace_head(ws_hb, S_q, S_kv, D, dh);
-            attn_detail::launch_attn_spark_wmma_main_dense(
-                ws_1, out_chunk_bf16, S_q, S_kv, /*H=*/1, scale, stream, 0, hb + dh, H);
+        for (int32_t q0_sub = 0; q0_sub < S_q; q0_sub += q_sub_step) {
+            const int32_t sub_len = std::min<int32_t>(q_sub_step, S_q - q0_sub);
+            auto ws_hb = attn_detail::bind_attn_q_chunk_workspace(
+                ho_single_head_workspace, kv_hb, sub_len, S_kv, hc, D, /*sparse=*/false, 0);
+            const __hip_bfloat16* q_sub = q_bf16
+                                              ? (q_bf16 + static_cast<int64_t>(q0_sub) * q_row_stride_elems)
+                                              : nullptr;
+            const float* cos_sub = cos_f32 ? (cos_f32 + static_cast<int64_t>(q0_sub) * half_rot) : nullptr;
+            const float* sin_sub = sin_f32 ? (sin_f32 + static_cast<int64_t>(q0_sub) * half_rot) : nullptr;
+            __hip_bfloat16* out_sub = out_chunk_bf16 + static_cast<int64_t>(q0_sub) * H * D;
+            if (!skip_q) {
+                attn_detail::launch_ho_preprocess_q_head_batch(
+                    q_sub, q_row_stride_elems, q_norm_w, cos_sub, sin_sub, rot_dim, qk_norm_eps,
+                    ws_hb, sub_len, hb, hc, /*write_q_blk_mean=*/false, stream);
+            }
+            for (int32_t dh = 0; dh < hc; ++dh) {
+                auto ws_1 = attn_detail::slice_q_chunk_workspace_head(ws_hb, sub_len, S_kv, D, dh);
+                if (!smooth_v) ws_1.v_mean = nullptr;
+                attn_detail::launch_attn_dense_wmma_main(
+                    ws_1, out_sub, sub_len, /*H=*/1, scale, stream, 0, S_kv, hb + dh, H);
+            }
         }
     }
 }
@@ -2599,13 +2616,6 @@ void launch_attn_spark_wmma_qchunk_head_outer(
     const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
     void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
 
-    int32_t dense_qb_start = -1;
-    int32_t dense_qb_end   = -1;
-    if (dense_q_start >= 0 && dense_q_end > dense_q_start) {
-        dense_qb_start = dense_q_start / attn_detail::kAttnBr;
-        dense_qb_end   = (dense_q_end + attn_detail::kAttnBr - 1) / attn_detail::kAttnBr;
-    }
-
     if (!kv_workspace || !ho_single_head_workspace || !out_chunk_bf16 || (!skip_q && !q_bf16)) return;
     if (!skip_q && q_row_stride_elems < static_cast<int64_t>(H) * D) return;
     if (((reinterpret_cast<uintptr_t>(kv_workspace) |
@@ -2627,6 +2637,13 @@ void launch_attn_spark_wmma_qchunk_head_outer(
         const_cast<void*>(kv_workspace), S_kv, H, D,
         /*sparse=*/(kv_stats_aux == nullptr), kv_stats_aux);
     const bool need_blk_stats = (!reuse_mask) || include_tail;
+    const bool smooth_v = (exec_opts == nullptr) || exec_opts->smooth_v;
+    int32_t q_sub_step = (exec_opts != nullptr && exec_opts->ho_q_sub_chunk > 0 && exec_opts->ho_q_sub_chunk < S_q)
+                             ? ((exec_opts->ho_q_sub_chunk / attn_detail::kAttnBr) * attn_detail::kAttnBr)
+                             : S_q;
+    if (q_sub_step < attn_detail::kAttnBr) q_sub_step = std::min<int32_t>(S_q, attn_detail::kAttnBr);
+    if (skip_q || reuse_mask) q_sub_step = S_q;
+    const int32_t half_rot = rot_dim / 2;
 
     const int32_t h_batch = (exec_opts != nullptr && exec_opts->ho_head_batch > 1)
                                 ? std::min<int32_t>(exec_opts->ho_head_batch, H)
@@ -2634,28 +2651,60 @@ void launch_attn_spark_wmma_qchunk_head_outer(
     for (int32_t hb = 0; hb < H; hb += h_batch) {
         const int32_t hc = std::min<int32_t>(h_batch, H - hb);
         auto kv_hb = attn_detail::slice_kv_workspace_head(kv_ws, S_kv, D, hb);
-        auto ws_hb = attn_detail::bind_attn_q_chunk_workspace(
-            ho_single_head_workspace, kv_hb, S_q, S_kv, hc, D, /*sparse=*/true, stride_cap);
-        if (!skip_q) {
-            attn_detail::launch_ho_preprocess_q_head_batch(
-                q_bf16, q_row_stride_elems, q_norm_w, cos_f32, sin_f32, rot_dim, qk_norm_eps,
-                ws_hb, S_q, hb, hc, need_blk_stats, stream);
-        }
-        if (!reuse_mask) {
-            attn_detail::launch_attn_spark_proxy(ws_hb, S_q, S_kv, hc, scale, stream, 0);
-            attn_detail::launch_attn_spark_select(
-                ws_hb, S_q, S_kv, hc, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset,
-                d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end);
-        } else if (include_tail) {
-            attn_detail::launch_attn_spark_tail_from_mask(ws_hb, S_q, S_kv, hc, scale, include_tail, stream, 0);
-        }
-        // Keep WMMA main strictly H=1 (single-head L3-locked): only head (hb+dh) KV stays in 64 MiB L3.
-        const int32_t local_boundary_qb = (boundary_qb >= 0) ? (boundary_qb - qb_diag_offset) : -1;
-        for (int32_t dh = 0; dh < hc; ++dh) {
-            auto ws_1 = attn_detail::slice_q_chunk_workspace_head(ws_hb, S_q, S_kv, D, dh);
-            attn_detail::launch_attn_spark_wmma_main(
-                ws_1, out_chunk_bf16, S_q, S_kv, /*H=*/1, scale, include_tail, stream, 0, hb + dh, H,
-                local_boundary_qb, dense_qb_start, dense_qb_end);
+        for (int32_t q0_sub = 0; q0_sub < S_q; q0_sub += q_sub_step) {
+            const int32_t sub_len = std::min<int32_t>(q_sub_step, S_q - q0_sub);
+            const int32_t sub_qb0 = q0_sub / attn_detail::kAttnBr;
+            const int32_t sub_nq  = (sub_len + attn_detail::kAttnBr - 1) / attn_detail::kAttnBr;
+            const int32_t sub_qb_diag_offset = qb_diag_offset + sub_qb0;
+            int32_t sub_select_boundary_qb = -1;
+            int32_t sub_local_boundary_qb  = -1;
+            if (boundary_qb >= 0) {
+                const int32_t rel = boundary_qb - sub_qb_diag_offset;
+                if (rel >= 0 && rel < sub_nq) {
+                    sub_select_boundary_qb = boundary_qb;
+                    sub_local_boundary_qb  = rel;
+                }
+            }
+            int32_t sub_dense_qb_start = -1;
+            int32_t sub_dense_qb_end   = -1;
+            if (dense_q_start >= 0 && dense_q_end > dense_q_start) {
+                const int32_t sd0 = std::max(dense_q_start, q0_sub) - q0_sub;
+                const int32_t sd1 = std::min(dense_q_end, q0_sub + sub_len) - q0_sub;
+                if (sd0 < sd1) {
+                    sub_dense_qb_start = sd0 / attn_detail::kAttnBr;
+                    sub_dense_qb_end   = (sd1 + attn_detail::kAttnBr - 1) / attn_detail::kAttnBr;
+                }
+            }
+            auto ws_hb = attn_detail::bind_attn_q_chunk_workspace(
+                ho_single_head_workspace, kv_hb, sub_len, S_kv, hc, D, /*sparse=*/true, stride_cap);
+            const __hip_bfloat16* q_sub = q_bf16
+                                              ? (q_bf16 + static_cast<int64_t>(q0_sub) * q_row_stride_elems)
+                                              : nullptr;
+            const float* cos_sub = cos_f32 ? (cos_f32 + static_cast<int64_t>(q0_sub) * half_rot) : nullptr;
+            const float* sin_sub = sin_f32 ? (sin_f32 + static_cast<int64_t>(q0_sub) * half_rot) : nullptr;
+            __hip_bfloat16* out_sub = out_chunk_bf16 + static_cast<int64_t>(q0_sub) * H * D;
+            if (!skip_q) {
+                attn_detail::launch_ho_preprocess_q_head_batch(
+                    q_sub, q_row_stride_elems, q_norm_w, cos_sub, sin_sub, rot_dim, qk_norm_eps,
+                    ws_hb, sub_len, hb, hc, need_blk_stats, stream);
+            }
+            if (!reuse_mask) {
+                attn_detail::launch_attn_spark_proxy(ws_hb, sub_len, S_kv, hc, scale, stream, 0);
+                attn_detail::launch_attn_spark_select(
+                    ws_hb, sub_len, S_kv, hc, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0,
+                    sub_qb_diag_offset, d_topk_ratio, sub_select_boundary_qb,
+                    sub_dense_qb_start, sub_dense_qb_end);
+            } else if (include_tail) {
+                attn_detail::launch_attn_spark_tail_from_mask(ws_hb, sub_len, S_kv, hc, scale, include_tail, stream, 0);
+            }
+            // Keep WMMA main strictly H=1 (single-head L3-locked): only head (hb+dh) KV stays in 64 MiB L3.
+            for (int32_t dh = 0; dh < hc; ++dh) {
+                auto ws_1 = attn_detail::slice_q_chunk_workspace_head(ws_hb, sub_len, S_kv, D, dh);
+                if (!smooth_v) ws_1.v_mean = nullptr;
+                attn_detail::launch_attn_spark_wmma_main(
+                    ws_1, out_sub, sub_len, S_kv, /*H=*/1, scale, include_tail, stream, 0, hb + dh, H,
+                    sub_local_boundary_qb, sub_dense_qb_start, sub_dense_qb_end);
+            }
         }
     }
 }

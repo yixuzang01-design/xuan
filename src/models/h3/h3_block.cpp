@@ -111,6 +111,7 @@ struct BlockWsLayout {
     int32_t chunk_s = 0;
     int32_t attn_chunk = 0;
     int32_t ho_q_chunk = 0;
+    int32_t ho_q_sub_chunk = 0;
     int32_t ho_kv_micro = 0;
     int32_t ho_hm_stride_rows = 0;
     int32_t fc1_row_stride = 0;
@@ -275,14 +276,18 @@ BlockWsLayout compute_block_ws_layout(
             l.kv_ws_false_bytes = ko.kv_ws_false_end;
             l.ho_hm_stride_rows = ko.s_pad;
             l.ho_q_chunk = H3DiTBlock::resolve_ho_q_chunk_tokens(max_s, ctrl_active);
+            l.ho_q_sub_chunk = H3DiTBlock::resolve_ho_q_sub_chunk_tokens(max_s, l.ho_q_chunk);
             l.ho_kv_micro = std::min<int32_t>(l.attn_chunk, 16512);
             l.ho_slack_bytes = 0;
 
             // Red-team Guardrail #1: k_blk_mean & v_blk_sum live in external slab1 aux buffer.
             l.ho_kv_stats_aux_bytes = align256(
                 kernels::attn_kv_stats_aux_bytes(max_s, cfg.num_heads, cfg.head_dim));
+            const int32_t ho_q_ws_rows = (l.ho_q_sub_chunk > 0)
+                                             ? std::min(l.ho_q_chunk, l.ho_q_sub_chunk)
+                                             : l.ho_q_chunk;
             l.ho_q_ws_bytes = align256(kernels::attn_q_chunk_ho_workspace_bytes(
-                l.ho_q_chunk, max_s, cfg.head_dim, true, l.exact_stride_cap));
+                ho_q_ws_rows, max_s, cfg.head_dim, true, l.exact_stride_cap));
             const size_t kv_micro_row_bytes = align256(
                 static_cast<size_t>(l.ho_kv_micro) * inner * sizeof(__hip_bfloat16));
             // slab1 layout in K3 Head-Outer: [ho_kv_stats_aux | max(kv_micro_row_bf16, ho_q_workspace)]
@@ -293,7 +298,9 @@ BlockWsLayout compute_block_ws_layout(
             // K3 Zero-HM-Staging + In-place Head-Outer: out_chunk_bf16 aliases q_super_bf16 (no k_hm/v_hm).
             const size_t ho_region0 = align256(ko.kv_ws_false_end + q_super_bytes);
 
-            // Check 1.00x Norm1 full cache vs Plan 4B budget (strictly <= 5,800 MiB total workspace at 362f).
+            // Check 1.00x Norm1 full cache vs Head-Outer budget:
+            // - !ctrl_active: 6,400 MiB cap (unlocks 362f 1.00x Norm1 without dead attn_slab0/ctrl_slab0 bloat)
+            // -  ctrl_active: 5,760 MiB cap + hard guardrail !(ctrl_active && max_s > 150000)
             const size_t norm1_full_bytes = align256(
                 static_cast<size_t>(kernels::tiled_a_padded_rows(max_s)) * hidden);
             const size_t norm1_scale_bytes = align256(static_cast<size_t>(max_s) * sizeof(float));
@@ -302,22 +309,22 @@ BlockWsLayout compute_block_ws_layout(
                 align256(static_cast<size_t>(l.attn_chunk) * std::max(inner, hidden) * sizeof(__hip_bfloat16))));
             const size_t misc_est = l.adaln_bytes + align256(static_cast<size_t>(std::max(l.attn_chunk, 73216)) * 128ull * sizeof(__hip_bfloat16))
                                     + align256(static_cast<size_t>(std::max(l.attn_chunk, 73216)) * sizeof(float));
-            constexpr size_t kHoWorkspaceBudgetBytes = 5760ull * 1024ull * 1024ull; // <= 5,800 MiB hard cap
+            const size_t kHoWorkspaceBudgetBytes = ctrl_active ? (5760ull << 20) : (6400ull << 20);
+            const size_t eff_ctrl_slab0 = ctrl_active ? ctrl_slab0 : 0ull;
             const size_t slab0_with_full_norm1 = align256(std::max({
                 ho_region0 + norm1_full_bytes,
-                attn_slab0,
-                ctrl_slab0,
+                eff_ctrl_slab0,
                 l.proj_bytes + l.act_q_bytes
             }));
             if (!(ctrl_active && max_s > 150000) &&
                 slab0_with_full_norm1 + slab1_est + norm1_scale_bytes + misc_est <= kHoWorkspaceBudgetBytes) {
-                // Case 3 (243f) & <= ~205k tokens: 1.00x Norm1 + 1.00x QKV (cached full norm1_q_i8)
+                // 1.00x Norm1 + 1.00x QKV (cached full norm1_q_i8)
                 l.ho_cache_norm1_full = true;
                 l.ho_norm1_q_bytes = norm1_full_bytes;
                 l.ho_norm1_scale_bytes = norm1_scale_bytes;
                 ho_slab0 = ho_region0 + norm1_full_bytes;
             } else {
-                // Plan 4B (Case 4 362f, S ~ 220k): 1.00x QKV + micro-chunked Norm1 strictly <= 5,800 MiB
+                // 1.00x QKV + fused K+V micro-chunked Norm1 within budget
                 l.ho_cache_norm1_full = false;
                 l.ho_norm1_q_bytes = 0;
                 l.ho_norm1_scale_bytes = 0;
@@ -325,10 +332,12 @@ BlockWsLayout compute_block_ws_layout(
             }
         }
 
+        const size_t eff_attn_slab0 = l.use_head_outer_1x ? 0ull : attn_slab0;
+        const size_t eff_ctrl_slab0 = (l.use_head_outer_1x && !ctrl_active) ? 0ull : ctrl_slab0;
         const size_t baseline_slab0 = align256(std::max({
-            attn_slab0,
+            eff_attn_slab0,
             ho_slab0,
-            ctrl_slab0,
+            eff_ctrl_slab0,
             l.proj_bytes + l.act_q_bytes
         }));
 
@@ -905,6 +914,43 @@ int32_t H3DiTBlock::resolve_ho_q_chunk_tokens(int32_t seq_len, bool ctrl_active)
     return std::min(seq_len, aligned);
 }
 
+int32_t H3DiTBlock::resolve_ho_q_sub_chunk_tokens(int32_t seq_len, int32_t q_chunk_tokens) noexcept {
+    if (q_chunk_tokens <= 0) return 0;
+    if (seq_len > 170000 && q_chunk_tokens > 36864) {
+        return 36864;
+    }
+    return q_chunk_tokens;
+}
+
+H3BlockWsPlanSummary H3DiTBlock::plan_workspace_summary(
+    const H3Config& cfg,
+    int32_t max_s,
+    int32_t max_m,
+    int32_t mlp_chunk_tokens,
+    bool alloc_adaln_ws,
+    int32_t n_modalities,
+    int32_t exact_stride_cap,
+    bool preserve_spark_mask,
+    bool ctrl_active) noexcept
+{
+    const BlockWsLayout l = compute_block_ws_layout(
+        cfg, max_s, max_m, mlp_chunk_tokens, alloc_adaln_ws, n_modalities,
+        exact_stride_cap, preserve_spark_mask, ctrl_active);
+    H3BlockWsPlanSummary s{};
+    s.chunked_attn          = l.chunked_attn;
+    s.use_head_outer_1x     = l.use_head_outer_1x;
+    s.ho_cache_norm1_full   = l.ho_cache_norm1_full;
+    s.mlp_chunk_tokens      = (l.chunk_s >= max_s) ? 0 : l.chunk_s;
+    s.attn_chunk_tokens     = l.attn_chunk;
+    s.ho_q_chunk_tokens     = l.ho_q_chunk;
+    s.ho_q_sub_chunk_tokens = l.ho_q_sub_chunk;
+    s.ho_kv_micro_chunk     = l.ho_kv_micro;
+    s.slab0_bytes           = l.slab0_bytes;
+    s.slab1_bytes           = l.slab1_bytes;
+    s.total_bytes           = l.total_bytes;
+    return s;
+}
+
 size_t H3DiTBlock::workspace_bytes(
     const H3Config& cfg,
     int32_t max_s,
@@ -964,6 +1010,7 @@ bool H3DiTBlock::allocate_workspace(
     ws.use_paired_swiglu = use_paired_swiglu_;
     ws.use_head_outer_1x = l.use_head_outer_1x;
     ws.ho_q_chunk_tokens = l.ho_q_chunk;
+    ws.ho_q_sub_chunk_tokens = l.ho_q_sub_chunk;
     ws.ho_kv_micro_chunk = l.ho_kv_micro;
     ws.ho_hm_stride_rows = l.ho_hm_stride_rows;
     ws.ho_slack_bytes = l.ho_slack_bytes;
@@ -1340,10 +1387,15 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
     int32_t q_row_start,
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
-    const kernels::SparkExecOpts* spark_opts) const
+    const kernels::SparkExecOpts* spark_opts,
+    int32_t q_row_end) const
 {
-    if (!ws.use_head_outer_1x || S <= 0 || S > ws.max_s || q_row_start != 0 ||
+    if (!ws.use_head_outer_1x || S <= 0 || S > ws.max_s || q_row_start < 0 || q_row_start >= S ||
         !ws.ho_slab0_base || !ws.ho_slab1_base || !ws.ho_kv_stats_aux || !ws.ho_q_workspace) {
+        return false;
+    }
+    const int32_t q_end_req = (q_row_end < 0 || q_row_end > S) ? S : q_row_end;
+    if (q_end_req <= q_row_start) {
         return false;
     }
     const int32_t hidden   = cfg_.hidden_size;
@@ -1454,39 +1506,107 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
         }
     };
 
-    // 2. Pass K (1.00x w_k): K3 Zero-HM-Staging micro-chunked K GEMM -> direct RMSNorm+RoPE+quant into kv_workspace
-    for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
-        const int32_t r0 = ci * kv_micro;
-        const int32_t c_len = std::min(kv_micro, S - r0);
-        const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
-        const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
-        run_proj_slice(w_k, l_k, r0, c_len, kv_row_buf);
-        kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
-            kv_row_buf, static_cast<int64_t>(inner),
-            k_norm_w_, cos_chunk, sin_chunk,
-            r0, c_len, S,
-            kv_workspace, ws.ho_kv_stats_aux,
-            H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
-            /*write_k_blk_mean=*/use_spark,
-            /*is_first_chunk=*/(ci == 0),
-            compute_stream);
-    }
+    if (cache_norm1_full) {
+        // 2. Pass K (1.00x w_k): K3 Zero-HM-Staging micro-chunked K GEMM -> direct RMSNorm+RoPE+quant into kv_workspace
+        for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+            const int32_t r0 = ci * kv_micro;
+            const int32_t c_len = std::min(kv_micro, S - r0);
+            const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
+            run_proj_slice(w_k, l_k, r0, c_len, kv_row_buf);
+            kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                kv_row_buf, static_cast<int64_t>(inner),
+                k_norm_w_, cos_chunk, sin_chunk,
+                r0, c_len, S,
+                kv_workspace, ws.ho_kv_stats_aux,
+                H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                /*write_k_blk_mean=*/use_spark,
+                /*is_first_chunk=*/(ci == 0),
+                compute_stream);
+        }
 
-    // 3. Pass V (1.00x w_v): K3 Zero-HM-Staging micro-chunked V GEMM -> direct quant into kv_workspace
-    //    (k_blk_mean & v_blk_sum live in slab1 ho_kv_stats_aux)
-    for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
-        const int32_t r0 = ci * kv_micro;
-        const int32_t c_len = std::min(kv_micro, S - r0);
-        run_proj_slice(w_v, l_v, r0, c_len, kv_row_buf);
-        kernels::launch_v_direct_quant_chunk(
-            kv_row_buf, static_cast<int64_t>(inner),
-            r0, c_len, S,
-            kv_workspace, ws.ho_kv_stats_aux,
-            H, D,
-            /*write_v_blk_sum=*/use_spark,
-            /*is_first_chunk=*/(ci == 0),
-            /*smooth_v=*/base_opts.smooth_v,
-            compute_stream);
+        // 3. Pass V (1.00x w_v): K3 Zero-HM-Staging micro-chunked V GEMM -> direct quant into kv_workspace
+        //    (k_blk_mean & v_blk_sum live in slab1 ho_kv_stats_aux)
+        for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+            const int32_t r0 = ci * kv_micro;
+            const int32_t c_len = std::min(kv_micro, S - r0);
+            run_proj_slice(w_v, l_v, r0, c_len, kv_row_buf);
+            kernels::launch_v_direct_quant_chunk(
+                kv_row_buf, static_cast<int64_t>(inner),
+                r0, c_len, S,
+                kv_workspace, ws.ho_kv_stats_aux,
+                H, D,
+                /*write_v_blk_sum=*/use_spark,
+                /*is_first_chunk=*/(ci == 0),
+                /*smooth_v=*/base_opts.smooth_v,
+                compute_stream);
+        }
+    } else {
+        // 2+3. Merged Pass K+V when !cache_norm1_full: run Norm1+ConvRot ONCE per micro-chunk
+        //      into ws.act_q_i8 and reuse across both w_k and w_v (1.00x Norm1+ConvRot for K+V).
+        for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+            const int32_t r0 = ci * kv_micro;
+            const int32_t c_len = std::min(kv_micro, S - r0);
+            const __hip_bfloat16* x_chunk = x_inout_bf16 + static_cast<int64_t>(r0) * hidden;
+            const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
+            const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
+
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                segments_dev, n_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                c_len, hidden, w_k.convrot_group, cfg_.norm_eps,
+                /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/w_k.weight_preswizzled);
+            const bool lk_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_k, l_k, ws, kv_row_buf, c_len, compute_stream);
+            if (!lk_fused && l_k.active()) {
+                kernels::launch_lora_bypass_rmsnorm_mod_bf16(
+                    x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                    segments_dev, n_segments, l_k,
+                    ws.act_scale_f32, ws.lora_tmp_bf16, kv_row_buf,
+                    c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0);
+            }
+            kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                kv_row_buf, static_cast<int64_t>(inner),
+                k_norm_w_, cos_chunk, sin_chunk,
+                r0, c_len, S,
+                kv_workspace, ws.ho_kv_stats_aux,
+                H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                /*write_k_blk_mean=*/use_spark,
+                /*is_first_chunk=*/(ci == 0),
+                compute_stream);
+
+            if ((!lk_fused && l_k.active()) ||
+                w_v.convrot_group != w_k.convrot_group ||
+                w_v.weight_preswizzled != w_k.weight_preswizzled) {
+                kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                    x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                    segments_dev, n_segments,
+                    ws.act_q_i8, ws.act_scale_f32,
+                    c_len, hidden, w_v.convrot_group, cfg_.norm_eps,
+                    /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
+                    /*preswizzle_a=*/w_v.weight_preswizzled);
+            }
+            const bool lv_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, w_v, l_v, ws, kv_row_buf, c_len, compute_stream);
+            if (!lv_fused && l_v.active()) {
+                kernels::launch_lora_bypass_rmsnorm_mod_bf16(
+                    x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                    segments_dev, n_segments, l_v,
+                    ws.act_scale_f32, ws.lora_tmp_bf16, kv_row_buf,
+                    c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0);
+            }
+            kernels::launch_v_direct_quant_chunk(
+                kv_row_buf, static_cast<int64_t>(inner),
+                r0, c_len, S,
+                kv_workspace, ws.ho_kv_stats_aux,
+                H, D,
+                /*write_v_blk_sum=*/use_spark,
+                /*is_first_chunk=*/(ci == 0),
+                /*smooth_v=*/base_opts.smooth_v,
+                compute_stream);
+        }
     }
 
     // 4. Pass Q (1.00x w_q, balanced super-chunks): w_q -> in-place Head-Outer L3 Attn -> OutProj + Res1
@@ -1494,9 +1614,19 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
     const int32_t lora_max_rows = (ws.lora_tmp_elems >= 128ull)
                                       ? static_cast<int32_t>((ws.lora_tmp_elems / 128ull) & ~size_t(127u))
                                       : kv_micro;
+    const int32_t q_align = use_spark ? 64 : 128;
+    const int32_t q_start_align = (use_spark && !cache_norm1_full) ? 64 : 128;
+    const int32_t q_act_start = (q_row_start > 0) ? ((q_row_start / q_start_align) * q_start_align) : 0;
+    const int32_t q_act_end   = (q_end_req >= S) ? S : std::min(S, ((q_end_req + q_align - 1) / q_align) * q_align);
 
-    for (int32_t q0 = 0; q0 < S; q0 += q_super_cap) {
-        const int32_t q_len = std::min(q_super_cap, S - q0);
+    for (int32_t sc0 = 0; sc0 < S; sc0 += q_super_cap) {
+        const int32_t sc1 = std::min(sc0 + q_super_cap, S);
+        if (sc1 <= q_act_start || sc0 >= q_act_end) {
+            continue;
+        }
+        const int32_t q0 = std::max(sc0, q_act_start);
+        const int32_t q1 = std::min(sc1, q_act_end);
+        const int32_t q_len = q1 - q0;
         const int32_t qb0 = q0 / kAttnBr;
         const int32_t nq_chunk = (q_len + kAttnBr - 1) / kAttnBr;
         const float* cos_chunk = cos_f32 + static_cast<int64_t>(q0) * half_rot;
@@ -1518,6 +1648,7 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
 
         // 4b. Translate global SparkExecOpts row/qb ranges into super-chunk-local coordinates
         kernels::SparkExecOpts chunk_opts = base_opts;
+        chunk_opts.ho_q_sub_chunk = ws.ho_q_sub_chunk_tokens;
         if (base_opts.boundary_qb >= 0) {
             const int32_t rel_qb = base_opts.boundary_qb - qb0;
             chunk_opts.boundary_qb = (rel_qb >= 0 && rel_qb < nq_chunk) ? rel_qb : -1;
@@ -1617,11 +1748,19 @@ bool H3DiTBlock::forward_body_chunked(
     int32_t q_row_start,
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
-    const kernels::SparkExecOpts* spark_opts) const
+    const kernels::SparkExecOpts* spark_opts,
+    int32_t q_row_end) const
 {
-    if (!ws.chunked_attn || S <= 0 || S > ws.max_s || q_row_start < 0 || q_row_start >= S || (q_row_start & 127) != 0) {
+    if (!ws.chunked_attn || S <= 0 || S > ws.max_s || q_row_start < 0 || q_row_start >= S) {
         return false;
     }
+    const int32_t q_end_req = (q_row_end < 0 || q_row_end > S) ? S : q_row_end;
+    if (q_end_req <= q_row_start) {
+        return false;
+    }
+    const int32_t q_align = use_spark ? 64 : 128;
+    const int32_t q_act_start = (q_row_start > 0) ? ((q_row_start / q_align) * q_align) : 0;
+    const int32_t q_act_end   = (q_end_req >= S) ? S : std::min(S, ((q_end_req + q_align - 1) / q_align) * q_align);
     const int32_t hidden   = cfg_.hidden_size;
     const int32_t H        = cfg_.num_heads;
     const int32_t D        = cfg_.head_dim;
@@ -1658,7 +1797,6 @@ bool H3DiTBlock::forward_body_chunked(
         ws.use_head_outer_1x &&
         can_slice_qkv &&
         (D == kAttnD) &&
-        (q_row_start == 0) &&
         !ws.preserve_spark_mask &&
         ws.ho_slab0_base != nullptr &&
         ws.ho_slab1_base != nullptr &&
@@ -1689,7 +1827,7 @@ bool H3DiTBlock::forward_body_chunked(
         attn_done = forward_body_chunked_head_outer(
             x_inout_bf16, segments_dev, n_segments, cos_f32, sin_f32,
             S, ws, use_spark, spark_topk, compute_stream,
-            q_row_start, spark_sink_kv0, spark_sink_kv1, spark_opts);
+            q_row_start, spark_sink_kv0, spark_sink_kv1, spark_opts, q_end_req);
     }
 
     if (!attn_done) {
@@ -1933,11 +2071,12 @@ bool H3DiTBlock::forward_body_chunked(
     for (int32_t ci = 0; ci < n_chunks; ++ci) {
         const int32_t r0 = ci * attn_chunk;
         const int32_t r1 = std::min(r0 + attn_chunk, S);
-        if (r1 <= q_row_start) {
+        if (r1 <= q_act_start || r0 >= q_act_end) {
             continue;
         }
-        const int32_t q0 = std::max(r0, q_row_start);
-        const int32_t q_len = r1 - q0;
+        const int32_t q0 = std::max(r0, q_act_start);
+        const int32_t q1 = std::min(r1, q_act_end);
+        const int32_t q_len = q1 - q0;
         __hip_bfloat16* x_chunk = x_inout_bf16 + static_cast<int64_t>(q0) * hidden;
         const float* cos_chunk = cos_f32 + static_cast<int64_t>(q0) * half_rot;
         const float* sin_chunk = sin_f32 + static_cast<int64_t>(q0) * half_rot;
@@ -2076,8 +2215,8 @@ bool H3DiTBlock::forward_body_chunked(
     }
     } // !attn_done
 
-    // Row-chunked MLP on [q_row_start, S)
-    const int32_t S_act = S - q_row_start;
+    // Row-chunked MLP on [q_act_start, q_act_end)
+    const int32_t S_act = q_act_end - q_act_start;
     const int32_t chunk_s = (ws.mlp_chunk_tokens <= 0 || ws.mlp_chunk_tokens >= S_act)
                                 ? S_act
                                 : ws.mlp_chunk_tokens;
@@ -2096,8 +2235,8 @@ bool H3DiTBlock::forward_body_chunked(
                                    : static_cast<int64_t>(ffn);
 
     int8_t* mlp_act_q = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
-    for (int32_t r0 = q_row_start; r0 < S; r0 += chunk_s) {
-        const int32_t c_len = std::min(chunk_s, S - r0);
+    for (int32_t r0 = q_act_start; r0 < q_act_end; r0 += chunk_s) {
+        const int32_t c_len = std::min(chunk_s, q_act_end - r0);
         __hip_bfloat16* x_chunk = x_inout_bf16 + static_cast<int64_t>(r0) * hidden;
 
         kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
@@ -2188,20 +2327,25 @@ bool H3DiTBlock::forward_body(
     int32_t q_row_start,
     int32_t spark_sink_kv0,
     int32_t spark_sink_kv1,
-    const kernels::SparkExecOpts* spark_opts) const
+    const kernels::SparkExecOpts* spark_opts,
+    int32_t q_row_end) const
 {
     if (ws.chunked_attn) {
         return forward_body_chunked(
             x_inout_bf16, segments_dev, n_segments, cos_f32, sin_f32,
             S, ws, use_spark, spark_topk, compute_stream,
-            q_row_start, spark_sink_kv0, spark_sink_kv1, spark_opts);
+            q_row_start, spark_sink_kv0, spark_sink_kv1, spark_opts, q_row_end);
     }
-    if (S <= 0 || S > ws.max_s || q_row_start < 0 || q_row_start >= S || (q_row_start & 127) != 0) {
+    if (S <= 0 || S > ws.max_s || q_row_start < 0 || q_row_start >= S) {
+        return false;
+    }
+    const int32_t q_end_req = (q_row_end < 0 || q_row_end > S) ? S : q_row_end;
+    if (q_end_req <= q_row_start) {
         return false;
     }
 
-    // Standard full-sequence unchunked path (q_row_start == 0): wire R2-3 1-pass fused QK-RMSNorm+RoPE+Q-Quant+KV-Stats
-    if (q_row_start == 0 && cfg_.head_dim == kAttnD) {
+    // Standard full-sequence unchunked path (q_row_start == 0 && q_end == S): wire R2-3 1-pass fused QK-RMSNorm+RoPE+Q-Quant+KV-Stats
+    if (q_row_start == 0 && q_end_req == S && cfg_.head_dim == kAttnD) {
         const int32_t hidden = cfg_.hidden_size;
         const int32_t H = cfg_.num_heads;
         const int32_t D = cfg_.head_dim;
@@ -2234,6 +2378,182 @@ bool H3DiTBlock::forward_body(
         return forward_attn_mlp(
             x_inout_bf16, segments_dev, n_segments, S, ws, use_spark, spark_topk,
             compute_stream, /*q_row_start=*/0, spark_sink_kv0, spark_sink_kv1, &fused_opts);
+    }
+
+    // Unchunked active-row stripping (e.g. L49): KV always covers full [0, S), while Attn/Out/MLP skip dead rows.
+    if (q_row_start > 0 || q_end_req < S) {
+        const int32_t hidden = cfg_.hidden_size;
+        const int32_t H      = cfg_.num_heads;
+        const int32_t D      = cfg_.head_dim;
+        const int32_t inner  = H * D;
+        const int32_t ffn    = cfg_.ffn_size;
+        const int32_t q_align = use_spark ? 64 : 128;
+        const int32_t q_act_start = (q_row_start > 0) ? (q_row_start & ~127) : 0;
+        const int32_t q_act_end   = (q_end_req >= S) ? S : std::min(S, ((q_end_req + q_align - 1) / q_align) * q_align);
+        const int32_t S_act       = q_act_end - q_act_start;
+
+        kernels::SparkExecOpts eff_opts = spark_opts ? *spark_opts : kernels::SparkExecOpts{};
+        if (eff_opts.exact_stride_cap <= 0 && ws.exact_stride_cap > 0) {
+            eff_opts.exact_stride_cap = ws.exact_stride_cap;
+        }
+        if (eff_opts.reuse_exact_mask && !ws.preserve_spark_mask) {
+            eff_opts.reuse_exact_mask = false;
+        }
+        if (D == kAttnD) {
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_inout_bf16, norm1_w_, ws.shift_msa, ws.scale_msa,
+                segments_dev, n_segments,
+                ws.act_q_i8, ws.act_scale_f32,
+                S, hidden, qkv_w_.convrot_group, cfg_.norm_eps,
+                /*tiled_a=*/true, compute_stream, /*row_offset=*/0,
+                /*preswizzle_a=*/qkv_w_.weight_preswizzled);
+            const bool qkv_body_fused = run_gemm_maybe_rot_lora(
+                ws.act_q_i8, qkv_w_, qkv_lora_, ws, ws.qkv_bf16, S, compute_stream);
+            if (!qkv_body_fused && qkv_lora_.active()) {
+                kernels::launch_lora_bypass_rmsnorm_mod_bf16(
+                    x_inout_bf16, norm1_w_, ws.shift_msa, ws.scale_msa,
+                    segments_dev, n_segments, qkv_lora_,
+                    ws.act_scale_f32, reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), ws.qkv_bf16,
+                    S, cfg_.norm_eps, compute_stream, /*row_offset=*/0);
+            }
+            kernels::launch_qk_rmsnorm_rope_quant_stats(
+                ws.qkv_bf16, q_norm_w_, k_norm_w_, cos_f32, sin_f32,
+                ws.attn_workspace, S, H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                /*write_q_blk_mean=*/use_spark, compute_stream, /*q_row_start=*/0);
+            eff_opts.q_already_quantized = true;
+            eff_opts.kv_stats_ready = true;
+        } else {
+            if (!forward_qkv_rope(x_inout_bf16, segments_dev, n_segments, cos_f32, sin_f32, S, ws, compute_stream, 0)) {
+                return false;
+            }
+        }
+
+        const kernels::AttnQKVDesc qkv_desc{
+            ws.qkv_bf16,
+            ws.qkv_bf16 + inner,
+            ws.qkv_bf16 + 2 * inner,
+            3 * static_cast<int64_t>(inner)
+        };
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+        if (use_spark) {
+            kernels::launch_attn_spark_wmma(
+                qkv_desc, ws.attn_out_bf16, ws.attn_workspace,
+                S, H, D, attn_scale, spark_topk, spark_sink_kv0, spark_sink_kv1,
+                /*include_tail=*/true, compute_stream, q_act_start, &eff_opts);
+        } else {
+            kernels::launch_attn_dense_wmma(
+                qkv_desc, ws.attn_out_bf16, ws.attn_workspace,
+                S, H, D, attn_scale, compute_stream, q_act_start, &eff_opts);
+        }
+
+        const __hip_bfloat16* attn_out_act = ws.attn_out_bf16 + static_cast<int64_t>(q_act_start) * inner;
+        __hip_bfloat16* x_act = x_inout_bf16 + static_cast<int64_t>(q_act_start) * hidden;
+        kernels::launch_convrot_quant_i8(
+            attn_out_act, ws.act_q_i8, ws.act_scale_f32,
+            S_act, inner, out_w_.convrot_group,
+            /*apply_silu=*/false, /*tiled_a=*/true, compute_stream,
+            /*in_row_stride_elems=*/0, /*preswizzle_a=*/out_w_.weight_preswizzled);
+        const kernels::GemmFusedGatedResidualDesc out_res{
+            x_act, ws.gate_msa, segments_dev, n_segments, /*row_offset=*/q_act_start
+        };
+        const bool out_lora_fused = run_gemm_maybe_rot_lora(
+            ws.act_q_i8, out_w_, out_lora_, ws, nullptr, S_act, compute_stream, &out_res);
+        if (!out_lora_fused && out_lora_.active()) {
+            kernels::launch_lora_bypass_plain_bf16(
+                attn_out_act, out_lora_,
+                reinterpret_cast<__hip_bfloat16*>(ws.act_q_i8), nullptr,
+                S_act, compute_stream, 0, 0, &out_res);
+        }
+
+        const int32_t chunk_s = (ws.mlp_chunk_tokens <= 0 || ws.mlp_chunk_tokens >= S_act)
+                                    ? S_act
+                                    : ws.mlp_chunk_tokens;
+        const bool run_paired =
+            !fc1_lora_.active() &&
+            (use_paired_swiglu_ || ws.use_paired_swiglu) &&
+            fc1_w_.weight_tiled &&
+            (ffn > 0) && ((ffn & 127) == 0) &&
+            ((hidden & 63) == 0) &&
+            (fc1_w_.N == 2 * ffn);
+        const int64_t fc1_stride = (ws.fc1_row_stride >= 2 * ffn)
+                                       ? static_cast<int64_t>(ws.fc1_row_stride)
+                                       : static_cast<int64_t>(2 * ffn);
+        const int64_t mid_stride = ((ffn % 4096) == 0)
+                                       ? static_cast<int64_t>(ffn + 128)
+                                       : static_cast<int64_t>(ffn);
+        int8_t* mlp_act_q = ws.mlp_act_q_i8 ? ws.mlp_act_q_i8 : ws.act_q_i8;
+        for (int32_t r0 = q_act_start; r0 < q_act_end; r0 += chunk_s) {
+            const int32_t c_len = std::min(chunk_s, q_act_end - r0);
+            __hip_bfloat16* x_chunk = x_inout_bf16 + static_cast<int64_t>(r0) * hidden;
+            kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                x_chunk, norm2_w_, ws.shift_mlp, ws.scale_mlp,
+                segments_dev, n_segments,
+                mlp_act_q, ws.act_scale_f32,
+                c_len, hidden, fc1_w_.convrot_group, cfg_.norm_eps,
+                /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
+                /*preswizzle_a=*/fc1_w_.weight_preswizzled);
+            if (run_paired) {
+                kernels::launch_gemm_i8_paired_swiglu_bf16(
+                    mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
+                    c_len, /*a_tiled=*/true, compute_stream,
+                    /*a_preswizzled=*/fc1_w_.weight_preswizzled,
+                    /*out_row_stride_elems=*/mid_stride,
+                    /*interleaved_gate_up=*/fc1_interleaved_,
+                    /*d_runtime_m=*/nullptr,
+                    /*nt_store_out=*/(chunk_s >= 16384));
+                kernels::launch_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
+                    c_len, ffn, fc2_w_.convrot_group,
+                    /*apply_silu=*/false, /*tiled_a=*/true, compute_stream,
+                    /*in_row_stride_elems=*/mid_stride,
+                    /*preswizzle_a=*/fc2_w_.weight_preswizzled);
+            } else {
+                const bool fc1_lora_fused = (!fc1_interleaved_) && run_gemm_maybe_rot_lora(
+                    mlp_act_q, fc1_w_, fc1_lora_, ws, ws.fc1_bf16, c_len, compute_stream, nullptr, fc1_stride);
+                if (fc1_interleaved_) {
+                    kernels::launch_gemm_i8_bf16(
+                        mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
+                        c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                        /*a_preswizzled=*/fc1_w_.weight_preswizzled,
+                        /*out_row_stride_elems=*/fc1_stride);
+                    kernels::launch_deinterleave_bf16_rows_64_inplace(
+                        ws.fc1_bf16, c_len, ffn, fc1_stride, compute_stream);
+                }
+                if (!fc1_lora_fused && fc1_lora_.active()) {
+                    kernels::launch_lora_bypass_rmsnorm_mod_bf16(
+                        x_chunk, norm2_w_, ws.shift_mlp, ws.scale_mlp,
+                        segments_dev, n_segments, fc1_lora_,
+                        ws.act_scale_f32, reinterpret_cast<__hip_bfloat16*>(mlp_act_q), ws.fc1_bf16,
+                        c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0,
+                        /*out_row_stride_elems=*/fc1_stride);
+                }
+                kernels::launch_fused_swiglu_convrot_quant_i8(
+                    ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
+                    c_len, ffn, fc2_w_.convrot_group,
+                    /*tiled_a=*/true, compute_stream,
+                    /*in_row_stride_elems=*/fc1_stride,
+                    /*preswizzle_a=*/fc2_w_.weight_preswizzled);
+            }
+            const kernels::GemmFusedGatedResidualDesc mlp_res{
+                x_chunk, ws.gate_mlp, segments_dev, n_segments, /*row_offset=*/r0
+            };
+            const bool fc2_lora_fused = run_gemm_maybe_rot_lora(
+                mlp_act_q, fc2_w_, fc2_lora_, ws, nullptr, c_len, compute_stream, &mlp_res);
+            if (!fc2_lora_fused && fc2_lora_.active()) {
+                if (run_paired) {
+                    kernels::launch_lora_bypass_plain_bf16(
+                        ws.fc1_bf16, fc2_lora_,
+                        reinterpret_cast<__hip_bfloat16*>(mlp_act_q), nullptr,
+                        c_len, compute_stream, /*in_row_stride_elems=*/mid_stride, 0, &mlp_res);
+                } else {
+                    kernels::launch_lora_bypass_swiglu_bf16(
+                        ws.fc1_bf16, fc2_lora_,
+                        reinterpret_cast<__hip_bfloat16*>(mlp_act_q), nullptr,
+                        c_len, compute_stream, /*in_row_stride_elems=*/fc1_stride, 0, &mlp_res);
+                }
+            }
+        }
+        return true;
     }
 
     if (!forward_qkv_rope(x_inout_bf16, segments_dev, n_segments, cos_f32, sin_f32, S, ws, compute_stream, q_row_start)) {
