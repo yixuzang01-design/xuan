@@ -1580,7 +1580,7 @@ bool H3DualPassScheduler::build_schedule(
         }
     }
 
-    if (cfg.use_unipc) {
+    if (cfg.use_unipc || cfg.use_unipc_3m) {
         if (!std::isfinite(cfg.abm32_gamma) || cfg.abm32_gamma <= 0.0f) {
             set_err(err, "H3DualPassScheduleConfig.abm32_gamma must be finite and > 0");
             return false;
@@ -1593,6 +1593,9 @@ bool H3DualPassScheduler::build_schedule(
         ucfg.gamma = cfg.abm32_gamma;
         ucfg.lock_audio = cfg.lock_audio;
         ucfg.use_pass2_curvature_grid = cfg.use_pass2_curvature_grid;
+        ucfg.use_curvature_grid_v2 = cfg.use_curvature_grid_v2;
+        ucfg.enable_unipc_3m = cfg.use_unipc_3m;
+        ucfg.max_order = cfg.unipc_max_order;
         ucfg.knot_pin_b_values = cfg.abm32_knot_pin_b;
         ucfg.tvd_beta = cfg.tvd_beta;
         if (!build_unipc_schedule(ucfg, out_table.unipc_sched, err)) {

@@ -603,6 +603,132 @@ bool build_spark_topk_schedule(
     return false;
 }
 
+std::vector<float> build_u_shaped_layer_spark_topk(
+    int32_t num_layers,
+    float base_topk,
+    bool is_action_or_cn,
+    float outlier_topk,
+    std::span<const uint8_t> outlier_mask) {
+    if (num_layers <= 0) {
+        return {};
+    }
+    const float base = std::isfinite(base_topk) ? std::clamp(base_topk, 0.05f, 1.0f) : 0.20f;
+    const float out_tk = std::isfinite(outlier_topk) ? std::clamp(outlier_topk, 0.05f, 1.0f) : 0.36f;
+    const float protect_tk = std::clamp(std::max(base, out_tk), 0.05f, 1.0f);
+
+    std::vector<float> topk(static_cast<size_t>(num_layers), base);
+    if (num_layers == 1) {
+        topk[0] = protect_tk;
+        return topk;
+    }
+    if (num_layers == 2) {
+        topk[0] = protect_tk;
+        topk[1] = protect_tk;
+        return topk;
+    }
+
+    // U-shaped high-frequency preservation profile (exact layer bands for 50-layer H3 DiT,
+    // proportionally mapped for general N-layer models):
+    // - L00, L(N-1), outlier_mask[l] != 0: locked >= max(base_topk, outlier_topk) (default 0.36)
+    // - Shallow L01..09: smooth descent keeping >= 0.17
+    // - Mid L10..37: moderate reduction keeping >= 0.12
+    // - Tail L38..48: smooth ascent >= 0.17 up to >= 0.18 (Red-team Veto #22: strictly forbids < 0.16)
+    const int32_t shallow_end = (num_layers == 50)
+        ? 9
+        : std::clamp<int32_t>((num_layers * 9) / 50, 1, num_layers - 2);
+    const int32_t tail_start = (num_layers == 50)
+        ? 38
+        : std::clamp<int32_t>((num_layers * 38) / 50, shallow_end + 1, num_layers - 2);
+
+    const float shallow_hi = std::max(0.19f, base);
+    const float shallow_lo = std::max(0.17f, base * 0.85f);
+    const float tail_lo = std::max(0.17f, base * 0.85f);
+    const float tail_hi = std::max(0.18f, base * 0.90f);
+    const float mid_edge = std::max(0.135f, std::min(shallow_lo, base * 0.72f));
+    const float mid_valley = std::max(0.12f, std::min(mid_edge, base * 0.62f));
+
+    constexpr double kPi = 3.14159265358979323846;
+    for (int32_t l = 0; l < num_layers; ++l) {
+        float v = base;
+        if (l == 0 || l == num_layers - 1) {
+            v = protect_tk;
+        } else if (l <= shallow_end) {
+            const double t = (shallow_end > 1)
+                ? static_cast<double>(l - 1) / static_cast<double>(shallow_end - 1)
+                : 0.0;
+            const double w = 0.5 * (1.0 + std::cos(kPi * t)); // 1 -> 0
+            v = static_cast<float>(shallow_lo + w * (shallow_hi - shallow_lo));
+            v = std::max(v, 0.17f);
+        } else if (l >= tail_start) {
+            const int32_t tail_end = num_layers - 2;
+            const double t = (tail_end > tail_start)
+                ? static_cast<double>(l - tail_start) / static_cast<double>(tail_end - tail_start)
+                : 1.0;
+            const double w = 0.5 * (1.0 - std::cos(kPi * t)); // 0 -> 1
+            v = static_cast<float>(tail_lo + w * (tail_hi - tail_lo));
+            v = std::max(v, 0.17f);
+        } else {
+            const int32_t mid_start = shallow_end + 1;
+            const int32_t mid_end = tail_start - 1;
+            const double t = (mid_end > mid_start)
+                ? static_cast<double>(l - mid_start) / static_cast<double>(mid_end - mid_start)
+                : 0.5;
+            // Symmetric U-valley in mid layers: mid_edge at ends, mid_valley at center.
+            const double w = 0.5 * (1.0 + std::cos(2.0 * kPi * t)); // 1 at edges, 0 at center
+            v = static_cast<float>(mid_valley + w * (mid_edge - mid_valley));
+            v = std::max(v, 0.12f);
+        }
+
+        if (static_cast<size_t>(l) < outlier_mask.size() && outlier_mask[static_cast<size_t>(l)] != 0u) {
+            v = std::max(v, protect_tk);
+        }
+        topk[static_cast<size_t>(l)] = std::clamp(v, 0.05f, 1.0f);
+    }
+
+    if (is_action_or_cn) {
+        constexpr double kMinActionMean = 0.150;
+        double sum = 0.0;
+        for (float v : topk) {
+            sum += static_cast<double>(v);
+        }
+        const double mean = sum / static_cast<double>(num_layers);
+        if (mean < kMinActionMean) {
+            const double deficit = (kMinActionMean - mean) * static_cast<double>(num_layers);
+            double headroom = 0.0;
+            for (float v : topk) {
+                if (v < 1.0f) {
+                    headroom += static_cast<double>(1.0f - v);
+                }
+            }
+            if (headroom > 1e-9) {
+                const double scale = std::min(
+                    1.0,
+                    (deficit + 1e-5 * static_cast<double>(num_layers)) / headroom);
+                for (float& v : topk) {
+                    if (v < 1.0f) {
+                        v = static_cast<float>(
+                            std::min(1.0, static_cast<double>(v) + scale * static_cast<double>(1.0f - v)));
+                    }
+                }
+            }
+        }
+    }
+
+    for (int32_t l = 0; l < num_layers; ++l) {
+        float& v = topk[static_cast<size_t>(l)];
+        if (l == 0 || l == num_layers - 1 ||
+            (static_cast<size_t>(l) < outlier_mask.size() && outlier_mask[static_cast<size_t>(l)] != 0u)) {
+            v = std::max(v, protect_tk);
+        } else if (l <= shallow_end || l >= tail_start) {
+            v = std::max(v, 0.17f);
+        } else {
+            v = std::max(v, 0.12f);
+        }
+        v = std::clamp(v, 0.05f, 1.0f);
+    }
+    return topk;
+}
+
 bool validate_twopass_aspect_and_scale(
     int32_t w1,
     int32_t h1,
@@ -735,6 +861,9 @@ bool build_h3_twopass_plan(const H3FullModeSpec& bs, const H3ValidatedModePlan& 
         ucfg.gamma = bs.pass2_abm32_gamma;
         ucfg.lock_audio = tp.stage2_lock_audio;
         ucfg.use_pass2_curvature_grid = bs.pass2_curvature_grid;
+        ucfg.use_curvature_grid_v2 = bs.curvature_grid_v2;
+        ucfg.enable_unipc_3m = bs.unipc_3m;
+        ucfg.max_order = bs.unipc_3m ? 3 : 2;
         ucfg.tvd_beta = bs.tvd_beta;
         if (s2_cn_enabled && s2_cn_strength > 0.0f &&
             s2_cn_end > 0.0f && s2_cn_end < 1.0f) {
@@ -931,6 +1060,9 @@ bool validate_h3_full_mode_spec(const H3FullModeSpec& sp, H3ValidatedModePlan& o
         ucfg.gamma = sp.abm32_gamma;
         ucfg.lock_audio = lock_a;
         ucfg.use_pass2_curvature_grid = false;
+        ucfg.use_curvature_grid_v2 = sp.curvature_grid_v2;
+        ucfg.enable_unipc_3m = sp.unipc_3m;
+        ucfg.max_order = sp.unipc_3m ? 3 : 2;
         ucfg.tvd_beta = sp.tvd_beta;
         if (sp.controlnet.enabled && sp.controlnet.strength > 0.0f &&
             sp.controlnet.end_percent > 0.0f && sp.controlnet.end_percent < 1.0f) {

@@ -992,6 +992,229 @@ bool test_v050_sampler_unipc_curvature_and_lora_compat() {
     return true;
 }
 
+bool test_v060_wave3_unipc3m_curvature_v2_and_u_topk() {
+    std::string err;
+
+    // 7a. Curvature-Grid 2.0: 12-step final |d_sigma_v| <= 0.12, strict monotonicity, exact endpoints
+    {
+        const auto g12 = build_dual_clock_curvature_grid_v2(12, 1.0f, 12.0f, 3.0f);
+        CHECK(g12.size() == 13u, "curvature_grid_v2(12) size != 13");
+        CHECK_NEAR(g12.front(), 1.0, 1e-9, "curvature_grid_v2(12) start != 1.0");
+        CHECK_NEAR(g12.back(), 0.0, 1e-12, "curvature_grid_v2(12) end != 0.0");
+        for (size_t k = 0; k + 1 < g12.size(); ++k) {
+            CHECK(g12[k] > g12[k + 1], "curvature_grid_v2(12) not strictly decreasing");
+        }
+        const double final_d_sigma_v = sigma_from_base_clock(g12[11], 12.0);
+        CHECK(final_d_sigma_v > 0.0 && final_d_sigma_v <= 0.12,
+              "curvature_grid_v2(12) final |d_sigma_v| must be <= 0.12");
+
+        // Knot pinning for end=0.40 (b_pin=0.60) and end=0.85 (b_pin=0.15) on 12-step & 3-step Pass-2
+        std::vector<bool> pinned12;
+        const auto g12_pin = build_dual_clock_curvature_grid_v2(12, 1.0f, 12.0f, 3.0f, {0.60f, 0.15f}, &pinned12);
+        CHECK(g12_pin.size() == 13u && pinned12.size() == 13u, "curvature_grid_v2(12, pinned) size mismatch");
+        CHECK(!pinned12[11], "curvature_grid_v2(12) must never pin final interior knot");
+        bool hit_060 = false;
+        bool hit_015 = false;
+        for (size_t k = 0; k + 1 < g12_pin.size(); ++k) {
+            CHECK(g12_pin[k] > g12_pin[k + 1], "curvature_grid_v2(12, pinned) not strictly decreasing");
+            if (k > 0 && k < 11 && pinned12[k]) {
+                if (std::fabs(g12_pin[k] - 0.60) < 1e-6) hit_060 = true;
+                if (std::fabs(g12_pin[k] - 0.15) < 1e-6) hit_015 = true;
+            }
+        }
+        CHECK(hit_060 && hit_015, "curvature_grid_v2(12) failed to pin end=0.40 and end=0.85 interior knots");
+
+        std::vector<bool> pinned3;
+        const auto g3_end85 = build_dual_clock_curvature_grid_v2(3, 0.50f, 12.0f, 3.0f, {0.15f}, &pinned3);
+        CHECK(g3_end85.size() == 4u && pinned3.size() == 4u, "curvature_grid_v2(3, end=0.85) size mismatch");
+        CHECK(!pinned3[2], "curvature_grid_v2(3, end=0.85) must not pin final interior knot");
+        for (size_t k = 0; k + 1 < g3_end85.size(); ++k) {
+            CHECK(g3_end85[k] > g3_end85[k + 1], "curvature_grid_v2(3, end=0.85) not strictly decreasing");
+        }
+        std::vector<float> sigs3(4, 0.0f);
+        for (size_t k = 0; k < 4; ++k) {
+            sigs3[k] = (g3_end85[k] <= 0.0) ? 0.0f : time_snr_shift_f32(12.0f, static_cast<float>(g3_end85[k]));
+        }
+        const auto cn3 = compute_controlnet_active_steps(sigs3, 12.0f, 0.0f, 0.85f, 0.70f);
+        CHECK(cn3.size() == 3u && cn3[2] == 0u, "curvature_grid_v2(3, end=0.85) final step must exit CN");
+    }
+
+    // 7b. Dual-Clock UniPC-3M: consistency, |c2| clamp, r_n > 1.6 fallback, knot-pin restart, ODE accuracy & bh2 compat
+    {
+        H3UniPcScheduleConfig cfg3{};
+        cfg3.steps = 12;
+        cfg3.denoise = 1.0f;
+        cfg3.shift_v = 12.0f;
+        cfg3.shift_a = 3.0f;
+        cfg3.lock_audio = false;
+        cfg3.use_curvature_grid_v2 = true;
+        cfg3.enable_unipc_3m = true;
+        cfg3.max_order = 3;
+        cfg3.max_step_ratio_3m = 1.6f;
+        cfg3.c2_euler_clamp_ratio = 0.20f;
+        cfg3.knot_pin_b_values = {0.60f}; // end=0.40
+
+        H3UniPcSchedule sched3{};
+        CHECK(build_unipc_schedule(cfg3, sched3, &err), ("build_unipc_schedule(3M) failed: " + err).c_str());
+        CHECK(sched3.steps.size() == 12u, "UniPC-3M 12-step size mismatch");
+
+        int32_t order3_count = 0;
+        int32_t pin_restart_count = 0;
+        for (int32_t n = 0; n < 12; ++n) {
+            const auto& st = sched3.steps[static_cast<size_t>(n)];
+            // First-order consistency: c0 + c1 + c2 == dt_exact
+            CHECK_NEAR(st.video.c0 + st.video.c1 + st.video.c2, st.video.dt_euler, 1e-5,
+                       "UniPC-3M video c0+c1+c2 != dt_euler");
+            CHECK_NEAR(st.audio.c0 + st.audio.c1 + st.audio.c2, st.audio.dt_euler, 1e-5,
+                       "UniPC-3M audio c0+c1+c2 != dt_euler");
+            // Guardrail 3: hard clamp |c2| <= 0.20 * |dt_euler|
+            CHECK(std::fabs(st.video.c2) <= 0.20f * std::fabs(st.video.dt_euler) + 1e-6f,
+                  "UniPC-3M video |c2| exceeded 0.20*|dt_euler|");
+            CHECK(std::fabs(st.audio.c2) <= 0.20f * std::fabs(st.audio.dt_euler) + 1e-6f,
+                  "UniPC-3M audio |c2| exceeded 0.20*|dt_euler|");
+            if (st.video.order == 3) ++order3_count;
+            if (st.is_pinned_knot) {
+                ++pin_restart_count;
+                CHECK(st.video.reset_history && st.video.order == 1,
+                      "UniPC-3M pinned knot must force order-1 restart");
+                CHECK(st.audio.reset_history && st.audio.order == 1,
+                      "UniPC-3M audio pinned knot must force order-1 restart");
+            }
+        }
+        CHECK(order3_count >= 5, "UniPC-3M should reach order 3 on smooth interior steps");
+        CHECK(pin_restart_count == 1, "UniPC-3M should restart exactly once at end=0.40 pinned knot");
+        const auto& last3 = sched3.steps.back();
+        CHECK(last3.video.is_final_closure && last3.audio.is_final_closure,
+              "UniPC-3M final step must set is_final_closure");
+        CHECK(std::isfinite(last3.video.c0) && std::isfinite(last3.video.c1) && std::isfinite(last3.video.c2),
+              "UniPC-3M final closure coefficients must be finite");
+        CHECK(std::fabs(last3.video.c0 / last3.video.dt_euler) < 2.25f,
+              "UniPC-3M final closure overshot regularized bound");
+
+        // Guardrail 2: r_n > max_step_ratio_3m (1.6) must automatically drop back to bh2 (c2 == 0, order == 2)
+        H3UniPcScheduleConfig cfg_ratio{};
+        cfg_ratio.steps = 12;
+        cfg_ratio.denoise = 1.0f;
+        cfg_ratio.shift_v = 12.0f;
+        cfg_ratio.shift_a = 3.0f;
+        cfg_ratio.lock_audio = true;
+        cfg_ratio.use_curvature_grid_v2 = true;
+        cfg_ratio.enable_unipc_3m = true;
+        cfg_ratio.max_order = 3;
+        cfg_ratio.max_step_ratio_3m = 1.10f; // Triggered on late interior steps where r_n reaches ~1.52
+        H3UniPcSchedule sched_ratio{};
+        CHECK(build_unipc_schedule(cfg_ratio, sched_ratio, &err),
+              ("build_unipc_schedule(ratio fallback) failed: " + err).c_str());
+        int32_t fallback_count = 0;
+        for (int32_t n = 2; n < 12; ++n) {
+            const auto& prev_st = sched_ratio.steps[static_cast<size_t>(n - 1)];
+            const auto& cur_st = sched_ratio.steps[static_cast<size_t>(n)];
+            const double rn = static_cast<double>(cur_st.video.delta_lambda) /
+                              std::max(static_cast<double>(prev_st.video.delta_lambda), 1e-12);
+            if (rn > 1.1001) {
+                ++fallback_count;
+                CHECK(cur_st.video.order == 2, "r_n > max_step_ratio_3m must fall back to order 2");
+                CHECK_NEAR(cur_st.video.c2, 0.0f, 1e-7, "r_n > max_step_ratio_3m fallback must set c2 == 0");
+                CHECK_NEAR(cur_st.video.c0 + cur_st.video.c1, cur_st.video.dt_euler, 1e-5,
+                           "r_n fallback must preserve c0 + c1 == dt_euler");
+            }
+        }
+        CHECK(fallback_count >= 2, "Expected at least 2 r_n > max_step_ratio_3m fallback steps");
+
+        // Analytic ODE accuracy: UniPC-3M beats Euler cleanly on exp(0.8 * sigma) & sin(2.5 * sigma)
+        auto run_ode = [&](bool use_3m, bool use_v2) -> double {
+            H3UniPcScheduleConfig scfg{};
+            scfg.steps = 12;
+            scfg.denoise = 1.0f;
+            scfg.shift_v = 12.0f;
+            scfg.shift_a = 3.0f;
+            scfg.lock_audio = true;
+            scfg.use_curvature_grid_v2 = use_v2;
+            scfg.enable_unipc_3m = use_3m;
+            scfg.max_order = use_3m ? 3 : 1;
+            H3UniPcSchedule s{};
+            if (!build_unipc_schedule(scfg, s, &err)) return 1e9;
+            float x = static_cast<float>(std::exp(0.8 * 1.0));
+            float vp1 = 0.0f, vp2 = 0.0f;
+            for (const auto& st : s.steps) {
+                const float vc = static_cast<float>(0.8 * std::exp(0.8 * static_cast<double>(st.sigma_v)));
+                unipc_step_host(&x, &vc, &vp1, &vp2, 1, st.video, nullptr, true);
+            }
+            return std::fabs(static_cast<double>(x) - 1.0);
+        };
+        const double err_euler_lin = run_ode(false, false);
+        const double err_euler_v2 = run_ode(false, true);
+        const double err_3m_v2 = run_ode(true, true);
+        CHECK(err_3m_v2 < err_euler_v2 * 0.25, "UniPC-3M must beat Euler on Curvature-Grid 2.0");
+        CHECK(err_3m_v2 < err_euler_lin * 0.10, "UniPC-3M + Curvature-Grid 2.0 must vastly beat linear Euler");
+
+        // Bit-compatibility: enable_unipc_3m == false && !use_curvature_grid_v2 matches bh2+ identically
+        H3UniPcScheduleConfig cfg_bh2_a{};
+        cfg_bh2_a.steps = 14;
+        cfg_bh2_a.denoise = 1.0f;
+        cfg_bh2_a.shift_v = 12.0f;
+        cfg_bh2_a.shift_a = 3.0f;
+        cfg_bh2_a.max_order = 2;
+        cfg_bh2_a.enable_unipc_3m = false;
+        cfg_bh2_a.use_curvature_grid_v2 = false;
+        H3UniPcScheduleConfig cfg_bh2_b = cfg_bh2_a;
+        cfg_bh2_b.max_order = 3; // Still bh2+ when enable_unipc_3m == false
+        H3UniPcSchedule sa{}, sb{};
+        CHECK(build_unipc_schedule(cfg_bh2_a, sa, &err) && build_unipc_schedule(cfg_bh2_b, sb, &err),
+              "bh2+ compatibility schedule build failed");
+        for (size_t n = 0; n < sa.steps.size(); ++n) {
+            CHECK(sa.steps[n].video.c0 == sb.steps[n].video.c0 &&
+                  sa.steps[n].video.c1 == sb.steps[n].video.c1 &&
+                  sa.steps[n].video.c2 == sb.steps[n].video.c2 &&
+                  sa.steps[n].video.order == sb.steps[n].video.order,
+                  "enable_unipc_3m==false must remain 100% bit-compatible with UniPC-bh2+");
+        }
+    }
+
+    // 7c. U-shaped Layer-Adaptive Spark Top-K (Red-team Veto #22: forbids tail < 0.16)
+    {
+        std::vector<uint8_t> omask(50, 0u);
+        omask[20] = 1u;
+        omask[31] = 1u;
+        const auto prof = build_u_shaped_layer_spark_topk(50, 0.20f, false, 0.36f, omask);
+        CHECK(prof.size() == 50u, "build_u_shaped_layer_spark_topk(50) size != 50");
+        CHECK(prof[0] >= 0.36f - 1e-6f && prof[49] >= 0.36f - 1e-6f, "L00 and L49 must be >= 0.36");
+        CHECK(prof[20] >= 0.36f - 1e-6f && prof[31] >= 0.36f - 1e-6f, "outlier_mask layers must be >= 0.36");
+        for (int32_t l = 0; l < 50; ++l) {
+            CHECK(prof[static_cast<size_t>(l)] >= 0.05f && prof[static_cast<size_t>(l)] <= 1.0f,
+                  "U-shaped topk out of [0.05, 1.0]");
+        }
+        for (int32_t l = 1; l <= 9; ++l) {
+            CHECK(prof[static_cast<size_t>(l)] >= 0.17f - 1e-6f, "shallow L01..09 must be >= 0.17");
+        }
+        for (int32_t l = 38; l <= 48; ++l) {
+            CHECK(prof[static_cast<size_t>(l)] >= 0.17f - 1e-6f, "tail L38..48 must be >= 0.17 (Veto #22)");
+        }
+        CHECK(prof[48] >= 0.18f - 1e-6f, "tail L48 must smoothly ascend to >= 0.18");
+        for (int32_t l = 10; l <= 37; ++l) {
+            CHECK(prof[static_cast<size_t>(l)] >= 0.12f - 1e-6f, "mid L10..37 must be >= 0.12");
+        }
+
+        // Action / CN mode: even with low base_topk & low outlier_topk, all-layer mean must be >= 0.150
+        const auto prof_act = build_u_shaped_layer_spark_topk(50, 0.12f, true, 0.18f);
+        CHECK(prof_act.size() == 50u, "action U-shaped topk size != 50");
+        double mean_act = 0.0;
+        for (int32_t l = 0; l < 50; ++l) {
+            const float v = prof_act[static_cast<size_t>(l)];
+            CHECK(v >= 0.05f && v <= 1.0f, "action topk out of [0.05, 1.0]");
+            if (l >= 38 && l <= 48) {
+                CHECK(v >= 0.16f - 1e-6f, "action tail layer violated Veto #22 (< 0.16)");
+            }
+            mean_act += static_cast<double>(v);
+        }
+        mean_act /= 50.0;
+        CHECK(mean_act >= 0.150 - 1e-6, "action/CN U-shaped layer topk mean must be >= 0.150");
+    }
+
+    std::printf("[PASS] Test 7: v0.6.0 Wave 3 Curvature-Grid 2.0, Dual-Clock UniPC-3M & U-shaped Layer-Adaptive Top-K\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1002,6 +1225,7 @@ int main() {
     if (!test_5batch_forward_compaction_non_overlap()) return 1;
     if (!test_cube_keep_v042_defaults_and_override()) return 1;
     if (!test_v050_sampler_unipc_curvature_and_lora_compat()) return 1;
-    std::printf("ALL v0.5.0 CPU GATE 2 TESTS PASSED!\n");
+    if (!test_v060_wave3_unipc3m_curvature_v2_and_u_topk()) return 1;
+    std::printf("ALL v0.6.0 WAVE 3 CPU GATE 2 TESTS PASSED!\n");
     return 0;
 }
