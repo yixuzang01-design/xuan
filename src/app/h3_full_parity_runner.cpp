@@ -2344,7 +2344,6 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             const size_t video_bytes = ctx.video_numel * sizeof(float);
             const size_t max_win_v_numel = static_cast<size_t>(vc) * static_cast<size_t>(std::max<int32_t>(max_w_vt, 1)) * hw;
             const size_t max_win_v_bytes = max_win_v_numel * sizeof(float);
-            const bool need_hist = (run_cfg.use_unipc || run_cfg.use_abm32);
             const bool partial_denoise = (run_cfg.denoise < 0.9999f);
             const bool need_z_up_dev = (ctx.video_init != nullptr) && (partial_denoise || lo.cube_sparse_v2);
 
