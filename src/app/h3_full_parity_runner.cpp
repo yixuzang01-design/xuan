@@ -1820,10 +1820,15 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
                 run_cfg.abm32_knot_pin_b.push_back(1.0f - eff_pin_end);
             }
-        } else if (plan.request.solver == "unipc" && !run_cfg.use_unipc) {
+        } else if ((plan.request.solver == "unipc" || plan.request.solver == "unipc3m" || plan.request.unipc_3m) &&
+                   !run_cfg.use_unipc) {
+            const bool req_unipc_3m = plan.request.unipc_3m || (plan.request.solver == "unipc3m");
             run_cfg.use_unipc = true;
+            run_cfg.use_unipc_3m = req_unipc_3m;
+            run_cfg.unipc_max_order = req_unipc_3m ? 3 : 2;
             run_cfg.use_abm32 = false;
             run_cfg.use_pass2_curvature_grid = (ctx.pass_index == 2) && plan.request.pass2_curvature_grid;
+            run_cfg.use_curvature_grid_v2 = plan.request.curvature_grid_v2;
             const float eff_pin_strength = (ctx.pass_index == 2)
                 ? plan.request.effective_pass2_control_strength()
                 : plan.request.control_strength;
@@ -1838,6 +1843,12 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
                 run_cfg.abm32_knot_pin_b.push_back(1.0f - eff_pin_end);
             }
+        }
+        if (run_cfg.use_unipc) {
+            const bool req_unipc_3m = plan.request.unipc_3m || (plan.request.solver == "unipc3m") || run_cfg.use_unipc_3m;
+            run_cfg.use_unipc_3m = req_unipc_3m;
+            run_cfg.unipc_max_order = req_unipc_3m ? 3 : std::max<int32_t>(2, run_cfg.unipc_max_order);
+            run_cfg.use_curvature_grid_v2 = run_cfg.use_curvature_grid_v2 || plan.request.curvature_grid_v2;
         }
         std::vector<float> effective_sigmas_v = ctx.schedule_table.sigmas_v;
         if (run_cfg.use_abm32 && !ctx.schedule_table.is_abm32) {
@@ -1867,8 +1878,10 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 : plan.request.abm32_gamma;
             u_cfg.lock_audio = run_cfg.lock_audio;
             u_cfg.use_pass2_curvature_grid = run_cfg.use_pass2_curvature_grid;
+            u_cfg.use_curvature_grid_v2 = run_cfg.use_curvature_grid_v2;
+            u_cfg.enable_unipc_3m = run_cfg.use_unipc_3m;
             u_cfg.knot_pin_b_values = run_cfg.abm32_knot_pin_b;
-            u_cfg.max_order = 2;
+            u_cfg.max_order = run_cfg.use_unipc_3m ? 3 : std::max<int32_t>(2, run_cfg.unipc_max_order);
             u_cfg.tvd_beta = run_cfg.tvd_beta;
             H3UniPcSchedule u_sched{};
             if (!build_unipc_schedule(u_cfg, u_sched, err)) {
@@ -1896,7 +1909,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         for (float tk : run_cfg.spark_topk_per_step) {
             max_topk_hint = std::max(max_topk_hint, tk);
         }
-        if (plan.request.outlier_protect) {
+        if (plan.request.outlier_protect || plan.request.layer_adaptive_topk || plan.request.cube_sparse_v2) {
             max_topk_hint = std::max(max_topk_hint, kDefaultOutlierB2Topk);
         }
 
@@ -1941,7 +1954,17 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.max_text_len_hint = use_cfg ? std::max(cond_pkg.text_len, uncond_pkg.text_len) : cond_pkg.text_len;
         lo.spark_layer_mask_reuse = run_cfg.spark_layer_mask_reuse;
         lo.spark_topk_max_hint = max_topk_hint;
-        lo.cube_sparse = plan.request.cube_sparse;
+        lo.cube_sparse = plan.request.cube_sparse || plan.request.cube_sparse_v2;
+        lo.cube_sparse_v2 = plan.request.cube_sparse_v2;
+        lo.layer_adaptive_topk = plan.request.layer_adaptive_topk;
+        lo.layer_adaptive_action = plan.request.layer_adaptive_topk &&
+                                   (cn_enabled_this_pass || plan.validated.controlnet_active);
+        lo.outlier_b1_topk = 0.36f;
+        lo.image_fast_prefix_kv = false;
+        lo.cn_cache_stride = cn_enabled_this_pass ? std::clamp(plan.request.cn_cache_stride, 1, 2) : 1;
+        lo.cn_share_spark_mask = cn_enabled_this_pass && plan.request.cn_share_spark_mask;
+        // Red-team Veto #22: taylorseer is hard-locked OFF in Stage B2 and when ControlNet is active
+        lo.taylorseer = (ctx.pass_index == 1) && !cn_enabled_this_pass && plan.request.taylorseer;
         lo.sink_decouple = plan.request.sink_decouple;
         lo.outlier_layer_protect = plan.request.outlier_protect;
         lo.outlier_qk_threshold = kDefaultOutlierQkThreshold;
@@ -1956,7 +1979,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.attn_temp_scale = attn_temp_scale;
 
         const int32_t eff_dense = std::clamp(run_cfg.dense_steps, 0, run_cfg.steps);
-        const char* solver_name = run_cfg.use_unipc ? "unipc" : (run_cfg.use_abm32 ? "abm32" : "euler");
+        const char* solver_name = run_cfg.use_unipc
+            ? (run_cfg.use_unipc_3m ? "unipc3m" : "unipc")
+            : (run_cfg.use_abm32 ? "abm32" : "euler");
         std::fprintf(stderr,
                      "[STAGE-%s-DiT] %dx%d frames=%d S=%d steps=%d (%dD+%dS) spark_topk=%.2f mask_reuse=%d cfg=%.2f reuse_kv=%d lock_audio=%d solver=%s lora_compat=%s cfg_cache=%d dc_fbcache=%d tvd_beta=%.3f attn_temp=%.4f cube=%d sink_decouple=%d outlier_protect=%d\n",
                      ctx.stage_code.c_str(), ctx.width, ctx.height, ctx.frame_count, cond_pkg.seq_len,
@@ -2047,8 +2072,12 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             (void)warm_ctx->impl()->stage_manager.advise_standby_backbone_policy(
                 paths.dit_path, standby_path, query_file_size_bytes(standby_path), &policy_action);
         }
+        const bool want_362f_windowed =
+            (ctx.pass_index == 2) && plan.request.b2_windowed_362f &&
+            (vt >= kLongTakeB2MaxGlobalLatentT) && (vt > kLongTakeB2Window362fLatentT);
         const bool use_b2_sliding_window =
-            (ctx.pass_index == 2) && (vt > kLongTakeB2MaxGlobalLatentT) && (ctx.video_numel > 0);
+            (ctx.pass_index == 2) && (ctx.video_numel > 0) &&
+            ((vt > kLongTakeB2MaxGlobalLatentT) || want_362f_windowed);
         if (!use_b2_sliding_window) {
             if (!model.init_session(lo, cond_pkg, t_sched, err)) {
                 dit_residency->release_all();
@@ -2057,6 +2086,39 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (use_cfg && !model.init_uncond_branch(uncond_pkg, err)) {
                 dit_residency->release_all();
                 return false;
+            }
+            // v0.6.0 Wave 3: Inject Stage C z_up 3D Laplacian brick priority into Cube-Sparse 2.0
+            if (ctx.pass_index == 2 && lo.cube_sparse_v2 && ctx.video_init != nullptr && ctx.video_numel > 0) {
+                const int32_t vc_p = static_cast<int32_t>(ctx.video_shape[1]);
+                const size_t z_bytes = ctx.video_numel * sizeof(float);
+                const bool can_reuse_slot1 =
+                    (relay_slots && relay_slots->d_slot1 != nullptr &&
+                     relay_slots->slot1_bytes >= z_bytes &&
+                     vt <= kLongTakeStageCWindowT);
+                if (can_reuse_slot1) {
+                    if (!model.set_video_brick_priority_from_device_latent(
+                            relay_slots->d_slot1, vc_p, vt, lh, lw, 0.15f, err)) {
+                        dit_residency->release_all();
+                        return false;
+                    }
+                } else {
+                    float* d_z_up_tmp = nullptr;
+                    if (hipMalloc(&d_z_up_tmp, z_bytes) != hipSuccess || !d_z_up_tmp) {
+                        if (err) *err = "hipMalloc failed for Stage B2 z_up Laplacian priority buffer";
+                        dit_residency->release_all();
+                        return false;
+                    }
+                    const bool prio_ok =
+                        pinned_h2d_once(d_z_up_tmp, ctx.video_init, z_bytes, model.compute_stream()) &&
+                        model.set_video_brick_priority_from_device_latent(
+                            d_z_up_tmp, vc_p, vt, lh, lw, 0.15f, err) &&
+                        (hipStreamSynchronize(model.compute_stream()) == hipSuccess);
+                    (void)hipFree(d_z_up_tmp);
+                    if (!prio_ok) {
+                        dit_residency->release_all();
+                        return false;
+                    }
+                }
             }
         }
 
@@ -2176,8 +2238,40 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
 
         bool ok = false;
         if (use_b2_sliding_window) {
-            const auto windows = build_long_take_b2_windows(
-                vt, kLongTakeB2WindowLatentT, kLongTakeB2OverlapLatentT);
+            B2SlidingWindowPlanConfig wcfg{};
+            if (vt <= kLongTakeB2MaxGlobalLatentT && plan.request.b2_windowed_362f) {
+                wcfg.allow_362f_windowed = true;
+                wcfg.window_t = kLongTakeB2Window362fLatentT;
+                wcfg.overlap_t = (plan.request.b2_window_overlap_explicit && plan.request.b2_window_overlap > 0)
+                    ? plan.request.b2_window_overlap
+                    : kLongTakeB2Overlap362fLatentT;
+                wcfg.enforce_period5_lock = (wcfg.overlap_t >= kLongTakeB2OverlapLockedT);
+            } else {
+                wcfg.allow_362f_windowed = plan.request.b2_windowed_362f;
+                wcfg.window_t = kLongTakeB2WindowLatentT;
+                if (plan.request.b2_window_overlap == kLongTakeB2OverlapLockedT) {
+                    wcfg.overlap_t = kLongTakeB2OverlapLockedT;
+                    wcfg.enforce_period5_lock = true;
+                } else if (plan.request.b2_window_overlap == kLongTakeB2OverlapDraftT) {
+                    wcfg.overlap_t = kLongTakeB2OverlapDraftT;
+                    wcfg.enforce_period5_lock = false;
+                } else if (plan.request.b2_window_overlap > 0) {
+                    wcfg.overlap_t = plan.request.b2_window_overlap;
+                    wcfg.enforce_period5_lock = false;
+                } else {
+                    wcfg.overlap_t = kLongTakeB2OverlapLatentT;
+                    wcfg.enforce_period5_lock = false;
+                }
+            }
+            // Guardrail: when P2-CN is active, forbid expanding W > 62
+            if (cn_enabled_this_pass && wcfg.window_t > kLongTakeB2Window362fLatentT) {
+                wcfg.window_t = kLongTakeB2Window362fLatentT;
+            }
+            const auto windows = build_long_take_b2_windows_v2(vt, wcfg, err);
+            if (windows.empty()) {
+                dit_residency->release_all();
+                return false;
+            }
             const int32_t vc = static_cast<int32_t>(ctx.video_shape[1]);
             const size_t hw = static_cast<size_t>(lh) * static_cast<size_t>(lw);
             const int32_t ac = (at > 0) ? static_cast<int32_t>(ctx.audio_shape[1]) : 0;
@@ -2191,9 +2285,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             bool cn_loaded_for_win = false;
 
             std::fprintf(stderr,
-                         "[STAGE-B2-WINDOW] MultiDiffusion-in-Time active: vt=%d (>%d) windows=%zu W=%d O=%d steps=%d solver=%s",
-                         vt, kLongTakeB2MaxGlobalLatentT, windows.size(),
-                         kLongTakeB2WindowLatentT, kLongTakeB2OverlapLatentT,
+                         "[STAGE-B2-WINDOW] MultiDiffusion-in-Time (4xF32 GPU-resident) active: vt=%d windows=%zu W=%d O=%d p5_lock=%d steps=%d solver=%s",
+                         vt, windows.size(), wcfg.window_t, wcfg.overlap_t,
+                         wcfg.enforce_period5_lock ? 1 : 0,
                          run_cfg.steps, solver_name);
             for (size_t wi = 0; wi < windows.size(); ++wi) {
                 std::fprintf(stderr, " w%zu=[%d,%d)", wi, windows[wi].t_start, windows[wi].t_end);
@@ -2207,9 +2301,11 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 int32_t a_len = 0;
             };
             std::vector<WinAudioSlice> win_audio_slices(windows.size());
+            int32_t max_w_vt = 0;
             for (size_t m = 0; m < windows.size(); ++m) {
-                if (at <= 0) continue;
                 const int32_t wlen = windows[m].valid_len();
+                max_w_vt = std::max(max_w_vt, wlen);
+                if (at <= 0) continue;
                 int32_t alen = std::clamp<int32_t>(
                     static_cast<int32_t>(std::lround(static_cast<double>(at) * static_cast<double>(wlen) / static_cast<double>(vt))),
                     1, at);
@@ -2221,33 +2317,147 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 astart = std::clamp<int32_t>(astart, 0, std::max<int32_t>(0, at - alen));
                 win_audio_slices[m] = {astart, alen};
             }
-
-            // Initialize global noisy video state x_0 from shared global noise + upscaled init latent.
-            std::vector<float> video_x(ctx.video_numel, 0.0f);
-            const float sigma_v0 = b2_win_sched.sigmas_v.front();
-            const bool partial_denoise = (run_cfg.denoise < 0.9999f);
-            if (partial_denoise && ctx.video_init != nullptr) {
-                const double sv0 = static_cast<double>(sigma_v0);
-                const double one_m = 1.0 - sv0;
-                for (size_t i = 0; i < ctx.video_numel; ++i) {
-                    video_x[i] = static_cast<float>(sv0 * static_cast<double>(v_noise[i]) +
-                                                    one_m * static_cast<double>(ctx.video_init[i]));
-                }
-            } else {
-                std::memcpy(video_x.data(), v_noise.data(), ctx.video_numel * sizeof(float));
-            }
             if (ctx.audio_numel > 0 && ctx.audio_init != nullptr) {
                 std::memcpy(out_res.audio_latent.data(), ctx.audio_init, ctx.audio_numel * sizeof(float));
             }
 
-            const bool need_hist = (run_cfg.use_unipc || run_cfg.use_abm32);
-            std::vector<float> v_hist1(need_hist ? ctx.video_numel : 0, 0.0f);
-            std::vector<float> v_hist2(need_hist ? ctx.video_numel : 0, 0.0f);
-            std::vector<float> v_global(ctx.video_numel, 0.0f);
-            std::vector<std::vector<float>> win_vels(windows.size());
-            for (size_t m = 0; m < windows.size(); ++m) {
-                win_vels[m].resize(static_cast<size_t>(vc) * static_cast<size_t>(windows[m].valid_len()) * hw, 0.0f);
+            // Compute per-frame inverse Raised-Cosine weight sum [vt] on host (uploaded once to GPU).
+            std::vector<double> w_sum_f64(static_cast<size_t>(vt), 0.0);
+            for (const auto& w : windows) {
+                for (int32_t lt = 0; lt < w.valid_len(); ++lt) {
+                    w_sum_f64[static_cast<size_t>(w.t_start + lt)] += static_cast<double>(w.weights[static_cast<size_t>(lt)]);
+                }
             }
+            std::vector<float> inv_w_sum_f32(static_cast<size_t>(vt), 1.0f);
+            for (int32_t t = 0; t < vt; ++t) {
+                const double ws = w_sum_f64[static_cast<size_t>(t)];
+                if (!(ws > 0.0) || !std::isfinite(ws)) {
+                    if (err) *err = "Windowed Stage B2: zero or non-finite Raised-Cosine weight sum at t=" + std::to_string(t);
+                    dit_residency->release_all();
+                    return false;
+                }
+                inv_w_sum_f32[static_cast<size_t>(t)] = static_cast<float>(1.0 / ws);
+            }
+
+            // Device-resident 4xF32 global state (strictly FP32, never BF16):
+            // d_x_global, d_v_accum, d_v_hist1, d_v_hist2 + per-window slice/CFG/weight buffers.
+            const size_t video_bytes = ctx.video_numel * sizeof(float);
+            const size_t max_win_v_numel = static_cast<size_t>(vc) * static_cast<size_t>(std::max<int32_t>(max_w_vt, 1)) * hw;
+            const size_t max_win_v_bytes = max_win_v_numel * sizeof(float);
+            const bool need_hist = (run_cfg.use_unipc || run_cfg.use_abm32);
+            const bool partial_denoise = (run_cfg.denoise < 0.9999f);
+            const bool need_z_up_dev = (ctx.video_init != nullptr) && (partial_denoise || lo.cube_sparse_v2);
+
+            struct DeviceWindowBufs {
+                float* d_x_global = nullptr;
+                float* d_v_accum = nullptr;
+                float* d_v_hist1 = nullptr;
+                float* d_v_hist2 = nullptr;
+                float* d_win_vx = nullptr;
+                float* d_win_v_cond = nullptr;
+                float* d_win_v_guided = nullptr;
+                float* d_z_up_global = nullptr;
+                float* d_z_up_win = nullptr;
+                float* d_noise_init = nullptr;
+                float* d_inv_w_sum = nullptr;
+                float* d_win_weights_flat = nullptr;
+                uint32_t* d_nan_flag = nullptr;
+                ~DeviceWindowBufs() {
+                    if (d_nan_flag) (void)hipFree(d_nan_flag);
+                    if (d_win_weights_flat) (void)hipFree(d_win_weights_flat);
+                    if (d_inv_w_sum) (void)hipFree(d_inv_w_sum);
+                    if (d_noise_init) (void)hipFree(d_noise_init);
+                    if (d_z_up_win) (void)hipFree(d_z_up_win);
+                    if (d_z_up_global) (void)hipFree(d_z_up_global);
+                    if (d_win_v_guided) (void)hipFree(d_win_v_guided);
+                    if (d_win_v_cond) (void)hipFree(d_win_v_cond);
+                    if (d_win_vx) (void)hipFree(d_win_vx);
+                    if (d_v_hist2) (void)hipFree(d_v_hist2);
+                    if (d_v_hist1) (void)hipFree(d_v_hist1);
+                    if (d_v_accum) (void)hipFree(d_v_accum);
+                    if (d_x_global) (void)hipFree(d_x_global);
+                }
+            } dwb;
+
+            size_t total_win_weight_floats = 0;
+            std::vector<size_t> win_weight_offsets(windows.size(), 0);
+            for (size_t m = 0; m < windows.size(); ++m) {
+                win_weight_offsets[m] = total_win_weight_floats;
+                total_win_weight_floats += static_cast<size_t>(windows[m].valid_len());
+            }
+            std::vector<float> h_win_weights_flat(total_win_weight_floats, 1.0f);
+            for (size_t m = 0; m < windows.size(); ++m) {
+                std::memcpy(h_win_weights_flat.data() + win_weight_offsets[m],
+                            windows[m].weights.data(),
+                            static_cast<size_t>(windows[m].valid_len()) * sizeof(float));
+            }
+
+            auto alloc_dev_f32 = [](float** ptr, size_t bytes) -> bool {
+                return hipMalloc(ptr, std::max<size_t>(bytes, 256ULL)) == hipSuccess && (*ptr != nullptr);
+            };
+            hipStream_t win_stream = model.compute_stream();
+            if (!win_stream) win_stream = gpu_backend_compute_stream();
+
+            bool dev_alloc_ok =
+                alloc_dev_f32(&dwb.d_x_global, video_bytes) &&
+                alloc_dev_f32(&dwb.d_v_accum, video_bytes) &&
+                alloc_dev_f32(&dwb.d_v_hist1, video_bytes) &&
+                alloc_dev_f32(&dwb.d_v_hist2, video_bytes) &&
+                alloc_dev_f32(&dwb.d_win_vx, max_win_v_bytes) &&
+                alloc_dev_f32(&dwb.d_noise_init, video_bytes) &&
+                alloc_dev_f32(&dwb.d_inv_w_sum, static_cast<size_t>(vt) * sizeof(float)) &&
+                alloc_dev_f32(&dwb.d_win_weights_flat, total_win_weight_floats * sizeof(float)) &&
+                (hipMalloc(&dwb.d_nan_flag, sizeof(uint32_t)) == hipSuccess && dwb.d_nan_flag != nullptr);
+            if (dev_alloc_ok && use_cfg) {
+                dev_alloc_ok =
+                    alloc_dev_f32(&dwb.d_win_v_cond, max_win_v_bytes) &&
+                    alloc_dev_f32(&dwb.d_win_v_guided, max_win_v_bytes);
+            }
+            if (dev_alloc_ok && need_z_up_dev) {
+                dev_alloc_ok =
+                    alloc_dev_f32(&dwb.d_z_up_global, video_bytes) &&
+                    (!lo.cube_sparse_v2 || alloc_dev_f32(&dwb.d_z_up_win, max_win_v_bytes));
+            }
+            if (!dev_alloc_ok) {
+                if (err) *err = "Windowed Stage B2: failed to allocate device-resident 4xF32 buffers";
+                dit_residency->release_all();
+                return false;
+            }
+
+            // One-time H2D upload of noise, z_up, and window weights + GPU state init (0 per-step host ping-pong).
+            PinnedStagingBuffer win_io;
+            if (!win_io.init(std::min<size_t>(PinnedStagingBuffer::kDefaultChunkBytes,
+                                              std::max<size_t>(max_win_v_bytes, 4ULL << 20)))) {
+                if (err) *err = "Windowed Stage B2: failed to init PinnedStagingBuffer";
+                dit_residency->release_all();
+                return false;
+            }
+            bool init_ok =
+                win_io.h2d(dwb.d_noise_init, v_noise.data(), video_bytes, win_stream) &&
+                win_io.h2d(dwb.d_inv_w_sum, inv_w_sum_f32.data(), static_cast<size_t>(vt) * sizeof(float), win_stream) &&
+                win_io.h2d(dwb.d_win_weights_flat, h_win_weights_flat.data(), total_win_weight_floats * sizeof(float), win_stream) &&
+                (!need_z_up_dev || win_io.h2d(dwb.d_z_up_global, ctx.video_init, video_bytes, win_stream)) &&
+                (hipMemsetAsync(dwb.d_v_accum, 0, video_bytes, win_stream) == hipSuccess) &&
+                (hipMemsetAsync(dwb.d_v_hist1, 0, video_bytes, win_stream) == hipSuccess) &&
+                (hipMemsetAsync(dwb.d_v_hist2, 0, video_bytes, win_stream) == hipSuccess) &&
+                (hipMemsetAsync(dwb.d_nan_flag, 0, sizeof(uint32_t), win_stream) == hipSuccess);
+            if (!init_ok) {
+                if (err) *err = "Windowed Stage B2: failed to initialize device-resident 4xF32 state";
+                dit_residency->release_all();
+                return false;
+            }
+            const float sigma_v0 = b2_win_sched.sigmas_v.front();
+            launch_init_euler_state_f64acc(
+                dwb.d_noise_init,
+                (partial_denoise && need_z_up_dev) ? dwb.d_z_up_global : nullptr,
+                dwb.d_x_global,
+                ctx.video_numel,
+                sigma_v0,
+                partial_denoise && (ctx.video_init != nullptr),
+                win_stream);
+            (void)hipStreamSynchronize(win_stream);
+            (void)hipFree(dwb.d_noise_init);
+            dwb.d_noise_init = nullptr;
 
             const std::vector<float>* cn_latent_full = nullptr;
             int32_t cn_c_full = 0;
@@ -2265,10 +2475,10 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             int32_t active_win_at = -1;
             H3CondPackage active_win_cond_pkg{};
             H3CondPackage active_win_uncond_pkg{};
-            std::vector<float> win_vx;
+            std::vector<float> win_vx(max_win_v_numel, 0.0f);
             std::vector<float> win_ax;
-            std::vector<float> win_vv_cond;
-            std::vector<float> win_vv_uncond;
+            std::vector<float> win_vv_cond(max_win_v_numel, 0.0f);
+            std::vector<float> win_vv_uncond(use_cfg ? max_win_v_numel : 0, 0.0f);
             std::vector<float> win_cn;
 
             ok = true;
@@ -2332,14 +2542,27 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         lo_win.max_seq_len_hint = use_cfg
                             ? std::max(active_win_cond_pkg.seq_len, active_win_uncond_pkg.seq_len)
                             : active_win_cond_pkg.seq_len;
-                        lo_win.attn_temp_scale = 1.0f; // Inside <=192f golden RoPE training domain
+                        lo_win.attn_temp_scale = 1.0f; // Inside <=211f golden RoPE training domain
                         if (!model.init_session(lo_win, active_win_cond_pkg, t_sched, err) ||
                             (use_cfg && !model.init_uncond_branch(active_win_uncond_pkg, err))) {
                             ok = false;
                             break;
                         }
+                        win_stream = model.compute_stream();
                         active_win_vt = w_vt;
                         active_win_at = w_at;
+                    }
+
+                    // Inject per-window Stage C z_up 3D Laplacian brick priority on device when Cube-Sparse 2.0 is active.
+                    if (lo.cube_sparse_v2 && dwb.d_z_up_global != nullptr && dwb.d_z_up_win != nullptr) {
+                        r9700::kernels::launch_window_slice_copy_fp32(
+                            dwb.d_z_up_global, dwb.d_z_up_win,
+                            vc, vt, w.t_start, w_vt, static_cast<int64_t>(hw), win_stream);
+                        if (!model.set_video_brick_priority_from_device_latent(
+                                dwb.d_z_up_win, vc, w_vt, lh, lw, 0.15f, err)) {
+                            ok = false;
+                            break;
+                        }
                     }
 
                     if (cn_enabled_this_pass && cn_latent_full != nullptr && cn_c_full > 0) {
@@ -2397,13 +2620,14 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                     }
 
-                    // Slice video_x [vc, vt, lh, lw] -> win_vx [vc, w_vt, lh, lw]
-                    win_vx.resize(w_v_numel);
-                    for (int32_t c = 0; c < vc; ++c) {
-                        const float* src = video_x.data() +
-                            (static_cast<size_t>(c) * static_cast<size_t>(vt) + static_cast<size_t>(w.t_start)) * hw;
-                        float* dst = win_vx.data() + static_cast<size_t>(c) * static_cast<size_t>(w_vt) * hw;
-                        std::memcpy(dst, src, static_cast<size_t>(w_vt) * hw * sizeof(float));
+                    // Device-side slice: d_x_global [vc, vt, lh, lw] -> d_win_vx [vc, w_vt, lh, lw]
+                    r9700::kernels::launch_window_slice_copy_fp32(
+                        dwb.d_x_global, dwb.d_win_vx,
+                        vc, vt, w.t_start, w_vt, static_cast<int64_t>(hw), win_stream);
+                    if (!win_io.d2h(win_vx.data(), dwb.d_win_vx, w_v_numel * sizeof(float), win_stream)) {
+                        if (err) *err = "Windowed Stage B2: failed to stage window input slice";
+                        ok = false;
+                        break;
                     }
                     // Slice locked audio [ac, as, at] -> win_ax [ac, as, w_at]
                     win_ax.resize(w_a_numel);
@@ -2417,10 +2641,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                     }
 
-                    float* dst_win_v = win_vels[m].data();
+                    const float* d_win_v_out = nullptr;
                     if (sp.need_uncond_pass) {
-                        win_vv_cond.resize(w_v_numel);
-                        win_vv_uncond.resize(w_v_numel);
                         if (!model.run_step(sctx, win_vx.data(), w_a_numel > 0 ? win_ax.data() : nullptr,
                                             win_vv_cond.data(), nullptr, err)) {
                             ok = false;
@@ -2428,6 +2650,12 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                         ++out_res.cond_evals;
                         ++out_res.model_evals;
+                        if (hipMemcpyAsync(dwb.d_win_v_cond, model.last_video_out_device(),
+                                           w_v_numel * sizeof(float), hipMemcpyDeviceToDevice, win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: D2D copy cond velocity failed";
+                            ok = false;
+                            break;
+                        }
                         if (!model.run_step_branch(sctx, true, win_vx.data(), w_a_numel > 0 ? win_ax.data() : nullptr,
                                                    win_vv_uncond.data(), nullptr, err)) {
                             ok = false;
@@ -2435,84 +2663,106 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                         ++out_res.uncond_evals;
                         ++out_res.model_evals;
-                        if (!H3DualPassScheduler::apply_cfg_guidance(
-                                win_vv_cond.data(), win_vv_uncond.data(), dst_win_v,
-                                w_v_numel, run_cfg.cfg_scale, err)) {
+                        // Compute CFG-guided velocity on device in FP64 accumulation: 0 + 1.0 * (v_u + cfg*(v_c - v_u))
+                        if (hipMemsetAsync(dwb.d_win_v_guided, 0, w_v_numel * sizeof(float), win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: hipMemsetAsync d_win_v_guided failed";
                             ok = false;
                             break;
                         }
+                        launch_cfg_euler_step_f64acc(
+                            dwb.d_win_v_guided, nullptr,
+                            dwb.d_win_v_cond, model.last_video_out_device(),
+                            w_v_numel, run_cfg.cfg_scale, 0.0f, 1.0f,
+                            dwb.d_nan_flag, win_stream);
+                        d_win_v_out = dwb.d_win_v_guided;
                     } else {
                         if (!model.run_step(sctx, win_vx.data(), w_a_numel > 0 ? win_ax.data() : nullptr,
-                                            dst_win_v, nullptr, err)) {
+                                            win_vv_cond.data(), nullptr, err)) {
                             ok = false;
                             break;
                         }
                         ++out_res.cond_evals;
                         ++out_res.model_evals;
+                        d_win_v_out = model.last_video_out_device();
                     }
-                    if (ok && ctx.video_numel > 0) {
-            const bool next_is_stage_c = (ctx.pass_index == 1 && plan.is_twopass && plan.validated.twopass_plan.has_value());
-            const bool next_is_stage_d = (!next_is_stage_c && plan.request.decode_enabled);
-            if (next_is_stage_c || next_is_stage_d) {
-                VmmPool& pool = gpu_backend_vmm_pool();
-                hipStream_t rs = gpu_backend_compute_stream();
-                const size_t cur_bytes = ctx.video_numel * sizeof(float);
-                if (next_is_stage_c) {
-                    const auto& sh2 = plan.validated.twopass_plan->stage2_video_latent_shape;
-                    const size_t b2_numel = static_cast<size_t>(std::max<int64_t>(1, sh2[0])) *
-                                            static_cast<size_t>(std::max<int64_t>(1, sh2[1])) *
-                                            static_cast<size_t>(std::max<int64_t>(1, sh2[2])) *
-                                            static_cast<size_t>(std::max<int64_t>(1, sh2[3])) *
-                                            static_cast<size_t>(std::max<int64_t>(1, sh2[4]));
-                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, b2_numel * sizeof(float), nullptr) &&
-                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
-                        out_res.d_video_latent = relay_slots->d_slot0;
-                        out_res.device_relay_valid = true;
-                    }
-                } else if (next_is_stage_d) {
-                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, 0ULL, nullptr) &&
-                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
-                        out_res.d_video_latent = relay_slots->d_slot0;
-                        out_res.device_relay_valid = true;
-                    }
-                }
-            }
-        }
-        if (telem) telem->record_peak(1, false);
+
+                    // Device-side Raised-Cosine weighted accumulation directly into d_v_accum (0 host blend).
+                    r9700::kernels::launch_window_weighted_accum_fp32(
+                        d_win_v_out,
+                        dwb.d_win_weights_flat + win_weight_offsets[m],
+                        dwb.d_v_accum,
+                        vc, vt, w.t_start, w_vt, static_cast<int64_t>(hw),
+                        /*zero_first=*/(wi_ord == 0),
+                        win_stream);
+                    if (telem) telem->record_peak(1, false);
                 }
                 if (!ok) break;
 
-                std::vector<const float*> win_ptrs(windows.size(), nullptr);
-                for (size_t m = 0; m < windows.size(); ++m) win_ptrs[m] = win_vels[m].data();
-                if (!blend_multidiffusion_velocities(
-                        windows, win_ptrs, v_global.data(), vc, vt, lh, lw, err)) {
-                    ok = false;
-                    break;
-                }
+                // Device-side partition-of-unity normalization & global 4xF32 ODE step.
+                r9700::kernels::launch_window_normalize_fp32(
+                    dwb.d_v_accum, dwb.d_inv_w_sum, vc, vt, static_cast<int64_t>(hw), win_stream);
+
                 if (run_cfg.use_unipc) {
                     const auto& uc = b2_win_sched.unipc_sched.steps[static_cast<size_t>(sp.step)].video;
                     if (uc.reset_history && sp.step > 0) {
-                        std::fill(v_hist1.begin(), v_hist1.end(), 0.0f);
-                        std::fill(v_hist2.begin(), v_hist2.end(), 0.0f);
+                        if (hipMemsetAsync(dwb.d_v_hist1, 0, video_bytes, win_stream) != hipSuccess ||
+                            hipMemsetAsync(dwb.d_v_hist2, 0, video_bytes, win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: hipMemsetAsync resetting UniPC history failed";
+                            ok = false;
+                            break;
+                        }
                     }
-                    unipc_step_host(video_x.data(), v_global.data(), v_hist1.data(), v_hist2.data(),
-                                    ctx.video_numel, uc, nullptr, true);
+                    launch_cfg_unipc_step_f64acc(
+                        dwb.d_x_global, nullptr, dwb.d_v_accum, nullptr,
+                        dwb.d_v_hist1, dwb.d_v_hist2,
+                        ctx.video_numel, vc, static_cast<int32_t>(hw),
+                        1.0f,
+                        static_cast<double>(uc.c0), static_cast<double>(uc.c1), static_cast<double>(uc.c2),
+                        static_cast<double>(uc.dt_euler),
+                        /*update_history=*/true,
+                        run_cfg.tvd_beta,
+                        nullptr, 0, 0,
+                        dwb.d_nan_flag, win_stream);
                 } else if (run_cfg.use_abm32) {
                     const auto& ac_step = b2_win_sched.abm32_sched.steps[static_cast<size_t>(sp.step)].video;
                     if (ac_step.reset_history && sp.step > 0) {
-                        std::fill(v_hist1.begin(), v_hist1.end(), 0.0f);
-                        std::fill(v_hist2.begin(), v_hist2.end(), 0.0f);
+                        if (hipMemsetAsync(dwb.d_v_hist1, 0, video_bytes, win_stream) != hipSuccess ||
+                            hipMemsetAsync(dwb.d_v_hist2, 0, video_bytes, win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: hipMemsetAsync resetting ABM32 history failed";
+                            ok = false;
+                            break;
+                        }
                     }
-                    abm32_step_host(video_x.data(), v_global.data(), v_hist1.data(), v_hist2.data(),
-                                    ctx.video_numel, ac_step, nullptr);
+                    launch_cfg_abm32_pec_step_f64acc(
+                        dwb.d_x_global, nullptr, dwb.d_v_accum, nullptr,
+                        dwb.d_v_hist1, dwb.d_v_hist2,
+                        ctx.video_numel, 1.0f,
+                        static_cast<double>(ac_step.c0), static_cast<double>(ac_step.c1), static_cast<double>(ac_step.c2),
+                        static_cast<double>(ac_step.dt_euler),
+                        /*update_history=*/true,
+                        nullptr, 0, 0,
+                        dwb.d_nan_flag, win_stream);
                 } else {
-                    euler_step_av(video_x.data(), v_global.data(), ctx.video_numel,
-                                  sp.sigma_v, sp.sigma_v_next,
-                                  nullptr, nullptr, 0, 0.0f, 0.0f, true);
+                    launch_cfg_euler_step_f64acc(
+                        dwb.d_x_global, nullptr, dwb.d_v_accum, nullptr,
+                        ctx.video_numel, 1.0f,
+                        sp.sigma_v, sp.sigma_v_next,
+                        dwb.d_nan_flag, win_stream);
                 }
             }
             if (ok) {
-                out_res.video_latent = std::move(video_x);
+                uint32_t nan_flag_host = 0;
+                if (hipMemcpyAsync(&nan_flag_host, dwb.d_nan_flag, sizeof(uint32_t), hipMemcpyDeviceToHost, win_stream) != hipSuccess ||
+                    hipStreamSynchronize(win_stream) != hipSuccess) {
+                    if (err) *err = "Windowed Stage B2: failed syncing final 4xF32 state";
+                    ok = false;
+                } else if (nan_flag_host != 0u) {
+                    if (err) *err = "Windowed Stage B2: non-finite velocity/state detected on GPU";
+                    ok = false;
+                } else if (!win_io.d2h(out_res.video_latent.data(), dwb.d_x_global, video_bytes, win_stream)) {
+                    if (err) *err = "Windowed Stage B2: final D2H readout of d_x_global failed";
+                    ok = false;
+                }
             }
         } else if (extend_ctx && extend_ctx->active && extend_ctx->vid_shape[1] > 0 && extend_ctx->vid_shape[1] < vt) {
             // Route B Three-in-One Anti-Burn continuation loop:
@@ -3505,6 +3755,7 @@ int execute_h3_image_gpu_render(
     lo.lock_audio = true;
     lo.enable_step_megagraph = true;
     lo.keep_session_arena_warm = keep_image_session_warm;
+    lo.image_fast_prefix_kv = req.image_fast;
     model.evict_model_pagecache();
     if (warm_ctx && warm_ctx->impl()) {
         const std::string standby_path = resolve_standby_backbone_path(paths.models_dir, /*active_is_image=*/true);

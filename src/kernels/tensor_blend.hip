@@ -239,6 +239,94 @@ void tensor_temporal_blend_fp32_kernel(
 }
 
 // -----------------------------------------------------------------------------
+// Device-resident temporal sliding-window primitives on [C, T, spatial_elems]
+// -----------------------------------------------------------------------------
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void window_slice_copy_fp32_kernel(
+    const float* src_global,
+    float* dst_win,
+    int32_t channels,
+    int32_t total_t,
+    int32_t t_start,
+    int32_t win_t,
+    int64_t spatial_elems)
+{
+    const int64_t s_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t s_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t total_t64 = static_cast<int64_t>(total_t);
+    const int64_t win_t64 = static_cast<int64_t>(win_t);
+    const int64_t t_start64 = static_cast<int64_t>(t_start);
+
+    for (int32_t c = static_cast<int32_t>(blockIdx.z); c < channels; c += static_cast<int32_t>(gridDim.z)) {
+        const int64_t src_c = static_cast<int64_t>(c) * total_t64 + t_start64;
+        const int64_t dst_c = static_cast<int64_t>(c) * win_t64;
+        for (int32_t lt = static_cast<int32_t>(blockIdx.y); lt < win_t; lt += static_cast<int32_t>(gridDim.y)) {
+            const int64_t src_base = (src_c + static_cast<int64_t>(lt)) * spatial_elems;
+            const int64_t dst_base = (dst_c + static_cast<int64_t>(lt)) * spatial_elems;
+            for (int64_t s = s_start; s < spatial_elems; s += s_stride) {
+                dst_win[dst_base + s] = src_global[src_base + s];
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void window_weighted_accum_fp32_kernel(
+    const float* src_win,
+    const float* d_win_weights_t,
+    float* accum_global,
+    int32_t channels,
+    int32_t total_t,
+    int32_t t_start,
+    int32_t win_t,
+    int64_t spatial_elems)
+{
+    const int64_t s_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t s_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t total_t64 = static_cast<int64_t>(total_t);
+    const int64_t win_t64 = static_cast<int64_t>(win_t);
+    const int64_t t_start64 = static_cast<int64_t>(t_start);
+
+    for (int32_t c = static_cast<int32_t>(blockIdx.z); c < channels; c += static_cast<int32_t>(gridDim.z)) {
+        const int64_t src_c = static_cast<int64_t>(c) * win_t64;
+        const int64_t dst_c = static_cast<int64_t>(c) * total_t64 + t_start64;
+        for (int32_t lt = static_cast<int32_t>(blockIdx.y); lt < win_t; lt += static_cast<int32_t>(gridDim.y)) {
+            const float w = d_win_weights_t[lt];
+            const int64_t src_base = (src_c + static_cast<int64_t>(lt)) * spatial_elems;
+            const int64_t dst_base = (dst_c + static_cast<int64_t>(lt)) * spatial_elems;
+            for (int64_t s = s_start; s < spatial_elems; s += s_stride) {
+                accum_global[dst_base + s] += w * src_win[src_base + s];
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(kBlendThreads, 4)
+void window_normalize_fp32_kernel(
+    float* accum_global,
+    const float* d_inv_weight_sum_t,
+    int32_t channels,
+    int32_t total_t,
+    int64_t spatial_elems)
+{
+    const int64_t s_start = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t s_stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t total_t64 = static_cast<int64_t>(total_t);
+
+    for (int32_t c = static_cast<int32_t>(blockIdx.z); c < channels; c += static_cast<int32_t>(gridDim.z)) {
+        const int64_t c_base = static_cast<int64_t>(c) * total_t64;
+        for (int32_t t = static_cast<int32_t>(blockIdx.y); t < total_t; t += static_cast<int32_t>(gridDim.y)) {
+            const float inv_w = d_inv_weight_sum_t[t];
+            const int64_t row_base = (c_base + static_cast<int64_t>(t)) * spatial_elems;
+            for (int64_t s = s_start; s < spatial_elems; s += s_stride) {
+                accum_global[row_base + s] *= inv_w;
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Separable 2D Gaussian feathering kernels (copy/clamp + H pass + V pass)
 // -----------------------------------------------------------------------------
 
@@ -630,6 +718,85 @@ void launch_gaussian_feather_2d_fp32(
         dim3(gx, gy, 1), dim3(kTileX, kTileY, 1), 0, stream,
         src_hw, scratch_hw, dst_hw, height, width, radius_px, inv_two_sigma2,
         preserve_zero_guard ? 1 : 0);
+}
+
+void launch_window_slice_copy_fp32(
+    const float* src_global,
+    float* dst_win,
+    int32_t channels,
+    int32_t total_t,
+    int32_t t_start,
+    int32_t win_t,
+    int64_t spatial_elems,
+    hipStream_t stream)
+{
+    if (channels <= 0 || total_t <= 0 || win_t <= 0 || spatial_elems <= 0 ||
+        t_start < 0 || t_start + win_t > total_t || !src_global || !dst_win) {
+        return;
+    }
+    const uint32_t bx = bounded_blocks_1d(spatial_elems, kBlendThreads);
+    const uint32_t by = static_cast<uint32_t>(win_t < 65535 ? win_t : 65535);
+    const uint32_t bz = static_cast<uint32_t>(channels < 65535 ? channels : 65535);
+    hipLaunchKernelGGL(
+        window_slice_copy_fp32_kernel,
+        dim3(bx, by, bz), dim3(kBlendThreads), 0, stream,
+        src_global, dst_win, channels, total_t, t_start, win_t, spatial_elems);
+}
+
+void launch_window_weighted_accum_fp32(
+    const float* src_win,
+    const float* d_win_weights_t,
+    float* accum_global,
+    int32_t channels,
+    int32_t total_t,
+    int32_t t_start,
+    int32_t win_t,
+    int64_t spatial_elems,
+    bool zero_first,
+    hipStream_t stream)
+{
+    if (channels <= 0 || total_t <= 0 || win_t <= 0 || spatial_elems <= 0 ||
+        t_start < 0 || t_start + win_t > total_t ||
+        !src_win || !d_win_weights_t || !accum_global) {
+        return;
+    }
+    if (zero_first) {
+        const size_t total_bytes =
+            static_cast<size_t>(channels) *
+            static_cast<size_t>(total_t) *
+            static_cast<size_t>(spatial_elems) *
+            sizeof(float);
+        (void)hipMemsetAsync(accum_global, 0, total_bytes, stream);
+    }
+    const uint32_t bx = bounded_blocks_1d(spatial_elems, kBlendThreads);
+    const uint32_t by = static_cast<uint32_t>(win_t < 65535 ? win_t : 65535);
+    const uint32_t bz = static_cast<uint32_t>(channels < 65535 ? channels : 65535);
+    hipLaunchKernelGGL(
+        window_weighted_accum_fp32_kernel,
+        dim3(bx, by, bz), dim3(kBlendThreads), 0, stream,
+        src_win, d_win_weights_t, accum_global,
+        channels, total_t, t_start, win_t, spatial_elems);
+}
+
+void launch_window_normalize_fp32(
+    float* accum_global,
+    const float* d_inv_weight_sum_t,
+    int32_t channels,
+    int32_t total_t,
+    int64_t spatial_elems,
+    hipStream_t stream)
+{
+    if (channels <= 0 || total_t <= 0 || spatial_elems <= 0 ||
+        !accum_global || !d_inv_weight_sum_t) {
+        return;
+    }
+    const uint32_t bx = bounded_blocks_1d(spatial_elems, kBlendThreads);
+    const uint32_t by = static_cast<uint32_t>(total_t < 65535 ? total_t : 65535);
+    const uint32_t bz = static_cast<uint32_t>(channels < 65535 ? channels : 65535);
+    hipLaunchKernelGGL(
+        window_normalize_fp32_kernel,
+        dim3(bx, by, bz), dim3(kBlendThreads), 0, stream,
+        accum_global, d_inv_weight_sum_t, channels, total_t, spatial_elems);
 }
 
 #endif // defined(__HIPCC__)
