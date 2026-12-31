@@ -232,7 +232,68 @@ __device__ __forceinline__ uint4 load_scores_u4(
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
-template <int32_t MaxU4>
+__device__ __forceinline__ float unbias_prior_score(
+    uint16_t ou,
+    bool use_prior,
+    const float* __restrict__ d_brick_priority,
+    float alpha_log2e,
+    int32_t kb,
+    int32_t sink0,
+    int32_t sink1) {
+    float s = ordered_u16_to_float(ou);
+    if (use_prior && !(kb >= sink0 && kb < sink1)) {
+        s -= alpha_log2e * fminf(fmaxf(d_brick_priority[kb], 0.0f), 1.0f);
+    }
+    return s;
+}
+
+__device__ __forceinline__ uint32_t apply_prior_u32(
+    uint32_t w,
+    const float* __restrict__ d_brick_priority,
+    float alpha_log2e,
+    int32_t i0,
+    int32_t NK,
+    int32_t sink0,
+    int32_t sink1) {
+    const int32_t i1 = i0 + 1;
+    uint32_t lo = w & 0xFFFFu;
+    uint32_t hi = w >> 16;
+    const bool apply0 = (i0 < NK) && !(i0 >= sink0 && i0 < sink1);
+    const bool apply1 = (i1 < NK) && !(i1 >= sink0 && i1 < sink1);
+    if (apply0 || apply1) {
+        float f0 = ordered_u16_to_float(static_cast<uint16_t>(lo));
+        float f1 = ordered_u16_to_float(static_cast<uint16_t>(hi));
+        if (apply0) {
+            const float p0 = fminf(fmaxf(d_brick_priority[i0], 0.0f), 1.0f);
+            f0 = fmaf(alpha_log2e, p0, f0);
+        }
+        if (apply1) {
+            const float p1 = fminf(fmaxf(d_brick_priority[i1], 0.0f), 1.0f);
+            f1 = fmaf(alpha_log2e, p1, f1);
+        }
+        const uint32_t pk = pack_2xf32_to_ordered_u16_u32(f0, f1);
+        if (apply0) lo = pk & 0xFFFFu;
+        if (apply1) hi = pk >> 16;
+    }
+    return lo | (hi << 16);
+}
+
+__device__ __forceinline__ uint4 apply_prior_u4(
+    uint4 pk4,
+    const float* __restrict__ d_brick_priority,
+    float alpha_log2e,
+    int32_t base_kb,
+    int32_t NK,
+    int32_t sink0,
+    int32_t sink1) {
+    return make_uint4(
+        apply_prior_u32(pk4.x, d_brick_priority, alpha_log2e, base_kb + 0, NK, sink0, sink1),
+        apply_prior_u32(pk4.y, d_brick_priority, alpha_log2e, base_kb + 2, NK, sink0, sink1),
+        apply_prior_u32(pk4.z, d_brick_priority, alpha_log2e, base_kb + 4, NK, sink0, sink1),
+        apply_prior_u32(pk4.w, d_brick_priority, alpha_log2e, base_kb + 6, NK, sink0, sink1));
+}
+
+template <int32_t MaxU4, bool EnableExt = false>
 __global__
 __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 8)))
 void spark_select_and_tail_kernel(
@@ -253,7 +314,13 @@ void spark_select_and_tail_kernel(
     int32_t qb_diag_offset,
     int32_t boundary_qb,
     int32_t dense_qb_start,
-    int32_t dense_qb_end) {
+    int32_t dense_qb_end,
+    const int32_t*  __restrict__ d_temporal_halo_prev_next = nullptr,
+    int32_t anchor_qb_start = 0,
+    int32_t anchor_qb_end = 0,
+    float anchor_min_topk = 0.0f,
+    const float*    __restrict__ d_brick_priority = nullptr,
+    float brick_priority_alpha = 0.0f) {
     // Exact 32 KiB union LDS -> 2 CTAs / CU (8 waves / SIMD32) + tiled Phase-2 supporting NK <= 65535
     union alignas(16) SharedSelect32K {
         struct {
@@ -286,13 +353,19 @@ void spark_select_and_tail_kernel(
         k_select = static_cast<int32_t>(ceilf(clamped_ratio * static_cast<float>(n_non_sink)));
         k_select = max(1, min(k_select, n_non_sink));
     }
+    int32_t max_non_sink = n_non_sink;
     if (idx_stride < NK) {
-        const int32_t max_non_sink = max(0, idx_stride - n_sink - 3);
+        const int32_t forced_reserve = (EnableExt && d_temporal_halo_prev_next != nullptr) ? 5 : 3;
+        max_non_sink = max(0, idx_stride - n_sink - forced_reserve);
         k_select = min(k_select, max_non_sink);
     }
+    const bool  use_prior    = EnableExt && (d_brick_priority != nullptr) && (brick_priority_alpha > 0.0f);
+    const float alpha_log2e  = use_prior ? (fminf(brick_priority_alpha, 64.0f) * kLog2E) : 0.0f;
     const int32_t n_u4_iters = (NK + 255) >> 8;
 
     int32_t  q_k_select = k_select;
+    int32_t  halo_prev  = -1;
+    int32_t  halo_next  = -1;
     uint16_t thr_u16    = 0xFFFFu;
     float    m_tail     = -1e30f;
     bool     has_tail   = false;
@@ -340,7 +413,7 @@ void spark_select_and_tail_kernel(
     };
 
     auto compact_u4_exact = [&](uint16_t* exact_dst, const uint4& pk4, int32_t base_kb,
-                                int32_t qb_diag, uint32_t thr_u32,
+                                int32_t qb_diag, int32_t h_prev, int32_t h_next, uint32_t thr_u32,
                                 int32_t& exact_cnt, int32_t& local_max_ex, float& m_local) __attribute__((always_inline)) {
         const uint32_t words[4] = {pk4.x, pk4.y, pk4.z, pk4.w};
         uint32_t ex_bits = 0u;
@@ -351,16 +424,20 @@ void spark_select_and_tail_kernel(
             const int32_t  i1 = i0 + 1;
             if (i0 < NK) {
                 const uint32_t u0 = words[k] & 0xFFFFu;
+                const bool is_halo0 = EnableExt && ((i0 == h_prev) || (i0 == h_next));
                 const bool e0 = (q_k_select >= n_non_sink) ||
                                 ((i0 >= qb_diag - 1) && (i0 <= qb_diag + 1)) ||
+                                is_halo0 ||
                                 ((i0 >= sink0) && (i0 < sink1)) ||
                                 (q_k_select > 0 && u0 >= thr_u32);
                 if (e0) { ex_bits |= (1u << (k * 2 + 0)); ++lane_cnt; }
             }
             if (i1 < NK) {
                 const uint32_t u1 = words[k] >> 16;
+                const bool is_halo1 = EnableExt && ((i1 == h_prev) || (i1 == h_next));
                 const bool e1 = (q_k_select >= n_non_sink) ||
                                 ((i1 >= qb_diag - 1) && (i1 <= qb_diag + 1)) ||
+                                is_halo1 ||
                                 ((i1 >= sink0) && (i1 < sink1)) ||
                                 (q_k_select > 0 && u1 >= thr_u32);
                 if (e1) { ex_bits |= (1u << (k * 2 + 1)); ++lane_cnt; }
@@ -380,27 +457,43 @@ void spark_select_and_tail_kernel(
         for (int32_t k = 0; k < 4; ++k) {
             const int32_t i0 = base_kb + k * 2;
             const int32_t i1 = i0 + 1;
+            bool is_tail0 = false;
             if ((ex_bits & (1u << (k * 2 + 0))) != 0u) {
                 if (dst < idx_stride) {
                     exact_dst[dst] = static_cast<uint16_t>(i0);
                     local_max_ex = i0;
-                } else if (i0 < NK) {
-                    m_local = fmaxf(m_local, ordered_u16_to_float(static_cast<uint16_t>(words[k] & 0xFFFFu)));
+                } else {
+                    is_tail0 = (i0 < NK);
                 }
                 ++dst;
-            } else if (i0 < NK) {
-                m_local = fmaxf(m_local, ordered_u16_to_float(static_cast<uint16_t>(words[k] & 0xFFFFu)));
+            } else {
+                is_tail0 = (i0 < NK);
             }
+            if (is_tail0) {
+                const uint16_t ou0 = static_cast<uint16_t>(words[k] & 0xFFFFu);
+                const float s0 = EnableExt
+                    ? unbias_prior_score(ou0, use_prior, d_brick_priority, alpha_log2e, i0, sink0, sink1)
+                    : ordered_u16_to_float(ou0);
+                m_local = fmaxf(m_local, s0);
+            }
+            bool is_tail1 = false;
             if ((ex_bits & (1u << (k * 2 + 1))) != 0u) {
                 if (dst < idx_stride) {
                     exact_dst[dst] = static_cast<uint16_t>(i1);
                     local_max_ex = i1;
-                } else if (i1 < NK) {
-                    m_local = fmaxf(m_local, ordered_u16_to_float(static_cast<uint16_t>(words[k] >> 16)));
+                } else {
+                    is_tail1 = (i1 < NK);
                 }
                 ++dst;
-            } else if (i1 < NK) {
-                m_local = fmaxf(m_local, ordered_u16_to_float(static_cast<uint16_t>(words[k] >> 16)));
+            } else {
+                is_tail1 = (i1 < NK);
+            }
+            if (is_tail1) {
+                const uint16_t ou1 = static_cast<uint16_t>(words[k] >> 16);
+                const float s1 = EnableExt
+                    ? unbias_prior_score(ou1, use_prior, d_brick_priority, alpha_log2e, i1, sink0, sink1)
+                    : ordered_u16_to_float(ou1);
+                m_local = fmaxf(m_local, s1);
             }
         }
         const int32_t wave_add = __popc(b0) + (__popc(b1) << 1) + (__popc(b2) << 2) + (__popc(b3) << 3);
@@ -426,6 +519,23 @@ void spark_select_and_tail_kernel(
             has_tail = false;
         } else {
             q_k_select = k_select;
+            if constexpr (EnableExt) {
+                if (d_temporal_halo_prev_next != nullptr && qb_diag >= 0 && qb_diag < NK) {
+                    const int32_t qg = __builtin_amdgcn_readfirstlane(qb_diag);
+                    const int32_t p0 = __builtin_amdgcn_readfirstlane(d_temporal_halo_prev_next[qg * 2 + 0]);
+                    const int32_t p1 = __builtin_amdgcn_readfirstlane(d_temporal_halo_prev_next[qg * 2 + 1]);
+                    halo_prev = (p0 >= 0 && p0 < NK) ? p0 : -1;
+                    halo_next = (p1 >= 0 && p1 < NK) ? p1 : -1;
+                }
+                if (anchor_qb_end > anchor_qb_start && anchor_min_topk > 0.0f &&
+                    qb_diag >= anchor_qb_start && qb_diag < anchor_qb_end && n_non_sink > 0) {
+                    const float ar = (anchor_min_topk > 1.0f) ? 1.0f : anchor_min_topk;
+                    int32_t ak = static_cast<int32_t>(ceilf(ar * static_cast<float>(n_non_sink)));
+                    ak = max(1, min(ak, n_non_sink));
+                    if (idx_stride < NK) ak = min(ak, max_non_sink);
+                    if (ak > q_k_select) q_k_select = ak;
+                }
+            }
             const uint16_t* scores_row = spark_scores + hq_idx * scores_stride;
             int32_t*      my_hist      = sm.s.hist[w_grp];
 
@@ -434,7 +544,7 @@ void spark_select_and_tail_kernel(
                 if (scores_u4_ok) {
                     const uint4*  scores_row4 = reinterpret_cast<const uint4*>(scores_row);
                     const int32_t max_idx4    = (scores_stride >> 3) - 1;
-                    #pragma unroll
+                    #pragma clang loop unroll(full)
                     for (int32_t g = 0; g < MaxU4; ++g) {
                         if ((g << 8) < NK) {
                             u4_cache[g] = scores_row4[min((g << 5) + d4, max_idx4)];
@@ -443,12 +553,23 @@ void spark_select_and_tail_kernel(
                         }
                     }
                 } else {
-                    #pragma unroll
+                    #pragma clang loop unroll(full)
                     for (int32_t g = 0; g < MaxU4; ++g) {
                         if ((g << 8) < NK) {
                             u4_cache[g] = load_scores_u4(scores_row, g, d4, NK, scores_stride, false);
                         } else {
                             u4_cache[g] = make_uint4(0u, 0u, 0u, 0u);
+                        }
+                    }
+                }
+                if constexpr (EnableExt) {
+                    if (use_prior) {
+                        #pragma clang loop unroll(full)
+                        for (int32_t g = 0; g < MaxU4; ++g) {
+                            if ((g << 8) < NK) {
+                                u4_cache[g] = apply_prior_u4(u4_cache[g], d_brick_priority, alpha_log2e,
+                                                             (g << 8) + (d4 << 3), NK, sink0, sink1);
+                            }
                         }
                     }
                 }
@@ -460,7 +581,7 @@ void spark_select_and_tail_kernel(
                 wave_ds_fence();
 
                 if constexpr (MaxU4 > 0) {
-                    #pragma unroll
+                    #pragma clang loop unroll(full)
                     for (int32_t g = 0; g < MaxU4; ++g) {
                         if ((g << 8) < NK) {
                             hist_add_u4_hi(my_hist, u4_cache[g], (g << 8) + (d4 << 3));
@@ -468,7 +589,13 @@ void spark_select_and_tail_kernel(
                     }
                 } else {
                     for (int32_t g = 0; g < n_u4_iters; ++g) {
-                        const uint4 pk4 = load_scores_u4(scores_row, g, d4, NK, scores_stride, scores_u4_ok);
+                        uint4 pk4 = load_scores_u4(scores_row, g, d4, NK, scores_stride, scores_u4_ok);
+                        if constexpr (EnableExt) {
+                            if (use_prior) {
+                                pk4 = apply_prior_u4(pk4, d_brick_priority, alpha_log2e,
+                                                     (g << 8) + (d4 << 3), NK, sink0, sink1);
+                            }
+                        }
                         hist_add_u4_hi(my_hist, pk4, (g << 8) + (d4 << 3));
                     }
                 }
@@ -512,7 +639,7 @@ void spark_select_and_tail_kernel(
 
                 const uint32_t thi_u32 = static_cast<uint32_t>(target_hi);
                 if constexpr (MaxU4 > 0) {
-                    #pragma unroll
+                    #pragma clang loop unroll(full)
                     for (int32_t g = 0; g < MaxU4; ++g) {
                         if ((g << 8) < NK) {
                             hist_add_u4_lo(my_hist, u4_cache[g], (g << 8) + (d4 << 3), thi_u32);
@@ -520,7 +647,13 @@ void spark_select_and_tail_kernel(
                     }
                 } else {
                     for (int32_t g = 0; g < n_u4_iters; ++g) {
-                        const uint4 pk4 = load_scores_u4(scores_row, g, d4, NK, scores_stride, scores_u4_ok);
+                        uint4 pk4 = load_scores_u4(scores_row, g, d4, NK, scores_stride, scores_u4_ok);
+                        if constexpr (EnableExt) {
+                            if (use_prior) {
+                                pk4 = apply_prior_u4(pk4, d_brick_priority, alpha_log2e,
+                                                     (g << 8) + (d4 << 3), NK, sink0, sink1);
+                            }
+                        }
                         hist_add_u4_lo(my_hist, pk4, (g << 8) + (d4 << 3), thi_u32);
                     }
                 }
@@ -562,18 +695,24 @@ void spark_select_and_tail_kernel(
             int32_t   local_max_ex = -1;
             float     m_local      = -1e30f;
             if constexpr (MaxU4 > 0) {
-                #pragma unroll
+                #pragma clang loop unroll(full)
                 for (int32_t g = 0; g < MaxU4; ++g) {
                     if ((g << 8) < NK) {
                         compact_u4_exact(exact_dst, u4_cache[g], (g << 8) + (d4 << 3),
-                                         qb_diag, thr_u32, exact_cnt, local_max_ex, m_local);
+                                         qb_diag, halo_prev, halo_next, thr_u32, exact_cnt, local_max_ex, m_local);
                     }
                 }
             } else {
                 for (int32_t g = 0; g < n_u4_iters; ++g) {
-                    const uint4 pk4 = load_scores_u4(scores_row, g, d4, NK, scores_stride, scores_u4_ok);
+                    uint4 pk4 = load_scores_u4(scores_row, g, d4, NK, scores_stride, scores_u4_ok);
+                    if constexpr (EnableExt) {
+                        if (use_prior) {
+                            pk4 = apply_prior_u4(pk4, d_brick_priority, alpha_log2e,
+                                                 (g << 8) + (d4 << 3), NK, sink0, sink1);
+                        }
+                    }
                     compact_u4_exact(exact_dst, pk4, (g << 8) + (d4 << 3),
-                                     qb_diag, thr_u32, exact_cnt, local_max_ex, m_local);
+                                     qb_diag, halo_prev, halo_next, thr_u32, exact_cnt, local_max_ex, m_local);
                 }
             }
             if (d4 == 0) {
@@ -684,7 +823,7 @@ void spark_select_and_tail_kernel(
     };
 
     auto stage_u4_tail = [&](const uint4& pk4, int32_t base_li, int32_t kb_tile, int32_t tile_len,
-                             int32_t qb_diag, uint32_t thr_u32, float& l_local) __attribute__((always_inline)) {
+                             int32_t qb_diag, int32_t h_prev, int32_t h_next, uint32_t thr_u32, float& l_local) __attribute__((always_inline)) {
         const uint32_t words[4] = {pk4.x, pk4.y, pk4.z, pk4.w};
         #pragma unroll
         for (int32_t k = 0; k < 4; ++k) {
@@ -694,12 +833,19 @@ void spark_select_and_tail_kernel(
                 const int32_t  i0 = kb_tile + li0;
                 const uint32_t u0 = words[k] & 0xFFFFu;
                 const bool is_diag0 = (i0 >= qb_diag - 1) && (i0 <= qb_diag + 1);
+                const bool is_halo0 = EnableExt && ((i0 == h_prev) || (i0 == h_next));
                 const bool is_sink0 = (i0 >= sink0) && (i0 < sink1);
-                const bool raw_ex0  = (q_k_select >= n_non_sink) || is_diag0 || is_sink0 || (q_k_select > 0 && u0 >= thr_u32);
+                const bool raw_ex0  = (q_k_select >= n_non_sink) || is_diag0 || is_halo0 || is_sink0 || (q_k_select > 0 && u0 >= thr_u32);
                 const bool ex0      = raw_ex0 && (i0 <= max_ex_kb);
                 float w0 = 0.0f;
                 if (!ex0) {
-                    w0 = __builtin_amdgcn_exp2f(ordered_u16_to_float(static_cast<uint16_t>(u0)) - m_tail);
+                    float s0 = ordered_u16_to_float(static_cast<uint16_t>(u0));
+                    if constexpr (EnableExt) {
+                        if (use_prior && !is_sink0) {
+                            s0 -= alpha_log2e * fminf(fmaxf(d_brick_priority[i0], 0.0f), 1.0f);
+                        }
+                    }
+                    w0 = __builtin_amdgcn_exp2f(s0 - m_tail);
                     const int32_t len0 = min(64, S_kv - i0 * 64);
                     l_local += static_cast<float>(len0) * w0;
                 }
@@ -708,11 +854,18 @@ void spark_select_and_tail_kernel(
                     const int32_t  i1 = kb_tile + li1;
                     const uint32_t u1 = words[k] >> 16;
                     const bool is_diag1 = (i1 >= qb_diag - 1) && (i1 <= qb_diag + 1);
+                    const bool is_halo1 = EnableExt && ((i1 == h_prev) || (i1 == h_next));
                     const bool is_sink1 = (i1 >= sink0) && (i1 < sink1);
-                    const bool raw_ex1  = (q_k_select >= n_non_sink) || is_diag1 || is_sink1 || (q_k_select > 0 && u1 >= thr_u32);
+                    const bool raw_ex1  = (q_k_select >= n_non_sink) || is_diag1 || is_halo1 || is_sink1 || (q_k_select > 0 && u1 >= thr_u32);
                     const bool ex1      = raw_ex1 && (i1 <= max_ex_kb);
                     if (!ex1) {
-                        w1 = __builtin_amdgcn_exp2f(ordered_u16_to_float(static_cast<uint16_t>(u1)) - m_tail);
+                        float s1 = ordered_u16_to_float(static_cast<uint16_t>(u1));
+                        if constexpr (EnableExt) {
+                            if (use_prior && !is_sink1) {
+                                s1 -= alpha_log2e * fminf(fmaxf(d_brick_priority[i1], 0.0f), 1.0f);
+                            }
+                        }
+                        w1 = __builtin_amdgcn_exp2f(s1 - m_tail);
                         const int32_t len1 = min(64, S_kv - i1 * 64);
                         l_local += static_cast<float>(len1) * w1;
                     }
@@ -748,7 +901,7 @@ void spark_select_and_tail_kernel(
             for (int32_t g = 0; g < MaxU4; ++g) {
                 if ((g << 8) < NK) {
                     stage_u4_tail(u4_cache[g], (g << 8) + (d4 << 3), 0, NK,
-                                  my_qb_diag, my_thr_u32, l_local);
+                                  my_qb_diag, halo_prev, halo_next, my_thr_u32, l_local);
                 }
             }
             const float l_tail = wave32_sum_f32_local(l_local);
@@ -767,11 +920,11 @@ void spark_select_and_tail_kernel(
         // u4_cache[8..MaxU4-1] die before tile-1 sweep (no loop back-edge keeping all 16 live!).
         const int32_t tile0_len = min(kTailKTile, NK);
         if (has_tail) {
-            #pragma unroll
+            #pragma clang loop unroll(full)
             for (int32_t g = 0; g < 8; ++g) {
                 if ((g << 8) < tile0_len) {
                     stage_u4_tail(u4_cache[g], (g << 8) + (d4 << 3), 0, tile0_len,
-                                  my_qb_diag, my_thr_u32, l_local);
+                                  my_qb_diag, halo_prev, halo_next, my_thr_u32, l_local);
                 }
             }
         } else {
@@ -784,11 +937,11 @@ void spark_select_and_tail_kernel(
         if (NK > kTailKTile) {
             const int32_t tile1_len = NK - kTailKTile;
             if (has_tail) {
-                #pragma unroll
+                #pragma clang loop unroll(full)
                 for (int32_t g = 0; g < MaxU4 - 8; ++g) {
                     if ((g << 8) < tile1_len) {
                         stage_u4_tail(u4_cache[8 + g], (g << 8) + (d4 << 3), kTailKTile, tile1_len,
-                                      my_qb_diag, my_thr_u32, l_local);
+                                      my_qb_diag, halo_prev, halo_next, my_thr_u32, l_local);
                     }
                 }
             } else {
@@ -814,9 +967,15 @@ void spark_select_and_tail_kernel(
                 const int32_t   g_base     = kb_tile >> 8;
                 const int32_t   tile_u4    = (tile_len + 255) >> 8;
                 for (int32_t gl = 0; gl < tile_u4; ++gl) {
-                    const uint4 pk4 = load_scores_u4(scores_row, g_base + gl, d4, NK, scores_stride, scores_u4_ok);
+                    uint4 pk4 = load_scores_u4(scores_row, g_base + gl, d4, NK, scores_stride, scores_u4_ok);
+                    if constexpr (EnableExt) {
+                        if (use_prior) {
+                            pk4 = apply_prior_u4(pk4, d_brick_priority, alpha_log2e,
+                                                 kb_tile + (gl << 8) + (d4 << 3), NK, sink0, sink1);
+                        }
+                    }
                     stage_u4_tail(pk4, (gl << 8) + (d4 << 3), kb_tile, tile_len,
-                                  my_qb_diag, my_thr_u32, l_local);
+                                  my_qb_diag, halo_prev, halo_next, my_thr_u32, l_local);
                 }
             } else {
                 zero_tail_tile(tile_len);
@@ -1750,6 +1909,139 @@ void launch_attn_spark_proxy(
     }
 }
 
+void launch_attn_spark_select_ex(
+    const AttnWorkspacePtrs& ws,
+    int32_t S_q, int32_t S_kv, int32_t H, float topk_ratio,
+    int32_t sink_kv0, int32_t sink_kv1,
+    bool include_tail, hipStream_t stream,
+    int32_t q_row_start,
+    int32_t qb_diag_offset,
+    const float* d_topk_ratio,
+    int32_t boundary_qb,
+    int32_t dense_qb_start,
+    int32_t dense_qb_end,
+    const int32_t* d_temporal_halo_prev_next,
+    int32_t anchor_qb_start,
+    int32_t anchor_qb_end,
+    float anchor_min_topk,
+    const float* d_brick_priority,
+    float brick_priority_alpha) {
+    if (S_q <= 0 || S_kv <= 0 || H <= 0) return;
+    const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
+    const int32_t nk = (S_kv + kAttnBc - 1) / kAttnBc;
+    if (nk <= 0 || nk > kMaxSparkBlocks) return;
+    const int32_t qb_start = ((q_row_start > 0) ? q_row_start : 0) / kAttnBr;
+    const int32_t nq_act = nq - qb_start;
+    if (nq_act <= 0) return;
+    const int32_t scores_stride = (ws.spark_scores_stride >= nk) ? ws.spark_scores_stride : nk;
+    const int32_t idx_stride = (ws.exact_idx_stride > 0 && ws.exact_idx_stride < nk) ? ws.exact_idx_stride : nk;
+    const float safe_ratio = !(topk_ratio >= 0.0f) ? 0.0f : (topk_ratio > 1.0f ? 1.0f : topk_ratio);
+    const float safe_anchor_min = !(anchor_min_topk >= 0.0f) ? 0.0f : (anchor_min_topk > 1.0f ? 1.0f : anchor_min_topk);
+    const float safe_alpha = !(brick_priority_alpha > 0.0f) ? 0.0f : (brick_priority_alpha > 64.0f ? 64.0f : brick_priority_alpha);
+    const bool use_ext = (d_temporal_halo_prev_next != nullptr) ||
+                         (anchor_qb_end > anchor_qb_start && safe_anchor_min > 0.0f) ||
+                         (d_brick_priority != nullptr && safe_alpha > 0.0f);
+    dim3 sel_grid(
+        static_cast<uint32_t>((nq_act + kSparkSelectQTile - 1) / kSparkSelectQTile),
+        static_cast<uint32_t>(H),
+        1);
+    if (!use_ext) {
+        if (nk <= 512) {
+            spark_select_and_tail_kernel<2, false><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end);
+        } else if (nk <= 1024) {
+            spark_select_and_tail_kernel<4, false><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end);
+        } else if (nk <= 2048) {
+            spark_select_and_tail_kernel<8, false><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end);
+        } else if (nk <= 4096) {
+            spark_select_and_tail_kernel<16, false><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end);
+        } else {
+            spark_select_and_tail_kernel<0, false><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end);
+        }
+    } else {
+        if (nk <= 512) {
+            spark_select_and_tail_kernel<2, true><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end,
+                d_temporal_halo_prev_next, anchor_qb_start, anchor_qb_end, safe_anchor_min,
+                d_brick_priority, safe_alpha);
+        } else if (nk <= 1024) {
+            spark_select_and_tail_kernel<4, true><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end,
+                d_temporal_halo_prev_next, anchor_qb_start, anchor_qb_end, safe_anchor_min,
+                d_brick_priority, safe_alpha);
+        } else if (nk <= 2048) {
+            spark_select_and_tail_kernel<8, true><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end,
+                d_temporal_halo_prev_next, anchor_qb_start, anchor_qb_end, safe_anchor_min,
+                d_brick_priority, safe_alpha);
+        } else if (nk <= 4096) {
+            spark_select_and_tail_kernel<16, true><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end,
+                d_temporal_halo_prev_next, anchor_qb_start, anchor_qb_end, safe_anchor_min,
+                d_brick_priority, safe_alpha);
+        } else {
+            spark_select_and_tail_kernel<0, true><<<sel_grid, 256, 0, stream>>>(
+                ws.spark_scores, ws.v_blk_sum,
+                ws.spark_exact_idx, ws.spark_exact_cnt,
+                ws.spark_tail_ml, ws.spark_tail_o,
+                S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
+                sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
+                dense_qb_start, dense_qb_end,
+                d_temporal_halo_prev_next, anchor_qb_start, anchor_qb_end, safe_anchor_min,
+                d_brick_priority, safe_alpha);
+        }
+    }
+}
+
 void launch_attn_spark_select(
     const AttnWorkspacePtrs& ws,
     int32_t S_q, int32_t S_kv, int32_t H, float topk_ratio,
@@ -1761,61 +2053,10 @@ void launch_attn_spark_select(
     int32_t boundary_qb,
     int32_t dense_qb_start,
     int32_t dense_qb_end) {
-    if (S_q <= 0 || S_kv <= 0 || H <= 0) return;
-    const int32_t nq = (S_q + kAttnBr - 1) / kAttnBr;
-    const int32_t nk = (S_kv + kAttnBc - 1) / kAttnBc;
-    if (nk <= 0 || nk > kMaxSparkBlocks) return;
-    const int32_t qb_start = ((q_row_start > 0) ? q_row_start : 0) / kAttnBr;
-    const int32_t nq_act = nq - qb_start;
-    if (nq_act <= 0) return;
-    const int32_t scores_stride = (ws.spark_scores_stride >= nk) ? ws.spark_scores_stride : nk;
-    const int32_t idx_stride = (ws.exact_idx_stride > 0 && ws.exact_idx_stride < nk) ? ws.exact_idx_stride : nk;
-    const float safe_ratio = !(topk_ratio >= 0.0f) ? 0.0f : (topk_ratio > 1.0f ? 1.0f : topk_ratio);
-    dim3 sel_grid(
-        static_cast<uint32_t>((nq_act + kSparkSelectQTile - 1) / kSparkSelectQTile),
-        static_cast<uint32_t>(H),
-        1);
-    if (nk <= 512) {
-        spark_select_and_tail_kernel<2><<<sel_grid, 256, 0, stream>>>(
-            ws.spark_scores, ws.v_blk_sum,
-            ws.spark_exact_idx, ws.spark_exact_cnt,
-            ws.spark_tail_ml, ws.spark_tail_o,
-            S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
-            dense_qb_start, dense_qb_end);
-    } else if (nk <= 1024) {
-        spark_select_and_tail_kernel<4><<<sel_grid, 256, 0, stream>>>(
-            ws.spark_scores, ws.v_blk_sum,
-            ws.spark_exact_idx, ws.spark_exact_cnt,
-            ws.spark_tail_ml, ws.spark_tail_o,
-            S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
-            dense_qb_start, dense_qb_end);
-    } else if (nk <= 2048) {
-        spark_select_and_tail_kernel<8><<<sel_grid, 256, 0, stream>>>(
-            ws.spark_scores, ws.v_blk_sum,
-            ws.spark_exact_idx, ws.spark_exact_cnt,
-            ws.spark_tail_ml, ws.spark_tail_o,
-            S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
-            dense_qb_start, dense_qb_end);
-    } else if (nk <= 4096) {
-        spark_select_and_tail_kernel<16><<<sel_grid, 256, 0, stream>>>(
-            ws.spark_scores, ws.v_blk_sum,
-            ws.spark_exact_idx, ws.spark_exact_cnt,
-            ws.spark_tail_ml, ws.spark_tail_o,
-            S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
-            dense_qb_start, dense_qb_end);
-    } else {
-        spark_select_and_tail_kernel<0><<<sel_grid, 256, 0, stream>>>(
-            ws.spark_scores, ws.v_blk_sum,
-            ws.spark_exact_idx, ws.spark_exact_cnt,
-            ws.spark_tail_ml, ws.spark_tail_o,
-            S_kv, nq, nk, scores_stride, idx_stride, safe_ratio, d_topk_ratio,
-            sink_kv0, sink_kv1, include_tail, qb_start, qb_diag_offset, boundary_qb,
-            dense_qb_start, dense_qb_end);
-    }
+    launch_attn_spark_select_ex(
+        ws, S_q, S_kv, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream,
+        q_row_start, qb_diag_offset, d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end,
+        nullptr, 0, 0, 0.0f, nullptr, 0.0f);
 }
 
 void launch_attn_spark_tail_from_mask(
@@ -2411,6 +2652,12 @@ void launch_attn_spark_wmma(
     const int32_t dense_q_start = (exec_opts != nullptr) ? exec_opts->dense_q_row_start : -1;
     const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
     void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
+    const int32_t* d_halo_pn    = (exec_opts != nullptr) ? exec_opts->d_temporal_halo_prev_next : nullptr;
+    const int32_t anchor_qb0    = (exec_opts != nullptr) ? exec_opts->anchor_qb_start : 0;
+    const int32_t anchor_qb1    = (exec_opts != nullptr) ? exec_opts->anchor_qb_end : 0;
+    const float   anchor_min    = (exec_opts != nullptr) ? exec_opts->anchor_min_topk : 0.0f;
+    const float*  d_brick_prio  = (exec_opts != nullptr) ? exec_opts->d_brick_priority : nullptr;
+    const float   brick_alpha   = (exec_opts != nullptr) ? exec_opts->brick_priority_alpha : 0.0f;
 
     int32_t dense_qb_start = -1;
     int32_t dense_qb_end   = -1;
@@ -2447,9 +2694,10 @@ void launch_attn_spark_wmma(
         qkv, ws, S, H, D, need_blk_stats, stream, q_prep_start, skip_kv_stats, skip_q, smooth_v);
     if (!reuse_mask) {
         attn_detail::launch_attn_spark_proxy(ws, S, S, H, scale, stream, q_prep_start);
-        attn_detail::launch_attn_spark_select(
+        attn_detail::launch_attn_spark_select_ex(
             ws, S, S, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, q_prep_start, 0,
-            d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end);
+            d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end,
+            d_halo_pn, anchor_qb0, anchor_qb1, anchor_min, d_brick_prio, brick_alpha);
     } else if (include_tail) {
         attn_detail::launch_attn_spark_tail_from_mask(ws, S, S, H, scale, include_tail, stream, q_prep_start);
     }
@@ -2479,6 +2727,12 @@ void launch_attn_spark_wmma_qchunk(
     const int32_t dense_q_start = (exec_opts != nullptr) ? exec_opts->dense_q_row_start : -1;
     const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
     void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
+    const int32_t* d_halo_pn    = (exec_opts != nullptr) ? exec_opts->d_temporal_halo_prev_next : nullptr;
+    const int32_t anchor_qb0    = (exec_opts != nullptr) ? exec_opts->anchor_qb_start : 0;
+    const int32_t anchor_qb1    = (exec_opts != nullptr) ? exec_opts->anchor_qb_end : 0;
+    const float   anchor_min    = (exec_opts != nullptr) ? exec_opts->anchor_min_topk : 0.0f;
+    const float*  d_brick_prio  = (exec_opts != nullptr) ? exec_opts->d_brick_priority : nullptr;
+    const float   brick_alpha   = (exec_opts != nullptr) ? exec_opts->brick_priority_alpha : 0.0f;
 
     int32_t dense_qb_start = -1;
     int32_t dense_qb_end   = -1;
@@ -2515,9 +2769,10 @@ void launch_attn_spark_wmma_qchunk(
     }
     if (!reuse_mask) {
         attn_detail::launch_attn_spark_proxy(ws, S_q, S_kv, H, scale, stream, 0);
-        attn_detail::launch_attn_spark_select(
+        attn_detail::launch_attn_spark_select_ex(
             ws, S_q, S_kv, H, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0, qb_diag_offset,
-            d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end);
+            d_topk_ratio, boundary_qb, dense_qb_start, dense_qb_end,
+            d_halo_pn, anchor_qb0, anchor_qb1, anchor_min, d_brick_prio, brick_alpha);
     } else if (include_tail) {
         attn_detail::launch_attn_spark_tail_from_mask(ws, S_q, S_kv, H, scale, include_tail, stream, 0);
     }
@@ -2616,6 +2871,12 @@ void launch_attn_spark_wmma_qchunk_head_outer(
     const int32_t dense_q_start = (exec_opts != nullptr) ? exec_opts->dense_q_row_start : -1;
     const int32_t dense_q_end   = (exec_opts != nullptr) ? exec_opts->dense_q_row_end : -1;
     void*         kv_stats_aux  = (exec_opts != nullptr) ? exec_opts->kv_stats_aux_override : nullptr;
+    const int32_t* d_halo_pn    = (exec_opts != nullptr) ? exec_opts->d_temporal_halo_prev_next : nullptr;
+    const int32_t anchor_qb0    = (exec_opts != nullptr) ? exec_opts->anchor_qb_start : 0;
+    const int32_t anchor_qb1    = (exec_opts != nullptr) ? exec_opts->anchor_qb_end : 0;
+    const float   anchor_min    = (exec_opts != nullptr) ? exec_opts->anchor_min_topk : 0.0f;
+    const float*  d_brick_prio  = (exec_opts != nullptr) ? exec_opts->d_brick_priority : nullptr;
+    const float   brick_alpha   = (exec_opts != nullptr) ? exec_opts->brick_priority_alpha : 0.0f;
 
     if (!kv_workspace || !ho_single_head_workspace || !out_chunk_bf16 || (!skip_q && !q_bf16)) return;
     if (!skip_q && q_row_stride_elems < static_cast<int64_t>(H) * D) return;
@@ -2691,10 +2952,11 @@ void launch_attn_spark_wmma_qchunk_head_outer(
             }
             if (!reuse_mask) {
                 attn_detail::launch_attn_spark_proxy(ws_hb, sub_len, S_kv, hc, scale, stream, 0);
-                attn_detail::launch_attn_spark_select(
+                attn_detail::launch_attn_spark_select_ex(
                     ws_hb, sub_len, S_kv, hc, topk_ratio, sink_kv0, sink_kv1, include_tail, stream, 0,
                     sub_qb_diag_offset, d_topk_ratio, sub_select_boundary_qb,
-                    sub_dense_qb_start, sub_dense_qb_end);
+                    sub_dense_qb_start, sub_dense_qb_end,
+                    d_halo_pn, anchor_qb0, anchor_qb1, anchor_min, d_brick_prio, brick_alpha);
             } else if (include_tail) {
                 attn_detail::launch_attn_spark_tail_from_mask(ws_hb, sub_len, S_kv, hc, scale, include_tail, stream, 0);
             }
