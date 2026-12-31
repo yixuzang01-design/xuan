@@ -204,12 +204,85 @@ bool run_position_sensitive_test(hipStream_t stream) {
     std::printf("  [PosTest Spark(topk=1.0) S=%d]  cos_sim=%.6f, relL2=%.6f, MAE=%.6f, PSNR=%.2f dB, NaN=%zu\n",
                 S, ms.cos_sim, ms.rel_l2, ms.mae, ms.psnr, ms.nan_inf);
 
+    // Verify Spark sparse + FP16 WMMA pooled-tail + kb_diag slot-0 ordering (topk=0.25, include_tail=true)
+    HIP_CHECK(hipMemsetAsync(d_out, 0, h_ref.size() * sizeof(__hip_bfloat16), stream));
+    r9700::kernels::launch_attn_spark_wmma(desc, d_out, d_ws, S, H, D, scale, 0.25f, 0, 0, true, stream);
+    HIP_CHECK(hipStreamSynchronize(stream));
+    HIP_CHECK(hipMemcpy(h_pred.data(), d_out, h_pred.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+    Metrics msp = compute_metrics(h_pred.data(), h_ref.data(), h_ref.size());
+    std::printf("  [PosTest Spark(topk=0.25+tail) S=%d] cos_sim=%.6f, relL2=%.6f, NaN=%zu\n",
+                S, msp.cos_sim, msp.rel_l2, msp.nan_inf);
+
+    // Verify Dense 2-segment diagonal sweep on multi-block aligned S=512 (NK=8, 4 Q-blocks of 128)
+    // plus l_i<=0 safety on zero-Q/K degenerate rows (0 NaN/Inf)
+    bool diag_zero_ok = true;
+    {
+        const int32_t S_d = 512;
+        const int32_t H_d = 2;
+        std::vector<__hip_bfloat16> hq2(static_cast<size_t>(S_d) * H_d * D);
+        std::vector<__hip_bfloat16> hk2(static_cast<size_t>(S_d) * H_d * D);
+        std::vector<__hip_bfloat16> hv2(static_cast<size_t>(S_d) * H_d * D);
+        std::vector<__hip_bfloat16> hqkv2(static_cast<size_t>(S_d) * 3 * H_d * D);
+        for (int32_t t = 0; t < S_d; ++t) {
+            for (int32_t h = 0; h < H_d; ++h) {
+                const bool zero_row = (t >= S_d - 64); // tests l_i<=0 / degenerate-scale guard
+                for (int32_t d = 0; d < D; ++d) {
+                    float kv = zero_row ? 0.0f : (dist(rng) * 2.0f + 0.25f * std::cos(0.13f * d + 0.2f * h));
+                    float qv = zero_row ? 0.0f : (kv * 3.5f + dist(rng) * 0.3f);
+                    float vv = (static_cast<float>(t + 1) / static_cast<float>(S_d)) + 0.1f * std::sin(0.09f * d);
+                    const size_t idx = (static_cast<size_t>(t) * H_d + h) * D + d;
+                    hq2[idx] = static_cast<__hip_bfloat16>(qv);
+                    hk2[idx] = static_cast<__hip_bfloat16>(kv);
+                    hv2[idx] = static_cast<__hip_bfloat16>(vv);
+                }
+            }
+            std::memcpy(&hqkv2[static_cast<size_t>(t) * 3 * H_d * D + 0 * H_d * D], &hq2[static_cast<size_t>(t) * H_d * D], H_d * D * sizeof(__hip_bfloat16));
+            std::memcpy(&hqkv2[static_cast<size_t>(t) * 3 * H_d * D + 1 * H_d * D], &hk2[static_cast<size_t>(t) * H_d * D], H_d * D * sizeof(__hip_bfloat16));
+            std::memcpy(&hqkv2[static_cast<size_t>(t) * 3 * H_d * D + 2 * H_d * D], &hv2[static_cast<size_t>(t) * H_d * D], H_d * D * sizeof(__hip_bfloat16));
+        }
+        std::vector<__hip_bfloat16> href2;
+        cpu_dense_attn_ref(hq2, hk2, hv2, href2, S_d, H_d, D, scale);
+        __hip_bfloat16* dqkv2 = nullptr;
+        __hip_bfloat16* dout2 = nullptr;
+        void* dws2 = nullptr;
+        const size_t ws2_b = r9700::kernels::attn_workspace_bytes(S_d, H_d, D, true);
+        HIP_CHECK(hipMalloc(&dqkv2, hqkv2.size() * sizeof(__hip_bfloat16)));
+        HIP_CHECK(hipMalloc(&dout2, href2.size() * sizeof(__hip_bfloat16)));
+        HIP_CHECK(hipMalloc(&dws2, ws2_b));
+        HIP_CHECK(hipMemcpy(dqkv2, hqkv2.data(), hqkv2.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+        r9700::kernels::AttnQKVDesc desc2{dqkv2, dqkv2 + H_d * D, dqkv2 + 2 * H_d * D, 3 * H_d * D};
+        std::vector<__hip_bfloat16> hpred2(href2.size());
+
+        HIP_CHECK(hipMemsetAsync(dout2, 0, href2.size() * sizeof(__hip_bfloat16), stream));
+        r9700::kernels::launch_attn_dense_wmma(desc2, dout2, dws2, S_d, H_d, D, scale, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(hpred2.data(), dout2, hpred2.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+        Metrics md2 = compute_metrics(hpred2.data(), href2.data(), href2.size());
+        std::printf("  [DiagSweep+ZeroGuard Dense S=%d]  cos_sim=%.6f, relL2=%.6f, NaN=%zu\n",
+                    S_d, md2.cos_sim, md2.rel_l2, md2.nan_inf);
+
+        HIP_CHECK(hipMemsetAsync(dout2, 0, href2.size() * sizeof(__hip_bfloat16), stream));
+        r9700::kernels::launch_attn_spark_wmma(desc2, dout2, dws2, S_d, H_d, D, scale, 0.25f, 0, 0, true, stream);
+        HIP_CHECK(hipStreamSynchronize(stream));
+        HIP_CHECK(hipMemcpy(hpred2.data(), dout2, hpred2.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+        Metrics ms2 = compute_metrics(hpred2.data(), href2.data(), href2.size());
+        std::printf("  [DiagSweep+ZeroGuard Spark S=%d]  cos_sim=%.6f, relL2=%.6f, NaN=%zu\n",
+                    S_d, ms2.cos_sim, ms2.rel_l2, ms2.nan_inf);
+
+        HIP_CHECK(hipFree(dqkv2));
+        HIP_CHECK(hipFree(dout2));
+        HIP_CHECK(hipFree(dws2));
+        diag_zero_ok = (md2.nan_inf == 0 && md2.cos_sim > 0.999 && md2.rel_l2 < 2e-2 &&
+                        ms2.nan_inf == 0 && ms2.cos_sim > 0.99);
+    }
+
     HIP_CHECK(hipFree(d_qkv));
     HIP_CHECK(hipFree(d_out));
     HIP_CHECK(hipFree(d_ws));
 
     bool ok = (md.nan_inf == 0 && md.cos_sim > 0.999 && md.rel_l2 < 2e-2 &&
-               ms.nan_inf == 0 && ms.cos_sim > 0.999 && ms.rel_l2 < 2e-2);
+               ms.nan_inf == 0 && ms.cos_sim > 0.999 && ms.rel_l2 < 2e-2 &&
+               msp.nan_inf == 0 && diag_zero_ok);
     std::printf("  -> Position-Sensitive Gate: %s\n\n", ok ? "PASS" : "FAIL");
     return ok;
 }
