@@ -439,6 +439,16 @@ bool build_spark_topk_schedule(
     std::vector<float>& out_ratios,
     std::string* err = nullptr);
 
+// v0.6.0 Wave 3: U-shaped Layer-Adaptive Spark Top-K profile preserving shallow/tail high-frequency detail.
+// Enforces: L00/L49/outlier >= outlier_topk (0.36); shallow L01..09 & tail L38..48 >= 0.16..0.18;
+// mid layers >= 0.12; action/CN mean >= 0.150 (Red-team Veto #22: forbids tail < 0.16).
+std::vector<float> build_u_shaped_layer_spark_topk(
+    int32_t num_layers,
+    float base_topk,
+    bool is_action_or_cn = false,
+    float outlier_topk = 0.36f,
+    std::span<const uint8_t> outlier_mask = {});
+
 struct H3ControlNetRequestSpec {
     bool enabled = false;
     std::string model_patch_path;
@@ -600,6 +610,17 @@ struct H3FullModeSpec {
     bool sink_decouple = false;
     bool outlier_protect = false;
     bool fast_master = false;
+    // v0.6.0 Wave 3 opt-in Track A+ / Draft flags (ALL default OFF -> 100% lossless Track A)
+    bool unipc_3m = false;
+    bool curvature_grid_v2 = false;
+    bool cube_sparse_v2 = false;
+    bool layer_adaptive_topk = false;
+    bool b2_windowed_362f = false;
+    int32_t b2_window_overlap = 0; // 0 = auto (15 Track A; 12 Track A+ 3W-Locked; 7 Draft)
+    bool image_fast = false;
+    int32_t cn_cache_stride = 1;   // 1 = OFF; 2 = opt-in Track A+ stride-2 CN residual cache
+    bool cn_share_spark_mask = false;
+    bool taylorseer = false;       // Draft-only (hard-locked OFF in B2 & CN steps)
 
     std::vector<H3LoraSpec> loras;
 

@@ -369,13 +369,20 @@ struct H3DualPassScheduleConfig {
     std::string spark_topk_schedule = {};        // Optional schedule string (e.g. "0.20->0.10" or CSV); empty = flat spark_topk
     std::vector<float> spark_topk_per_step = {}; // Optional pre-expanded per-step Top-K ratios (overrides schedule when non-empty)
     int32_t spark_layer_mask_reuse = 1;          // 1 = OFF (default lossless); >= 2 = adjacent-layer exact-mask reuse
-    // Wave 3-A opt-in Dual-Clock b-Exact ABM32-PEC / v0.5.0 UniPC-bh2+ solver (all default OFF -> 100% lossless Euler)
+    // Wave 3-A opt-in Dual-Clock b-Exact ABM32-PEC / v0.5.0 UniPC-bh2+ / v0.6.0 UniPC-3M solver (all default OFF -> Track A Euler)
     bool use_abm32 = false;
     bool use_unipc = false;
+    bool use_unipc_3m = false;
     bool use_pass2_curvature_grid = false;
+    bool use_curvature_grid_v2 = false;
+    int32_t unipc_max_order = 2;                 // 2 = UniPC-bh2+, 3 = UniPC-3M
     float tvd_beta = 0.0f;
     bool cfg_cache = false;
     bool dc_fbcache = false;
+    bool taylorseer = false;                     // Draft-only opt-in (hard-locked OFF in B2 & CN steps)
+    int32_t cn_cache_stride = 1;                 // 1 = OFF; 2 = opt-in Track A+ stride-2 CN INT8 residual reuse
+    bool cn_share_spark_mask = false;            // Opt-in Track A+ S>48k backbone->CN Spark mask sharing
+    bool image_fast_prefix_kv = false;           // Opt-in Track A+ --image-fast device VRAM Prefix-KV cache
     float abm32_gamma = 1.0f;                    // Base-clock power warp (1.0 for B1, 1.25 for B2 --fast-master)
     int32_t abm32_max_order = 3;                 // 3 = ABM32-PEC, 2 = ABM22, 1 = Euler
     std::vector<float> abm32_knot_pin_b = {};    // Optional ControlNet boundary knots b_end = 1.0f - control_end

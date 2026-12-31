@@ -170,6 +170,18 @@ struct ParityCliRequest {
     bool dynamic_shift = false;           // --dynamic-shift for H3-Image 6-step PDD
     bool allow_aspect_stretch = false;    // --allow-aspect-stretch for Two-Pass non-proportional target aspect
 
+    // v0.6.0 Wave 3 Opt-In Track A+ / Draft flags (ALL default OFF -> 100% lossless Track A)
+    bool unipc_3m = false;                // --unipc-3m or --solver unipc3m
+    bool curvature_grid_v2 = false;       // --curvature-grid-v2 (dual-modality Jacobian density)
+    bool cube_sparse_v2 = false;          // --cube-sparse-v2 (3D halo + t0>=0.35 + z_up Laplacian prior)
+    bool layer_adaptive_topk = false;     // --layer-adaptive-topk (U-shaped high-freq preserving >= 0.15)
+    bool b2_windowed_362f = false;        // --b2-windowed-362f (W=62, O=17, stride=45)
+    int32_t b2_window_overlap = 0;        // --b2-window-overlap <15|12|7> (0=auto: 15 Track A; 12 Track A+ 3W-Locked)
+    bool image_fast = false;              // --image-fast (Track A+ 5.66 GiB VRAM Prefix-KV cache)
+    int32_t cn_cache_stride = 1;          // --cn-cache-stride <1|2> (Track A+ stride-2 CN INT8 residual reuse)
+    bool cn_share_spark_mask = false;     // --cn-share-spark-mask (Track A+ S>48k backbone->CN mask share)
+    bool taylorseer = false;              // --taylorseer (Draft-only L06..43 skip; hard-locked OFF in B2 & CN)
+
     // Explicit flag tracking so user-supplied flags always override --fast-master / --cube-sparse defaults
     bool steps_explicit = false;
     bool pass2_steps_explicit = false;
@@ -182,6 +194,10 @@ struct ParityCliRequest {
     bool cube_keep_explicit = false;
     bool sink_decouple_explicit = false;
     bool cfg_explicit = false;
+    bool b2_window_overlap_explicit = false;
+    bool cube_sparse_v2_explicit = false;
+    bool layer_adaptive_topk_explicit = false;
+    bool curvature_grid_v2_explicit = false;
 
     bool plan_only = false;
     bool dry_run = false;

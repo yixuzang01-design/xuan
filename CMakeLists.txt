@@ -653,6 +653,20 @@ r9700_add_cpu_exe(test_cli_plan_cpu
 target_compile_definitions(test_cli_plan_cpu PRIVATE R9700_H3_CLI_NO_MAIN=1)
 target_link_libraries(test_cli_plan_cpu PRIVATE r9700_tier1_parity)
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_v060_flags_cpu.cpp")
+    r9700_add_cpu_exe(test_cli_v060_flags_cpu
+        src/app/h3_cli.cpp
+        tests/test_cli_v060_flags_cpu.cpp)
+    target_compile_definitions(test_cli_v060_flags_cpu PRIVATE R9700_H3_CLI_NO_MAIN=1)
+    target_link_libraries(test_cli_v060_flags_cpu PRIVATE r9700_tier1_parity)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quantum_sliding_window_cpu.cpp")
+    r9700_add_cpu_exe(test_quantum_sliding_window_cpu
+        tests/test_quantum_sliding_window_cpu.cpp)
+    target_link_libraries(test_quantum_sliding_window_cpu PRIVATE r9700_tier1_parity)
+endif()
+
 r9700_add_cpu_exe(test_twopass_handoff_cpu
     src/app/h3_twopass_handoff.cpp
     src/models/h3/h3_cond_assembler.cpp

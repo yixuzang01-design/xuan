@@ -57,6 +57,15 @@ struct H3ModelLoadOptions {
     bool enable_segmented_cn_graph = true;  // 12-Seg SuperBlock HIP Graph chain for S>48k + CN
     bool keep_session_arena_warm = false;   // Keep H3-Image session arena & graphs warm across requests
     int32_t graph_lru_capacity = 8;         // Dual-shape / multi-variant GraphExecLruPool capacity
+    // v0.6.0 Wave 3 Opt-In Track A+ / Draft options (ALL default OFF -> 100% lossless Track A)
+    bool cube_sparse_v2 = false;            // 3D temporal halo + t0>=0.35 anchor + Laplacian prior
+    bool layer_adaptive_topk = false;       // U-shaped Layer-Adaptive Top-K (shallow/tail >= 0.16..0.18)
+    bool layer_adaptive_action = false;     // Enforce action/CN mean >= 0.150
+    float outlier_b1_topk = 0.36f;          // B1 outlier protection Top-K (fixes 1.00 -> 0.36 when cube_sparse_v2)
+    bool image_fast_prefix_kv = false;      // Track A+ --image-fast device VRAM 50L Prefix-KV (0 B Pinned)
+    int32_t cn_cache_stride = 1;            // 1 = OFF; 2 = opt-in Track A+ stride-2 CN INT8 residual reuse
+    bool cn_share_spark_mask = false;       // Opt-in Track A+ S>48k backbone->CN Spark mask sharing
+    bool taylorseer = false;                // Draft-only L06..43 odd-step skip (hard-locked OFF in B2 & CN)
 };
 
 // Device-side compact step control descriptor (< 33 KiB) shared across Graph & Eager launches.
@@ -202,6 +211,22 @@ public:
     const float* last_audio_out_device() const noexcept { return d_audio_out_; }
     size_t video_numel() const noexcept { return video_numel_; }
     size_t audio_numel() const noexcept { return audio_numel_; }
+
+    // v0.6.0 Wave 3: Cube-Sparse 2.0 Stage-C Laplacian brick priority & Device Prefix-KV cache hooks.
+    bool set_video_brick_priority(
+        std::span<const float> brick_priority,
+        float alpha = 0.15f,
+        std::string* err = nullptr);
+    bool set_video_brick_priority_from_device_latent(
+        const float* d_z_up_ncthw,
+        int32_t C,
+        int32_t T,
+        int32_t H,
+        int32_t W,
+        float alpha = 0.15f,
+        std::string* err = nullptr);
+    bool has_device_prefix_kv_cache() const noexcept { return device_prefix_kv_valid_; }
+    void invalidate_device_prefix_kv_cache() noexcept;
 
     // Execute one Dual-Clock DiT forward step predicting (-out) velocities on host buffers.
     bool run_step(
@@ -591,6 +616,34 @@ private:
     bool weights_loaded_ = false;
     bool session_ready_ = false;
     UncondSessionState uncond_{};
+
+    // v0.6.0 Wave 3: Cube-Sparse 2.0 halo/anchor/Laplacian prior & U-shaped per-layer Top-K
+    std::vector<float> h_layer_spark_topk_;
+    float* d_layer_spark_topk_ = nullptr;              // [num_layers]
+    int32_t* d_temporal_halo_prev_next_ = nullptr;     // [NQ * 2]
+    int32_t anchor_qb_start_ = 0;
+    int32_t anchor_qb_end_ = 0;
+    float anchor_min_topk_ = 0.35f;
+    float* d_brick_priority_ = nullptr;                // [NK]
+    float brick_priority_alpha_ = 0.0f;
+
+    // v0.6.0 Wave 3: Track A+ --image-fast Device VRAM 50L Prefix-KV cache (0 B Pinned)
+    StaticArena device_prefix_kv_arena_;
+    bool device_prefix_kv_valid_ = false;
+    int32_t device_prefix_kv_rows_ = 0;
+    size_t device_prefix_kv_layer_bytes_ = 0;
+    __hip_bfloat16* d_prefix_kv_all_ = nullptr;        // [num_layers, prefix_rows, 2 * attn_dim]
+
+    // v0.6.0 Wave 3: Track A+ --cn-cache-stride 2 INT8 quantized CN residual cache
+    StaticArena cn_resid_cache_arena_;
+    int8_t* d_cn_resid_q_i8_ = nullptr;
+    float* d_cn_resid_scale_ = nullptr;
+    bool cn_resid_cache_valid_ = false;
+    int32_t cn_resid_cache_step_ = -1;
+
+    // v0.6.0 Wave 3: Draft-only --taylorseer L06..43 odd-step skip state (hard-locked OFF in B2 & CN)
+    __hip_bfloat16* d_taylor_prev_delta_ = nullptr;
+    bool taylor_prev_valid_ = false;
 };
 
 } // namespace r9700::models::h3

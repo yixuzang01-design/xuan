@@ -238,14 +238,36 @@ struct TemporalSlidingWindow {
 
 inline constexpr int32_t kLongTakeB2MaxGlobalLatentT = 107; // 362f -> T_lat = 107; >107 triggers sliding window
 inline constexpr int32_t kLongTakeB2WindowLatentT = 57;     // 192f golden RoPE domain
-inline constexpr int32_t kLongTakeB2OverlapLatentT = 15;    // 51f overlap
+inline constexpr int32_t kLongTakeB2OverlapLatentT = 15;    // 51f overlap (Track A lossless default)
+inline constexpr int32_t kLongTakeB2OverlapLockedT = 12;    // 40.8f overlap -> stride=45 (Track A+ 3W-Locked, 45 % 15 == 0)
+inline constexpr int32_t kLongTakeB2Window362fLatentT = 62; // 211f -> stride=45 with O=17 (--b2-windowed-362f)
+inline constexpr int32_t kLongTakeB2Overlap362fLatentT = 17;
+inline constexpr int32_t kLongTakeB2OverlapDraftT = 7;      // Draft-only narrow overlap
 inline constexpr int32_t kLongTakeStageCWindowT = 64;
 inline constexpr int32_t kLongTakeStageCHaloT = 12;
+
+// v0.6.0 Wave 3: Period-5 integer audio/video phase lock check: delta_t % 15 == 0 <=> 51q video px == 85q audio latents.
+inline constexpr bool is_period5_av_locked_stride(int32_t stride_t) noexcept {
+    return stride_t > 0 && (stride_t % 15) == 0;
+}
+
+struct B2SlidingWindowPlanConfig {
+    int32_t window_t = kLongTakeB2WindowLatentT;
+    int32_t overlap_t = kLongTakeB2OverlapLatentT;
+    int32_t max_global_latent_t = kLongTakeB2MaxGlobalLatentT;
+    bool enforce_period5_lock = false; // Track A+ requires stride % 15 == 0 and overlap >= 12
+    bool allow_362f_windowed = false;  // Explicit --b2-windowed-362f opt-in
+};
 
 std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
     int32_t total_latent_t,
     int32_t window_t = kLongTakeB2WindowLatentT,
     int32_t overlap_t = kLongTakeB2OverlapLatentT);
+
+std::vector<TemporalSlidingWindow> build_long_take_b2_windows_v2(
+    int32_t total_latent_t,
+    const B2SlidingWindowPlanConfig& cfg,
+    std::string* err = nullptr);
 
 // Fuse per-window velocity predictions [1, C, W_m, H, W] into global [1, C, T, H, W] via
 // partition-of-unity Raised-Cosine weights: v_bar[:, t] = sum_m w_m(t) v_m[:, t] / sum_m w_m(t).

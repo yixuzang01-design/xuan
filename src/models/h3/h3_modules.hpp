@@ -480,6 +480,21 @@ void compute_3d_laplacian_brick_priority(
     const std::vector<int32_t>& perm_idx,
     std::vector<float>& out_brick_priority);
 
+// v0.6.0 Wave 3: GPU 3D Laplacian brick priority directly from device Stage C z_up [1, C, T, H, W]
+// into normalized [0, 1] out_brick_priority [NK] (zero host copy).
+void launch_compute_3d_laplacian_brick_priority(
+    const float* d_z_up_ncthw,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    const int32_t* d_perm_idx,
+    int32_t vid_seg_start,
+    int32_t vid_tokens,
+    int32_t total_nk,
+    float* d_out_brick_priority,
+    hipStream_t stream);
+
 // v0.5.0 16-token micro-brick DC-FBCache drift gate summary (544p Draft opt-in only; B2 forbidden).
 struct H3DcFbCacheGateMetrics {
     float max_brick16_drift = 0.0f; // Gate < 0.14
@@ -562,6 +577,18 @@ void build_full_sequence_cube_permutation(
     const std::vector<H3CubePermSegment>& segments,
     std::vector<int32_t>& out_perm_idx,
     std::vector<int32_t>* out_inv_perm_idx = nullptr);
+
+// v0.6.0 Wave 3: Full-sequence Cube-Sparse 2.0 permutation + [NQ * 2] (prev_qb, next_qb) temporal halo table
+// and causal t_lat=0 anchor query block range [out_anchor_qb_start, out_anchor_qb_end).
+void build_full_sequence_cube_permutation_v2(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    const H3CubePermV2Config& cfg,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr,
+    std::vector<int32_t>* out_temporal_halo_prev_next = nullptr,
+    int32_t* out_anchor_qb_start = nullptr,
+    int32_t* out_anchor_qb_end = nullptr);
 
 // W4-MODULES: 128-bit vectorized forward token permutation (out_perm[p] = in_linear[perm_idx[p] - index_bias]).
 // Out-of-place (in_linear_bf16 != out_perm_bf16). Supports optional indirect linear d_ctrl_embed

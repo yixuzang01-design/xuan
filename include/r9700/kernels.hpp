@@ -245,6 +245,13 @@ struct SparkExecOpts {
     int32_t ho_head_batch     = 1;         // Wave 2-A Head-Outer Q/Spark batch heads (1..H; WMMA main stays H=1 L3-locked)
     bool smooth_v             = true;      // Track A Smooth-V channel demeaning + exact row-sum compensation
     int32_t ho_q_sub_chunk    = 0;         // Optional intra-head Q sub-chunk (0 = full S_q; e.g. 36864 to lock 64 MiB MALL)
+    // v0.6.0 Wave 3: Opt-in 3D spatiotemporal halo, anchor floor, and priority prior (all default OFF -> Track A 0-ULP)
+    const int32_t* d_temporal_halo_prev_next = nullptr; // Optional [NQ * 2] (prev_qb, next_qb) per query block (+0 VGPR scalar load)
+    int32_t anchor_qb_start   = 0;         // Inclusive query block range enforcing anchor_min_topk
+    int32_t anchor_qb_end     = 0;         // Exclusive query block range (0 = disabled)
+    float anchor_min_topk     = 0.0f;      // Minimum Top-K ratio for [anchor_qb_start, anchor_qb_end) (e.g. 0.35f)
+    const float* d_brick_priority = nullptr; // Optional [NK] normalized [0,1] high-frequency brick priority bias
+    float brick_priority_alpha = 0.0f;     // Additive score bias weight (0.0f = disabled)
 };
 
 size_t attn_workspace_bytes(int32_t S, int32_t H, int32_t D, bool sparse, int32_t exact_stride_cap = 0);
