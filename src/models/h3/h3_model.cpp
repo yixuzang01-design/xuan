@@ -571,6 +571,27 @@ void H3Model::release_session() noexcept {
     d_cfg_video_delta_ = nullptr;
     d_cfg_audio_delta_ = nullptr;
     cfg_delta_valid_ = false;
+    h_layer_spark_topk_.clear();
+    h_layer_spark_topk_.shrink_to_fit();
+    d_layer_spark_topk_ = nullptr;
+    d_temporal_halo_prev_next_ = nullptr;
+    anchor_qb_start_ = 0;
+    anchor_qb_end_ = 0;
+    anchor_min_topk_ = 0.35f;
+    d_brick_priority_ = nullptr;
+    brick_priority_alpha_ = 0.0f;
+    device_prefix_kv_arena_.release();
+    device_prefix_kv_valid_ = false;
+    device_prefix_kv_rows_ = 0;
+    device_prefix_kv_layer_bytes_ = 0;
+    d_prefix_kv_all_ = nullptr;
+    cn_resid_cache_arena_.release();
+    d_cn_resid_q_i8_ = nullptr;
+    d_cn_resid_scale_ = nullptr;
+    cn_resid_cache_valid_ = false;
+    cn_resid_cache_step_ = -1;
+    d_taylor_prev_delta_ = nullptr;
+    taylor_prev_valid_ = false;
     if (weights_loaded_ && stream_ != nullptr &&
         std::abs(applied_q_norm_temp_scale_ - 1.0f) > 1e-6f &&
         !model_mmap_.keys().empty()) {
@@ -672,6 +693,88 @@ void H3Model::release_session() noexcept {
 
 void H3Model::invalidate_graphs() {
     reset_all_graphs();
+}
+
+void H3Model::invalidate_device_prefix_kv_cache() noexcept {
+    device_prefix_kv_valid_ = false;
+}
+
+bool H3Model::set_video_brick_priority(
+    std::span<const float> brick_priority,
+    float alpha,
+    std::string* err)
+{
+    if (!session_ready_) {
+        if (err) *err = "H3Model::set_video_brick_priority called before init_session()";
+        return false;
+    }
+    if (!std::isfinite(alpha) || alpha < 0.0f) {
+        if (err) *err = "set_video_brick_priority: alpha must be finite and >= 0";
+        return false;
+    }
+    if (brick_priority.empty()) {
+        brick_priority_alpha_ = 0.0f;
+        reset_all_graphs();
+        return true;
+    }
+    const int32_t total_nk = (seq_len_ + 63) / 64;
+    if (static_cast<int32_t>(brick_priority.size()) != total_nk) {
+        if (err) {
+            *err = "set_video_brick_priority: size mismatch (expected " +
+                   std::to_string(total_nk) + ", got " + std::to_string(brick_priority.size()) + ")";
+        }
+        return false;
+    }
+    if (!opts_.cube_sparse || !opts_.cube_sparse_v2 || d_brick_priority_ == nullptr) {
+        if (err) *err = "set_video_brick_priority requires cube_sparse && cube_sparse_v2 session";
+        return false;
+    }
+    if (!io_stage_.h2d(d_brick_priority_, brick_priority.data(),
+                       brick_priority.size() * sizeof(float), stream_) ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+        if (err) *err = "Pinned H2D failed uploading d_brick_priority_";
+        return false;
+    }
+    brick_priority_alpha_ = alpha;
+    reset_all_graphs();
+    return true;
+}
+
+bool H3Model::set_video_brick_priority_from_device_latent(
+    const float* d_z_up_ncthw,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    float alpha,
+    std::string* err)
+{
+    if (!session_ready_) {
+        if (err) *err = "H3Model::set_video_brick_priority_from_device_latent called before init_session()";
+        return false;
+    }
+    if (d_z_up_ncthw == nullptr || C <= 0 || T <= 0 || H <= 0 || W <= 0 ||
+        !std::isfinite(alpha) || alpha < 0.0f) {
+        if (err) *err = "set_video_brick_priority_from_device_latent: invalid arguments";
+        return false;
+    }
+    if (!opts_.cube_sparse || !opts_.cube_sparse_v2 ||
+        d_perm_idx_ == nullptr || d_brick_priority_ == nullptr || !has_video_seg_ || vid_tokens_ <= 0) {
+        if (err) *err = "set_video_brick_priority_from_device_latent requires cube_sparse && cube_sparse_v2 with target video";
+        return false;
+    }
+    const int32_t total_nk = (seq_len_ + 63) / 64;
+    launch_compute_3d_laplacian_brick_priority(
+        d_z_up_ncthw, C, T, H, W,
+        d_perm_idx_, video_seg_desc_.start, vid_tokens_, total_nk,
+        d_brick_priority_, stream_);
+    if (hipGetLastError() != hipSuccess) {
+        if (err) *err = "launch_compute_3d_laplacian_brick_priority failed";
+        return false;
+    }
+    brick_priority_alpha_ = alpha;
+    reset_all_graphs();
+    return true;
 }
 
 void H3Model::release() {
@@ -1566,6 +1669,24 @@ void H3Model::configure_layer_spark(
         out_sopts.dense_q_row_start = aud_seg.start;
         out_sopts.dense_q_row_end = aud_seg.stop;
     }
+    if (opts_.cube_sparse && opts_.cube_sparse_v2) {
+        out_sopts.d_temporal_halo_prev_next = d_temporal_halo_prev_next_;
+        if (anchor_qb_end_ > anchor_qb_start_ && anchor_min_topk_ > 0.0f) {
+            out_sopts.anchor_qb_start = anchor_qb_start_;
+            out_sopts.anchor_qb_end = anchor_qb_end_;
+            out_sopts.anchor_min_topk = anchor_min_topk_;
+        }
+        if (d_brick_priority_ != nullptr && brick_priority_alpha_ > 0.0f) {
+            out_sopts.d_brick_priority = d_brick_priority_;
+            out_sopts.brick_priority_alpha = brick_priority_alpha_;
+        }
+    }
+    if (opts_.layer_adaptive_topk && step_use_spark && layer_idx >= 0 &&
+        static_cast<size_t>(layer_idx) < h_layer_spark_topk_.size() &&
+        d_layer_spark_topk_ != nullptr) {
+        out_layer_topk = h_layer_spark_topk_[static_cast<size_t>(layer_idx)];
+        out_sopts.d_topk_ratio = d_layer_spark_topk_ + layer_idx;
+    }
     const bool is_outlier = opts_.outlier_layer_protect && layer_idx >= 0 &&
                             static_cast<size_t>(layer_idx) < layer_is_outlier_.size() &&
                             layer_is_outlier_[static_cast<size_t>(layer_idx)];
@@ -1575,13 +1696,30 @@ void H3Model::configure_layer_spark(
     if (is_outlier && step_use_spark) {
         const bool is_high_res = (seq_len > H3DiTBlock::kLongSeqAttnThreshold) || (vid_tokens_ >= 60000);
         if (!is_high_res) {
-            // 544p B1: pin L00, L49, and detected QK-norm outlier layers to full Dense
-            out_layer_use_spark = false;
-            out_sopts.d_topk_ratio = nullptr;
+            if (opts_.cube_sparse_v2) {
+                // Cube-Sparse 2.0: 544p B1 outlier layers use high-fidelity Spark (0.36) instead of full Dense (1.00)
+                out_layer_use_spark = true;
+                out_layer_topk = std::max(out_layer_topk, opts_.outlier_b1_topk);
+                if (opts_.layer_adaptive_topk && d_layer_spark_topk_ != nullptr &&
+                    layer_idx >= 0 && static_cast<size_t>(layer_idx) < h_layer_spark_topk_.size()) {
+                    out_sopts.d_topk_ratio = d_layer_spark_topk_ + layer_idx;
+                } else {
+                    out_sopts.d_topk_ratio = d_outlier_spark_topk_ratio_;
+                }
+            } else {
+                // 544p B1: pin L00, L49, and detected QK-norm outlier layers to full Dense
+                out_layer_use_spark = false;
+                out_sopts.d_topk_ratio = nullptr;
+            }
         } else {
             // 1088p B2: keep Spark ON with elevated high-fidelity Top-K (avoid quadratic dense tax)
-            out_layer_topk = std::max(step_topk, opts_.outlier_b2_topk);
-            out_sopts.d_topk_ratio = d_outlier_spark_topk_ratio_;
+            out_layer_topk = std::max(out_layer_topk, opts_.outlier_b2_topk);
+            if (opts_.layer_adaptive_topk && d_layer_spark_topk_ != nullptr &&
+                layer_idx >= 0 && static_cast<size_t>(layer_idx) < h_layer_spark_topk_.size()) {
+                out_sopts.d_topk_ratio = d_layer_spark_topk_ + layer_idx;
+            } else {
+                out_sopts.d_topk_ratio = d_outlier_spark_topk_ratio_;
+            }
         }
     }
     out_sopts.reuse_exact_mask = out_layer_use_spark && (spark_layer_mask_reuse_ >= 2) &&
@@ -1645,7 +1783,7 @@ bool H3Model::capture_backbone_graph(
             if (ci >= 0) {
                 const auto& lws_ref = block_ws_[static_cast<size_t>(l)];
                 const bool reuse_base_spark_mask =
-                    use_spark && layer_use_spark && !lws_ref.chunked_attn && lws_ref.preserve_spark_mask;
+                    use_spark && layer_use_spark && (!lws_ref.chunked_attn || opts_.cn_share_spark_mask) && lws_ref.preserve_spark_mask;
                 if (!ctrl_->after_block(
                         ci, /*is_uncond=*/false, d_h_work_, d_cos_, d_sin_,
                         lws_ref, blas_,
@@ -1767,6 +1905,7 @@ bool H3Model::init_session(
     }
 
     const bool eff_dc_fbcache = opts.is_pass2_stage ? false : opts.dc_fbcache;
+    const bool eff_taylorseer = opts.is_pass2_stage ? false : opts.taylorseer;
     const float eff_tvd_beta = (std::isfinite(opts.tvd_beta) && opts.tvd_beta > 0.0f) ? opts.tvd_beta : 0.0f;
     const float eff_attn_temp = (std::isfinite(opts.attn_temp_scale) && opts.attn_temp_scale > 0.0f)
                                     ? opts.attn_temp_scale
@@ -1788,6 +1927,13 @@ bool H3Model::init_session(
         opts_.mlp_chunk_tokens == opts.mlp_chunk_tokens &&
         opts_.spark_layer_mask_reuse == opts.spark_layer_mask_reuse &&
         opts_.cube_sparse == opts.cube_sparse &&
+        opts_.cube_sparse_v2 == opts.cube_sparse_v2 &&
+        opts_.layer_adaptive_topk == opts.layer_adaptive_topk &&
+        opts_.layer_adaptive_action == opts.layer_adaptive_action &&
+        opts_.image_fast_prefix_kv == opts.image_fast_prefix_kv &&
+        opts_.cn_cache_stride == opts.cn_cache_stride &&
+        opts_.cn_share_spark_mask == opts.cn_share_spark_mask &&
+        opts_.taylorseer == eff_taylorseer &&
         opts_.sink_decouple == opts.sink_decouple &&
         opts_.outlier_layer_protect == opts.outlier_layer_protect &&
         opts_.ctrl_active == opts.ctrl_active &&
@@ -1935,6 +2081,10 @@ bool H3Model::init_session(
                           (hipStreamSynchronize(stream_) == hipSuccess);
             }
             if (warm_ok) {
+                invalidate_device_prefix_kv_cache();
+                cn_resid_cache_valid_ = false;
+                cn_resid_cache_step_ = -1;
+                taylor_prev_valid_ = false;
                 graph_lru_pool_.invalidate_mismatching_epoch(session_arena_epoch_digest());
                 update_peak_vram();
                 return true;
@@ -1977,6 +2127,14 @@ bool H3Model::init_session(
     opts_.enable_segmented_cn_graph = opts.enable_segmented_cn_graph;
     opts_.keep_session_arena_warm = opts.keep_session_arena_warm;
     opts_.graph_lru_capacity = opts.graph_lru_capacity;
+    opts_.cube_sparse_v2 = opts.cube_sparse_v2;
+    opts_.layer_adaptive_topk = opts.layer_adaptive_topk;
+    opts_.layer_adaptive_action = opts.layer_adaptive_action;
+    opts_.outlier_b1_topk = opts.outlier_b1_topk;
+    opts_.image_fast_prefix_kv = opts.image_fast_prefix_kv;
+    opts_.cn_cache_stride = opts.cn_cache_stride;
+    opts_.cn_share_spark_mask = opts.cn_share_spark_mask;
+    opts_.taylorseer = eff_taylorseer;
     graph_lru_pool_.set_capacity(static_cast<size_t>(std::max<int32_t>(0, opts_.graph_lru_capacity)));
 
     const auto& dims = non_block_.dims();
@@ -2071,12 +2229,16 @@ bool H3Model::init_session(
     const int32_t alloc_text_len = std::max<int32_t>(std::max(text_len_, opts.max_text_len_hint), 1);
     spark_layer_mask_reuse_ = std::max<int32_t>(1, opts.spark_layer_mask_reuse);
     const bool cn_mask_share = (opts_.ctrl_active || (ctrl_ != nullptr && ctrl_->enabled())) &&
-                               (alloc_seq_len <= H3DiTBlock::kLongSeqAttnThreshold);
+                               ((alloc_seq_len <= H3DiTBlock::kLongSeqAttnThreshold) || opts_.cn_share_spark_mask);
     const bool preserve_spark_mask = (spark_layer_mask_reuse_ >= 2) || cn_mask_share;
     spark_exact_stride_cap_ = 0;
     float effective_topk_max_hint = opts.spark_topk_max_hint;
-    if (opts_.outlier_layer_protect && effective_topk_max_hint > 0.0f && effective_topk_max_hint < 1.0f) {
+    if ((opts_.outlier_layer_protect || opts_.cube_sparse_v2 || opts_.layer_adaptive_topk) &&
+        effective_topk_max_hint > 0.0f && effective_topk_max_hint < 1.0f) {
         effective_topk_max_hint = std::max(effective_topk_max_hint, opts_.outlier_b2_topk);
+        if (opts_.cube_sparse_v2) {
+            effective_topk_max_hint = std::max(effective_topk_max_hint, std::max(opts_.outlier_b1_topk, anchor_min_topk_));
+        }
     }
     if (effective_topk_max_hint > 0.0f && effective_topk_max_hint < 1.0f) {
         const int32_t nk = (alloc_seq_len + 63) / 64;
@@ -2137,6 +2299,14 @@ bool H3Model::init_session(
     const size_t final_adaln_bytes = align256(
         static_cast<size_t>(unique_t_count_) * dims.final_modalities * 2ull * hidden * sizeof(__hip_bfloat16));
 
+    const int32_t cube_v2_blocks = (seq_len_ + 63) / 64;
+    const size_t wave3_extra_bytes =
+        (opts_.layer_adaptive_topk ? align256(static_cast<size_t>(std::max<int32_t>(cfg_.num_layers, 1)) * sizeof(float)) : 0ull) +
+        ((opts_.cube_sparse && opts_.cube_sparse_v2)
+             ? (align256(static_cast<size_t>(cube_v2_blocks) * 2ull * sizeof(int32_t)) +
+                align256(static_cast<size_t>(cube_v2_blocks) * sizeof(float)))
+             : 0ull);
+
     const size_t persistent_bytes =
         t_emb_bytes +                                                                              // d_t_emb_all_
         t_emb_f32_bytes +                                                                          // d_t_emb_all_f32_
@@ -2145,8 +2315,9 @@ bool H3Model::init_session(
         align256(static_cast<size_t>(std::max<int32_t>(h_static_rows, 1)) * hidden * sizeof(__hip_bfloat16)) + // d_h_static_
         align256(static_cast<size_t>(alloc_seq_len) * hidden * sizeof(__hip_bfloat16)) +           // d_h_work_
         align256(n_mod_segs * sizeof(ModSegment)) +                                                // d_mod_segments_
-        4ull * 256ull +                                                                            // d_spark_topk_ratio_, d_outlier_spark_topk_ratio_, d_final_mod_rows_, d_nan_flag_
+        5ull * 256ull +                                                                            // d_spark_topk_ratio_, d_outlier_spark_topk_ratio_, d_final_mod_rows_, d_step_desc_, d_nan_flag_
         (opts_.cube_sparse ? (2ull * align256(static_cast<size_t>(seq_len_) * sizeof(int32_t))) : 0ull) + // d_perm_idx_, d_inv_perm_idx_
+        wave3_extra_bytes +
         2ull * align256(std::max<size_t>(video_numel_, 1) * sizeof(float)) +                       // d_video_in_, d_video_out_
         2ull * align256(std::max<size_t>(audio_numel_, 1) * sizeof(float)) +                       // d_audio_in_, d_audio_out_
         (reuse_rows_ > 0 ? (2ull * align256(kv_layer_bytes_)) : 0ull);                             // d_kv_stage_[2]
@@ -2314,6 +2485,16 @@ bool H3Model::init_session(
     if (opts_.cube_sparse) {
         d_perm_idx_ = static_cast<int32_t*>(act_arena_.alloc(static_cast<size_t>(seq_len_) * sizeof(int32_t), 256));
         d_inv_perm_idx_ = static_cast<int32_t*>(act_arena_.alloc(static_cast<size_t>(seq_len_) * sizeof(int32_t), 256));
+        if (opts_.cube_sparse_v2) {
+            d_temporal_halo_prev_next_ = static_cast<int32_t*>(
+                act_arena_.alloc(static_cast<size_t>(cube_v2_blocks) * 2ull * sizeof(int32_t), 256));
+            d_brick_priority_ = static_cast<float*>(
+                act_arena_.alloc(static_cast<size_t>(cube_v2_blocks) * sizeof(float), 256));
+        }
+    }
+    if (opts_.layer_adaptive_topk && cfg_.num_layers > 0) {
+        d_layer_spark_topk_ = static_cast<float*>(
+            act_arena_.alloc(static_cast<size_t>(cfg_.num_layers) * sizeof(float), 256));
     }
     d_video_in_  = static_cast<float*>(act_arena_.alloc(std::max<size_t>(video_numel_, 1) * sizeof(float), 256));
     d_video_out_ = static_cast<float*>(act_arena_.alloc(std::max<size_t>(video_numel_, 1) * sizeof(float), 256));
@@ -2324,6 +2505,8 @@ bool H3Model::init_session(
         !d_mod_segments_ || !d_spark_topk_ratio_ || !d_outlier_spark_topk_ratio_ ||
         !d_final_mod_rows_ || !d_step_desc_ || !d_nan_flag_ ||
         (opts_.cube_sparse && (!d_perm_idx_ || !d_inv_perm_idx_)) ||
+        (opts_.cube_sparse && opts_.cube_sparse_v2 && (!d_temporal_halo_prev_next_ || !d_brick_priority_)) ||
+        (opts_.layer_adaptive_topk && cfg_.num_layers > 0 && !d_layer_spark_topk_) ||
         !d_video_in_ || !d_video_out_ || !d_audio_in_ || !d_audio_out_) {
         if (err) *err = "act_arena OOM carving persistent session buffers";
         return false;
@@ -2478,13 +2661,36 @@ bool H3Model::init_session(
         }
     }
 
-    // Wave 3-B.2 / v0.5.0: Build & upload Cond-branch phase-aligned 4x4x4 3D cube permutation v2 tables
+    // Wave 3-B.2 / v0.5.0 / v0.6.0: Build & upload Cond-branch Cube-Sparse (v1 or 2.0) permutation + halo/anchor tables
     if (opts_.cube_sparse) {
         std::vector<H3CubePermSegment> cube_segs;
         build_cube_perm_segments_from_pkg(pkg, dims, cube_segs);
         std::vector<int32_t> h_perm_idx;
         std::vector<int32_t> h_inv_perm_idx;
-        build_full_sequence_cube_permutation_v2(seq_len_, cube_segs, h_perm_idx, &h_inv_perm_idx);
+        if (opts_.cube_sparse_v2) {
+            H3CubePermV2Config v2_cfg{};
+            v2_cfg.isolate_causal_t0 = true;
+            anchor_min_topk_ = v2_cfg.t0_anchor_min_ratio;
+            std::vector<int32_t> h_halo_prev_next;
+            anchor_qb_start_ = 0;
+            anchor_qb_end_ = 0;
+            ::r9700::models::h3::build_full_sequence_cube_permutation_v2(
+                seq_len_, cube_segs, v2_cfg, h_perm_idx, &h_inv_perm_idx,
+                &h_halo_prev_next, &anchor_qb_start_, &anchor_qb_end_);
+            const size_t expected_halo = static_cast<size_t>(cube_v2_blocks) * 2ull;
+            if (h_halo_prev_next.size() < expected_halo) {
+                h_halo_prev_next.resize(expected_halo, -1);
+            }
+            if (!io_stage_.h2d(d_temporal_halo_prev_next_, h_halo_prev_next.data(),
+                               expected_halo * sizeof(int32_t), stream_) ||
+                hipMemsetAsync(d_brick_priority_, 0, static_cast<size_t>(cube_v2_blocks) * sizeof(float), stream_) != hipSuccess) {
+                if (err) *err = "Failed uploading Cube-Sparse 2.0 temporal halo / brick priority buffers";
+                return false;
+            }
+            brick_priority_alpha_ = 0.0f;
+        } else {
+            build_full_sequence_cube_permutation_v2(seq_len_, cube_segs, h_perm_idx, &h_inv_perm_idx);
+        }
         if (static_cast<int32_t>(h_perm_idx.size()) != seq_len_ ||
             static_cast<int32_t>(h_inv_perm_idx.size()) != seq_len_) {
             if (err) *err = "Failed building Cond-branch 4x4x4 cube permutation table";
@@ -2494,6 +2700,54 @@ bool H3Model::init_session(
             !io_stage_.h2d(d_inv_perm_idx_, h_inv_perm_idx.data(), static_cast<size_t>(seq_len_) * sizeof(int32_t), stream_)) {
             if (err) *err = "Pinned H2D failed uploading Cond-branch cube permutation tables";
             return false;
+        }
+    }
+
+    // v0.6.0 Wave 3: Build & upload U-shaped per-layer Spark Top-K profile
+    if (opts_.layer_adaptive_topk && cfg_.num_layers > 0 && d_layer_spark_topk_ != nullptr) {
+        std::vector<uint8_t> outlier_mask(static_cast<size_t>(cfg_.num_layers), 0u);
+        for (int l = 0; l < cfg_.num_layers && static_cast<size_t>(l) < layer_is_outlier_.size(); ++l) {
+            outlier_mask[static_cast<size_t>(l)] = layer_is_outlier_[static_cast<size_t>(l)] ? 1u : 0u;
+        }
+        const bool is_high_res_sess = (seq_len_ > H3DiTBlock::kLongSeqAttnThreshold) || (vid_tokens_ >= 60000);
+        const float base_topk = (opts_.spark_topk_max_hint > 0.0f && opts_.spark_topk_max_hint < 1.0f)
+                                    ? opts_.spark_topk_max_hint
+                                    : 0.15f;
+        const bool is_action_or_cn = opts_.layer_adaptive_action || opts_.ctrl_active ||
+                                     (ctrl_ != nullptr && ctrl_->enabled());
+        const float outlier_topk = is_high_res_sess ? opts_.outlier_b2_topk : opts_.outlier_b1_topk;
+        h_layer_spark_topk_ = build_u_shaped_layer_spark_topk(
+            cfg_.num_layers, base_topk, is_action_or_cn, outlier_topk, outlier_mask);
+        if (static_cast<int32_t>(h_layer_spark_topk_.size()) != cfg_.num_layers ||
+            !io_stage_.h2d(d_layer_spark_topk_, h_layer_spark_topk_.data(),
+                           static_cast<size_t>(cfg_.num_layers) * sizeof(float), stream_)) {
+            if (err) *err = "Failed building/uploading U-shaped layer_spark_topk table";
+            return false;
+        }
+    }
+
+    // v0.6.0 Wave 3: Track A+ --image-fast Device VRAM 50L Prefix-KV cache (0 B Pinned Host)
+    device_prefix_kv_valid_ = false;
+    device_prefix_kv_rows_ = 0;
+    device_prefix_kv_layer_bytes_ = 0;
+    d_prefix_kv_all_ = nullptr;
+    if (opts_.image_fast_prefix_kv && cfg_.num_layers > 0 && static_end_row_ > 0 && !uncond_.ready &&
+        alloc_seq_len <= H3DiTBlock::kLongSeqAttnThreshold) {
+        const int32_t p_rows = (static_end_row_ / 128) * 128;
+        if (p_rows > 0 && p_rows < seq_len_) {
+            const size_t p_layer_elems = static_cast<size_t>(p_rows) * 2ull *
+                                         static_cast<size_t>(cfg_.num_heads) * static_cast<size_t>(cfg_.head_dim);
+            const size_t p_layer_bytes = align256(p_layer_elems * sizeof(__hip_bfloat16));
+            const size_t p_total_bytes = static_cast<size_t>(cfg_.num_layers) * p_layer_bytes;
+            if (device_prefix_kv_arena_.init(p_total_bytes + 4096ull)) {
+                d_prefix_kv_all_ = static_cast<__hip_bfloat16*>(device_prefix_kv_arena_.alloc(p_total_bytes, 256));
+                if (d_prefix_kv_all_ != nullptr) {
+                    device_prefix_kv_rows_ = p_rows;
+                    device_prefix_kv_layer_bytes_ = p_layer_bytes;
+                } else {
+                    device_prefix_kv_arena_.release();
+                }
+            }
         }
     }
 
@@ -2753,7 +3007,11 @@ bool H3Model::run_step_branch_device(
                               ctrl_->is_step_active(ctx.step));
 
     const bool allow_kv_reuse = !is_uncond && !uncond_.ready && !use_chunked_attn && !ctrl_active;
-    const bool kv_reuse_session = allow_kv_reuse && (reuse_rows_ > 0);
+    const bool dev_prefix_kv_session = opts_.image_fast_prefix_kv && allow_kv_reuse &&
+                                       (device_prefix_kv_rows_ > 0) && (d_prefix_kv_all_ != nullptr);
+    const bool populate_dev_prefix_kv_step = dev_prefix_kv_session && !device_prefix_kv_valid_;
+    const bool use_dev_prefix_kv_step = dev_prefix_kv_session && device_prefix_kv_valid_;
+    const bool kv_reuse_session = allow_kv_reuse && !dev_prefix_kv_session && (reuse_rows_ > 0);
     const bool use_kv_reuse_step = kv_reuse_session && kv_cache_valid_ && ctx.reuse_kv;
     const bool populate_kv_cache_step = kv_reuse_session && !kv_cache_valid_;
 
@@ -2782,8 +3040,10 @@ bool H3Model::run_step_branch_device(
         h_mod_segs_slot[i] = ModSegment{sp.start, sp.stop, t_idx * 3 + sp.tag};
     }
     const float effective_topk = (ctx.spark_topk > 0.0f && ctx.spark_topk <= 1.0f) ? ctx.spark_topk : 0.20f;
+    const bool is_high_res_step = (S > H3DiTBlock::kLongSeqAttnThreshold) || (vid_tokens_ >= 60000);
+    const float target_outlier_topk = (!is_high_res_step && opts_.cube_sparse_v2) ? opts_.outlier_b1_topk : opts_.outlier_b2_topk;
     *h_topk_slot = effective_topk;
-    *h_outlier_topk_slot = std::max(effective_topk, opts_.outlier_b2_topk);
+    *h_outlier_topk_slot = std::max(effective_topk, target_outlier_topk);
     h_final_rows_slot[0] = ctx.tmap.idx_v;
     h_final_rows_slot[1] = (ctx.tmap.idx_a >= 0) ? ctx.tmap.idx_a : 0;
 
@@ -2793,7 +3053,7 @@ bool H3Model::run_step_branch_device(
         desc.vid_mod_row = ctx.tmap.idx_v;
         desc.aud_mod_row = (ctx.tmap.idx_a >= 0) ? ctx.tmap.idx_a : 0;
         desc.spark_topk = effective_topk;
-        desc.outlier_spark_topk = std::max(effective_topk, opts_.outlier_b2_topk);
+        desc.outlier_spark_topk = std::max(effective_topk, target_outlier_topk);
         desc.vid_t_len = vid_t_;
         desc.window_id = 0;
         desc.flags = (ctx.use_spark ? 1u : 0u) |
@@ -2867,6 +3127,7 @@ bool H3Model::run_step_branch_device(
     }
     const bool graph_capture_allowed = graph_lru_pool_.allow_capture();
     const bool can_use_full_graph = graph_capture_allowed && !use_chunked_attn && !kv_reuse_session &&
+                                    !dev_prefix_kv_session &&
                                     (!ctrl_active || ctrl_->supports_graph_capture());
     if (can_use_full_graph) {
         uint64_t shape_h = 0xcbf29ce484222325ULL;
@@ -3153,7 +3414,7 @@ bool H3Model::run_step_branch_device(
                                 const int32_t ci = ctrl_->control_index_for_base_layer(l);
                                 if (ci >= 0) {
                                     const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                                  !lws.chunked_attn && lws.preserve_spark_mask;
+                                                                  (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
                                     if (!ctrl_->after_block(
                                             ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                             ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
@@ -3219,7 +3480,7 @@ bool H3Model::run_step_branch_device(
                                     const int32_t ci = ctrl_->control_index_for_base_layer(l);
                                     if (ci >= 0) {
                                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
                                         if (!ctrl_->after_block(
                                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
@@ -3344,7 +3605,7 @@ bool H3Model::run_step_branch_device(
                     const int32_t ci = ctrl_->control_index_for_base_layer(l);
                     if (ci >= 0) {
                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
@@ -3410,8 +3671,11 @@ bool H3Model::run_step_branch_device(
         }
     }
 
+    const int32_t prefix_skip_rows = use_dev_prefix_kv_step
+                                         ? device_prefix_kv_rows_
+                                         : (use_kv_reuse_step ? reuse_rows_ : 0);
     for (const auto& sp : static_spans) {
-        const int32_t copy_start = use_kv_reuse_step ? std::max(sp.start, std::min(reuse_rows_, sp.stop)) : sp.start;
+        const int32_t copy_start = (prefix_skip_rows > 0) ? std::max(sp.start, std::min(prefix_skip_rows, sp.stop)) : sp.start;
         if (sp.stop > copy_start) {
             if (hipMemcpyAsync(d_h_work + static_cast<size_t>(copy_start) * hidden,
                                d_h_static + static_cast<size_t>(copy_start) * hidden,
@@ -3423,7 +3687,7 @@ bool H3Model::run_step_branch_device(
         }
     }
     if (do_locked_aud_copy) {
-        const int32_t aud_copy_start = use_kv_reuse_step ? std::max(aud_seg.start, std::min(reuse_rows_, aud_seg.stop)) : aud_seg.start;
+        const int32_t aud_copy_start = (prefix_skip_rows > 0) ? std::max(aud_seg.start, std::min(prefix_skip_rows, aud_seg.stop)) : aud_seg.start;
         if (aud_seg.stop > aud_copy_start) {
             if (hipMemcpyAsync(d_h_work + static_cast<size_t>(aud_copy_start) * hidden,
                                d_h_static + static_cast<size_t>(aud_copy_start) * hidden,
@@ -3458,7 +3722,64 @@ bool H3Model::run_step_branch_device(
         }
     }
 
-    if (populate_kv_cache_step) {
+    if (populate_dev_prefix_kv_step) {
+        const int32_t inner = cfg_.num_heads * cfg_.head_dim;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto& ws = block_ws_[static_cast<size_t>(l)];
+            if (!blocks_[static_cast<size_t>(l)].forward_qkv_rope(
+                    d_h_work, d_mod_segs, n_mod_segs_i32,
+                    d_cos, d_sin, S, ws, stream_, /*q_row_start=*/0)) {
+                if (err) *err = "forward_qkv_rope failed populating device Prefix-KV at layer " + std::to_string(l);
+                return false;
+            }
+            auto* d_layer_kv = reinterpret_cast<__hip_bfloat16*>(
+                reinterpret_cast<uint8_t*>(d_prefix_kv_all_) +
+                static_cast<size_t>(l) * device_prefix_kv_layer_bytes_);
+            launch_pack_kv_prefix_bf16(ws.qkv_bf16, d_layer_kv, device_prefix_kv_rows_, inner, stream_);
+            bool layer_use_spark = ctx.use_spark;
+            float layer_topk = effective_topk;
+            kernels::SparkExecOpts sopts{};
+            configure_layer_spark(
+                l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                spark_boundary_qb, /*ctrl_active=*/false, layer_use_spark, layer_topk, sopts);
+            if (!blocks_[static_cast<size_t>(l)].forward_attn_mlp(
+                    d_h_work, d_mod_segs, n_mod_segs_i32,
+                    S, ws, layer_use_spark, layer_topk, stream_, /*q_row_start=*/0,
+                    /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                if (err) *err = "forward_attn_mlp failed populating device Prefix-KV at layer " + std::to_string(l);
+                return false;
+            }
+        }
+        device_prefix_kv_valid_ = true;
+    } else if (use_dev_prefix_kv_step) {
+        const int32_t inner = cfg_.num_heads * cfg_.head_dim;
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto& ws = block_ws_[static_cast<size_t>(l)];
+            if (!blocks_[static_cast<size_t>(l)].forward_qkv_rope(
+                    d_h_work, d_mod_segs, n_mod_segs_i32,
+                    d_cos, d_sin, S, ws, stream_, device_prefix_kv_rows_)) {
+                if (err) *err = "forward_qkv_rope failed reusing device Prefix-KV at layer " + std::to_string(l);
+                return false;
+            }
+            const auto* d_layer_kv = reinterpret_cast<const __hip_bfloat16*>(
+                reinterpret_cast<const uint8_t*>(d_prefix_kv_all_) +
+                static_cast<size_t>(l) * device_prefix_kv_layer_bytes_);
+            launch_unpack_kv_prefix_bf16(d_layer_kv, ws.qkv_bf16, device_prefix_kv_rows_, inner, stream_);
+            bool layer_use_spark = ctx.use_spark;
+            float layer_topk = effective_topk;
+            kernels::SparkExecOpts sopts{};
+            configure_layer_spark(
+                l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
+                spark_boundary_qb, /*ctrl_active=*/false, layer_use_spark, layer_topk, sopts);
+            if (!blocks_[static_cast<size_t>(l)].forward_attn_mlp(
+                    d_h_work, d_mod_segs, n_mod_segs_i32,
+                    S, ws, layer_use_spark, layer_topk, stream_, device_prefix_kv_rows_,
+                    /*spark_sink_kv0=*/0, spark_sink_kv1, &sopts)) {
+                if (err) *err = "forward_attn_mlp failed reusing device Prefix-KV at layer " + std::to_string(l);
+                return false;
+            }
+        }
+    } else if (populate_kv_cache_step) {
         const int32_t inner = cfg_.num_heads * cfg_.head_dim;
         for (int l = 0; l < cfg_.num_layers; ++l) {
             const int slot = l & 1;
@@ -3688,7 +4009,7 @@ bool H3Model::run_step_branch_device(
                             inj_l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
                             spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 sp.pre_ctrl_idx, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
@@ -3784,7 +4105,7 @@ bool H3Model::run_step_branch_device(
                     const int32_t ci = ctrl_->control_index_for_base_layer(l);
                     if (ci >= 0) {
                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                      !lws.chunked_attn && lws.preserve_spark_mask;
+                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
