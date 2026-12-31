@@ -428,13 +428,27 @@ bool fold_opened_loras_targets_inplace(
         }
     }
 
-    struct PacketStep {
+    struct RawStep {
         LoRAKeyMatch match{};
         float strength = 0.0f;
+    };
+    struct RawTargetGroup {
+        const H3QuantLinearFoldTarget* target = nullptr;
+        size_t first_raw = 0;
+        size_t raw_count = 0;
+        int32_t total_rank = 0;
+    };
+    struct PacketStep {
+        size_t first_raw = 0;
+        size_t raw_count = 0;
+        int32_t N = 0;
+        int32_t K = 0;
+        int32_t total_rank = 0;
         size_t a_bytes = 0;
         size_t b_bytes = 0;
         size_t b_off = 0;
         size_t packet_bytes = 0;
+        bool merged = false;
     };
     struct TargetFoldPlan {
         const H3QuantLinearFoldTarget* target = nullptr;
@@ -442,14 +456,15 @@ bool fold_opened_loras_targets_inplace(
         size_t step_count = 0;
     };
 
-    std::vector<PacketStep> steps;
-    std::vector<TargetFoldPlan> plans;
-    plans.reserve(targets.size());
+    std::vector<RawStep> raw_steps;
+    std::vector<RawTargetGroup> groups;
+    groups.reserve(targets.size());
     size_t max_w_f32_bytes = 0;
-    size_t max_lora_packet_bytes = 0;
+    size_t max_single_packet_bytes = 0;
 
     for (const auto& t : targets) {
-        const size_t step0 = steps.size();
+        const size_t raw0 = raw_steps.size();
+        int32_t r_sum = 0;
         for (const auto& lv : loras) {
             if (lv.st == nullptr || lv.strength == 0.0f) continue;
             std::string match_err;
@@ -461,27 +476,92 @@ bool fold_opened_loras_targets_inplace(
                 }
                 continue;
             }
-            PacketStep ps{};
-            ps.match = m;
-            ps.strength = lv.strength;
-            ps.a_bytes = m.lora_a->nbytes();
-            ps.b_bytes = m.lora_b->nbytes();
-            ps.b_off = align256(ps.a_bytes);
-            ps.packet_bytes = ps.b_off + align256(ps.b_bytes);
-            max_lora_packet_bytes = std::max(max_lora_packet_bytes, ps.packet_bytes);
-            steps.push_back(ps);
+            const size_t a_b = m.lora_a->nbytes();
+            const size_t b_b = m.lora_b->nbytes();
+            const size_t pkt_b = align256(a_b) + align256(b_b);
+            max_single_packet_bytes = std::max(max_single_packet_bytes, pkt_b);
+            r_sum += m.rank;
+            raw_steps.push_back(RawStep{m, lv.strength});
         }
-        const size_t n_steps = steps.size() - step0;
-        if (n_steps == 0) {
+        const size_t n_raw = raw_steps.size() - raw0;
+        if (n_raw == 0) {
             ++stats.skipped_matrices;
             continue;
         }
-        plans.push_back(TargetFoldPlan{&t, step0, n_steps});
+        groups.push_back(RawTargetGroup{&t, raw0, n_raw, r_sum});
         max_w_f32_bytes = std::max(max_w_f32_bytes, static_cast<size_t>(t.N) * t.K * sizeof(float));
     }
 
-    if (plans.empty()) {
+    if (groups.empty()) {
         return true;
+    }
+
+    // Cap merged multi-LoRA packet per slot so we stay within pinned/device staging budget
+    // (and never force a fallback out of scratch_arena when single-step packets fit).
+    constexpr size_t kMaxMergedPacketBytes = 64ull << 20;
+    size_t merged_packet_budget = std::max(kMaxMergedPacketBytes, max_single_packet_bytes);
+    if (scratch_arena != nullptr) {
+        const size_t aligned_used = align256(scratch_arena->used());
+        const size_t w_need = align256(max_w_f32_bytes);
+        if (scratch_arena->capacity() > aligned_used + w_need) {
+            const size_t rem = scratch_arena->capacity() - aligned_used - w_need;
+            const size_t per_slot = (rem / 2ull) & ~255ull;
+            if (per_slot >= align256(max_single_packet_bytes)) {
+                merged_packet_budget = std::min(merged_packet_budget, per_slot);
+            }
+        }
+    }
+
+    std::vector<PacketStep> steps;
+    std::vector<TargetFoldPlan> plans;
+    plans.reserve(groups.size());
+    size_t max_lora_packet_bytes = 0;
+
+    for (const auto& g : groups) {
+        const auto& t = *g.target;
+        const size_t step0 = steps.size();
+        bool use_merged = false;
+        if (g.raw_count > 1 && g.total_rank > 0) {
+            const size_t m_a = static_cast<size_t>(g.total_rank) * static_cast<size_t>(t.K) * sizeof(uint16_t);
+            const size_t m_b = static_cast<size_t>(t.N) * static_cast<size_t>(g.total_rank) * sizeof(uint16_t);
+            const size_t m_boff = align256(m_a);
+            const size_t m_pkt = m_boff + align256(m_b);
+            if (m_pkt <= merged_packet_budget) {
+                PacketStep ps{};
+                ps.first_raw = g.first_raw;
+                ps.raw_count = g.raw_count;
+                ps.N = t.N;
+                ps.K = t.K;
+                ps.total_rank = g.total_rank;
+                ps.a_bytes = m_a;
+                ps.b_bytes = m_b;
+                ps.b_off = m_boff;
+                ps.packet_bytes = m_pkt;
+                ps.merged = true;
+                max_lora_packet_bytes = std::max(max_lora_packet_bytes, ps.packet_bytes);
+                steps.push_back(ps);
+                use_merged = true;
+            }
+        }
+        if (!use_merged) {
+            for (size_t i = 0; i < g.raw_count; ++i) {
+                const auto& rs = raw_steps[g.first_raw + i];
+                PacketStep ps{};
+                ps.first_raw = g.first_raw + i;
+                ps.raw_count = 1;
+                ps.N = t.N;
+                ps.K = t.K;
+                ps.total_rank = rs.match.rank;
+                ps.a_bytes = rs.match.lora_a->nbytes();
+                ps.b_bytes = rs.match.lora_b->nbytes();
+                ps.b_off = align256(ps.a_bytes);
+                ps.packet_bytes = ps.b_off + align256(ps.b_bytes);
+                ps.merged = false;
+                max_lora_packet_bytes = std::max(max_lora_packet_bytes, ps.packet_bytes);
+                steps.push_back(ps);
+            }
+        }
+        plans.push_back(TargetFoldPlan{g.target, step0, steps.size() - step0});
     }
 
     float* d_w_f32 = nullptr;
@@ -560,16 +640,64 @@ bool fold_opened_loras_targets_inplace(
         if (step_idx >= 2) {
             if (hipEventSynchronize(slot_free[slot]) != hipSuccess) return false;
         }
-        copy_lora_tensor_to_bf16(
-            ps.match.lora_a->host_ptr,
-            ps.match.lora_a->dtype,
-            reinterpret_cast<uint16_t*>(h_pinned_slots[slot]),
-            ps.a_bytes / sizeof(uint16_t));
-        copy_lora_tensor_to_bf16(
-            ps.match.lora_b->host_ptr,
-            ps.match.lora_b->dtype,
-            reinterpret_cast<uint16_t*>(h_pinned_slots[slot] + ps.b_off),
-            ps.b_bytes / sizeof(uint16_t));
+        auto* dst_a = reinterpret_cast<uint16_t*>(h_pinned_slots[slot]);
+        auto* dst_b = reinterpret_cast<uint16_t*>(h_pinned_slots[slot] + ps.b_off);
+        if (!ps.merged) {
+            const auto& rs = raw_steps[ps.first_raw];
+            copy_lora_tensor_to_bf16(
+                rs.match.lora_a->host_ptr,
+                rs.match.lora_a->dtype,
+                dst_a,
+                ps.a_bytes / sizeof(uint16_t));
+            copy_lora_tensor_to_bf16(
+                rs.match.lora_b->host_ptr,
+                rs.match.lora_b->dtype,
+                dst_b,
+                ps.b_bytes / sizeof(uint16_t));
+        } else {
+            const size_t r_tot = static_cast<size_t>(ps.total_rank);
+            const size_t k_sz = static_cast<size_t>(ps.K);
+            int32_t r_off = 0;
+            for (size_t i = 0; i < ps.raw_count; ++i) {
+                const auto& rs = raw_steps[ps.first_raw + i];
+                const int32_t ri = rs.match.rank;
+                const size_t ri_sz = static_cast<size_t>(ri);
+                const float scale_i = (rs.match.alpha / static_cast<float>(ri)) * rs.strength;
+                copy_lora_tensor_to_bf16(
+                    rs.match.lora_a->host_ptr,
+                    rs.match.lora_a->dtype,
+                    dst_a + static_cast<size_t>(r_off) * k_sz,
+                    ri_sz * k_sz);
+                const auto* src_b_u16 = static_cast<const uint16_t*>(rs.match.lora_b->host_ptr);
+                const DType dt_b = rs.match.lora_b->dtype;
+                if (scale_i == 1.0f) {
+                    for (int32_t n = 0; n < ps.N; ++n) {
+                        copy_lora_tensor_to_bf16(
+                            src_b_u16 + static_cast<size_t>(n) * ri_sz,
+                            dt_b,
+                            dst_b + static_cast<size_t>(n) * r_tot + static_cast<size_t>(r_off),
+                            ri_sz);
+                    }
+                } else if (dt_b == DType::BF16) {
+                    for (int32_t n = 0; n < ps.N; ++n) {
+                        const uint16_t* srow = src_b_u16 + static_cast<size_t>(n) * ri_sz;
+                        uint16_t* drow = dst_b + static_cast<size_t>(n) * r_tot + static_cast<size_t>(r_off);
+                        for (size_t r = 0; r < ri_sz; ++r) {
+                            drow[r] = f32_to_bf16_u16_rne(bf16_u16_to_f32(srow[r]) * scale_i);
+                        }
+                    }
+                } else {
+                    for (int32_t n = 0; n < ps.N; ++n) {
+                        const uint16_t* srow = src_b_u16 + static_cast<size_t>(n) * ri_sz;
+                        uint16_t* drow = dst_b + static_cast<size_t>(n) * r_tot + static_cast<size_t>(r_off);
+                        for (size_t r = 0; r < ri_sz; ++r) {
+                            drow[r] = f32_to_bf16_u16_rne(f16_u16_to_f32(srow[r]) * scale_i);
+                        }
+                    }
+                }
+                r_off += ri;
+            }
+        }
         if (hipMemcpyAsync(d_lora_slots[slot], h_pinned_slots[slot], ps.packet_bytes,
                            hipMemcpyHostToDevice, dma_stream) != hipSuccess) {
             return false;
@@ -615,11 +743,14 @@ bool fold_opened_loras_targets_inplace(
 
             const auto* d_lora_a = reinterpret_cast<const __hip_bfloat16*>(d_lora_slots[cur_slot]);
             const auto* d_lora_b = reinterpret_cast<const __hip_bfloat16*>(d_lora_slots[cur_slot] + ps.b_off);
-            const float scale_factor = (ps.match.alpha / static_cast<float>(ps.match.rank)) * ps.strength;
+            const float scale_factor = ps.merged
+                ? 1.0f
+                : ((raw_steps[ps.first_raw].match.alpha / static_cast<float>(ps.total_rank)) *
+                   raw_steps[ps.first_raw].strength);
 
             if (!blas.gemm_bf16_to_f32(
                     d_lora_b, d_lora_a, /*b_transposed=*/false,
-                    d_w_f32, t.N, t.K, ps.match.rank,
+                    d_w_f32, t.N, t.K, ps.total_rank,
                     scale_factor, /*beta=*/1.0f, compute_stream, err)) {
                 cleanup();
                 return false;
@@ -1514,6 +1645,10 @@ bool H3LoRAFolder::build_block_bypass_tables_compat(
             d_a, d_b, d_sc, s.N, s.K, s.total_rank,
             d_a_rot, d_a_sc, d_b_pad, r_pad
         };
+        if (s.slot == 2 && s.N == 2 * ffn && ffn > 0 && d_b_pad != nullptr) {
+            view.b_gate_pad_bf16 = d_b_pad;
+            view.b_up_pad_bf16   = d_b_pad + static_cast<int64_t>(ffn) * static_cast<int64_t>(r_pad);
+        }
         auto& blk = out_blocks[static_cast<size_t>(s.layer)];
         if (s.slot == 0) blk.qkv = view;
         else if (s.slot == 1) blk.out = view;

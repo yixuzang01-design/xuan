@@ -1,4 +1,5 @@
 #include "models/h3/h3_lora_fold.hpp"
+#include "r9700/cache_hints.cuh"
 
 namespace r9700::models::h3 {
 
@@ -208,6 +209,64 @@ __device__ __forceinline__ float sr_uniform_01(uint32_t sr_seed, uint32_t row, u
     return static_cast<float>(x >> 40) * (1.0f / 16777216.0f);
 }
 
+__device__ __forceinline__ int64_t btiled_offset_16(
+    int32_t row,
+    int32_t col,
+    int32_t num_k_tiles,
+    bool preswizzled,
+    bool& swap_halves)
+{
+    const int32_t n_blk = row / kTileN;
+    const int32_t n_in  = row % kTileN;
+    const int32_t k_blk = col / kTileK;
+    const int32_t k_in  = col & 63;
+    const int32_t swz   = preswizzled ? ((row >> 1) & 7) : 0;
+    const int32_t phys_k_in = (((k_in >> 3) ^ swz) & ~1) << 3;
+    swap_halves = preswizzled && ((swz & 1) != 0);
+    return (static_cast<int64_t>(n_blk) * num_k_tiles + k_blk) * (kTileN * kTileK) +
+           n_in * kTileK + phys_k_in;
+}
+
+__device__ __forceinline__ void store_b64_nt(void* ptr, uint64_t val) {
+#if defined(__gfx1201__) && defined(__clang__)
+    __builtin_nontemporal_store(val, reinterpret_cast<uint64_t*>(ptr));
+#else
+    *reinterpret_cast<uint64_t*>(ptr) = val;
+#endif
+}
+
+__device__ __forceinline__ uint64_t quantize_f32x8_to_i8x8(
+    const float* __restrict__ row_f32,
+    int32_t row,
+    int32_t col,
+    int32_t K,
+    float row_scale,
+    uint32_t sr_seed)
+{
+    if (col + 8 > K) {
+        return 0ull;
+    }
+    const float4 v0 = *reinterpret_cast<const float4*>(row_f32 + col);
+    const float4 v1 = *reinterpret_cast<const float4*>(row_f32 + col + 4);
+    const float vals[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    I8x8 qpack{};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float y = vals[i] / row_scale;
+        float q;
+        if (sr_seed != 0u) {
+            const float lo = floorf(y);
+            const float u = sr_uniform_01(sr_seed, static_cast<uint32_t>(row), static_cast<uint32_t>(col + i));
+            q = lo + (u < (y - lo) ? 1.0f : 0.0f);
+        } else {
+            q = rintf(y);
+        }
+        q = fminf(fmaxf(q, -128.0f), 127.0f);
+        qpack.v[i] = static_cast<int8_t>(static_cast<int32_t>(q));
+    }
+    return __builtin_bit_cast(uint64_t, qpack);
+}
+
 // 1 CTA (256 threads = 8 Wave32s) per output row `row` in [0, N_pad).
 // Pass 1: Forward Regular Hadamard (G=256/64) on w_f32[row, :], write rotated FP32 to w_f32[row, :] (L2/MALL),
 //         reduce exact per-row absmax -> new_scale = max(absmax / 127.0f, 1e-30f).
@@ -236,9 +295,11 @@ void convrot_requant_pack_btiled_kernel(
 
     // Zero-fill padding rows in B-tiled buffer if N is not a multiple of kTileN (128)
     if (row >= N) {
-        I8x8 z{};
-        for (int32_t col = tid * 8; col < K_pad; col += 2048) {
-            *reinterpret_cast<I8x8*>(out_btiled_i8 + btiled_offset(row, col, num_k_tiles, dst_preswizzled)) = z;
+        const r9700::cache::u32x4 z16{0u, 0u, 0u, 0u};
+        for (int32_t col = tid * 16; col < K_pad; col += 4096) {
+            bool swap_halves = false;
+            const int64_t off16 = btiled_offset_16(row, col, num_k_tiles, dst_preswizzled, swap_halves);
+            r9700::cache::store_b128_nt(out_btiled_i8 + off16, z16);
         }
         return;
     }
@@ -276,31 +337,29 @@ void convrot_requant_pack_btiled_kernel(
         out_scale_f32[row] = row_scale;
     }
 
-    for (int32_t col = tid * 8; col < K_pad; col += 2048) {
-        I8x8 qpack{};
-        if (col + 8 <= K) {
-            const float4 v0 = *reinterpret_cast<const float4*>(row_f32 + col);
-            const float4 v1 = *reinterpret_cast<const float4*>(row_f32 + col + 4);
-            const float vals[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const float y = vals[i] / row_scale;
-                float q;
-                if (sr_seed != 0u) {
-                    const float lo = floorf(y);
-                    const float u = sr_uniform_01(sr_seed, static_cast<uint32_t>(row), static_cast<uint32_t>(col + i));
-                    q = lo + (u < (y - lo) ? 1.0f : 0.0f);
-                } else {
-                    q = rintf(y);
-                }
-                q = fminf(fmaxf(q, -128.0f), 127.0f);
-                qpack.v[i] = static_cast<int8_t>(static_cast<int32_t>(q));
+    for (int32_t col = tid * 16; col < K_pad; col += 4096) {
+        const uint64_t qlo = quantize_f32x8_to_i8x8(row_f32, row, col, K, row_scale, sr_seed);
+        const uint64_t qhi = quantize_f32x8_to_i8x8(row_f32, row, col + 8, K, row_scale, sr_seed);
+        if (out_rowmajor_i8_opt != nullptr) {
+            const int64_t row_base = static_cast<int64_t>(row) * K;
+            if (col + 8 <= K) {
+                store_b64_nt(out_rowmajor_i8_opt + row_base + col, qlo);
             }
-            if (out_rowmajor_i8_opt != nullptr) {
-                *reinterpret_cast<I8x8*>(out_rowmajor_i8_opt + static_cast<int64_t>(row) * K + col) = qpack;
+            if (col + 16 <= K) {
+                store_b64_nt(out_rowmajor_i8_opt + row_base + col + 8, qhi);
             }
         }
-        *reinterpret_cast<I8x8*>(out_btiled_i8 + btiled_offset(row, col, num_k_tiles, dst_preswizzled)) = qpack;
+        bool swap_halves = false;
+        const int64_t off16 = btiled_offset_16(row, col, num_k_tiles, dst_preswizzled, swap_halves);
+        const uint64_t w0 = swap_halves ? qhi : qlo;
+        const uint64_t w1 = swap_halves ? qlo : qhi;
+        const r9700::cache::u32x4 pack16{
+            static_cast<uint32_t>(w0),
+            static_cast<uint32_t>(w0 >> 32),
+            static_cast<uint32_t>(w1),
+            static_cast<uint32_t>(w1 >> 32)
+        };
+        r9700::cache::store_b128_nt(out_btiled_i8 + off16, pack16);
     }
 }
 

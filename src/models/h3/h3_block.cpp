@@ -541,6 +541,20 @@ bool copy_entry_to_arena(
     return true;
 }
 
+template <typename T>
+void interleave_1d_gate_up_64_host(const T* src, T* dst, int32_t N) {
+    const int32_t F = N >> 1;
+    const int32_t G = F >> 6;
+    for (int32_t g = 0; g < G; ++g) {
+        std::memcpy(dst + static_cast<size_t>(2 * g) * 64,
+                    src + static_cast<size_t>(g) * 64,
+                    64 * sizeof(T));
+        std::memcpy(dst + static_cast<size_t>(2 * g + 1) * 64,
+                    src + static_cast<size_t>(G + g) * 64,
+                    64 * sizeof(T));
+    }
+}
+
 bool load_tiled_i8_linear(
     const SafetensorsMmap& st,
     const std::string& w_key,
@@ -555,7 +569,9 @@ bool load_tiled_i8_linear(
     hipStream_t stream,
     bool preswizzle,
     QuantWeightView& out_view,
-    std::string* err)
+    std::string* err,
+    bool interleave_gate_up = false,
+    bool* out_interleaved = nullptr)
 {
     if (!st.has(w_key) || !st.has(s_key)) {
         if (err) *err = "Missing linear weight/scale key: " + w_key;
@@ -568,57 +584,167 @@ bool load_tiled_i8_linear(
     }
     const int32_t N = static_cast<int32_t>(ew.shape[0]);
     const int32_t K = static_cast<int32_t>(ew.shape[1]);
+    const auto& es = st.at(s_key);
+    const bool has_bias = (!b_key.empty() && st.has(b_key));
+    const SafetensorEntry* eb = has_bias ? &st.at(b_key) : nullptr;
+    const bool do_interleave =
+        interleave_gate_up &&
+        ((N & 255) == 0) && ((K & 63) == 0) &&
+        (es.nbytes() == static_cast<size_t>(N) * sizeof(float)) &&
+        (!has_bias || eb->nbytes() == static_cast<size_t>(N) * sizeof(__hip_bfloat16));
 
+    // Keep exact weight_arena allocation order (d_tiled -> d_scale -> d_bias) deterministic!
     const size_t tiled_bytes = kernels::tiled_weight_i8_bytes(N, K);
     auto* d_tiled = static_cast<int8_t*>(weight_arena.alloc(tiled_bytes, 256));
     if (!d_tiled) {
         if (err) *err = "Weight StaticArena OOM for tiled weight: " + w_key;
         return false;
     }
-
-    if (streamer != nullptr) {
-        WeightStreamItem item{};
-        item.src_host = ew.host_ptr;
-        item.dst_dev = d_tiled;
-        item.nbytes = ew.nbytes();
-        item.repack_i8_btiled = true;
-        item.N = N;
-        item.K = K;
-        item.repack_preswizzle = preswizzle;
-        if (!streamer->enqueue(item, err)) {
-            return false;
-        }
-    } else {
-        const size_t saved_scratch = scratch_arena.mark();
-        auto* d_raw = static_cast<int8_t*>(scratch_arena.alloc(ew.nbytes(), 256));
-        if (!d_raw) {
-            if (err) *err = "Scratch StaticArena OOM staging raw weight: " + w_key;
-            return false;
-        }
-        if (!h2d_stage || !h2d_stage->h2d(d_raw, ew.host_ptr, ew.nbytes(), stream)) {
-            if (err) *err = "Pinned H2D failed for raw weight: " + w_key;
-            return false;
-        }
-        kernels::launch_repack_weight_i8_tiled(d_raw, d_tiled, N, K, stream, preswizzle);
-        if (hipStreamSynchronize(stream) != hipSuccess) {
-            if (err) *err = "hipStreamSynchronize failed repacking " + w_key;
-            return false;
-        }
-        scratch_arena.reset(saved_scratch);
-    }
-
-    void* d_scale = nullptr;
-    if (!copy_entry_to_arena(st, s_key, weight_arena, h2d_stage, streamer, &d_scale, stream, err)) {
+    void* d_scale = weight_arena.alloc(es.nbytes(), 256);
+    if (!d_scale) {
+        if (err) *err = "StaticArena OOM allocating " + s_key;
         return false;
     }
-
     void* d_bias = nullptr;
-    if (!b_key.empty() && st.has(b_key)) {
-        if (!copy_entry_to_arena(st, b_key, weight_arena, h2d_stage, streamer, &d_bias, stream, err)) {
+    if (has_bias) {
+        d_bias = weight_arena.alloc(eb->nbytes(), 256);
+        if (!d_bias) {
+            if (err) *err = "StaticArena OOM allocating " + b_key;
             return false;
         }
     }
 
+    if (do_interleave) {
+        // Permute tiny 1D scale/bias [Gate_F, Up_F] -> [Gate_64, Up_64] on host so fc1 loads
+        // flush-free via PipelinedWeightStreamer without any synchronous flush() stall.
+        std::vector<float> h_scale_il(static_cast<size_t>(N));
+        interleave_1d_gate_up_64_host(
+            static_cast<const float*>(es.host_ptr), h_scale_il.data(), N);
+        std::vector<uint16_t> h_bias_il;
+        if (has_bias) {
+            h_bias_il.resize(static_cast<size_t>(N));
+            interleave_1d_gate_up_64_host(
+                static_cast<const uint16_t*>(eb->host_ptr), h_bias_il.data(), N);
+        }
+
+        if (streamer != nullptr) {
+            // Enqueue scale/bias BEFORE repack_i8_btiled weight item: PipelinedWeightStreamer::enqueue
+            // flushes raw_batch synchronously into pinned memory at the start of the repack item,
+            // ensuring h_scale_il/h_bias_il are fully consumed before returning.
+            WeightStreamItem s_item{};
+            s_item.src_host = h_scale_il.data();
+            s_item.dst_dev = d_scale;
+            s_item.nbytes = es.nbytes();
+            s_item.repack_i8_btiled = false;
+            if (!streamer->enqueue(s_item, err)) return false;
+
+            if (has_bias) {
+                WeightStreamItem b_item{};
+                b_item.src_host = h_bias_il.data();
+                b_item.dst_dev = d_bias;
+                b_item.nbytes = eb->nbytes();
+                b_item.repack_i8_btiled = false;
+                if (!streamer->enqueue(b_item, err)) return false;
+            }
+
+            WeightStreamItem w_item{};
+            w_item.src_host = ew.host_ptr;
+            w_item.dst_dev = d_tiled;
+            w_item.nbytes = ew.nbytes();
+            w_item.repack_i8_btiled = true;
+            w_item.N = N;
+            w_item.K = K;
+            w_item.repack_preswizzle = preswizzle;
+            w_item.repack_interleaved_gate_up = true;
+            if (!streamer->enqueue(w_item, err)) return false;
+        } else {
+            const size_t saved_scratch = scratch_arena.mark();
+            auto* d_raw = static_cast<int8_t*>(scratch_arena.alloc(ew.nbytes(), 256));
+            if (!d_raw) {
+                if (err) *err = "Scratch StaticArena OOM staging raw weight: " + w_key;
+                return false;
+            }
+            if (!h2d_stage || !h2d_stage->h2d(d_raw, ew.host_ptr, ew.nbytes(), stream)) {
+                if (err) *err = "Pinned H2D failed for raw weight: " + w_key;
+                return false;
+            }
+            kernels::launch_repack_weight_i8_paired_interleaved(d_raw, d_tiled, N, K, stream, preswizzle);
+            if (hipStreamSynchronize(stream) != hipSuccess) {
+                if (err) *err = "hipStreamSynchronize failed repacking interleaved " + w_key;
+                return false;
+            }
+            scratch_arena.reset(saved_scratch);
+            if (!h2d_stage->h2d(d_scale, h_scale_il.data(), es.nbytes(), stream)) {
+                if (err) *err = "Pinned H2D copy failed for " + s_key;
+                return false;
+            }
+            if (has_bias && !h2d_stage->h2d(d_bias, h_bias_il.data(), eb->nbytes(), stream)) {
+                if (err) *err = "Pinned H2D copy failed for " + b_key;
+                return false;
+            }
+        }
+    } else {
+        if (streamer != nullptr) {
+            WeightStreamItem item{};
+            item.src_host = ew.host_ptr;
+            item.dst_dev = d_tiled;
+            item.nbytes = ew.nbytes();
+            item.repack_i8_btiled = true;
+            item.N = N;
+            item.K = K;
+            item.repack_preswizzle = preswizzle;
+            if (!streamer->enqueue(item, err)) {
+                return false;
+            }
+            WeightStreamItem s_item{};
+            s_item.src_host = es.host_ptr;
+            s_item.dst_dev = d_scale;
+            s_item.nbytes = es.nbytes();
+            s_item.repack_i8_btiled = false;
+            if (!streamer->enqueue(s_item, err)) {
+                return false;
+            }
+            if (has_bias) {
+                WeightStreamItem b_item{};
+                b_item.src_host = eb->host_ptr;
+                b_item.dst_dev = d_bias;
+                b_item.nbytes = eb->nbytes();
+                b_item.repack_i8_btiled = false;
+                if (!streamer->enqueue(b_item, err)) {
+                    return false;
+                }
+            }
+        } else {
+            const size_t saved_scratch = scratch_arena.mark();
+            auto* d_raw = static_cast<int8_t*>(scratch_arena.alloc(ew.nbytes(), 256));
+            if (!d_raw) {
+                if (err) *err = "Scratch StaticArena OOM staging raw weight: " + w_key;
+                return false;
+            }
+            if (!h2d_stage || !h2d_stage->h2d(d_raw, ew.host_ptr, ew.nbytes(), stream)) {
+                if (err) *err = "Pinned H2D failed for raw weight: " + w_key;
+                return false;
+            }
+            kernels::launch_repack_weight_i8_tiled(d_raw, d_tiled, N, K, stream, preswizzle);
+            if (hipStreamSynchronize(stream) != hipSuccess) {
+                if (err) *err = "hipStreamSynchronize failed repacking " + w_key;
+                return false;
+            }
+            scratch_arena.reset(saved_scratch);
+            if (!h2d_stage->h2d(d_scale, es.host_ptr, es.nbytes(), stream)) {
+                if (err) *err = "Pinned H2D copy failed for " + s_key;
+                return false;
+            }
+            if (has_bias && !h2d_stage->h2d(d_bias, eb->host_ptr, eb->nbytes(), stream)) {
+                if (err) *err = "Pinned H2D copy failed for " + b_key;
+                return false;
+            }
+        }
+    }
+
+    if (out_interleaved != nullptr) {
+        *out_interleaved = do_interleave;
+    }
     const int16_t group = detect_convrot_group(st, q_key, default_group);
     out_view = QuantWeightView{
         d_tiled,
@@ -665,6 +791,62 @@ inline bool run_gemm_maybe_rot_lora(
         M, /*a_tiled=*/true, compute_stream, fused_res,
         /*a_preswizzled=*/w.weight_preswizzled, out_row_stride_elems);
     return false;
+}
+
+inline bool can_run_paired_fc1_rot_lora(
+    const QuantWeightView& fc1_w,
+    const kernels::LoraBypassView& fc1_lora,
+    const H3BlockWorkspace& ws,
+    int32_t max_chunk_rows)
+{
+    return fc1_lora.paired_rot_i8_active() &&
+           fc1_w.convrot_group == 256 &&
+           ws.lora_tmp_bf16 != nullptr &&
+           static_cast<size_t>(max_chunk_rows) * static_cast<size_t>(fc1_lora.R_pad) <= ws.lora_tmp_elems;
+}
+
+inline void run_paired_swiglu_fc1(
+    const int8_t* mlp_act_q,
+    const QuantWeightView& fc1_w,
+    const kernels::LoraBypassView& fc1_lora,
+    const H3BlockWorkspace& ws,
+    int32_t c_len,
+    int64_t mid_stride,
+    bool fc1_interleaved,
+    bool nt_store_out,
+    bool paired_lora_ok,
+    hipStream_t compute_stream)
+{
+    if (paired_lora_ok) {
+        kernels::launch_lora_stage1_rot_i8(
+            mlp_act_q, ws.act_scale_f32, fc1_lora, ws.lora_tmp_bf16,
+            c_len, /*a_tiled=*/true, compute_stream,
+            /*a_preswizzled=*/fc1_w.weight_preswizzled);
+        const kernels::PairedSwiGluLoraDesc ldesc{
+            ws.lora_tmp_bf16,
+            fc1_lora.b_gate_pad_bf16,
+            fc1_lora.b_up_pad_bf16,
+            fc1_lora.R_pad
+        };
+        kernels::launch_gemm_i8_paired_swiglu_bf16_lora(
+            mlp_act_q, fc1_w, ws.act_scale_f32, ws.fc1_bf16,
+            c_len, /*a_tiled=*/true, compute_stream,
+            /*a_preswizzled=*/fc1_w.weight_preswizzled,
+            /*out_row_stride_elems=*/mid_stride,
+            /*interleaved_gate_up=*/fc1_interleaved,
+            /*d_runtime_m=*/nullptr,
+            /*nt_store_out=*/nt_store_out,
+            &ldesc);
+    } else {
+        kernels::launch_gemm_i8_paired_swiglu_bf16(
+            mlp_act_q, fc1_w, ws.act_scale_f32, ws.fc1_bf16,
+            c_len, /*a_tiled=*/true, compute_stream,
+            /*a_preswizzled=*/fc1_w.weight_preswizzled,
+            /*out_row_stride_elems=*/mid_stride,
+            /*interleaved_gate_up=*/fc1_interleaved,
+            /*d_runtime_m=*/nullptr,
+            /*nt_store_out=*/nt_store_out);
+    }
 }
 
 } // namespace
@@ -744,6 +926,7 @@ bool H3DiTBlock::load_weights(
     PinnedStagingBuffer* stage_ptr = nullptr;
     if (streamer != nullptr) {
         streamer->set_repack_fn(&kernels::launch_repack_weight_i8_tiled);
+        streamer->set_repack_interleaved_fn(&kernels::launch_repack_weight_i8_paired_interleaved);
     } else {
         stage_ptr = h2d_stage ? h2d_stage : &local_stage;
         if (!stage_ptr->init()) {
@@ -785,21 +968,10 @@ bool H3DiTBlock::load_weights(
                               weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, qkv_w_, err)) return false;
     if (!load_tiled_i8_linear(st, keys.out_weight, keys.out_scale, keys.out_bias, keys.out_quant, 256,
                               weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, out_w_, err)) return false;
-    if (!load_tiled_i8_linear(st, keys.fc1_weight, keys.fc1_scale, keys.fc1_bias, keys.fc1_quant, 256,
-                              weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, fc1_w_, err)) return false;
     fc1_interleaved_ = false;
-    if (interleave_fc1 && fc1_w_.weight_tiled && (fc1_w_.N & 255) == 0 && (fc1_w_.K & 63) == 0) {
-        // Ensure batched scale/bias H2D copies from streamer are flushed before in-place permutation.
-        if (streamer != nullptr && !streamer->flush(err)) {
-            return false;
-        }
-        // W0-A: Pack fc1_w_ (qdata/scale/bias) into 64-row interleaved [Gate_64, Up_64] layout in-place
-        // on init_stream (eliminates +73.5 MiB Gate/Up cross-page stride in PairedSwiGLU).
-        kernels::launch_interleave_btiled_gate_up_64_inplace(
-            const_cast<int8_t*>(fc1_w_.qdata), fc1_w_.N, fc1_w_.K, /*inverse=*/false, init_stream,
-            const_cast<float*>(fc1_w_.scale), const_cast<__hip_bfloat16*>(fc1_w_.bias));
-        fc1_interleaved_ = true;
-    }
+    if (!load_tiled_i8_linear(st, keys.fc1_weight, keys.fc1_scale, keys.fc1_bias, keys.fc1_quant, 256,
+                              weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, fc1_w_, err,
+                              /*interleave_gate_up=*/interleave_fc1, /*out_interleaved=*/&fc1_interleaved_)) return false;
     if (!load_tiled_i8_linear(st, keys.fc2_weight, keys.fc2_scale, keys.fc2_bias, keys.fc2_quant, 256,
                               weight_arena, scratch_arena, stage_ptr, streamer, init_stream, preswizzle, fc2_w_, err)) return false;
 
@@ -1280,8 +1452,9 @@ bool H3DiTBlock::forward_attn_mlp(
     const int32_t chunk_s = (ws.mlp_chunk_tokens <= 0 || ws.mlp_chunk_tokens >= S_act)
                                 ? S_act
                                 : ws.mlp_chunk_tokens;
+    const bool fc1_paired_lora_ok = can_run_paired_fc1_rot_lora(fc1_w_, fc1_lora_, ws, chunk_s);
     const bool run_paired =
-        !fc1_lora_.active() &&
+        (!fc1_lora_.active() || fc1_paired_lora_ok) &&
         (use_paired_swiglu_ || ws.use_paired_swiglu) &&
         fc1_w_.weight_tiled &&
         (ffn > 0) && ((ffn & 127) == 0) &&
@@ -1308,14 +1481,10 @@ bool H3DiTBlock::forward_attn_mlp(
             /*preswizzle_a=*/fc1_w_.weight_preswizzled);
 
         if (run_paired) {
-            kernels::launch_gemm_i8_paired_swiglu_bf16(
-                mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
-                c_len, /*a_tiled=*/true, compute_stream,
-                /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                /*out_row_stride_elems=*/mid_stride,
-                /*interleaved_gate_up=*/fc1_interleaved_,
-                /*d_runtime_m=*/nullptr,
-                /*nt_store_out=*/(chunk_s >= 16384));
+            run_paired_swiglu_fc1(
+                mlp_act_q, fc1_w_, fc1_lora_, ws, c_len, mid_stride,
+                fc1_interleaved_, /*nt_store_out=*/(chunk_s >= 16384),
+                fc1_paired_lora_ok, compute_stream);
             kernels::launch_convrot_quant_i8(
                 ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
@@ -1464,6 +1633,9 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
     base_opts.ho_head_batch = 1;
 
     // 1. Optional 1.00x Norm1 full cache into ho_norm1_q_i8 (Case 3 243f & <= ~205k tokens)
+    //    When qkv_lora_.rot_i8_active() fits in ws.lora_tmp_bf16 across all S rows, hoist
+    //    Stage-1 lora_tmp_bf16 ONCE for Pass K, Pass V, and Pass Q (zero redundant Stage-1 GEMMs).
+    bool qkv_lora_tmp_valid = false;
     if (cache_norm1_full) {
         kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
             x_inout_bf16, norm1_w_, ws.shift_msa, ws.scale_msa,
@@ -1472,6 +1644,16 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
             S, hidden, qkv_w_.convrot_group, cfg_.norm_eps,
             /*tiled_a=*/true, compute_stream, /*row_offset=*/0,
             /*preswizzle_a=*/qkv_w_.weight_preswizzled);
+        if (qkv_lora_.rot_i8_active() &&
+            qkv_w_.convrot_group == 256 &&
+            ws.lora_tmp_bf16 != nullptr &&
+            static_cast<size_t>(S) * static_cast<size_t>(qkv_lora_.R_pad) <= ws.lora_tmp_elems) {
+            kernels::launch_lora_stage1_rot_i8(
+                ws.ho_norm1_q_i8, ws.ho_norm1_scale_f32, qkv_lora_, ws.lora_tmp_bf16,
+                S, /*a_tiled=*/true, compute_stream,
+                /*a_preswizzled=*/qkv_w_.weight_preswizzled);
+            qkv_lora_tmp_valid = true;
+        }
     }
 
     auto run_proj_slice = [&](const QuantWeightView& w_slice,
@@ -1495,6 +1677,18 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
                 /*preswizzle_a=*/w_slice.weight_preswizzled);
             act_ptr = ws.act_q_i8;
         }
+        if (qkv_lora_tmp_valid) {
+            const kernels::GemmFusedLoraDesc ldesc{
+                ws.lora_tmp_bf16 + static_cast<size_t>(r0) * static_cast<size_t>(l_slice.R_pad),
+                l_slice.b_pad_bf16,
+                l_slice.R_pad
+            };
+            kernels::launch_gemm_i8_bf16_lora(
+                act_ptr, w_slice, sub_ws.act_scale_f32, out_buf,
+                c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                /*a_preswizzled=*/w_slice.weight_preswizzled, 0, &ldesc);
+            return;
+        }
         const bool lora_fused = run_gemm_maybe_rot_lora(
             act_ptr, w_slice, l_slice, sub_ws, out_buf, c_len, compute_stream);
         if (!lora_fused && l_slice.active()) {
@@ -1507,43 +1701,98 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
     };
 
     if (cache_norm1_full) {
-        // 2. Pass K (1.00x w_k): K3 Zero-HM-Staging micro-chunked K GEMM -> direct RMSNorm+RoPE+quant into kv_workspace
-        for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
-            const int32_t r0 = ci * kv_micro;
-            const int32_t c_len = std::min(kv_micro, S - r0);
-            const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
-            const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
-            run_proj_slice(w_k, l_k, r0, c_len, kv_row_buf);
-            kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
-                kv_row_buf, static_cast<int64_t>(inner),
-                k_norm_w_, cos_chunk, sin_chunk,
-                r0, c_len, S,
-                kv_workspace, ws.ho_kv_stats_aux,
-                H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
-                /*write_k_blk_mean=*/use_spark,
-                /*is_first_chunk=*/(ci == 0),
-                compute_stream);
-        }
+        const bool chunk_hoist_kv_lora =
+            !qkv_lora_tmp_valid &&
+            qkv_lora_.rot_i8_active() &&
+            qkv_w_.convrot_group == 256 &&
+            ws.lora_tmp_bf16 != nullptr &&
+            static_cast<size_t>(std::min(kv_micro, S)) * static_cast<size_t>(qkv_lora_.R_pad) <= ws.lora_tmp_elems;
+        if (chunk_hoist_kv_lora) {
+            // Full-S lora_tmp didn't fit (e.g. stacked high-rank LoRA): share one Stage-1 per micro-chunk across K & V.
+            for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+                const int32_t r0 = ci * kv_micro;
+                const int32_t c_len = std::min(kv_micro, S - r0);
+                const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
+                const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
+                const int8_t* act_ptr = ws.ho_norm1_q_i8 + static_cast<size_t>(r0) * static_cast<size_t>(hidden);
+                const float* scale_ptr = ws.ho_norm1_scale_f32 + r0;
+                kernels::launch_lora_stage1_rot_i8(
+                    act_ptr, scale_ptr, qkv_lora_, ws.lora_tmp_bf16,
+                    c_len, /*a_tiled=*/true, compute_stream,
+                    /*a_preswizzled=*/qkv_w_.weight_preswizzled);
+                const kernels::GemmFusedLoraDesc ldesc_k{
+                    ws.lora_tmp_bf16, l_k.b_pad_bf16, l_k.R_pad
+                };
+                kernels::launch_gemm_i8_bf16_lora(
+                    act_ptr, w_k, scale_ptr, kv_row_buf,
+                    c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                    /*a_preswizzled=*/w_k.weight_preswizzled, 0, &ldesc_k);
+                kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                    kv_row_buf, static_cast<int64_t>(inner),
+                    k_norm_w_, cos_chunk, sin_chunk,
+                    r0, c_len, S,
+                    kv_workspace, ws.ho_kv_stats_aux,
+                    H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                    /*write_k_blk_mean=*/use_spark,
+                    /*is_first_chunk=*/(ci == 0),
+                    compute_stream);
+                const kernels::GemmFusedLoraDesc ldesc_v{
+                    ws.lora_tmp_bf16, l_v.b_pad_bf16, l_v.R_pad
+                };
+                kernels::launch_gemm_i8_bf16_lora(
+                    act_ptr, w_v, scale_ptr, kv_row_buf,
+                    c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                    /*a_preswizzled=*/w_v.weight_preswizzled, 0, &ldesc_v);
+                kernels::launch_v_direct_quant_chunk(
+                    kv_row_buf, static_cast<int64_t>(inner),
+                    r0, c_len, S,
+                    kv_workspace, ws.ho_kv_stats_aux,
+                    H, D,
+                    /*write_v_blk_sum=*/use_spark,
+                    /*is_first_chunk=*/(ci == 0),
+                    /*smooth_v=*/base_opts.smooth_v,
+                    compute_stream);
+            }
+        } else {
+            // 2. Pass K (1.00x w_k): K3 Zero-HM-Staging micro-chunked K GEMM -> direct RMSNorm+RoPE+quant into kv_workspace
+            for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+                const int32_t r0 = ci * kv_micro;
+                const int32_t c_len = std::min(kv_micro, S - r0);
+                const float* cos_chunk = cos_f32 + static_cast<int64_t>(r0) * half_rot;
+                const float* sin_chunk = sin_f32 + static_cast<int64_t>(r0) * half_rot;
+                run_proj_slice(w_k, l_k, r0, c_len, kv_row_buf);
+                kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                    kv_row_buf, static_cast<int64_t>(inner),
+                    k_norm_w_, cos_chunk, sin_chunk,
+                    r0, c_len, S,
+                    kv_workspace, ws.ho_kv_stats_aux,
+                    H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                    /*write_k_blk_mean=*/use_spark,
+                    /*is_first_chunk=*/(ci == 0),
+                    compute_stream);
+            }
 
-        // 3. Pass V (1.00x w_v): K3 Zero-HM-Staging micro-chunked V GEMM -> direct quant into kv_workspace
-        //    (k_blk_mean & v_blk_sum live in slab1 ho_kv_stats_aux)
-        for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
-            const int32_t r0 = ci * kv_micro;
-            const int32_t c_len = std::min(kv_micro, S - r0);
-            run_proj_slice(w_v, l_v, r0, c_len, kv_row_buf);
-            kernels::launch_v_direct_quant_chunk(
-                kv_row_buf, static_cast<int64_t>(inner),
-                r0, c_len, S,
-                kv_workspace, ws.ho_kv_stats_aux,
-                H, D,
-                /*write_v_blk_sum=*/use_spark,
-                /*is_first_chunk=*/(ci == 0),
-                /*smooth_v=*/base_opts.smooth_v,
-                compute_stream);
+            // 3. Pass V (1.00x w_v): K3 Zero-HM-Staging micro-chunked V GEMM -> direct quant into kv_workspace
+            //    (k_blk_mean & v_blk_sum live in slab1 ho_kv_stats_aux)
+            for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
+                const int32_t r0 = ci * kv_micro;
+                const int32_t c_len = std::min(kv_micro, S - r0);
+                run_proj_slice(w_v, l_v, r0, c_len, kv_row_buf);
+                kernels::launch_v_direct_quant_chunk(
+                    kv_row_buf, static_cast<int64_t>(inner),
+                    r0, c_len, S,
+                    kv_workspace, ws.ho_kv_stats_aux,
+                    H, D,
+                    /*write_v_blk_sum=*/use_spark,
+                    /*is_first_chunk=*/(ci == 0),
+                    /*smooth_v=*/base_opts.smooth_v,
+                    compute_stream);
+            }
         }
     } else {
         // 2+3. Merged Pass K+V when !cache_norm1_full: run Norm1+ConvRot ONCE per micro-chunk
         //      into ws.act_q_i8 and reuse across both w_k and w_v (1.00x Norm1+ConvRot for K+V).
+        //      Also hoist qkv_lora_ Stage-1 ONCE per micro-chunk across both K and V.
         for (int32_t ci = 0; ci < n_kv_chunks; ++ci) {
             const int32_t r0 = ci * kv_micro;
             const int32_t c_len = std::min(kv_micro, S - r0);
@@ -1558,44 +1807,81 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
                 c_len, hidden, w_k.convrot_group, cfg_.norm_eps,
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/w_k.weight_preswizzled);
-            const bool lk_fused = run_gemm_maybe_rot_lora(
-                ws.act_q_i8, w_k, l_k, ws, kv_row_buf, c_len, compute_stream);
-            if (!lk_fused && l_k.active()) {
-                kernels::launch_lora_bypass_rmsnorm_mod_bf16(
-                    x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
-                    segments_dev, n_segments, l_k,
-                    ws.act_scale_f32, ws.lora_tmp_bf16, kv_row_buf,
-                    c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0);
-            }
-            kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
-                kv_row_buf, static_cast<int64_t>(inner),
-                k_norm_w_, cos_chunk, sin_chunk,
-                r0, c_len, S,
-                kv_workspace, ws.ho_kv_stats_aux,
-                H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
-                /*write_k_blk_mean=*/use_spark,
-                /*is_first_chunk=*/(ci == 0),
-                compute_stream);
+            const bool kv_shared_rot_lora =
+                qkv_lora_.rot_i8_active() &&
+                w_k.convrot_group == 256 &&
+                w_v.convrot_group == 256 &&
+                w_v.weight_preswizzled == w_k.weight_preswizzled &&
+                ws.lora_tmp_bf16 != nullptr &&
+                static_cast<size_t>(c_len) * static_cast<size_t>(qkv_lora_.R_pad) <= ws.lora_tmp_elems;
+            if (kv_shared_rot_lora) {
+                kernels::launch_lora_stage1_rot_i8(
+                    ws.act_q_i8, ws.act_scale_f32, qkv_lora_, ws.lora_tmp_bf16,
+                    c_len, /*a_tiled=*/true, compute_stream,
+                    /*a_preswizzled=*/w_k.weight_preswizzled);
+                const kernels::GemmFusedLoraDesc ldesc_k{
+                    ws.lora_tmp_bf16, l_k.b_pad_bf16, l_k.R_pad
+                };
+                kernels::launch_gemm_i8_bf16_lora(
+                    ws.act_q_i8, w_k, ws.act_scale_f32, kv_row_buf,
+                    c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                    /*a_preswizzled=*/w_k.weight_preswizzled, 0, &ldesc_k);
+                kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                    kv_row_buf, static_cast<int64_t>(inner),
+                    k_norm_w_, cos_chunk, sin_chunk,
+                    r0, c_len, S,
+                    kv_workspace, ws.ho_kv_stats_aux,
+                    H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                    /*write_k_blk_mean=*/use_spark,
+                    /*is_first_chunk=*/(ci == 0),
+                    compute_stream);
+                const kernels::GemmFusedLoraDesc ldesc_v{
+                    ws.lora_tmp_bf16, l_v.b_pad_bf16, l_v.R_pad
+                };
+                kernels::launch_gemm_i8_bf16_lora(
+                    ws.act_q_i8, w_v, ws.act_scale_f32, kv_row_buf,
+                    c_len, /*a_tiled=*/true, compute_stream, nullptr,
+                    /*a_preswizzled=*/w_v.weight_preswizzled, 0, &ldesc_v);
+            } else {
+                const bool lk_fused = run_gemm_maybe_rot_lora(
+                    ws.act_q_i8, w_k, l_k, ws, kv_row_buf, c_len, compute_stream);
+                if (!lk_fused && l_k.active()) {
+                    kernels::launch_lora_bypass_rmsnorm_mod_bf16(
+                        x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                        segments_dev, n_segments, l_k,
+                        ws.act_scale_f32, ws.lora_tmp_bf16, kv_row_buf,
+                        c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0);
+                }
+                kernels::launch_k_rmsnorm_rope_direct_quant_chunk(
+                    kv_row_buf, static_cast<int64_t>(inner),
+                    k_norm_w_, cos_chunk, sin_chunk,
+                    r0, c_len, S,
+                    kv_workspace, ws.ho_kv_stats_aux,
+                    H, D, cfg_.rot_dim, cfg_.qk_norm_eps,
+                    /*write_k_blk_mean=*/use_spark,
+                    /*is_first_chunk=*/(ci == 0),
+                    compute_stream);
 
-            if ((!lk_fused && l_k.active()) ||
-                w_v.convrot_group != w_k.convrot_group ||
-                w_v.weight_preswizzled != w_k.weight_preswizzled) {
-                kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
-                    x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
-                    segments_dev, n_segments,
-                    ws.act_q_i8, ws.act_scale_f32,
-                    c_len, hidden, w_v.convrot_group, cfg_.norm_eps,
-                    /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
-                    /*preswizzle_a=*/w_v.weight_preswizzled);
-            }
-            const bool lv_fused = run_gemm_maybe_rot_lora(
-                ws.act_q_i8, w_v, l_v, ws, kv_row_buf, c_len, compute_stream);
-            if (!lv_fused && l_v.active()) {
-                kernels::launch_lora_bypass_rmsnorm_mod_bf16(
-                    x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
-                    segments_dev, n_segments, l_v,
-                    ws.act_scale_f32, ws.lora_tmp_bf16, kv_row_buf,
-                    c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0);
+                if ((!lk_fused && l_k.active()) ||
+                    w_v.convrot_group != w_k.convrot_group ||
+                    w_v.weight_preswizzled != w_k.weight_preswizzled) {
+                    kernels::launch_fused_rmsnorm_mod_convrot_quant_i8(
+                        x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                        segments_dev, n_segments,
+                        ws.act_q_i8, ws.act_scale_f32,
+                        c_len, hidden, w_v.convrot_group, cfg_.norm_eps,
+                        /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
+                        /*preswizzle_a=*/w_v.weight_preswizzled);
+                }
+                const bool lv_fused = run_gemm_maybe_rot_lora(
+                    ws.act_q_i8, w_v, l_v, ws, kv_row_buf, c_len, compute_stream);
+                if (!lv_fused && l_v.active()) {
+                    kernels::launch_lora_bypass_rmsnorm_mod_bf16(
+                        x_chunk, norm1_w_, ws.shift_msa, ws.scale_msa,
+                        segments_dev, n_segments, l_v,
+                        ws.act_scale_f32, ws.lora_tmp_bf16, kv_row_buf,
+                        c_len, cfg_.norm_eps, compute_stream, /*row_offset=*/r0);
+                }
             }
             kernels::launch_v_direct_quant_chunk(
                 kv_row_buf, static_cast<int64_t>(inner),
@@ -1636,7 +1922,7 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
         int32_t q_gemm_step = cache_norm1_full
                                   ? q_len
                                   : std::max<int32_t>(kv_micro, ws.attn_chunk_tokens > 0 ? (ws.attn_chunk_tokens & ~127) : kv_micro);
-        if (l_q.active() && lora_max_rows > 0 && q_gemm_step > lora_max_rows) {
+        if (!qkv_lora_tmp_valid && l_q.active() && lora_max_rows > 0 && q_gemm_step > lora_max_rows) {
             q_gemm_step = lora_max_rows;
         }
         for (int32_t off = 0; off < q_len; off += q_gemm_step) {
@@ -1728,6 +2014,10 @@ bool H3DiTBlock::forward_body_chunked_head_outer(
                     ao_ptr, out_lora_,
                     ws.lora_tmp_bf16, nullptr,
                     c_len, compute_stream, 0, 0, &out_res);
+            }
+            if (out_lora_.active()) {
+                // out_lora_ overwrote ws.lora_tmp_bf16; subsequent Q super-chunks must not reuse hoisted QKV tmp.
+                qkv_lora_tmp_valid = false;
             }
         }
     }
@@ -2220,8 +2510,9 @@ bool H3DiTBlock::forward_body_chunked(
     const int32_t chunk_s = (ws.mlp_chunk_tokens <= 0 || ws.mlp_chunk_tokens >= S_act)
                                 ? S_act
                                 : ws.mlp_chunk_tokens;
+    const bool fc1_paired_lora_ok = can_run_paired_fc1_rot_lora(fc1_w_, fc1_lora_, ws, chunk_s);
     const bool run_paired =
-        !fc1_lora_.active() &&
+        (!fc1_lora_.active() || fc1_paired_lora_ok) &&
         (use_paired_swiglu_ || ws.use_paired_swiglu) &&
         fc1_w_.weight_tiled &&
         (ffn > 0) && ((ffn & 127) == 0) &&
@@ -2248,14 +2539,10 @@ bool H3DiTBlock::forward_body_chunked(
             /*preswizzle_a=*/fc1_w_.weight_preswizzled);
 
         if (run_paired) {
-            kernels::launch_gemm_i8_paired_swiglu_bf16(
-                mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
-                c_len, /*a_tiled=*/true, compute_stream,
-                /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                /*out_row_stride_elems=*/mid_stride,
-                /*interleaved_gate_up=*/fc1_interleaved_,
-                /*d_runtime_m=*/nullptr,
-                /*nt_store_out=*/(chunk_s >= 16384));
+            run_paired_swiglu_fc1(
+                mlp_act_q, fc1_w_, fc1_lora_, ws, c_len, mid_stride,
+                fc1_interleaved_, /*nt_store_out=*/(chunk_s >= 16384),
+                fc1_paired_lora_ok, compute_stream);
             kernels::launch_convrot_quant_i8(
                 ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                 c_len, ffn, fc2_w_.convrot_group,
@@ -2468,8 +2755,9 @@ bool H3DiTBlock::forward_body(
         const int32_t chunk_s = (ws.mlp_chunk_tokens <= 0 || ws.mlp_chunk_tokens >= S_act)
                                     ? S_act
                                     : ws.mlp_chunk_tokens;
+        const bool fc1_paired_lora_ok = can_run_paired_fc1_rot_lora(fc1_w_, fc1_lora_, ws, chunk_s);
         const bool run_paired =
-            !fc1_lora_.active() &&
+            (!fc1_lora_.active() || fc1_paired_lora_ok) &&
             (use_paired_swiglu_ || ws.use_paired_swiglu) &&
             fc1_w_.weight_tiled &&
             (ffn > 0) && ((ffn & 127) == 0) &&
@@ -2493,14 +2781,10 @@ bool H3DiTBlock::forward_body(
                 /*tiled_a=*/true, compute_stream, /*row_offset=*/r0,
                 /*preswizzle_a=*/fc1_w_.weight_preswizzled);
             if (run_paired) {
-                kernels::launch_gemm_i8_paired_swiglu_bf16(
-                    mlp_act_q, fc1_w_, ws.act_scale_f32, ws.fc1_bf16,
-                    c_len, /*a_tiled=*/true, compute_stream,
-                    /*a_preswizzled=*/fc1_w_.weight_preswizzled,
-                    /*out_row_stride_elems=*/mid_stride,
-                    /*interleaved_gate_up=*/fc1_interleaved_,
-                    /*d_runtime_m=*/nullptr,
-                    /*nt_store_out=*/(chunk_s >= 16384));
+                run_paired_swiglu_fc1(
+                    mlp_act_q, fc1_w_, fc1_lora_, ws, c_len, mid_stride,
+                    fc1_interleaved_, /*nt_store_out=*/(chunk_s >= 16384),
+                    fc1_paired_lora_ok, compute_stream);
                 kernels::launch_convrot_quant_i8(
                     ws.fc1_bf16, mlp_act_q, ws.act_scale_f32,
                     c_len, ffn, fc2_w_.convrot_group,
