@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/lora_bypass.hpp"
 #include "r9700/paths.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/arena.hpp"
@@ -678,6 +679,153 @@ int main() {
                             fc1_ilv_view, true, true, 14464, true);
         check_paired_swiglu("paired_swiglu_ilv (M=1024)", aq1024, as1024, 1024,
                             fc1_ilv_view, true, true, 14464, true);
+
+        // PairedSwiGLU + Retired-LDS Multi-LoRA Stage 2 parity + latency check
+        {
+            const int32_t F = w_fc1.view_raw.N >> 1;
+            const int32_t K = w_fc1.view_raw.K;
+            constexpr int32_t R_pad = 32;
+            auto check_paired_swiglu_lora = [&](const char* name,
+                                                const int8_t* h_aq,
+                                                const float* h_as,
+                                                int32_t M,
+                                                const r9700::QuantWeightView& wv,
+                                                int64_t out_stride,
+                                                bool interleaved,
+                                                bool nt_store,
+                                                bool bench_latency) {
+                const int64_t ldc = (out_stride > 0) ? out_stride : static_cast<int64_t>(F);
+                std::vector<int8_t> h_tiled;
+                cpu_pack_tiled_a(h_aq, M, K, h_tiled, true);
+                int8_t* d_a = nullptr;
+                float* d_as = nullptr;
+                __hip_bfloat16* d_tmp = nullptr;
+                __hip_bfloat16* d_b = nullptr;
+                __hip_bfloat16* d_fc1_ref = nullptr;
+                __hip_bfloat16* d_mid = nullptr;
+                HIP_CHECK(hipMalloc(&d_a, h_tiled.size()));
+                HIP_CHECK(hipMemcpy(d_a, h_tiled.data(), h_tiled.size(), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMalloc(&d_as, static_cast<size_t>(M) * sizeof(float)));
+                HIP_CHECK(hipMemcpy(d_as, h_as, static_cast<size_t>(M) * sizeof(float), hipMemcpyHostToDevice));
+
+                std::vector<__hip_bfloat16> h_tmp(static_cast<size_t>(M) * R_pad);
+                std::vector<__hip_bfloat16> h_b(static_cast<size_t>(2 * F) * R_pad);
+                for (size_t i = 0; i < h_tmp.size(); ++i) {
+                    float v = 0.25f * std::sin(static_cast<float>((i * 17u + 3u) % 997u) * 0.13f);
+                    h_tmp[i] = __float2bfloat16(v);
+                }
+                for (size_t i = 0; i < h_b.size(); ++i) {
+                    float v = 0.20f * std::cos(static_cast<float>((i * 31u + 7u) % 1009u) * 0.17f);
+                    h_b[i] = __float2bfloat16(v);
+                }
+                HIP_CHECK(hipMalloc(&d_tmp, h_tmp.size() * sizeof(__hip_bfloat16)));
+                HIP_CHECK(hipMemcpy(d_tmp, h_tmp.data(), h_tmp.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMalloc(&d_b, h_b.size() * sizeof(__hip_bfloat16)));
+                HIP_CHECK(hipMemcpy(d_b, h_b.data(), h_b.size() * sizeof(__hip_bfloat16), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMalloc(&d_fc1_ref, static_cast<size_t>(M) * (2 * F) * sizeof(__hip_bfloat16)));
+                HIP_CHECK(hipMalloc(&d_mid, static_cast<size_t>(M) * static_cast<size_t>(ldc) * sizeof(__hip_bfloat16)));
+                HIP_CHECK(hipMemset(d_mid, 0, static_cast<size_t>(M) * static_cast<size_t>(ldc) * sizeof(__hip_bfloat16)));
+
+                r9700::kernels::GemmFusedLoraDesc ref_lora{d_tmp, d_b, R_pad};
+                r9700::kernels::PairedSwiGluLoraDesc paired_lora{
+                    d_tmp, d_b, d_b + static_cast<size_t>(F) * R_pad, R_pad};
+
+                r9700::kernels::launch_gemm_i8_bf16_lora(
+                    d_a, w_fc1.view_tiled_preswiz, d_as, d_fc1_ref, M, true, nullptr,
+                    nullptr, true, 0, &ref_lora, nullptr);
+                r9700::kernels::launch_gemm_i8_paired_swiglu_bf16_lora(
+                    d_a, wv, d_as, d_mid, M, true, nullptr,
+                    true, out_stride, interleaved, nullptr, nt_store, &paired_lora);
+                HIP_CHECK(hipDeviceSynchronize());
+
+                std::vector<__hip_bfloat16> h_fc1(static_cast<size_t>(M) * (2 * F));
+                std::vector<__hip_bfloat16> h_mid_strided(static_cast<size_t>(M) * static_cast<size_t>(ldc));
+                HIP_CHECK(hipMemcpy(h_fc1.data(), d_fc1_ref, h_fc1.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(h_mid_strided.data(), d_mid, h_mid_strided.size() * sizeof(__hip_bfloat16), hipMemcpyDeviceToHost));
+
+                double diff_sq = 0.0, pred_sq = 0.0, ref_sq = 0.0, dot = 0.0;
+                size_t nan_cnt = 0;
+                for (int32_t m = 0; m < M; ++m) {
+                    for (int32_t f = 0; f < F; ++f) {
+                        const float g = __bfloat162float(h_fc1[static_cast<size_t>(m) * (2 * F) + f]);
+                        const float u = __bfloat162float(h_fc1[static_cast<size_t>(m) * (2 * F) + F + f]);
+                        const float rf = __bfloat162float(__float2bfloat16((g / (1.0f + std::exp(-g))) * u));
+                        const float pf = __bfloat162float(h_mid_strided[static_cast<size_t>(m) * static_cast<size_t>(ldc) + f]);
+                        if (!std::isfinite(pf) || !std::isfinite(rf)) {
+                            ++nan_cnt;
+                            continue;
+                        }
+                        const double p = static_cast<double>(pf);
+                        const double r = static_cast<double>(rf);
+                        const double d = p - r;
+                        diff_sq += d * d;
+                        pred_sq += p * p;
+                        ref_sq += r * r;
+                        dot += p * r;
+                    }
+                }
+                const double rel_l2 = std::sqrt(diff_sq) / std::max(std::sqrt(ref_sq), 1e-30);
+                const double cos_sim = dot / std::max(std::sqrt(pred_sq * ref_sq), 1e-30);
+                std::printf("[%-30s] vs_GemmLora+SwiGLU: relL2=%.4e cos=%.6f NaN=%zu\n",
+                            name, rel_l2, cos_sim, nan_cnt);
+                if (nan_cnt != 0 || rel_l2 >= 5e-3 || cos_sim <= 0.9999) {
+                    all_pass = false;
+                }
+
+                if (bench_latency) {
+                    hipEvent_t e0, e1;
+                    HIP_CHECK(hipEventCreate(&e0));
+                    HIP_CHECK(hipEventCreate(&e1));
+                    auto time_med = [&](auto&& fn) -> double {
+                        for (int w = 0; w < 3; ++w) fn();
+                        HIP_CHECK(hipDeviceSynchronize());
+                        std::vector<float> ts(11);
+                        for (int i = 0; i < 11; ++i) {
+                            HIP_CHECK(hipEventRecord(e0, nullptr));
+                            fn();
+                            HIP_CHECK(hipEventRecord(e1, nullptr));
+                            HIP_CHECK(hipEventSynchronize(e1));
+                            HIP_CHECK(hipEventElapsedTime(&ts[i], e0, e1));
+                        }
+                        std::sort(ts.begin(), ts.end());
+                        return static_cast<double>(ts[5]);
+                    };
+                    const double ms_nolora = time_med([&]() {
+                        r9700::kernels::launch_gemm_i8_paired_swiglu_bf16(
+                            d_a, wv, d_as, d_mid, M, true, nullptr,
+                            true, out_stride, interleaved, nullptr, nt_store);
+                    });
+                    const double ms_lora = time_med([&]() {
+                        r9700::kernels::launch_gemm_i8_paired_swiglu_bf16_lora(
+                            d_a, wv, d_as, d_mid, M, true, nullptr,
+                            true, out_stride, interleaved, nullptr, nt_store, &paired_lora);
+                    });
+                    const double ms_sep = time_med([&]() {
+                        r9700::kernels::launch_gemm_i8_bf16_lora(
+                            d_a, w_fc1.view_tiled_preswiz, d_as, d_fc1_ref, M, true, nullptr,
+                            nullptr, true, 0, &ref_lora, nullptr);
+                    });
+                    std::printf("[PERF %-25s] PairedNoLoRA=%.3f ms  PairedLoRA(R=%d)=%.3f ms (+%.3f ms)  SepGemmLoRA=%.3f ms\n",
+                                name, ms_nolora, R_pad, ms_lora, ms_lora - ms_nolora, ms_sep);
+                    HIP_CHECK(hipEventDestroy(e0));
+                    HIP_CHECK(hipEventDestroy(e1));
+                }
+
+                HIP_CHECK(hipFree(d_a));
+                HIP_CHECK(hipFree(d_as));
+                HIP_CHECK(hipFree(d_tmp));
+                HIP_CHECK(hipFree(d_b));
+                HIP_CHECK(hipFree(d_fc1_ref));
+                HIP_CHECK(hipFree(d_mid));
+            };
+
+            check_paired_swiglu_lora("paired_lora (M=1024,non-ilv)", aq1024, as1024, 1024,
+                                     w_fc1.view_tiled_preswiz, 14464, false, false, false);
+            check_paired_swiglu_lora("paired_lora (M=1024,ilv,nt)", aq1024, as1024, 1024,
+                                     fc1_ilv_view, 14464, true, true, true);
+            check_paired_swiglu_lora("paired_lora (fb M=4,ilv)", aq64.data(), as64.data(), 4,
+                                     fc1_ilv_view, 14464, true, false, false);
+        }
 
         HIP_CHECK(hipFree(d_fc1_ilv));
         HIP_CHECK(hipFree(d_fc1_scale_ilv));

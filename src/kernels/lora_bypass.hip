@@ -1,4 +1,5 @@
 #include "r9700/lora_bypass.hpp"
+#include "r9700/cache_hints.cuh"
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <algorithm>
@@ -80,10 +81,10 @@ __device__ __forceinline__ void smem_store_i8_tile16(
 // Hadamard-rotated INT8 Stage 1 zero-reread WMMA kernel:
 // Directly consumes act_q_i8 [M_pad, K] + act_scale_f32 [M] from the preceding convrot_quant_i8
 // kernel and computes lora_tmp_bf16[M, R_pad] = (act_q_i8 @ a_rot_i8^T) * act_scale * a_scale.
-// Macro-tile: BM=128, BR=32, BK=64. 8 Wave32s (8 M-waves x 1 R-wave -> 16x32 / wave, 1x2 WMMAs).
-// Direct coalesced b128 (uint4) store to lora_tmp_bf16[gm, r_base + wr*16 + half*8 .. +7] with zero epilogue LDS.
+// Macro-tile: BM=64, BR=32, BK=64 (6 KiB LDS -> 8 CTAs/WGP = 16 waves/SIMD32 full occupancy).
+// 8 Wave32s (4 M-waves x 2 R-waves -> 16x16 / wave, 1x1 WMMA) with direct coalesced b128 store.
 template <bool A_TILED, bool A_PRESWIZ, bool K_ALIGNED64>
-__global__ __attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(12, 12)))
+__global__ R9700_LAUNCH_BOUNDS_W16
 void lora_stage1_rot_i8_wmma_kernel(
     const int8_t* __restrict__ act_q_i8,
     const float* __restrict__ act_scale_f32,
@@ -97,47 +98,41 @@ void lora_stage1_rot_i8_wmma_kernel(
 {
 #if defined(__gfx1201__) || defined(__gfx1200__)
     struct alignas(16) SharedRotStage1 {
-        uint64_t sAct[128][8]; // 8,192 B
+        uint64_t sAct[64][8];  // 4,096 B
         uint64_t sArot[32][8]; // 2,048 B
     };
-    static_assert(sizeof(SharedRotStage1) == 10240, "SharedRotStage1 must be 10240 B");
+    static_assert(sizeof(SharedRotStage1) == 6144, "SharedRotStage1 must be 6144 B");
     __shared__ SharedRotStage1 sh;
 
     const int32_t r_base = static_cast<int32_t>(blockIdx.x) * 32;
     const int32_t pid_m  = static_cast<int32_t>(blockIdx.y);
-    const int32_t m_base = pid_m * 128;
+    const int32_t m_base = pid_m * 64;
     const int32_t tid    = static_cast<int32_t>(threadIdx.x);
-    const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
+    uint32_t v_off = static_cast<uint32_t>(tid) << 4;
 
-    const int32_t lin0 = tid;
-    const int32_t lin1 = tid + 256;
-    const int32_t r0   = lin0 >> 2; // 0..63
-    const int32_t r1   = lin1 >> 2; // 64..127
-    const int32_t c0   = lin0 & 3;  // 0..3
-    const int32_t c1   = lin1 & 3;  // 0..3
+    const int32_t r0 = tid >> 2; // 0..63
+    const int32_t c0 = tid & 3;  // 0..3
 
-    const int32_t ar   = tid >> 2;  // 0..31 when tid < 128
-    const int32_t ac   = tid & 3;
+    const int32_t ar = tid >> 2; // 0..31 when tid < 128
+    const int32_t ac = tid & 3;
     const int32_t gr_load = r_base + ar;
 
-    const int8_t* act_tile_kt = act_q_i8 + static_cast<int64_t>(pid_m) * num_k_tiles * 8192;
+    // Each 128x64 tiled activation block is 8192 B: rows 0..63 at +0, rows 64..127 at +4096 B.
+    // Preswizzle XOR ((row>>2)&3) and swap ((row>>1)&1) are invariant under +64 row offset.
+    const int8_t* act_tile_kt =
+        act_q_i8 + static_cast<int64_t>(pid_m >> 1) * num_k_tiles * 8192 +
+        static_cast<int64_t>(pid_m & 1) * 4096;
 
-    auto fetch_act = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
+    auto fetch_act = [&](int32_t kt, const int8_t* p_tile) __attribute__((always_inline)) -> ulong2 {
         if constexpr (A_TILED && K_ALIGNED64) {
-            v0 = *reinterpret_cast<const ulong2*>(p_tile + v_off);
-            v1 = *reinterpret_cast<const ulong2*>(p_tile + v_off + 4096u);
+            return *reinterpret_cast<const ulong2*>(p_tile + v_off);
         } else if constexpr (K_ALIGNED64) {
             const int32_t gm0 = m_base + r0;
-            const int32_t gm1 = m_base + r1;
             const int32_t gk0 = kt * 64 + c0 * 16;
-            const int32_t gk1 = kt * 64 + c1 * 16;
-            v0 = (gm0 < M) ? *reinterpret_cast<const ulong2*>(act_q_i8 + static_cast<int64_t>(gm0) * K + gk0)
-                           : ulong2{0ULL, 0ULL};
-            v1 = (gm1 < M) ? *reinterpret_cast<const ulong2*>(act_q_i8 + static_cast<int64_t>(gm1) * K + gk1)
-                           : ulong2{0ULL, 0ULL};
+            return (gm0 < M) ? *reinterpret_cast<const ulong2*>(act_q_i8 + static_cast<int64_t>(gm0) * K + gk0)
+                             : ulong2{0ULL, 0ULL};
         } else {
-            v0 = load_i8_row16_safe(act_q_i8, m_base + r0, kt * 64 + c0 * 16, M, K);
-            v1 = load_i8_row16_safe(act_q_i8, m_base + r1, kt * 64 + c1 * 16, M, K);
+            return load_i8_row16_safe(act_q_i8, m_base + r0, kt * 64 + c0 * 16, M, K);
         }
     };
 
@@ -153,106 +148,90 @@ void lora_stage1_rot_i8_wmma_kernel(
         }
     };
 
-    auto store_tiles = [&](ulong2 v0, ulong2 v1, ulong2 va) __attribute__((always_inline)) {
+    auto store_tiles = [&](ulong2 v0, ulong2 va) __attribute__((always_inline)) {
         if constexpr (A_TILED && A_PRESWIZ && K_ALIGNED64) {
             uint8_t* smem = reinterpret_cast<uint8_t*>(sh.sAct);
-            *reinterpret_cast<ulong2*>(smem + v_off + 4096u) = v1;
-            *reinterpret_cast<ulong2*>(smem + v_off)         = v0;
+            *reinterpret_cast<ulong2*>(smem + v_off) = v0;
         } else {
-            smem_store_i8_tile16<128>(sh.sAct, r1, c1, v1);
-            smem_store_i8_tile16<128>(sh.sAct, r0, c0, v0);
+            smem_store_i8_tile16<64>(sh.sAct, r0, c0, v0);
         }
         if (tid < 128) {
             smem_store_i8_tile16<32>(sh.sArot, ar, ac, va);
         }
     };
 
-    const int32_t wave_id = tid >> 5;         // 0..7 -> M-wave
+    const int32_t wave_id = tid >> 5;          // 0..7
+    const int32_t wave_m  = wave_id >> 1;      // 0..3 -> M tile (16 rows each)
+    const int32_t wave_r  = wave_id & 1;       // 0..1 -> R tile (16 cols each)
     const int32_t lane    = tid & 31;
-    const int32_t half    = lane >> 4;        // 0 or 1
-    const int32_t idx16   = lane & 15;        // 0..15
-    const int32_t rAct0   = wave_id * 16 + idx16;
-    const uint32_t sAct_base  = static_cast<uint32_t>(rAct0 * 64 + ((half ^ ((rAct0 >> 1) & 7)) << 3));
-    const uint32_t sArot_base = static_cast<uint32_t>(idx16 * 64 + ((half ^ ((idx16 >> 1) & 7)) << 3));
+    const int32_t half    = lane >> 4;         // 0 or 1
+    const int32_t idx16   = lane & 15;         // 0..15
+    const int32_t rAct0   = wave_m * 16 + idx16;
+    const int32_t rArot0  = wave_r * 16 + idx16;
+    const uint32_t sAct_base  = static_cast<uint32_t>(rAct0  * 64 + ((half ^ ((rAct0  >> 1) & 7)) << 3));
+    const uint32_t sArot_base = static_cast<uint32_t>(rArot0 * 64 + ((half ^ ((rArot0 >> 1) & 7)) << 3));
 
-    const bool has_wr1 = (r_base + 16 < R_pad);
-    i32x8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
-    i32x8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const bool wave_active_r = (r_base + wave_r * 16 < R_pad);
+    i32x8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
     // Prologue: load kt = 0
     {
-        ulong2 v0, v1;
-        fetch_act(0, act_tile_kt, v0, v1);
+        const ulong2 v0 = fetch_act(0, act_tile_kt);
         const ulong2 va = fetch_arot(0);
-        store_tiles(v0, v1, va);
+        store_tiles(v0, va);
     }
     lds_barrier_gfx12();
 
     const uint8_t* smemAct  = reinterpret_cast<const uint8_t*>(sh.sAct);
     const uint8_t* smemArot = reinterpret_cast<const uint8_t*>(sh.sArot);
 
-    for (int32_t kt = 0; kt < num_k_tiles; ++kt) {
-        const bool has_next = (kt + 1 < num_k_tiles);
-        const int32_t next_kt = has_next ? (kt + 1) : kt;
-        if constexpr (A_TILED && K_ALIGNED64) {
-            act_tile_kt += has_next ? 8192 : 0;
-        }
-        ulong2 nv0, nv1;
-        fetch_act(next_kt, act_tile_kt, nv0, nv1);
-        const ulong2 nva = fetch_arot(next_kt);
-        __builtin_amdgcn_sched_barrier(0);
-
-        // 4 WMMA K-steps of 16 bytes (BK=64)
-        // Arg0 = a_rot (R -> half*8 + 0..7), Arg1 = act (M -> idx16)
-        #pragma unroll
-        for (uint32_t kk = 0u; kk < 4u; ++kk) {
-            const uint32_t offAct  = sAct_base  ^ (kk << 4);
-            const uint32_t offArot = sArot_base ^ (kk << 4);
-            const i32x2 act_f = *reinterpret_cast<const i32x2*>(smemAct  + offAct);
-            const i32x2 a_f0  = *reinterpret_cast<const i32x2*>(smemArot + offArot);
-            acc0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_f0, true, act_f, acc0, false);
-            if (has_wr1) {
-                const i32x2 a_f1 = *reinterpret_cast<const i32x2*>(smemArot + offArot + 1024u);
-                acc1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_f1, true, act_f, acc1, false);
+    auto mma_k64 = [&]() __attribute__((always_inline)) {
+        if (wave_active_r) {
+            #pragma unroll
+            for (uint32_t kk = 0u; kk < 4u; ++kk) {
+                const uint32_t offAct  = sAct_base  ^ (kk << 4);
+                const uint32_t offArot = sArot_base ^ (kk << 4);
+                const i32x2 act_f = *reinterpret_cast<const i32x2*>(smemAct  + offAct);
+                const i32x2 a_f   = *reinterpret_cast<const i32x2*>(smemArot + offArot);
+                acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a_f, true, act_f, acc, false);
             }
         }
-        lds_barrier_gfx12();
-        if (has_next) {
-            store_tiles(nv0, nv1, nva);
-            lds_barrier_gfx12();
+    };
+
+    for (int32_t kt = 0; kt + 1 < num_k_tiles; ++kt) {
+        if constexpr (A_TILED && K_ALIGNED64) {
+            act_tile_kt += 8192;
+            asm("" : "+v"(v_off));
         }
+        const ulong2 nv0 = fetch_act(kt + 1, act_tile_kt);
+        const ulong2 nva = fetch_arot(kt + 1);
+        __builtin_amdgcn_sched_barrier(0);
+        mma_k64();
+        lds_barrier_gfx12();
+        store_tiles(nv0, nva);
+        lds_barrier_gfx12();
+    }
+    if (num_k_tiles > 0) {
+        mma_k64();
     }
 
-    const int32_t gm = m_base + wave_id * 16 + idx16;
-    if (gm < M) {
+    const int32_t gm = m_base + wave_m * 16 + idx16;
+    const int32_t gr = r_base + wave_r * 16 + half * 8;
+    if (wave_active_r && gm < M && gr + 8 <= R_pad) {
         const float act_s = act_scale_f32[gm];
         __hip_bfloat16* dst = lora_tmp_bf16 + static_cast<int64_t>(gm) * R_pad;
-
-        auto store_vec8 = [&](int32_t gr0, const i32x8& acc) __attribute__((always_inline)) {
-            const float4 sc_lo = *reinterpret_cast<const float4*>(a_scale_f32 + gr0);
-            const float4 sc_hi = *reinterpret_cast<const float4*>(a_scale_f32 + gr0 + 4);
-            const uint4 pk = make_uint4(
-                pack_2xf32_to_bf16_u32(static_cast<float>(acc[0]) * (act_s * sc_lo.x),
-                                       static_cast<float>(acc[1]) * (act_s * sc_lo.y)),
-                pack_2xf32_to_bf16_u32(static_cast<float>(acc[2]) * (act_s * sc_lo.z),
-                                       static_cast<float>(acc[3]) * (act_s * sc_lo.w)),
-                pack_2xf32_to_bf16_u32(static_cast<float>(acc[4]) * (act_s * sc_hi.x),
-                                       static_cast<float>(acc[5]) * (act_s * sc_hi.y)),
-                pack_2xf32_to_bf16_u32(static_cast<float>(acc[6]) * (act_s * sc_hi.z),
-                                       static_cast<float>(acc[7]) * (act_s * sc_hi.w)));
-            *reinterpret_cast<uint4*>(dst + gr0) = pk;
-        };
-
-        const int32_t gr0 = r_base + half * 8;
-        if (gr0 + 8 <= R_pad) {
-            store_vec8(gr0, acc0);
-        }
-        if (has_wr1) {
-            const int32_t gr1 = r_base + 16 + half * 8;
-            if (gr1 + 8 <= R_pad) {
-                store_vec8(gr1, acc1);
-            }
-        }
+        const float4 sc_lo = *reinterpret_cast<const float4*>(a_scale_f32 + gr);
+        const float4 sc_hi = *reinterpret_cast<const float4*>(a_scale_f32 + gr + 4);
+        const uint4 pk = make_uint4(
+            pack_2xf32_to_bf16_u32(static_cast<float>(acc[0]) * (act_s * sc_lo.x),
+                                   static_cast<float>(acc[1]) * (act_s * sc_lo.y)),
+            pack_2xf32_to_bf16_u32(static_cast<float>(acc[2]) * (act_s * sc_lo.z),
+                                   static_cast<float>(acc[3]) * (act_s * sc_lo.w)),
+            pack_2xf32_to_bf16_u32(static_cast<float>(acc[4]) * (act_s * sc_hi.x),
+                                   static_cast<float>(acc[5]) * (act_s * sc_hi.y)),
+            pack_2xf32_to_bf16_u32(static_cast<float>(acc[6]) * (act_s * sc_hi.z),
+                                   static_cast<float>(acc[7]) * (act_s * sc_hi.w)));
+        *reinterpret_cast<uint4*>(dst + gr) = pk;
     }
 #endif
 }
@@ -763,7 +742,7 @@ void launch_lora_stage1_rot_i8(
     const bool k_aligned64 = ((w.K & 63) == 0);
     const dim3 grid(
         static_cast<uint32_t>((w.R_pad + 31) / 32),
-        static_cast<uint32_t>((M + 127) / 128),
+        static_cast<uint32_t>((M + 63) / 64),
         1u);
     const dim3 block(256);
     if (k_aligned64) {
