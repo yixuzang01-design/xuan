@@ -92,9 +92,17 @@ echo 'jimmy soft memlock unlimited' | sudo tee /etc/security/limits.d/99-xuan-me
 | `bench_phase0_block` Oracle | Full Block Dense `cos=0.999969, relL2=0.007842` PASS；Spark `cos=0.999728, relL2=0.025480` PASS；**HIP Graph vs Eager `relL2=0.000000e+00`** PASS；MLP chunk 256 vs 1024 `relL2=0` PASS |
 | 端到端 manifest | `PF_DELTA=0`、`Swap=0`、`vmm_post_free=0 MiB`、`zero_int4_verified=true`、`passed=true` |
 
-> ⚠️ `bench_attn` 的 Spark 20% Oracle（相对 sol_attn）在 gfx1100 上只有 `cos 0.9918`，未过 0.998 门槛；Dense 是过的。Spark 20% 只在 20 步中的后 15 步生效，端到端成片画面正常，但这是需要继续查的调优点（可能与 Spark 稀疏选块的 gfx1100 版实现有关）。
+> ⚠️ `bench_attn` 的 Spark 20% Oracle（相对 sol_attn）在 gfx1100 上只有 `cos 0.9918`，未过 0.998 门槛；Dense 是过的。Spark 20% 只在 20 步中的后 15 步生效，端到端成片画面正常。结合 §4.2 的 ISA Gate，`attn_spark_wmma.hip` 在本机 Clang 21.1 下有 VGPR spill，疑为同一根因，建议在 ROCm 10.2 / Clang 24 工具链上复测。
 
-### 4.2 性能（gate 是 R9700 32 GB 标定的，这里只作记录）
+### 4.2 ISA Gate 1（`scripts/check_hip_obj_gfx1100.sh`，本机 Clang 21.1.8 / HIP 7.1）
+
+- **24 / 26 PASS**（wave32、`ds_bpermute=0`、`gl_inv=0`、`gfx12_fp8=0` 全部通过）
+- ❌ `src/kernels/attn_dense_wmma.hip`：`max_vgpr=256, max_vgpr_spill=28, max_priv=100`（`max_lds=32768`）
+- ❌ `src/kernels/attn_spark_wmma.hip`：`max_vgpr=256, max_vgpr_spill=61, max_priv=212`（`max_lds=32768`）
+
+分支文档声称在 ROCm 10.2 / Clang 24 下 26/26 全 PASS（0 spill）；本机是较旧的 Ubuntu 包（`hipcc 7.1.1` / Clang 21.1.8），这两个 Attention 核出现 VGPR spill，**很可能也是 `bench_attn` Spark(20%) Oracle 不过的原因**。
+
+### 4.3 性能（gate 是 R9700 32 GB 标定的，这里只作记录）
 
 | 项目 | 实测（7900 XTX 24G） | 仓库 gate（R9700） | 备注 |
 |---|---:|---:|---|
