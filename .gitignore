@@ -47,3 +47,8 @@ scripts/__pycache__/
 __pycache__/
 *.pyc
 *.log
+
+# RX 7900 XTX real-card test report (explicit allow)
+!docs/7900XTX_XUAN_TEST_REPORT.md
+!docs/assets/7900xtx_test/
+!docs/assets/7900xtx_test/**

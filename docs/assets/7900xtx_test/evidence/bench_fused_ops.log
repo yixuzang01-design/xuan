@@ -1,0 +1,23 @@
+[FAIL] T1 bench_fused_ops did NOT pass all gates!
+=== T1 Bench & Verification: Regular Hadamard ConvRot + Fused Peripheral Ops ===
+[Hadamard F32 G=64 ] max_abs_err=1.192e-07 relL2=3.529e-09 PSNR=181.0 dB
+[Hadamard F32 G=256] max_abs_err=2.384e-07 relL2=1.054e-08 PSNR=172.3 dB
+[ConvRotQuant G=64 ] exact=100.000% within1=100.000% scale_relL2=0.000e+00 deq_relL2=0.000e+00
+[ConvRotQuant G=64S] exact=99.998% within1=100.000% scale_relL2=1.210e-07 deq_relL2=1.475e-04
+[ConvRotQuant G=256] exact=100.000% within1=100.000% scale_relL2=0.000e+00 deq_relL2=0.000e+00
+[B0 Norm1+Mod+ConvRot] exact=6.126% within1=18.197% scale_relL2=4.862e-02 deq_relL2=2.177e-01
+[B0 Q-RMSNorm+RoPE] vs_FP32Contract: relL2=2.540e-05 MAE=9.857e-08 PSNR=111.8 dB | vs_CK_BF16Freq: relL2=2.887e-03
+[B0 K-RMSNorm+RoPE] vs_FP32Contract: relL2=2.304e-05 MAE=8.942e-08 PSNR=112.7 dB | vs_CK_BF16Freq: relL2=2.852e-03
+[B0 V-Passthrough ] relL2=0.000e+00 MAE=0.000e+00
+[B0 SwiGLU+ConvRot] exact=99.999% within1=100.000% scale_relL2=1.503e-07 deq_relL2=7.868e-05
+[B0 SegGatedResid ] relL2=0.000e+00 MAE=0.000e+00 PSNR=723.9 dB
+[R2-3 FusedQK S=1024 q0=0 blk=1] K_relL2=0.000e+00 V_max=0.0e+00 Q_exact=99.992% Q_sc=2.064e-08 Q_blk=1.004e-09 ksum=2.440e-08 vsum=2.809e-08 vmax=0.0e+00 vmin=0.0e+00 pad=OK
+[R2-3 FusedQK S=1024 q0=0 blk=0] K_relL2=0.000e+00 V_max=0.0e+00 Q_exact=99.992% Q_sc=2.064e-08 Q_blk=0.000e+00 ksum=2.440e-08 vsum=2.809e-08 vmax=0.0e+00 vmin=0.0e+00 pad=OK
+[R2-3 FusedQK S=973 q0=128 blk=1] K_relL2=0.000e+00 V_max=0.0e+00 Q_exact=99.992% Q_sc=2.057e-08 Q_blk=3.390e-08 ksum=1.994e-08 vsum=2.768e-08 vmax=0.0e+00 vmin=0.0e+00 pad=OK
+[R2-3 SingleQ S_q=973] Q_exact=99.992% Q_sc=2.071e-08 Q_blk=3.046e-08
+[R2-3 SingleKChunk S=1024] K_relL2=0.000e+00 ksum=8.298e-09 empty_slots=OK vmax_untouched=OK
+[PERF Workload-A S=21504] HIP Graph Median=7.480 ms  P90=7.526 ms  (Gate <= 12.0 ms)
+[PERF Workload-B S=77824] HIP Graph Median=26.712 ms  P90=26.828 ms  (Gate <= 35.0 ms)
+[PERF R2-3 544p S=21504] 2-pass=8.109 ms  1-pass=4.960 ms (1.63x)  singleQ=3.118 ms  singleK=2.329 ms
+[PERF R2-3 Chunk32k S=32768] 2-pass=12.160 ms  1-pass=7.760 ms (1.57x)  singleQ=5.954 ms  singleK=3.544 ms
+[PERF R2-3 1088p S=77824] 2-pass=29.886 ms  1-pass=19.597 ms (1.53x)  singleQ=17.416 ms  singleK=8.292 ms

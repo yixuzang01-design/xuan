@@ -1,0 +1,26 @@
+{
+  "schema_version": "h3.release_manifest.v2",
+  "build_version": "0.5.2-rocm10",
+  "run_id": "parity_20261220",
+  "output_mp4_path": "out/case3_1088p_124f.mp4",
+  "solver": "euler",
+  "lora_compat": "exact",
+  "pixel_format": "yuv420p",
+  "pass2_controlnet": false,
+  "long_take_windowed": false,
+  "passed": true,
+  "zero_int4_verified": true,
+  "total_pf_delta": 0,
+  "max_vmm_post_free_mib": 0,
+  "max_peak_vram_mib": 24549,
+  "total_elapsed_ms": 1953812.859,
+  "stages": [
+    {"stage_id": "stage_a_qwen3vl", "stage_name": "StageA_EncodeCond", "precision_tag": "int8_convrot_bf16", "enabled": true, "succeeded": true, "used_int4": false, "elapsed_ms": 286.460, "peak_vram_mib": 1, "vmm_post_free_mib": 0, "pf_delta": 0},
+    {"stage_id": "stage_b_dit", "stage_name": "StageB1_Pass1DiT", "precision_tag": "int8_convrot_bf16", "enabled": true, "succeeded": true, "used_int4": false, "elapsed_ms": 1912025.639, "peak_vram_mib": 24549, "vmm_post_free_mib": 0, "pf_delta": 0},
+    {"stage_id": "stage_c_upscaler3d", "stage_name": "StageC_LatentUpscale3D", "precision_tag": "bf16", "enabled": false, "succeeded": true, "used_int4": false, "elapsed_ms": 0.000, "peak_vram_mib": 0, "vmm_post_free_mib": 0, "pf_delta": 0},
+    {"stage_id": "stage_d_vae_mux", "stage_name": "StageD_DecodeMux", "precision_tag": "int8_convrot_fp32_audio", "enabled": true, "succeeded": true, "used_int4": false, "elapsed_ms": 41500.760, "peak_vram_mib": 7331, "vmm_post_free_mib": 0, "pf_delta": 0}
+  ],
+  "frame_qa": {"passed": true, "width": 1920, "height": 1088, "luma_mean": 107.956, "luma_std": 40.985, "sat_mean": 60.624, "col2px_polarity_ratio": 0.9257, "col_comb_diff": 0.3939, "reasons": []},
+  "audio_qa": {"passed": true, "channels": 2, "num_samples": 165600, "rms": 0.244903, "peak": 0.893603, "reasons": []},
+  "gate_reasons": []
+}

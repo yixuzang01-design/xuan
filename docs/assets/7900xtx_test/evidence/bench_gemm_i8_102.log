@@ -1,0 +1,50 @@
+=== T2 Bench & Verification: gfx1201 Native Wave32 WMMA INT8 GEMM + GEMV ===
+[adaln_proj (M=3 GEMV) ] vs_ExactI8: relL2=3.7114e-12 PSNR=246.4 dB | vs_DeqFP32: relL2=1.1552e-02 | vs_CK_BF16Act: relL2=1.4032e-02
+[qkv_proj (raw A+B)    ] vs_ExactI8: relL2=0.0000e+00 PSNR=644.4 dB | vs_DeqFP32: relL2=7.3510e-03 | vs_CK_BF16Act: relL2=8.2815e-03
+[qkv_proj (tiled A+B)  ] vs_ExactI8: relL2=0.0000e+00 PSNR=644.4 dB | vs_DeqFP32: relL2=7.3510e-03 | vs_CK_BF16Act: relL2=8.2815e-03
+[qkv_proj (preswiz A+B)] vs_ExactI8: relL2=0.0000e+00 PSNR=644.4 dB | vs_DeqFP32: relL2=7.3510e-03 | vs_CK_BF16Act: relL2=8.2815e-03
+[out_proj (tiled A+B)  ] vs_ExactI8: relL2=0.0000e+00 PSNR=655.8 dB | vs_DeqFP32: relL2=7.6301e-03 | vs_CK_BF16Act: relL2=5.5260e-03
+[mlp.fc1 (tiled A+B)   ] vs_ExactI8: relL2=0.0000e+00 PSNR=643.6 dB | vs_DeqFP32: relL2=8.0082e-03 | vs_CK_BF16Act: relL2=6.5863e-03
+[mlp.fc1 (preswiz A+B) ] vs_ExactI8: relL2=0.0000e+00 PSNR=643.6 dB | vs_DeqFP32: relL2=8.0082e-03 | vs_CK_BF16Act: relL2=6.5863e-03
+[mlp.fc2 (tiled A+B)   ] vs_ExactI8: relL2=0.0000e+00 PSNR=709.1 dB | vs_DeqFP32: relL2=6.8481e-03 | vs_CK_BF16Act: relL2=5.6420e-03
+[mlp.fc2 (preswiz A+B) ] vs_ExactI8: relL2=0.0000e+00 PSNR=709.1 dB | vs_DeqFP32: relL2=6.8481e-03 | vs_CK_BF16Act: relL2=5.6420e-03
+[paired_swiglu (raw, M=64)     ] vs_SepFc1SwiGLU: relL2=9.9064e-13 PSNR=265.9 dB | vs_ExactI8: relL2=1.7782e-12 PSNR=258.3 dB
+[paired_swiglu (tiled, M=64)   ] vs_SepFc1SwiGLU: relL2=9.9064e-13 PSNR=265.9 dB | vs_ExactI8: relL2=1.7782e-12 PSNR=258.3 dB
+[paired_swiglu (preswiz, M=64) ] vs_SepFc1SwiGLU: relL2=9.9064e-13 PSNR=265.9 dB | vs_ExactI8: relL2=1.7782e-12 PSNR=258.3 dB
+[paired_swiglu (fallback M=4)  ] vs_SepFc1SwiGLU: relL2=1.7782e-12 PSNR=258.3 dB | vs_ExactI8: relL2=1.7782e-12 PSNR=258.3 dB
+[paired_swiglu (M=1024,ld=14464)] vs_SepFc1SwiGLU: relL2=7.2641e-08 PSNR=176.8 dB | vs_ExactI8: relL2=0.0000e+00 PSNR=679.2 dB
+[paired_swiglu_ilv in-place   ] bit-exact match vs direct repack (147.00 MiB)
+[paired_swiglu_ilv (M=64)      ] vs_SepFc1SwiGLU: relL2=9.9064e-13 PSNR=265.9 dB | vs_ExactI8: relL2=1.7782e-12 PSNR=258.3 dB
+[paired_swiglu_ilv (fb M=4)    ] vs_SepFc1SwiGLU: relL2=1.7782e-12 PSNR=258.3 dB | vs_ExactI8: relL2=1.7782e-12 PSNR=258.3 dB
+[paired_swiglu_ilv (M=1024)    ] vs_SepFc1SwiGLU: relL2=7.2641e-08 PSNR=176.8 dB | vs_ExactI8: relL2=0.0000e+00 PSNR=679.2 dB
+[PERF adaln_proj M=3] Median=0.425 ms  P90=0.458 ms  EffBW=612.5 GB/s  (Gate <= 1.2 ms)
+[hipBLASLt I8->I32 Probe] qkv_proj [M=21504, N=21504, K=5376]: Median=46.994 ms (105.8 TOPS), raw I32 buf=1.72 GiB (no fused row/col scale -> BF16)
+--- Workload-A (S=21504) Individual GEMMs (preswiz + fc1 ldc=28800) ---
+  [qkv_proj   S=21504 a_tiled=1 pw=1 ld=0] [M=21504, N=21504, K=5376] Median=44.474 ms (111.8 TOPS)
+  [out_proj   S=21504 a_tiled=1 pw=1 ld=0] [M=21504, N=5376, K=7168] Median=14.822 ms (111.8 TOPS)
+  [mlp.fc1    S=21504 a_tiled=1 pw=1 ld=28800] [M=21504, N=28672, K=5376] Median=58.610 ms (113.1 TOPS)
+  [mlp.fc2    S=21504 a_tiled=1 pw=1 ld=0] [M=21504, N=5376, K=14336] Median=28.722 ms (115.4 TOPS)
+[PERF Workload-A S=21504 4-GEMM Graph] Median=144.775 ms  P90=145.046 ms  Avg=114.5 TOPS  (Gate <= 95.0 ms)
+--- Workload-B (S=77824) Individual GEMMs (preswiz + fc1 ldc=28800) ---
+  [qkv_proj   S=77824 a_tiled=1 pw=1 ld=0] [M=77824, N=21504, K=5376] Median=161.675 ms (111.3 TOPS)
+  [out_proj   S=77824 a_tiled=1 pw=1 ld=0] [M=77824, N=5376, K=7168] Median=53.639 ms (111.8 TOPS)
+  [mlp.fc1    S=77824 a_tiled=1 pw=1 ld=28800] [M=77824, N=28672, K=5376] Median=207.580 ms (115.6 TOPS)
+  [mlp.fc2    S=77824 a_tiled=1 pw=1 ld=0] [M=77824, N=5376, K=14336] Median=107.189 ms (111.9 TOPS)
+[PERF Workload-B S=77824 4-GEMM Graph] Median=532.200 ms  P90=534.021 ms  Avg=112.7 TOPS  (Gate <= 310.0 ms)
+--- Workload-A (S=21504) High-Entropy Hadamard INT8 (preswizzle=1 + Paired SwiGLU) ---
+  [HiEnt qkv_proj(pw)    S=21504] [M=21504, N=21504, K=5376] Median=51.934 ms  P90=52.151 ms (95.7 TOPS)
+  [HiEnt out_proj(pw)    S=21504] [M=21504, N=5376, K=7168] Median=17.323 ms  P90=17.394 ms (95.7 TOPS)
+  [HiEnt mlp.fc1(pw)     S=21504][FAIL] T2 bench_gemm_i8 did NOT pass all gates!
+ [M=21504, N=28672, K=5376] Median=65.383 ms  P90=68.081 ms (101.4 TOPS)
+  [HiEnt fc1+swiglu(pw)  S=21504] [M=21504, N=28672, K=5376] Median=65.034 ms  P90=65.056 ms (101.9 TOPS)
+  [HiEnt fc1+swiglu(ilv) S=21504] [M=21504, N=28672, K=5376] Median=65.021 ms  P90=65.075 ms (102.0 TOPS)
+  [HiEnt mlp.fc2(pw)     S=21504] [M=21504, N=5376, K=14336] Median=33.075 ms  P90=33.170 ms (100.2 TOPS)
+[PERF-HiEnt Workload-A S=21504 4-GEMM(pw+PairedSwiGLU) Graph] Median=164.873 ms  P90=165.027 ms  Avg=100.5 TOPS
+--- Workload-B (S=77824) High-Entropy Hadamard INT8 (preswizzle=1 + Paired SwiGLU) ---
+  [HiEnt qkv_proj(pw)    S=77824] [M=77824, N=21504, K=5376] Median=183.050 ms  P90=188.358 ms (98.3 TOPS)
+  [HiEnt out_proj(pw)    S=77824] [M=77824, N=5376, K=7168] Median=60.856 ms  P90=60.984 ms (98.6 TOPS)
+  [HiEnt mlp.fc1(pw)     S=77824] [M=77824, N=28672, K=5376] Median=240.006 ms  P90=240.204 ms (100.0 TOPS)
+  [HiEnt fc1+swiglu(pw)  S=77824] [M=77824, N=28672, K=5376] Median=236.841 ms  P90=237.273 ms (101.3 TOPS)
+  [HiEnt fc1+swiglu(ilv) S=77824] [M=77824, N=28672, K=5376] Median=237.094 ms  P90=237.348 ms (101.2 TOPS)
+  [HiEnt mlp.fc2(pw)     S=77824] [M=77824, N=5376, K=14336] Median=123.075 ms  P90=123.460 ms (97.5 TOPS)
+[PERF-HiEnt Workload-B S=77824 4-GEMM(pw+PairedSwiGLU) Graph] Median=603.158 ms  P90=604.078 ms  Avg=99.4 TOPS

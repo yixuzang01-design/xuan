@@ -1,0 +1,32 @@
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=16 N=16 K=16 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=16 N=16 K=16 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=5376 K=32 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=5376 K=32 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=2048 N=5376 K=96 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=2048 N=5376 K=96 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=4080 N=96 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=4080 N=96 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=32 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=32 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=256 N=2048 K=2048 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=256 N=2048 K=2048 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=512 N=96 K=7 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=512 N=96 K=7 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=128 N=3072 K=1024 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=128 N=3072 K=1024 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[VRAM-BASELINE] eager_warmed=1 g_vram_base=1442.05 MiB (1512103936 B)
+[STAGE-A-CACHE] LatentMediaCache HIT ref_image [1,24,1,120,68]
+[STAGE-A-COND] Loaded Stage A condition artifact /home/jimmy/xuan_work/cond_1088p_158f.safetensors (text=2097 neg=0 mm_vid=0 mm_aud=0 ctrl=0)
+[VRAM-GATE] stage=A (idx=99) g_vram_base=1442.05 MiB retained=0.00 MiB post_free_used=866.05 MiB (908124160 B) delta_mib=0 MiB
+[STAGE-B1-DiT] 1920x1088 frames=158 S=98503 steps=1 (0D+1S) spark_topk=0.20 mask_reuse=1 cfg=1.00 reuse_kv=0 lock_audio=0 solver=euler lora_compat=exact cfg_cache=0 dc_fbcache=0 tvd_beta=0.000 attn_temp=1.0000 cube=0 sink_decouple=0 outlier_protect=0
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=2688 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[VRAM-GATE] stage=B1 (idx=99) g_vram_base=1442.05 MiB retained=0.00 MiB post_free_used=347.18 MiB (364040192 B) delta_mib=0 MiB
+Error: GraphRunner::end_capture_and_instantiate failed for chunked layer 29
+Warning: Resource leak detected by SharedSignalPool, 77 Signals leaked.
