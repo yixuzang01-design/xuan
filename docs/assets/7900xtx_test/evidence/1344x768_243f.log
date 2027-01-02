@@ -1,0 +1,11 @@
+[VRAM-BASELINE] eager_warmed=1 g_vram_base=1420.48 MiB (1489477632 B)
+[STAGE-A-CACHE] LatentMediaCache HIT ref_image [1,24,1,84,48]
+[STAGE-A-COND] Loaded Stage A condition artifact /home/jimmy/xuan_work/cond_1344x768_243f.safetensors (text=1065 neg=0 mm_vid=0 mm_aud=0 ctrl=0)
+[VRAM-GATE] stage=A (idx=99) g_vram_base=1420.48 MiB retained=0.00 MiB post_free_used=844.48 MiB (885497856 B) delta_mib=0 MiB
+[STAGE-B1-DiT] 1344x768 frames=243 S=74451 steps=20 (5D+15S) spark_topk=0.20 mask_reuse=1 cfg=1.00 reuse_kv=0 lock_audio=0 solver=euler lora_compat=exact cfg_cache=0 dc_fbcache=0 tvd_beta=0.000 attn_temp=1.0000 cube=0 sink_decouple=0 outlier_protect=0
+[VRAM-GATE] stage=B1 (idx=99) g_vram_base=1420.48 MiB retained=0.00 MiB post_free_used=720.27 MiB (755261440 B) delta_mib=0 MiB
+[STAGE-D-VAE] VideoVAE decoder: /home/jimmy/comfyui_src/models/vae/minimax_h3_video_vae_int8_convrot.safetensors (format=INT8_CONVROT, requested_mode=int8, pix_fmt=yuv420p)
+[VRAM-GATE] stage=D (idx=99) g_vram_base=1420.48 MiB retained=0.00 MiB post_free_used=720.24 MiB (755228672 B) delta_mib=0 MiB
+[STAGE-METRICS] A=330.514ms B1=1828723.340ms C=0.000ms B2=0.000ms D=61356.132ms | raw_peak_vram_mib: A=0 B=24381 C=0 D=7338 card_peak=24381
+    [Profile] H2D=0.112s | ViT+Unpatch=0.081s | D2H=3.283s | TileBlend=0.001s | Finalize=38.708s (nh=4, nw=7, chunks=14, u8_stream=1, z_full=1)
+EXIT=0

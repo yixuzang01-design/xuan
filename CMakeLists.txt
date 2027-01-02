@@ -99,7 +99,7 @@ add_library(r9700_runtime STATIC ${R9700_RUNTIME_SRCS})
 target_include_directories(r9700_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    "${ROCM_PATH}/include"
+    SYSTEM "${ROCM_PATH}/include"
 )
 target_compile_options(r9700_runtime PRIVATE
     -O3 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
@@ -138,7 +138,7 @@ add_library(r9700_tier1_parity STATIC
 target_include_directories(r9700_tier1_parity PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    "${ROCM_PATH}/include"
+    SYSTEM "${ROCM_PATH}/include"
 )
 target_compile_options(r9700_tier1_parity PRIVATE
     -O3 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__=1
@@ -167,14 +167,14 @@ function(r9700_compile_hip_obj OUT_OBJ_VAR SRC_REL)
         COMMAND "${HIPCC_EXECUTABLE}" ${R9700_HIP_FLAGS} ${_SRC_COMPILE_OPTS}
                 "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
                 "-I${CMAKE_CURRENT_SOURCE_DIR}/src"
-                "-I${ROCM_PATH}/include"
+                "-isystem" "${ROCM_PATH}/include"
                 -MD -MF "${OBJ_OUT}.d"
                 -c "${SRC_ABS}" -o "${OBJ_OUT}"
         COMMAND "${HIPCC_EXECUTABLE}" ${R9700_HIP_FLAGS} ${_SRC_COMPILE_OPTS}
                 --cuda-device-only --no-gpu-bundle-output
                 "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
                 "-I${CMAKE_CURRENT_SOURCE_DIR}/src"
-                "-I${ROCM_PATH}/include"
+                "-isystem" "${ROCM_PATH}/include"
                 -c "${SRC_ABS}" -o "${CO_OUT}"
         DEPENDS "${SRC_ABS}"
         DEPFILE "${OBJ_OUT}.d"
@@ -218,7 +218,7 @@ function(r9700_add_hip_executable TARGET_NAME)
     target_include_directories(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        "${ROCM_PATH}/include"
+        SYSTEM "${ROCM_PATH}/include"
     )
     target_compile_options(${TARGET_NAME} PRIVATE
         -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
@@ -354,7 +354,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sampler_cpu.cpp")
     target_include_directories(test_sampler_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        "${ROCM_PATH}/include"
+        SYSTEM "${ROCM_PATH}/include"
     )
     target_compile_options(test_sampler_cpu PRIVATE
         -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
@@ -456,7 +456,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_audio_vae_cpu.cpp")
     target_include_directories(test_audio_vae_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        "${ROCM_PATH}/include"
+        SYSTEM "${ROCM_PATH}/include"
     )
     target_compile_options(test_audio_vae_cpu PRIVATE
         -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
@@ -485,7 +485,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_video_codecs_cpu.cpp")
     target_include_directories(test_video_codecs_cpu PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        "${ROCM_PATH}/include"
+        SYSTEM "${ROCM_PATH}/include"
     )
     target_compile_options(test_video_codecs_cpu PRIVATE
         -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__ -DR9700_H3_IMAGE_VAE_CPU_ONLY=1
@@ -595,7 +595,7 @@ function(r9700_add_cpu_exe TARGET_NAME)
     target_include_directories(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        "${ROCM_PATH}/include")
+        SYSTEM "${ROCM_PATH}/include")
     target_compile_options(${TARGET_NAME} PRIVATE
         -O2 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__=1
         ${XUAN_ARCH_CXX_FLAGS}
@@ -695,7 +695,7 @@ add_executable(test_schema_compat_cpu
 target_include_directories(test_schema_compat_cpu PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    "${ROCM_PATH}/include")
+    SYSTEM "${ROCM_PATH}/include")
 target_compile_options(test_schema_compat_cpu PRIVATE
     -O2 -pthread -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__=1
     ${R9700_CXX_LTO_COMPILE_FLAGS}

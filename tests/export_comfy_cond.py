@@ -632,7 +632,7 @@ def export_real_cond(args: argparse.Namespace) -> None:
         # Step 2: Video VAE encode reference images -> offload immediately
         print(f"[2/3] Encoding {len(resized_refs)} reference images with Video VAE: {args.video_vae}", flush=True)
         vae_sd, vae_meta = comfy.utils.load_torch_file(str(args.video_vae), return_metadata=True)
-        vae = comfy.sd.VAE(sd=vae_sd, metadata=vae_meta)
+        vae = comfy.sd.VAE(sd=vae_sd, metadata=vae_meta, device=(torch.device("cpu") if getattr(args, "cpu_vae", False) else None))
         for r in resized_refs:
             z = vae.encode(r).detach().to(device="cpu", dtype=torch.float32).contiguous()
             if z.ndim == 4:
@@ -813,6 +813,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", type=str, default="cuda:0")
     parser.add_argument("--artifact", action="store_true", help="Emit the xuan --from-cond artifact layout (text_embed_bf16 key; metadata aligned with H3CondIO::load_cond_artifact)")
     parser.add_argument("--cpu-encode", action="store_true", help="Load/encode Qwen3-VL on CPU (needed on 24 GiB cards; the 27 GB encoder does not fit in VRAM)")
+    parser.add_argument("--cpu-vae", action="store_true", help="Run reference-image Video VAE encode on CPU (allows exporting while the GPU is occupied)")
     parser.add_argument("--dry-run", action="store_true", help="CPU-only validation & synthetic schema export")
 
     args = parser.parse_args()

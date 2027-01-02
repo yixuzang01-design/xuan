@@ -48,7 +48,7 @@ echo "[check_hip_obj_gfx1100] compiling $SRC -> $CO_OUT (gfx1100, wave32)"
     -Wall -Wextra -Wno-unused-parameter \
     "${EXTRA_FLAGS[@]}" \
     --cuda-device-only --no-gpu-bundle-output \
-    "-I${REPO}/include" "-I${REPO}/src" -I/opt/rocm/include \
+    "-I${REPO}/include" "-I${REPO}/src" -isystem ${ROCM_CHECK_PATH:-/opt/rocm/core-10.2}/include \
     -c "$SRC" -o "$CO_OUT"
 
 "$OBJDUMP" -d --mcpu=gfx1100 "$CO_OUT" > "$DIS_OUT"

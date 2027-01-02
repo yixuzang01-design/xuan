@@ -3,7 +3,7 @@
 > 测试时间：2026-01-02 ｜ 分支 `7900xtx` @ `fa459c6` ｜ 测试人：iaiaiai2026 ｜ PR：https://github.com/yixuzang01-design/xuan/pull/1
 > 硬件：AMD Radeon RX 7900 XTX 24 GiB（gfx1100 / Navi31 / 96 CU，PCI `1002:744c`），Intel Xeon E5-2686 v4（36 线程），121 GiB RAM
 > 系统：Ubuntu 26.04.1 LTS，Linux 7.0.0-48-generic，功耗墙 303.0 W（默认，未改）
-> 工具链：ROCm HIP 7.1.52801（Ubuntu 包 `hipcc 7.1.1+dfsg-0ubuntu1`）、Clang 21.1.8（`/usr/lib/llvm-21/bin/clang++`）、CMake 4.2.3、ffmpeg 8.0.1、`libhipblaslt` 7.1.1 + `libhipblas-common-dev`
+> 工具链：ROCm HIP 7.1.52801（Ubuntu 包 `hipcc 7.1.1+dfsg-0ubuntu1`）、Clang 21.1.8（`/usr/lib/llvm-21/bin/clang++`）、CMake 4.2.3、ffmpeg 8.0.1、`libhipblaslt` 7.1.1 + `libhipblas-common-dev`；**第二轮复测换 ROCm 10.2（HIP 7.17.26434 / AMD clang 24.0.0git，见 §十）**
 > 权重：`minimax_h3_ref2va_int8_convrot.safetensors`（34.04 GB，**未剪枝**）+ `qwen3vl_32b_minimax_h3_int8_convrot.safetensors`（27.14 GB）+ `minimax_h3_video_vae_int8_convrot` / `fp16` + `minimax_h3_audio_vae_fp32`
 
 ---
@@ -268,6 +268,20 @@ ulimit -l unlimited
 - `assets/7900xtx_test/evidence/01_doctor.json` — `r9700_doctor --json` 原始输出
 - `assets/7900xtx_test/evidence/bench_*.log` — 4 项单核基准完整日志
 - `assets/7900xtx_test/evidence/*.mp4.manifest.json` + `*.log` — 三次端到端出片 manifest 与日志
+
+---
+
+## 十、ROCm 10.2（Clang 24）复测
+
+首轮实测用的是 Ubuntu 26.04 自带 ROCm 7.1（HIP 7.1.52801 / Clang 21.1.8）。按仓库作者建议换到 AMD 官方 stable 源（`stable.repo.amd.com/rocm/core/packages/ubuntu2604`）的 **ROCm 10.2（HIP 7.17.26434，AMD clang 24.0.0git）** 后复测（`build_gfx1100_rocm102`）：
+
+- **ISA Gate 1：26/26 PASS，全部 0 spill**（Clang 21 时 24/26：`attn_dense_wmma.hip` spill 28 / `attn_spark_wmma.hip` spill 61）。
+- `bench_fused_ops`：**全部通过（PASS）**；HIP Graph 7.267 / 25.802 ms。
+- `bench_gemm_i8`：544p 4-GEMM **144.78 ms / 114.5 TOPS**（原 150.65 / 110.0）；1088p **532.20 ms / 112.7 TOPS**（原 556.38 / 107.8）；HiEnt 1088p 603.16 ms / 99.4 TOPS。
+- `bench_attn`：544p Dense **193.33 ms**（原 226.81，**−14.8%**）/ Spark 49.24 ms（原 53.16）；1088p Dense **2473.74 ms**（原 2870.90，**−13.8%**）/ Spark 552.63 ms（原 598.67）。Oracle Dense PASS；Oracle Spark20% 仍是 PASS 之外的 `cos=0.991783`（与 Clang 21 数值完全一致 → 该偏差与编译器无关）。
+- `bench_phase0_block`：544p 20 步 **252.42 s**（原 261.30）；1088p 4 步 **335.81 s**（原 355.46，**−5.5%**）；H2D exposed −0.619 ms/layer PASS。
+- 端到端 **544p·73f：159 s（2m39s）**（原 177.6 s，**−10.5%**，Stage D 27.5s→12.4s）。
+- 端到端 **1088p·124f：1807 s（30m07s）**（原 1953.8 s，**−7.5%**；Stage B1 1765.1s，D 40.9s，峰值 24,463 MiB）。
 
 *本报告所有耗时/显存均为本机 RX 7900 XTX 24 GiB 实测，非推算。*
 
