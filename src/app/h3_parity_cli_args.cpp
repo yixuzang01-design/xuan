@@ -227,8 +227,14 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--solver") {
         std::string s = trim_copy(v);
         std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (s == "unipc3m" || s == "unipc-3m" || s == "unipc_3m") {
+            r.solver = "unipc";
+            r.unipc_3m = true;
+            r.solver_explicit = true;
+            return true;
+        }
         if (s != "euler" && s != "abm32" && s != "unipc") {
-            set_err(err, "--solver must be euler, abm32, or unipc");
+            set_err(err, "--solver must be euler, abm32, unipc, or unipc3m");
             return false;
         }
         r.solver = std::move(s);
@@ -364,6 +370,68 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
     if (f == "--allow-aspect-stretch") {
         r.allow_aspect_stretch = (v == "1" || v == "true");
         return v == "0" || v == "1" || v == "false" || v == "true";
+    }
+    if (f == "--unipc-3m") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.unipc_3m = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--curvature-grid-v2") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.curvature_grid_v2 = (v == "1" || v == "true");
+        r.curvature_grid_v2_explicit = true;
+        return true;
+    }
+    if (f == "--cube-sparse-v2") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.cube_sparse_v2 = (v == "1" || v == "true");
+        r.cube_sparse_v2_explicit = true;
+        return true;
+    }
+    if (f == "--layer-adaptive-topk") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.layer_adaptive_topk = (v == "1" || v == "true");
+        r.layer_adaptive_topk_explicit = true;
+        return true;
+    }
+    if (f == "--b2-windowed-362f") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.b2_windowed_362f = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--b2-window-overlap") {
+        int32_t ov = 0;
+        if (!parse_i32(v, ov) || (ov != 0 && ov != 7 && ov != 12 && ov != 15)) {
+            set_err(err, "--b2-window-overlap must be 0, 7, 12, or 15");
+            return false;
+        }
+        r.b2_window_overlap = ov;
+        r.b2_window_overlap_explicit = true;
+        return true;
+    }
+    if (f == "--image-fast") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.image_fast = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--cn-cache-stride") {
+        int32_t cs = 0;
+        if (!parse_i32(v, cs) || (cs != 1 && cs != 2)) {
+            set_err(err, "--cn-cache-stride must be 1 or 2");
+            return false;
+        }
+        r.cn_cache_stride = cs;
+        return true;
+    }
+    if (f == "--cn-share-spark-mask") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.cn_share_spark_mask = (v == "1" || v == "true");
+        return true;
+    }
+    if (f == "--taylorseer") {
+        if (v != "0" && v != "1" && v != "false" && v != "true") return false;
+        r.taylorseer = (v == "1" || v == "true");
+        return true;
     }
     if (f == "--color-anchor-beta") {
         float bv = 0.0f;
@@ -584,10 +652,26 @@ bool apply_kv_option(std::string_view f, std::string_view v, ParityCliRequest& r
 }
 
 void resolve_wave3_defaults(ParityCliRequest& req) {
+    if (req.solver == "unipc3m" || req.solver == "unipc-3m" || req.solver == "unipc_3m") {
+        req.solver = "unipc";
+        req.unipc_3m = true;
+    }
+    if (req.unipc_3m && !req.solver_explicit) {
+        req.solver = "unipc";
+    }
+    if (req.cube_sparse_v2 && !req.cube_sparse_explicit) {
+        req.cube_sparse = true;
+    }
     if (req.fast_master) {
-        if (!req.solver_explicit) req.solver = "abm32";
+        // Post-Discipline-D v0.6.0 Track A+ (--fast-master): only EXP-verified winners retained.
+        // UniPC bh2+ (14+3, dense_steps=2, pass2_abm32_gamma=1.25) + Cube-Sparse 2.0 + sink_decouple + outlier_protect.
+        // Killed by real R9700 EXP-02/04/05/06/07/08p2: unipc_3m, curvature_grid_v2, layer_adaptive_topk, O=12, taylorseer, image_fast, cn_share/stride2.
+        if (!req.solver_explicit) {
+            req.solver = "unipc";
+        }
         if (!req.pass2_abm32_gamma_explicit) req.pass2_abm32_gamma = 1.25f;
         if (!req.cube_sparse_explicit) req.cube_sparse = true;
+        if (!req.cube_sparse_v2_explicit) req.cube_sparse_v2 = true;
         if (!req.sink_decouple_explicit) req.sink_decouple = true;
         if (!req.outlier_protect_explicit) req.outlier_protect = true;
         if (!req.dense_steps_explicit) req.dense_steps = 2;
@@ -607,6 +691,44 @@ void resolve_wave3_defaults(ParityCliRequest& req) {
     } else if (req.cube_keep_explicit && req.cube_keep > 0.0f && !req.spark_topk_explicit) {
         req.spark_topk = req.cube_keep;
     }
+}
+
+bool validate_wave3_guardrails(const ParityCliRequest& req, std::string* err) {
+    if (req.cn_cache_stride != 1 && req.cn_cache_stride != 2) {
+        set_err(err, "--cn-cache-stride must be 1 or 2");
+        return false;
+    }
+    if (req.b2_window_overlap != 0 && req.b2_window_overlap != 7 &&
+        req.b2_window_overlap != 12 && req.b2_window_overlap != 15) {
+        set_err(err, "--b2-window-overlap must be 0, 7, 12, or 15");
+        return false;
+    }
+    // Discipline-D v0.6.0 Kill-Gate hard locks (failed real R9700 falsification):
+    if (req.taylorseer) {
+        set_err(err, "--taylorseer disabled by Discipline-D Kill Gate (EXP-04: PSNR 19.73 dB < 28.5 dB)");
+        return false;
+    }
+    if (req.image_fast) {
+        set_err(err, "--image-fast disabled by Discipline-D Kill Gate (EXP-08p2: PSNR 17.67 dB < 35.0 dB & 30397 MiB > 28672 MiB)");
+        return false;
+    }
+    if (req.unipc_3m || req.curvature_grid_v2) {
+        set_err(err, "--unipc-3m / --curvature-grid-v2 disabled by Discipline-D Kill Gate (EXP-05: +8.08% highlight saturation overshoot, PSNR 12.91 dB)");
+        return false;
+    }
+    if (req.layer_adaptive_topk) {
+        set_err(err, "--layer-adaptive-topk disabled by Discipline-D Kill Gate (EXP-06: +12.85s slower & PSNR 21.68 dB < 38.5 dB)");
+        return false;
+    }
+    if (req.cn_share_spark_mask || req.cn_cache_stride == 2) {
+        set_err(err, "--cn-share-spark-mask / --cn-cache-stride 2 disabled by Discipline-D Kill Gate (EXP-07: HSA memory fault / sobel_corr 0.518 < 0.990)");
+        return false;
+    }
+    if (req.fast_master && (req.b2_window_overlap == 7 || req.b2_window_overlap == 12)) {
+        set_err(err, "cannot combine --b2-window-overlap 7 or 12 with --fast-master (EXP-02: O=12 PSNR 25.68 dB < 36.5 dB; Track A+ locked to O=15)");
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -772,6 +894,73 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
             continue;
         }
         if (a == "--no-allow-aspect-stretch") { req.allow_aspect_stretch = false; continue; }
+        if (a == "--unipc-3m") {
+            req.unipc_3m = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.unipc_3m = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-unipc-3m") { req.unipc_3m = false; continue; }
+        if (a == "--curvature-grid-v2") {
+            req.curvature_grid_v2 = true;
+            req.curvature_grid_v2_explicit = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.curvature_grid_v2 = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-curvature-grid-v2") { req.curvature_grid_v2 = false; req.curvature_grid_v2_explicit = true; continue; }
+        if (a == "--cube-sparse-v2") {
+            req.cube_sparse_v2 = true;
+            req.cube_sparse_v2_explicit = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.cube_sparse_v2 = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-cube-sparse-v2") { req.cube_sparse_v2 = false; req.cube_sparse_v2_explicit = true; continue; }
+        if (a == "--layer-adaptive-topk") {
+            req.layer_adaptive_topk = true;
+            req.layer_adaptive_topk_explicit = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.layer_adaptive_topk = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-layer-adaptive-topk") { req.layer_adaptive_topk = false; req.layer_adaptive_topk_explicit = true; continue; }
+        if (a == "--b2-windowed-362f") {
+            req.b2_windowed_362f = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.b2_windowed_362f = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-b2-windowed-362f") { req.b2_windowed_362f = false; continue; }
+        if (a == "--image-fast") {
+            req.image_fast = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.image_fast = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-image-fast") { req.image_fast = false; continue; }
+        if (a == "--cn-share-spark-mask") {
+            req.cn_share_spark_mask = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.cn_share_spark_mask = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-cn-share-spark-mask") { req.cn_share_spark_mask = false; continue; }
+        if (a == "--taylorseer") {
+            req.taylorseer = true;
+            if (i + 1 < args.size() && (args[i + 1] == "0" || args[i + 1] == "1" || args[i + 1] == "false" || args[i + 1] == "true")) {
+                req.taylorseer = (args[++i] == "1" || args[i] == "true");
+            }
+            continue;
+        }
+        if (a == "--no-taylorseer") { req.taylorseer = false; continue; }
         if (a == "--plan-only") { req.plan_only = true; continue; }
         if (a == "--dry-run") { req.dry_run = true; continue; }
         if (a == "--json") { req.json_output = true; continue; }
@@ -788,6 +977,7 @@ bool parse_parity_cli_args(std::span<const std::string> args, ParityCliRequest& 
         }
     }
     resolve_wave3_defaults(req);
+    if (!validate_wave3_guardrails(req, err)) return false;
     out_req = std::move(req); return true;
 }
 
@@ -861,7 +1051,10 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
         const std::string& k = root.keys[idx]; const JVal& v = root.vals[idx];
         if (v.k == JVal::Null) continue;
         if (k == "mux_rgb24" || k == "pass2_curvature_grid" || k == "cfg_cache" || k == "dc_fbcache" ||
-            k == "dynamic_shift" || k == "allow_aspect_stretch") {
+            k == "dynamic_shift" || k == "allow_aspect_stretch" ||
+            k == "unipc_3m" || k == "curvature_grid_v2" || k == "cube_sparse_v2" ||
+            k == "layer_adaptive_topk" || k == "b2_windowed_362f" || k == "image_fast" ||
+            k == "cn_share_spark_mask" || k == "taylorseer") {
             if (v.k == JVal::Bool) {
                 push_opt(to_flag(k), v.b ? "1" : "0");
             } else if (v.k == JVal::Num && (v.n == 0.0 || v.n == 1.0)) {
@@ -898,7 +1091,8 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
                                  k == "steps" || k == "pass2_steps" || k == "dense_steps" || k == "pass2_dense_steps" ||
                                  k == "pass2_width" || k == "pass2_height" ||
                                  k == "text_len" || k == "neg_text_len" || k == "spark_layer_mask_reuse" ||
-                                 k == "mask_feather" || k == "mask_feather_px");
+                                 k == "mask_feather" || k == "mask_feather_px" ||
+                                 k == "b2_window_overlap" || k == "cn_cache_stride");
             if (is_i64) {
                 int64_t iv = 0;
                 if (!double_to_i64(v.n, k, iv)) return false;
@@ -950,8 +1144,9 @@ bool parse_server_parity_request_json(std::string_view json_body, ParityCliReque
 bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExecutionPlan& out_plan, std::string* err) {
     ParityCliRequest req = in_req;
     resolve_wave3_defaults(req);
+    if (!validate_wave3_guardrails(req, err)) return false;
     if (req.solver != "euler" && req.solver != "abm32" && req.solver != "unipc") {
-        set_err(err, "solver must be euler, abm32, or unipc");
+        set_err(err, "solver must be euler, abm32, unipc, or unipc3m");
         return false;
     }
     if (req.lora_compat != "exact" && req.lora_compat != "comfy-half" && req.lora_compat != "comfy-mmse") {
@@ -1015,6 +1210,9 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
             if (!req.frames_explicit && probed_lmeta.frames > 0) {
                 req.frames = probed_lmeta.frames;
                 req.frames_explicit = true;
+                if (req.fast_master && !req.b2_window_overlap_explicit && req.frames >= 481) {
+                    req.b2_window_overlap = 12;
+                }
             }
             if (req.prompt.empty() && !probed_lmeta.prompt.empty()) {
                 req.prompt = probed_lmeta.prompt;
@@ -1203,6 +1401,16 @@ bool build_full_mode_execution_plan(const ParityCliRequest& in_req, FullModeExec
     sp.sink_decouple = req.sink_decouple;
     sp.outlier_protect = req.outlier_protect;
     sp.fast_master = req.fast_master;
+    sp.unipc_3m = req.unipc_3m;
+    sp.curvature_grid_v2 = req.curvature_grid_v2;
+    sp.cube_sparse_v2 = req.cube_sparse_v2;
+    sp.layer_adaptive_topk = req.layer_adaptive_topk;
+    sp.b2_windowed_362f = req.b2_windowed_362f;
+    sp.b2_window_overlap = req.b2_window_overlap;
+    sp.image_fast = req.image_fast;
+    sp.cn_cache_stride = req.cn_cache_stride;
+    sp.cn_share_spark_mask = req.cn_share_spark_mask;
+    sp.taylorseer = req.taylorseer;
     if (req.sink_decouple) {
         H3LayoutConfig lcfg = sp.layout_cfg.value_or(H3LayoutConfig{});
         lcfg.sink_decouple = true;
@@ -1359,6 +1567,16 @@ std::string format_parity_plan_json(const FullModeExecutionPlan& plan) {
        << ",\"sink_decouple\":" << (r.sink_decouple ? "true" : "false")
        << ",\"outlier_protect\":" << (r.outlier_protect ? "true" : "false")
        << ",\"fast_master\":" << (r.fast_master ? "true" : "false")
+       << ",\"unipc_3m\":" << (r.unipc_3m ? "true" : "false")
+       << ",\"curvature_grid_v2\":" << (r.curvature_grid_v2 ? "true" : "false")
+       << ",\"cube_sparse_v2\":" << (r.cube_sparse_v2 ? "true" : "false")
+       << ",\"layer_adaptive_topk\":" << (r.layer_adaptive_topk ? "true" : "false")
+       << ",\"b2_windowed_362f\":" << (r.b2_windowed_362f ? "true" : "false")
+       << ",\"b2_window_overlap\":" << r.b2_window_overlap
+       << ",\"image_fast\":" << (r.image_fast ? "true" : "false")
+       << ",\"cn_cache_stride\":" << r.cn_cache_stride
+       << ",\"cn_share_spark_mask\":" << (r.cn_share_spark_mask ? "true" : "false")
+       << ",\"taylorseer\":" << (r.taylorseer ? "true" : "false")
        << ",\"loras_count\":" << v.loras.size() << ",\"keyframes_count\":" << v.keyframes.size()
        << ",\"refs_count\":" << v.ref_blocks.size() << ",\"out_path\":\"" << json_esc(r.out_path) << "\"";
     if (!r.save_latent_path.empty()) {

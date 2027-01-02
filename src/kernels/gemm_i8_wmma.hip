@@ -1,4 +1,5 @@
 #include "r9700/kernels.hpp"
+#include "r9700/cache_hints.cuh"
 #include "r9700/lora_bypass.hpp"
 
 #include <algorithm>
@@ -228,7 +229,7 @@ __device__ __forceinline__ ulong2 load_tiled_logical16(
     return raw;
 }
 
-// High-bandwidth GEMV path for M <= 8 (e.g., adaln_proj: [3, 2688] x [96768, 2688]^T).
+// High-bandwidth GEMV path for M <= 8 (e.g., mod_proj: [3, 2688] x [96768, 2688]^T).
 // 8 Wave32s per CTA -> 8 output rows `n` per CTA.
 // Stages entire A[M, K] into LDS when M * K <= 24576 bytes (e.g., 3 * 2688 = 8064 B),
 // allowing barrier-free streaming of W across K with hardware v_dot4_i32_iu8.
@@ -424,9 +425,8 @@ void gemm_i8_wmma_128x128x64_impl(
     const int8_t* b_tile_kt = b_i8 + static_cast<int64_t>(pid_n) * num_k_tiles * 8192;
     const int64_t k_stride64 = static_cast<int64_t>(K) * 64;
 
-    auto fetch_a = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
+    auto fetch_a = [&](int32_t kt, const int8_t* p_tile, uint32_t v_off, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
         if constexpr (A_TILED && K_ALIGNED64) {
-            const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
             v0 = *reinterpret_cast<const ulong2*>(p_tile + v_off);
             v1 = *reinterpret_cast<const ulong2*>(p_tile + v_off + 4096u);
         } else if constexpr (K_ALIGNED64) {
@@ -446,9 +446,8 @@ void gemm_i8_wmma_128x128x64_impl(
         }
     };
 
-    auto fetch_b = [&](int32_t kt, const int8_t* p_tile, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
+    auto fetch_b = [&](int32_t kt, const int8_t* p_tile, uint32_t v_off, ulong2& v0, ulong2& v1) __attribute__((always_inline)) {
         if constexpr (B_TILED) {
-            const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
             v0 = *reinterpret_cast<const ulong2*>(p_tile + v_off);
             v1 = *reinterpret_cast<const ulong2*>(p_tile + v_off + 4096u);
         } else if constexpr (K_ALIGNED64) {
@@ -470,20 +469,19 @@ void gemm_i8_wmma_128x128x64_impl(
 
     // Store in reverse fetch order (b1, b0, a1, a0) so FIFO VMEM loadcnt drains with a single s_wait_loadcnt 0x0.
     // Uses a single shared swizzled byte offset (r0+64 has identical phys_c16 & swap_lo -> +4096 B immediate).
-    auto store_ab_to_lds = [&](ulong2 a0, ulong2 a1, ulong2 b0, ulong2 b1) __attribute__((always_inline)) {
+    auto store_ab_to_lds = [&](uint32_t v_off_lin, ulong2 a0, ulong2 a1, ulong2 b0, ulong2 b1) __attribute__((always_inline)) {
         uint8_t* smem = reinterpret_cast<uint8_t*>(sh.main.sA);
         if constexpr (BOTH_PRESWIZ) {
-            const uint32_t v_off = static_cast<uint32_t>(tid) << 4;
-            *reinterpret_cast<ulong2*>(smem + v_off + 12288u) = b1;
+            *reinterpret_cast<ulong2*>(smem + v_off_lin + 12288u) = b1;
             __builtin_amdgcn_sched_barrier(0);
-            *reinterpret_cast<ulong2*>(smem + v_off + 8192u)  = b0;
-            *reinterpret_cast<ulong2*>(smem + v_off + 4096u)  = a1;
-            *reinterpret_cast<ulong2*>(smem + v_off)          = a0;
+            *reinterpret_cast<ulong2*>(smem + v_off_lin + 8192u)  = b0;
+            *reinterpret_cast<ulong2*>(smem + v_off_lin + 4096u)  = a1;
+            *reinterpret_cast<ulong2*>(smem + v_off_lin)          = a0;
         } else {
             const uint32_t u_tid = static_cast<uint32_t>(tid);
             const uint32_t r0 = u_tid >> 2;
             const uint32_t c0 = u_tid & 3u;
-            const uint32_t lin_off = u_tid << 4;
+            const uint32_t lin_off = v_off_lin;
             const uint32_t swiz_off = (r0 << 6) | ((c0 ^ ((r0 >> 2) & 3u)) << 4);
             const bool swap_lo = ((r0 >> 1) & 1u) != 0u;
             const uint32_t b_off = (B_TILED && b_preswiz_rt) ? lin_off : swiz_off;
@@ -508,13 +506,14 @@ void gemm_i8_wmma_128x128x64_impl(
     }
 
     // Prologue: load kt = 0 into 16 KiB LDS (sched_barrier preserves FIFO order -> 1 s_wait_loadcnt)
+    uint32_t tile_v_off = static_cast<uint32_t>(tid) << 4;
     {
         ulong2 a0, a1, b0, b1;
-        fetch_a(0, a_tile_kt, a0, a1);
+        fetch_a(0, a_tile_kt, tile_v_off, a0, a1);
         __builtin_amdgcn_sched_barrier(0);
-        fetch_b(0, b_tile_kt, b0, b1);
+        fetch_b(0, b_tile_kt, tile_v_off, b0, b1);
         __builtin_amdgcn_sched_barrier(0);
-        store_ab_to_lds(a0, a1, b0, b1);
+        store_ab_to_lds(tile_v_off, a0, a1, b0, b1);
     }
     lds_barrier_gfx12();
 
@@ -543,15 +542,21 @@ void gemm_i8_wmma_128x128x64_impl(
         f.b3 = *reinterpret_cast<const i32x2*>(smemB + offB + 3072u);
     };
 
-    auto mma_step = [&](const Frag6& f) __attribute__((always_inline)) {
+    auto mma_step_half0 = [&](const Frag6& f) __attribute__((always_inline)) {
         acc[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.b0, acc[0][0], false);
         acc[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.b1, acc[0][1], false);
         acc[0][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.b2, acc[0][2], false);
         acc[0][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a0, true, f.b3, acc[0][3], false);
+    };
+    auto mma_step_half1 = [&](const Frag6& f) __attribute__((always_inline)) {
         acc[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.b0, acc[1][0], false);
         acc[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.b1, acc[1][1], false);
         acc[1][2] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.b2, acc[1][2], false);
         acc[1][3] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, f.a1, true, f.b3, acc[1][3], false);
+    };
+    auto mma_step = [&](const Frag6& f) __attribute__((always_inline)) {
+        mma_step_half0(f);
+        mma_step_half1(f);
     };
 
     // Main pipelined K-loop (next_kt = 1 .. num_k_tiles - 1): zero inner-loop bounds branches,
@@ -563,10 +568,17 @@ void gemm_i8_wmma_128x128x64_impl(
         if constexpr (B_TILED) {
             b_tile_kt += 8192;
         }
+#if defined(__gfx1201__)
+        // Prevent LLVM LSR from folding p_tile + tile_v_off into a 64-bit VADDR IV:
+        // locks global_load_b128 to SADDR (s[..]) + 32-bit VOFFSET, cutting VGPRs & enabling s_clause.
+        if constexpr ((A_TILED && K_ALIGNED64) || B_TILED) {
+            asm("" : "+v"(tile_v_off));
+        }
+#endif
         ulong2 ga0, ga1, gb0, gb1;
-        fetch_a(next_kt, a_tile_kt, ga0, ga1);
+        fetch_a(next_kt, a_tile_kt, tile_v_off, ga0, ga1);
         __builtin_amdgcn_sched_barrier(0);
-        fetch_b(next_kt, b_tile_kt, gb0, gb1);
+        fetch_b(next_kt, b_tile_kt, tile_v_off, gb0, gb1);
         __builtin_amdgcn_sched_barrier(0);
 
         // 24-VGPR ping-pong ds_load across kk=0..3
@@ -586,18 +598,25 @@ void gemm_i8_wmma_128x128x64_impl(
 
         load_frag(3u, f1);
         __builtin_amdgcn_sched_barrier(0);
-        mma_step(f0);
+        // First 4 WMMAs of kk=2 overlap kk=3 ds_load_2addr latency; then Split-Barrier #1
+        // signals LDS read completion while second 4 WMMAs of kk=2 hide cross-wave barrier skew.
+        mma_step_half0(f0);
         __builtin_amdgcn_sched_barrier(0);
-
-        // Barrier #1: s_wait_dscnt 0x0 completes kk=3 loads into f1 before overwriting sA/sB
-        lds_barrier_gfx12();
-        store_ab_to_lds(ga0, ga1, gb0, gb1);
+        r9700::cache::barrier_signal_lds();
         __builtin_amdgcn_sched_barrier(0);
-        // Overlap kk=3 WMMAs with 4x ds_store_b128 latency
-        mma_step(f1);
+        mma_step_half1(f0);
         __builtin_amdgcn_sched_barrier(0);
-        // Barrier #2: next_kt LDS tile ready
-        lds_barrier_gfx12();
+        r9700::cache::barrier_wait_lds();
+        store_ab_to_lds(tile_v_off, ga0, ga1, gb0, gb1);
+        __builtin_amdgcn_sched_barrier(0);
+        // Overlap kk=3 WMMAs with 4x ds_store_b128 latency + Split-Barrier #2
+        mma_step_half0(f1);
+        __builtin_amdgcn_sched_barrier(0);
+        r9700::cache::barrier_signal_lds();
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step_half1(f1);
+        __builtin_amdgcn_sched_barrier(0);
+        r9700::cache::barrier_wait_lds();
     }
 
     // Peeled final K-tile (kt = num_k_tiles - 1), already staged in LDS.
@@ -618,13 +637,17 @@ void gemm_i8_wmma_128x128x64_impl(
 
         load_frag(3u, f1);
         __builtin_amdgcn_sched_barrier(0);
-        mma_step(f0);
+        mma_step_half0(f0);
+        __builtin_amdgcn_sched_barrier(0);
+        r9700::cache::barrier_signal_lds();
+        __builtin_amdgcn_sched_barrier(0);
+        mma_step_half1(f0);
         __builtin_amdgcn_sched_barrier(0);
 
         mma_step(f1);
     }
     // Ensure all waves finish reading sA/sB before reusing LDS for wave-private epilogue / LoRA.
-    lds_barrier_gfx12();
+    r9700::cache::barrier_wait_lds();
 
     // Derive epilogue wave/lane indices after K-loop so they don't occupy VGPRs across the K-loop.
     int32_t ep_tid = tid;
@@ -1184,24 +1207,23 @@ void launch_gemm_i8_bf16_lora(
     const dim3 grid(static_cast<uint32_t>(total_ctas));
     const dim3 block(256);
 
-    // 192-CTA dimension-aware L3 swizzle parameters + host-precomputed FastDivmod
-    int32_t group_m = 8;
+    // 192-CTA dimension-aware L3 swizzle parameters + balanced M-group partitioning + FastDivmod
+    int32_t max_gm = 8;
     if (grid_m < 32 || grid_n < 16) {
-        group_m = 8;
+        max_gm = 8;
     } else if (w.K >= 20480) {
-        group_m = 8;
+        max_gm = 8;
     } else if (w.K >= 12288) {
-        group_m = 16;
+        max_gm = 16;
     } else if (w.K <= 5376) {
-        group_m = std::min<int32_t>(64, grid_m);
+        max_gm = 68;
     } else if (w.K <= 6144 && grid_n >= 42) {
-        group_m = std::min<int32_t>(48, grid_m);
+        max_gm = 48;
     } else {
-        group_m = 32;
+        max_gm = 32;
     }
-    if (group_m > grid_m) {
-        group_m = grid_m;
-    }
+    const int32_t n_groups = (grid_m + max_gm - 1) / max_gm;
+    const int32_t group_m = (grid_m + n_groups - 1) / n_groups;
     const int32_t rem_m_raw = grid_m % group_m;
     const int32_t tail_group_m = (rem_m_raw == 0) ? group_m : rem_m_raw;
 

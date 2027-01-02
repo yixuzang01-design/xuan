@@ -77,7 +77,7 @@ void test_cli_subcommands_and_validation() {
 
     CHECK_TRUE(parse_h3_cli_args({"--help"}, p, &err) && p.subcommand == CliSubcommand::Help, "--help");
     CHECK_TRUE(parse_h3_cli_args({"--version"}, p, &err) && p.subcommand == CliSubcommand::Version, "--version");
-    CHECK_TRUE(std::string(kH3CliVersion) == "0.5.2-rocm10", "kH3CliVersion must be 0.5.2-rocm10");
+    CHECK_TRUE(std::string(kH3CliVersion) == "0.6.0-rocm10", "kH3CliVersion must be 0.6.0-rocm10");
 
     // Illegal argument interception
     CHECK_TRUE(!parse_h3_cli_args({}, p, &err), "reject empty args");

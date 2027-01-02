@@ -1,6 +1,7 @@
 #pragma once
 
 #include "r9700/arena.hpp"
+#include "r9700/graph_lru_pool.hpp"
 #include "r9700/bf16_gemm.hpp"
 #include "r9700/kernels.hpp"
 #include "r9700/pinned_copy.hpp"
@@ -52,6 +53,34 @@ struct H3ModelLoadOptions {
     bool is_pass2_stage = false;         // True in Stage B2 (hard-locks dc_fbcache OFF -> +0 B VRAM)
     float tvd_beta = 0.0f;               // Opt-in 24-ch voxel isotropic soft TVD gate
     float attn_temp_scale = 1.0f;        // >362f entropy compensation tau = 1 + 0.07*ln(S/S_362)
+    // v0.6.0 Wave 2 Mega-Graph v2 options (100% lossless Track A)
+    bool enable_segmented_cn_graph = true;  // 12-Seg SuperBlock HIP Graph chain for S>48k + CN
+    bool keep_session_arena_warm = false;   // Keep H3-Image session arena & graphs warm across requests
+    int32_t graph_lru_capacity = 8;         // Dual-shape / multi-variant GraphExecLruPool capacity
+    // v0.6.0 Wave 3 Opt-In Track A+ / Draft options (ALL default OFF -> 100% lossless Track A)
+    bool cube_sparse_v2 = false;            // 3D temporal halo + t0>=0.35 anchor + Laplacian prior
+    bool layer_adaptive_topk = false;       // U-shaped Layer-Adaptive Top-K (shallow/tail >= 0.16..0.18)
+    bool layer_adaptive_action = false;     // Enforce action/CN mean >= 0.150
+    float outlier_b1_topk = 0.36f;          // B1 outlier protection Top-K (fixes 1.00 -> 0.36 when cube_sparse_v2)
+    bool image_fast_prefix_kv = false;      // Track A+ --image-fast device VRAM 50L Prefix-KV (0 B Pinned)
+    int32_t cn_cache_stride = 1;            // 1 = OFF; 2 = opt-in Track A+ stride-2 CN INT8 residual reuse
+    bool cn_share_spark_mask = false;       // Opt-in Track A+ S>48k backbone->CN Spark mask sharing
+    bool taylorseer = false;                // Draft-only L06..43 odd-step skip (hard-locked OFF in B2 & CN)
+};
+
+// Device-side compact step control descriptor (< 33 KiB) shared across Graph & Eager launches.
+struct alignas(64) H3DeviceStepDescriptor {
+    int32_t step_idx = 0;
+    int32_t vid_mod_row = 0;
+    int32_t aud_mod_row = 0;
+    int32_t pdd_num_weights = 0;
+    float spark_topk = 0.0f;
+    float outlier_spark_topk = 0.0f;
+    int32_t vid_t_len = 0;
+    int32_t window_id = 0;
+    uint32_t flags = 0;
+    uint32_t reserved0 = 0;
+    float pdd_block_weights[16]{};
 };
 
 struct H3OracleStepInputs {
@@ -149,6 +178,10 @@ public:
     // Release ControlNet-specific captured HIP graphs (e.g. when ControlNet arena reallocates).
     void release_controlnet_graphs() noexcept;
 
+    // Explicit pagecache eviction hook (called after AdaLN precomputation / by stage manager policy
+    // rather than prematurely inside load_persistent_weights before AdaLN weights are read).
+    void evict_model_pagecache() const noexcept { model_mmap_.advise_file_dontneed(); }
+
     // Optional Fun-ControlNet Union 2.0 GPU hook (non-owning pointer; zero overhead when null/inactive).
     void attach_controlnet(H3ControlNetGpu* ctrl) noexcept;
     void detach_controlnet() noexcept;
@@ -159,6 +192,41 @@ public:
         const float* block_weights,
         int32_t num_weights,
         std::string* err = nullptr);
+
+    // v0.6.0 Wave 2: B1+B2 joint single-pass AdaLN precomputation (reads 12.4 GB AdaLN weights once).
+    bool precompute_joint_adaln(
+        const std::vector<float>& combined_unique_t,
+        std::string* err = nullptr);
+    bool has_joint_adaln_for(const std::vector<float>& unique_t) const noexcept;
+    void clear_joint_adaln_cache() noexcept;
+
+    // v0.6.0 Wave 2: GraphExecLruPool master switch (cross-gen v0.7.0 Eager pass-through gate).
+    void set_graph_capture_allowed(bool allow) noexcept;
+    bool graph_capture_allowed() const noexcept { return graph_lru_pool_.allow_capture(); }
+    size_t graph_pool_size() const noexcept { return graph_lru_pool_.size(); }
+    uint64_t session_arena_epoch_digest() const noexcept;
+
+    // v0.6.0 Wave 2: Zero-copy device output accessors (valid until release_session() / next pass).
+    const float* last_video_out_device() const noexcept { return d_video_out_; }
+    const float* last_audio_out_device() const noexcept { return d_audio_out_; }
+    size_t video_numel() const noexcept { return video_numel_; }
+    size_t audio_numel() const noexcept { return audio_numel_; }
+
+    // v0.6.0 Wave 3: Cube-Sparse 2.0 Stage-C Laplacian brick priority & Device Prefix-KV cache hooks.
+    bool set_video_brick_priority(
+        std::span<const float> brick_priority,
+        float alpha = 0.15f,
+        std::string* err = nullptr);
+    bool set_video_brick_priority_from_device_latent(
+        const float* d_z_up_ncthw,
+        int32_t C,
+        int32_t T,
+        int32_t H,
+        int32_t W,
+        float alpha = 0.15f,
+        std::string* err = nullptr);
+    bool has_device_prefix_kv_cache() const noexcept { return device_prefix_kv_valid_; }
+    void invalidate_device_prefix_kv_cache() noexcept;
 
     // Execute one Dual-Clock DiT forward step predicting (-out) velocities on host buffers.
     bool run_step(
@@ -500,6 +568,17 @@ private:
     std::vector<GraphRunner> child_block_graphs_spark_;
     std::vector<GraphRunner> chunked_graphs_dense_;
     std::vector<GraphRunner> chunked_graphs_spark_;
+    // v0.6.0 Wave 2: GraphExecLruPool + 12-Seg CN SuperBlock graph chain + device step descriptor + joint AdaLN cache
+    GraphExecLruPool graph_lru_pool_{8, true};
+    std::vector<GraphRunner> seg_cn_graphs_dense_;
+    std::vector<GraphRunner> seg_cn_graphs_spark_;
+    uint64_t captured_cn_arena_gen_ = 0;
+    H3DeviceStepDescriptor* d_step_desc_ = nullptr;
+    H3DeviceStepDescriptor* h_step_desc_pinned_ = nullptr;
+    StaticArena joint_adaln_arena_;
+    H3AdalnTable joint_adaln_table_{};
+    std::vector<float> joint_adaln_unique_t_;
+    std::vector<float> joint_adaln_t_emb_f32_host_;
     // v0.5.0 Opt-in 544p B1 DC-FBCache dynamic dual-slot [2, N_va, H] BF16 (B2 always nullptr/+0 B)
     __hip_bfloat16* d_fbcache_dyn_[2] = {nullptr, nullptr};
     H3DcFbCacheGateMetrics* d_fbcache_metrics_ = nullptr;
@@ -537,6 +616,34 @@ private:
     bool weights_loaded_ = false;
     bool session_ready_ = false;
     UncondSessionState uncond_{};
+
+    // v0.6.0 Wave 3: Cube-Sparse 2.0 halo/anchor/Laplacian prior & U-shaped per-layer Top-K
+    std::vector<float> h_layer_spark_topk_;
+    float* d_layer_spark_topk_ = nullptr;              // [num_layers]
+    int32_t* d_temporal_halo_prev_next_ = nullptr;     // [NQ * 2]
+    int32_t anchor_qb_start_ = 0;
+    int32_t anchor_qb_end_ = 0;
+    float anchor_min_topk_ = 0.35f;
+    float* d_brick_priority_ = nullptr;                // [NK]
+    float brick_priority_alpha_ = 0.0f;
+
+    // v0.6.0 Wave 3: Track A+ --image-fast Device VRAM 50L Prefix-KV cache (0 B Pinned)
+    StaticArena device_prefix_kv_arena_;
+    bool device_prefix_kv_valid_ = false;
+    int32_t device_prefix_kv_rows_ = 0;
+    size_t device_prefix_kv_layer_bytes_ = 0;
+    __hip_bfloat16* d_prefix_kv_all_ = nullptr;        // [num_layers, prefix_rows, 2 * attn_dim]
+
+    // v0.6.0 Wave 3: Track A+ --cn-cache-stride 2 INT8 quantized CN residual cache
+    StaticArena cn_resid_cache_arena_;
+    int8_t* d_cn_resid_q_i8_ = nullptr;
+    float* d_cn_resid_scale_ = nullptr;
+    bool cn_resid_cache_valid_ = false;
+    int32_t cn_resid_cache_step_ = -1;
+
+    // v0.6.0 Wave 3: Draft-only --taylorseer L06..43 odd-step skip state (hard-locked OFF in B2 & CN)
+    __hip_bfloat16* d_taylor_prev_delta_ = nullptr;
+    bool taylor_prev_valid_ = false;
 };
 
 } // namespace r9700::models::h3

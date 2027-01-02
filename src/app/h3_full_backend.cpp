@@ -15,6 +15,7 @@
 #include "r9700/safetensors_writer.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -137,8 +138,59 @@ bool count_faults_via_exec(const char* bin, const std::vector<const char*>& argv
     return true;
 }
 
+bool count_faults_via_kmsg(int64_t& out_count) {
+    out_count = 0;
+    static std::atomic<bool> kmsg_denied{false};
+    if (kmsg_denied.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const int fd = ::open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == EACCES || errno == EPERM) {
+            kmsg_denied.store(true, std::memory_order_relaxed);
+        }
+        return false;
+    }
+    std::array<char, 16384> buf{};
+    int64_t count = 0;
+    bool ok = true;
+    for (;;) {
+        const ssize_t nr = ::read(fd, buf.data(), buf.size());
+        if (nr > 0) {
+            const void* nl = std::memchr(buf.data(), '\n', static_cast<size_t>(nr));
+            const size_t line_len = nl
+                ? static_cast<size_t>(static_cast<const char*>(nl) - buf.data())
+                : static_cast<size_t>(nr);
+            if (line_len > 0) {
+                std::string line(buf.data(), line_len);
+                if (line_has_gpu_fault_marker(line)) {
+                    ++count;
+                }
+            }
+        } else if (nr == 0) {
+            break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            break;
+        } else if (errno == EINTR || errno == EPIPE) {
+            // EPIPE indicates ring-buffer overwrite; kernel advances fd to next valid record.
+            continue;
+        } else {
+            if (errno == EACCES || errno == EPERM) {
+                kmsg_denied.store(true, std::memory_order_relaxed);
+            }
+            ok = false;
+            break;
+        }
+    }
+    ::close(fd);
+    if (!ok) return false;
+    out_count = count;
+    return true;
+}
+
 int64_t read_pf_count() {
     int64_t n = 0;
+    if (count_faults_via_kmsg(n)) return n;
     if (count_faults_via_exec("/usr/bin/dmesg", {"/usr/bin/dmesg"}, n)) return n;
     if (count_faults_via_exec("/bin/dmesg", {"/bin/dmesg"}, n)) return n;
     if (count_faults_via_exec("/usr/bin/journalctl", {"/usr/bin/journalctl", "-k", "-n", "500", "--no-pager"}, n)) return n;

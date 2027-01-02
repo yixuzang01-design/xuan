@@ -1,3 +1,4 @@
+#include "h3/h3_paths.hpp"
 #include "app/h3_server_parity_api.hpp"
 #include "models/h3/h3_latent_relay.hpp"
 
@@ -514,7 +515,7 @@ H3ServerParityApi::H3ServerParityApi(ServerParityApiConfig cfg) : cfg_(std::move
 
 ServerParityCapabilities H3ServerParityApi::probe_capabilities() const {
     ServerParityCapabilities caps;
-    caps.models_dir = cfg_.models_dir.empty() ? r9700::default_models_dir() : cfg_.models_dir;
+    caps.models_dir = cfg_.models_dir.empty() ? r9700::models::h3::default_models_dir() : cfg_.models_dir;
     caps.tier1_modes = {"t2va", "ref2va", "twopass_544_1088", "fl2va_guide", "rv2v", "voiceover_lipsync"};
     std::error_code ec;
     const fs::path base(caps.models_dir);
@@ -566,7 +567,7 @@ std::string serialize_capabilities_json(const ServerParityCapabilities& caps) {
 }
 
 void H3ServerParityApi::apply_default_paths(ParityCliRequest& req) const {
-    req.models_dir = cfg_.models_dir.empty() ? r9700::default_models_dir() : cfg_.models_dir;
+    req.models_dir = cfg_.models_dir.empty() ? r9700::models::h3::default_models_dir() : cfg_.models_dir;
     req.tokenizer_dir = cfg_.tokenizer_dir;
     req.dit_model_path = cfg_.dit_model_path;
     req.qwen_model_path = cfg_.qwen_model_path;
@@ -710,7 +711,7 @@ bool H3ServerParityApi::validate_and_confine_http_paths(
                 return fail("controlnet_path rejected: synthetic patch disabled on live server");
             }
         } else {
-            const fs::path models_root(req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir);
+            const fs::path models_root(req.models_dir.empty() ? r9700::models::h3::default_models_dir() : req.models_dir);
             ec.clear();
             const fs::path base_patches = fs::weakly_canonical(models_root / "model_patches", ec);
             if (ec || base_patches.empty()) {

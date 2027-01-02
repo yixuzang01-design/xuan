@@ -36,6 +36,7 @@ struct ParityWarmContextOptions {
     std::string prompt_cache_dir;
     bool no_prompt_cache = false;
     bool resident_dit = false;
+    bool keep_image_vae_resident = true; // v0.6.0 Wave 2 Decision #5: co-locate H3ImageVAE with H3-Image DiT (<3.0s)
 };
 
 class ParityWarmContext {

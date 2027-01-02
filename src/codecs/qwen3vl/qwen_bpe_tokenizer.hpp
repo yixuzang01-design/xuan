@@ -1,5 +1,6 @@
 #pragma once
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -130,7 +131,7 @@ public:
     QwenBPETokenizer() = default;
 
     bool load(
-        const std::string& tokenizer_dir = r9700::default_tokenizer_dir(),
+        const std::string& tokenizer_dir = r9700::models::h3::default_tokenizer_dir(),
         bool register_minimax_extra_tokens = true,
         std::string* err = nullptr);
 

@@ -1,3 +1,4 @@
+#include "h3/h3_paths.hpp"
 #include "app/h3_twopass_orchestrator.hpp"
 #include "models/h3/h3_latent_relay.hpp"
 #include "codecs/video_vae/ref_media_io.hpp"
@@ -687,6 +688,9 @@ bool execute_parity_pipeline_plan(
     const size_t a_numel = numel_4d(val.audio_latent_shape);
     const bool from_latent = !plan.request.from_latent_path.empty();
 
+    const float* b1_d_video_latent = nullptr;
+    const float* final_d_video_latent = nullptr;
+
     if (from_latent) {
         if (!plan.is_twopass || !val.twopass_plan.has_value()) {
             set_err(err, "--from-latent requires a two-pass execution plan (Stage C -> B2 -> D)");
@@ -784,12 +788,21 @@ bool execute_parity_pipeline_plan(
                 val.sample_cfg.steps, val.sample_cfg.denoise, val.cfg_plan.cfg_scale,
                 val.sample_cfg.shift_v, val.sample_cfg.shift_a, val.sample_cfg.dense_steps,
                 val.sample_cfg.spark_topk, val.sample_cfg.lock_audio, val.sample_cfg.reuse_kv};
+            const bool b1_req_unipc_3m = plan.request.unipc_3m || (plan.request.solver == "unipc3m");
             b1_sc.use_abm32 = (plan.request.solver == "abm32");
-            b1_sc.use_unipc = (plan.request.solver == "unipc");
+            b1_sc.use_unipc = (plan.request.solver == "unipc") || b1_req_unipc_3m;
+            b1_sc.use_unipc_3m = b1_req_unipc_3m;
+            b1_sc.unipc_max_order = b1_req_unipc_3m ? 3 : 2;
             b1_sc.use_pass2_curvature_grid = false;
+            b1_sc.use_curvature_grid_v2 = plan.request.curvature_grid_v2;
             b1_sc.tvd_beta = plan.request.tvd_beta;
             b1_sc.cfg_cache = plan.request.cfg_cache;
             b1_sc.dc_fbcache = plan.request.dc_fbcache;
+            const bool b1_cn_active = val.controlnet_active && plan.request.control_strength > 0.0f;
+            b1_sc.taylorseer = plan.request.taylorseer && !b1_cn_active;
+            b1_sc.cn_cache_stride = plan.request.cn_cache_stride;
+            b1_sc.cn_share_spark_mask = plan.request.cn_share_spark_mask;
+            b1_sc.image_fast_prefix_kv = plan.request.image_fast;
             b1_sc.abm32_gamma = plan.request.abm32_gamma;
             b1_sc.abm32_max_order = 3;
             if ((b1_sc.use_abm32 || b1_sc.use_unipc) && val.controlnet_active &&
@@ -805,10 +818,16 @@ bool execute_parity_pipeline_plan(
                 &out_result.stage_a, use_reinject_b1 ? &reinject_b1 : nullptr, nullptr, b1_v_numel, b1_audio_init, a_numel};
             DitPassResult b1_res{};
             if (!hooks.run_dit_pass(plan, b1_ctx, b1_res, err)) return false;
-            if (b1_res.video_latent.size() != b1_v_numel || b1_res.audio_latent.size() != a_numel) {
+            const bool b1_has_dev = (b1_res.device_relay_valid && b1_res.d_video_latent != nullptr);
+            const bool b1_need_host = !plan.request.save_latent_path.empty() || !b1_has_dev;
+            if ((b1_need_host && b1_res.video_latent.size() != b1_v_numel) ||
+                (!b1_res.video_latent.empty() && b1_res.video_latent.size() != b1_v_numel) ||
+                b1_res.audio_latent.size() != a_numel) {
                 set_err(err, "Stage B1 output latent size mismatch");
                 return false;
             }
+            b1_d_video_latent = b1_has_dev ? b1_res.d_video_latent : nullptr;
+            final_d_video_latent = b1_d_video_latent;
             out_result.b1_video_latent = std::move(b1_res.video_latent);
             out_result.b1_audio_latent = std::move(b1_res.audio_latent);
             out_result.b1_model_evals = b1_res.model_evals;
@@ -843,8 +862,15 @@ bool execute_parity_pipeline_plan(
         {
             StageVmmScopeGuard vmm_guard{2, hooks, out_result};
             const auto t0 = std::chrono::steady_clock::now();
-            Upscale3DInvokeContext c_ctx{tp.stage1_video_latent_shape, tp.stage2_video_latent_shape,
-                                         out_result.b1_video_latent.data(), b1_v_numel, plan.full_spec.twopass.upscaler_3d_path};
+            Upscale3DInvokeContext c_ctx{};
+            c_ctx.input_shape = tp.stage1_video_latent_shape;
+            c_ctx.target_shape = tp.stage2_video_latent_shape;
+            c_ctx.input_video_latent = out_result.b1_video_latent.empty() ? nullptr : out_result.b1_video_latent.data();
+            c_ctx.input_numel = b1_v_numel;
+            c_ctx.upscaler_path = plan.full_spec.twopass.upscaler_3d_path;
+            c_ctx.d_input_video_latent = b1_d_video_latent;
+            c_ctx.d_output_video_latent = nullptr;
+            c_ctx.use_device_relay = (b1_d_video_latent != nullptr);
             if (!hooks.run_upscaler_3d(plan, c_ctx, out_result.c_upscaled_video_latent, err)) return false;
             if (out_result.c_upscaled_video_latent.size() != b2_v_numel) {
                 set_err(err, "Stage C upscaled latent size mismatch");
@@ -864,12 +890,20 @@ bool execute_parity_pipeline_plan(
             b2_sc.dense_steps = tp.stage2_sample_cfg.dense_steps;
             b2_sc.spark_topk = tp.stage2_sample_cfg.spark_topk;
             b2_sc.reuse_kv = tp.stage2_sample_cfg.reuse_kv;
+            const bool b2_req_unipc_3m = plan.request.unipc_3m || (plan.request.solver == "unipc3m");
             b2_sc.use_abm32 = (plan.request.solver == "abm32");
-            b2_sc.use_unipc = (plan.request.solver == "unipc");
+            b2_sc.use_unipc = (plan.request.solver == "unipc") || b2_req_unipc_3m;
+            b2_sc.use_unipc_3m = b2_req_unipc_3m;
+            b2_sc.unipc_max_order = b2_req_unipc_3m ? 3 : 2;
             b2_sc.use_pass2_curvature_grid = plan.request.pass2_curvature_grid;
+            b2_sc.use_curvature_grid_v2 = plan.request.curvature_grid_v2;
             b2_sc.tvd_beta = plan.request.tvd_beta;
             b2_sc.cfg_cache = plan.request.cfg_cache;
             b2_sc.dc_fbcache = false; // Hard-locked OFF in Stage B2 (+0 B VRAM)
+            b2_sc.taylorseer = false; // Hard-locked OFF in Stage B2 & CN (Red-team #22)
+            b2_sc.cn_cache_stride = plan.request.cn_cache_stride;
+            b2_sc.cn_share_spark_mask = plan.request.cn_share_spark_mask;
+            b2_sc.image_fast_prefix_kv = false;
             b2_sc.abm32_gamma = plan.request.pass2_abm32_gamma;
             b2_sc.abm32_max_order = 3;
             const float eff_p2_cn_strength = plan.request.effective_pass2_control_strength();
@@ -901,10 +935,15 @@ bool execute_parity_pipeline_plan(
                 a_numel > 0 ? out_result.b1_audio_latent.data() : nullptr, a_numel};
             DitPassResult b2_res{};
             if (!hooks.run_dit_pass(plan, b2_ctx, b2_res, err)) return false;
-            if (b2_res.video_latent.size() != b2_v_numel || b2_res.audio_latent.size() != a_numel) {
+            const bool b2_has_dev = (b2_res.device_relay_valid && b2_res.d_video_latent != nullptr);
+            const bool b2_need_host = !plan.request.save_latent_path.empty() || !b2_has_dev;
+            if ((b2_need_host && b2_res.video_latent.size() != b2_v_numel) ||
+                (!b2_res.video_latent.empty() && b2_res.video_latent.size() != b2_v_numel) ||
+                b2_res.audio_latent.size() != a_numel) {
                 set_err(err, "Stage B2 output latent size mismatch");
                 return false;
             }
+            final_d_video_latent = b2_has_dev ? b2_res.d_video_latent : nullptr;
             if (a_numel > 0 && std::memcmp(b2_res.audio_latent.data(), out_result.b1_audio_latent.data(), a_numel * sizeof(float)) != 0) {
                 set_err(err, "Stage B2 violated lock_audio bit-exact invariance");
                 return false;
@@ -997,10 +1036,21 @@ bool execute_parity_pipeline_plan(
     if (plan.request.decode_enabled) {
         StageVmmScopeGuard vmm_guard{4, hooks, out_result};
         const auto t0 = std::chrono::steady_clock::now();
-        VaeMuxInvokeContext d_ctx{final_w, final_h, val.temporal.frame_count, plan.is_twopass || val.sample_cfg.lock_audio,
-                                  final_v_shape, val.audio_latent_shape, final_video->data(), final_video->size(),
-                                  a_numel > 0 ? final_audio->data() : nullptr, a_numel, plan.request.out_path,
-                                  plan.request.mux_rgb24};
+        VaeMuxInvokeContext d_ctx{};
+        d_ctx.width = final_w;
+        d_ctx.height = final_h;
+        d_ctx.frame_count = val.temporal.frame_count;
+        d_ctx.audio_locked_from_b1 = plan.is_twopass || val.sample_cfg.lock_audio;
+        d_ctx.video_shape = final_v_shape;
+        d_ctx.audio_shape = val.audio_latent_shape;
+        d_ctx.video_latent = (final_video && !final_video->empty()) ? final_video->data() : nullptr;
+        d_ctx.video_numel = (final_video && !final_video->empty()) ? final_video->size() : numel_5d(final_v_shape);
+        d_ctx.audio_latent = (a_numel > 0 && final_audio && !final_audio->empty()) ? final_audio->data() : nullptr;
+        d_ctx.audio_numel = a_numel;
+        d_ctx.out_path = plan.request.out_path;
+        d_ctx.mux_rgb24 = plan.request.mux_rgb24;
+        d_ctx.d_video_latent = final_d_video_latent;
+        d_ctx.use_device_relay = (final_d_video_latent != nullptr);
         if (!hooks.run_vae_mux(plan, d_ctx, err)) return false;
         out_result.muxed_output_path = plan.request.out_path;
         const double dt_d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1015,21 +1065,58 @@ std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
     int32_t total_latent_t,
     int32_t window_t,
     int32_t overlap_t) {
+    B2SlidingWindowPlanConfig cfg{};
+    cfg.window_t = (window_t > 0) ? window_t : kLongTakeB2WindowLatentT;
+    cfg.overlap_t = std::clamp(overlap_t, 0, cfg.window_t - 1);
+    cfg.max_global_latent_t = kLongTakeB2MaxGlobalLatentT;
+    cfg.enforce_period5_lock = false;
+    cfg.allow_362f_windowed = false;
+    return build_long_take_b2_windows_v2(total_latent_t, cfg, nullptr);
+}
+
+std::vector<TemporalSlidingWindow> build_long_take_b2_windows_v2(
+    int32_t total_latent_t,
+    const B2SlidingWindowPlanConfig& cfg,
+    std::string* err) {
     std::vector<TemporalSlidingWindow> windows;
     if (total_latent_t <= 0) {
+        set_err(err, "build_long_take_b2_windows_v2: total_latent_t must be > 0");
         return windows;
     }
-    if (window_t <= 0) {
-        window_t = kLongTakeB2WindowLatentT;
-    }
-    if (overlap_t < 0) {
-        overlap_t = 0;
-    }
-    if (overlap_t >= window_t) {
-        overlap_t = window_t - 1;
+
+    const int32_t default_win = cfg.allow_362f_windowed
+        ? kLongTakeB2Window362fLatentT
+        : kLongTakeB2WindowLatentT;
+    const int32_t window_t = (cfg.window_t > 0) ? cfg.window_t : default_win;
+    const int32_t overlap_t = cfg.overlap_t;
+    const int32_t max_global_t = (cfg.max_global_latent_t > 0)
+        ? cfg.max_global_latent_t
+        : kLongTakeB2MaxGlobalLatentT;
+
+    if (overlap_t < 0 || overlap_t >= window_t) {
+        set_err(err, "build_long_take_b2_windows_v2: overlap_t must be in [0, window_t)");
+        return windows;
     }
 
-    if (total_latent_t <= window_t || total_latent_t <= kLongTakeB2MaxGlobalLatentT) {
+    const int32_t stride = window_t - overlap_t;
+    if (cfg.enforce_period5_lock) {
+        if (overlap_t < kLongTakeB2OverlapLockedT) {
+            set_err(err,
+                    "build_long_take_b2_windows_v2: enforce_period5_lock requires overlap_t >= 12 (narrow overlap such as O=7 is forbidden in Track A+)");
+            return windows;
+        }
+        if (!is_period5_av_locked_stride(stride)) {
+            set_err(err,
+                    "build_long_take_b2_windows_v2: enforce_period5_lock requires stride = (window_t - overlap_t) % 15 == 0, got stride=" +
+                    std::to_string(stride));
+            return windows;
+        }
+    }
+
+    const bool trigger_windowed =
+        (total_latent_t > window_t) &&
+        (cfg.allow_362f_windowed || total_latent_t > max_global_t);
+    if (!trigger_windowed) {
         TemporalSlidingWindow w;
         w.t_start = 0;
         w.t_end = total_latent_t;
@@ -1038,7 +1125,6 @@ std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
         return windows;
     }
 
-    const int32_t stride = window_t - overlap_t;
     for (int32_t s = 0; s < total_latent_t; s += stride) {
         const int32_t e = std::min(s + window_t, total_latent_t);
         TemporalSlidingWindow w;
@@ -1056,8 +1142,12 @@ std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
         auto& win = windows[m];
         const int32_t len = win.valid_len();
         win.weights.assign(static_cast<size_t>(len), 1.0f);
-        const int32_t ramp_l = (m > 0) ? std::max(0, windows[m - 1].t_end - win.t_start) : 0;
-        const int32_t ramp_r = (m + 1 < num_win) ? std::max(0, win.t_end - windows[m + 1].t_start) : 0;
+        const int32_t ramp_l = (m > 0)
+            ? std::min(len, std::max(0, windows[m - 1].t_end - win.t_start))
+            : 0;
+        const int32_t ramp_r = (m + 1 < num_win)
+            ? std::min(len, std::max(0, win.t_end - windows[m + 1].t_start))
+            : 0;
         for (int32_t lt = 0; lt < len; ++lt) {
             double w = 1.0;
             if (ramp_l > 0 && lt < ramp_l) {
@@ -1236,7 +1326,7 @@ float compute_long_take_attn_temp(int32_t seq_len, int32_t ref_seq_362) noexcept
 }
 
 LatentMediaCache::LatentMediaCache(std::string cache_dir, uint64_t max_bytes, bool enabled)
-    : cache_dir_(cache_dir.empty() ? r9700::default_cache_dir("latent_media").string() : std::move(cache_dir)),
+    : cache_dir_(cache_dir.empty() ? r9700::models::h3::default_cache_dir("latent_media").string() : std::move(cache_dir)),
       max_bytes_(max_bytes),
       enabled_(enabled) {
     if (const char* env = std::getenv("H3_NO_LATENT_MEDIA_CACHE");

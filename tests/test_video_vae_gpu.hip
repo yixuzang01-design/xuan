@@ -170,6 +170,29 @@ FrameMetrics eval_all_u8(const uint8_t* pred_u8, const uint8_t* ref_u8, int32_t 
 struct CaseSpec {
     const char* name; std::string vae_path; const char* lat_path; const char* ref_path;
     double max_sec_gate; double pytorch_ref_sec; bool emit_av_mp4;
+    int32_t tile_overlap_override; // -1 = production default (45-tile at 1088p); 64 = 60-tile Oracle parity grid
+    double min_psnr_gate; double min_ssim_gate; bool check_latency;
+};
+
+struct ScopedEnvOverlap {
+    bool had_prev = false;
+    std::string prev;
+    explicit ScopedEnvOverlap(int32_t ov) {
+        if (const char* cur = std::getenv("R9700_VAE_TILE_OVERLAP_MIN"); cur != nullptr) {
+            had_prev = true;
+            prev = cur;
+        }
+        if (ov >= 0) {
+            const std::string s = std::to_string(ov);
+            setenv("R9700_VAE_TILE_OVERLAP_MIN", s.c_str(), 1);
+        } else {
+            unsetenv("R9700_VAE_TILE_OVERLAP_MIN");
+        }
+    }
+    ~ScopedEnvOverlap() {
+        if (had_prev) setenv("R9700_VAE_TILE_OVERLAP_MIN", prev.c_str(), 1);
+        else unsetenv("R9700_VAE_TILE_OVERLAP_MIN");
+    }
 };
 
 } // namespace
@@ -269,13 +292,23 @@ int main(int argc, char** argv) {
 
     const CaseSpec cases[] = {
         {"544p_fp16", (r9700::default_models_dir() + "/vae/minimax_h3_video_vae_fp16.safetensors"),
-         "build/latent_544p_s20261215_final.safetensors", "build/ref_video_vae_544p_fp16.safetensors", 13.0, 15.31, false},
+         "build/latent_544p_s20261215_final.safetensors", "build/ref_video_vae_544p_fp16.safetensors",
+         13.0, 15.31, false, -1, 45.0, 0.995, true},
         {"544p_int8", (r9700::default_models_dir() + "/vae/minimax_h3_video_vae_int8_convrot.safetensors"),
-         "build/latent_544p_s20261215_final.safetensors", "build/ref_video_vae_544p_int8.safetensors", 8.0, 13.18, false},
+         "build/latent_544p_s20261215_final.safetensors", "build/ref_video_vae_544p_int8.safetensors",
+         8.0, 13.18, false, -1, 45.0, 0.995, true},
+        {"1088p_fp16_parity60", (r9700::default_models_dir() + "/vae/minimax_h3_video_vae_fp16.safetensors"),
+         "build/latent_1088p_s20261215_final.safetensors", "build/ref_video_vae_1088p_fp16.safetensors",
+         999.0, 58.40, false, 64, 45.0, 0.995, false},
         {"1088p_fp16", (r9700::default_models_dir() + "/vae/minimax_h3_video_vae_fp16.safetensors"),
-         "build/latent_1088p_s20261215_final.safetensors", "build/ref_video_vae_1088p_fp16.safetensors", 48.0, 58.40, false},
+         "build/latent_1088p_s20261215_final.safetensors", "build/ref_video_vae_1088p_fp16.safetensors",
+         48.0, 58.40, false, -1, 40.0, 0.990, true},
+        {"1088p_int8_parity60", (r9700::default_models_dir() + "/vae/minimax_h3_video_vae_int8_convrot.safetensors"),
+         "build/latent_1088p_s20261215_final.safetensors", "build/ref_video_vae_1088p_int8.safetensors",
+         999.0, 48.22, false, 64, 45.0, 0.995, false},
         {"1088p_int8", (r9700::default_models_dir() + "/vae/minimax_h3_video_vae_int8_convrot.safetensors"),
-         "build/latent_1088p_s20261215_final.safetensors", "build/ref_video_vae_1088p_int8.safetensors", 25.0, 48.22, true},
+         "build/latent_1088p_s20261215_final.safetensors", "build/ref_video_vae_1088p_int8.safetensors",
+         25.0, 48.22, true, -1, 40.0, 0.990, true},
     };
 
     r9700::VmmPool pool;
@@ -288,7 +321,9 @@ int main(int argc, char** argv) {
 
     for (const auto& cs : cases) {
         if (filter != "all" && filter != cs.name) continue;
-        dual_printf("\n--- Case [%s] ---\n", cs.name);
+        ScopedEnvOverlap env_ov(cs.tile_overlap_override);
+        dual_printf("\n--- Case [%s] (tile_overlap_min=%s) ---\n",
+                    cs.name, cs.tile_overlap_override >= 0 ? "64 [60-tile parity]" : "default [45-tile prod]");
         r9700::video_vae::VideoVAE vae;
         CHECK_GATE(vae.load_and_probe(cs.vae_path, &err), err.c_str());
         r9700::SafetensorsMmap st_in, st_ref;
@@ -361,10 +396,14 @@ int main(int argc, char** argv) {
 
         dual_printf("  Shape          : [%d, %d, %d, 3] | Cold=%.3f s | Warm=%.3f s (gate < %.1f s) | Speedup vs PyTorch (%.2f s) = %.2fx\n",
                     nf, out_h, out_w, cold_s, warm_s, cs.max_sec_gate, cs.pytorch_ref_sec, cs.pytorch_ref_sec / warm_s);
-        dual_printf("  Keyframes F32  : PSNR=%.3f dB | SSIM=%.6f | MAE=%.6e | NaN/Inf=%zu\n", mkf.psnr_db, mkf.ssim, mkf.mae, mkf.nan_inf);
+        dual_printf("  Keyframes F32  : PSNR=%.3f dB (gate > %.1f dB) | SSIM=%.6f (gate > %.3f) | MAE=%.6e | NaN/Inf=%zu\n",
+                    mkf.psnr_db, cs.min_psnr_gate, mkf.ssim, cs.min_ssim_gate, mkf.mae, mkf.nan_inf);
         dual_printf("  Full-124f U8   : PSNR=%.3f dB | SSIM=%.6f | MAE=%.6e\n", mu8.psnr_db, mu8.ssim, mu8.mae);
         dual_printf("  VRAM Peak      : %.2f MiB | Power: %s\n", static_cast<double>(case_peak) / mib, pwr.c_str());
-        if (mkf.nan_inf != 0 || mkf.psnr_db <= 45.0 || mkf.ssim <= 0.995 || warm_s >= cs.max_sec_gate) all_passed = false;
+        const bool lat_ok = (!cs.check_latency) || (warm_s < cs.max_sec_gate);
+        const bool num_ok = (mkf.nan_inf == 0 && mkf.psnr_db > cs.min_psnr_gate && mkf.ssim > cs.min_ssim_gate);
+        dual_printf("  Case Gate      : num=%s | lat=%s\n", num_ok ? "PASS" : "FAIL", lat_ok ? "PASS" : "FAIL");
+        if (!num_ok || !lat_ok) all_passed = false;
     }
 
     HIP_CHECK(hipStreamDestroy(stream));

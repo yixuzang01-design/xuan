@@ -204,11 +204,12 @@ void abm32_step_host_ex(
     const float* mask_t,
     bool update_history);
 
-// ========================[ v0.5.0 Dual-Clock UniPC-bh2+ & Pass-2 Curvature Grid ]========================
+// ========================[ v0.5.0 Dual-Clock UniPC-bh2+ & v0.6.0 UniPC-3M / Curvature-Grid 2.0 ]========================
 enum class H3SolverKind : uint8_t {
     Euler = 0,
     Abm32 = 1,
     UniPcBh2 = 2,
+    UniPc3M = 3,
 };
 
 // Pass-2 curvature-optimal base-clock grids (v0.5.0 advisory §3.1):
@@ -221,9 +222,20 @@ std::vector<double> build_pass2_curvature_grid(
     const std::vector<float>& knot_pin_b_values = {},
     std::vector<bool>* out_is_pinned = nullptr);
 
-// Per-step Dual-Clock UniPC-bh2+ coefficients (shift-invariant semi-log SNR step delta_lambda_v == delta_lambda_a).
+// v0.6.0 Curvature-Grid 2.0: equidistributes base-clock knots by dual-modality Jacobian curvature
+// density rho_dc(b) so final |delta_sigma_v| is compressed ~5x (0.480 -> ~0.095 at 12 steps).
+// Preserves strict monotonicity and safe ControlNet knot-pinning (never collapses final knot for end=0.85).
+std::vector<double> build_dual_clock_curvature_grid_v2(
+    int32_t steps,
+    float denoise = 1.0f,
+    float shift_v = 12.0f,
+    float shift_a = 3.0f,
+    const std::vector<float>& knot_pin_b_values = {},
+    std::vector<bool>* out_is_pinned = nullptr);
+
+// Per-step Dual-Clock UniPC-bh2+ / UniPC-3M coefficients (shift-invariant semi-log SNR step delta_lambda_v == delta_lambda_a).
 // Update rule on unmasked pixels: x^{(n+1)} = x^{(n)} + c0 * v^{(n)} + c1 * v^{(n-1)} + c2 * v^{(n-2)}
-// with optional A-stable UniC-2 interior correction and regularized final-step midpoint closure.
+// with optional A-stable UniC-2/UniC-3-lambda interior correction and regularized final-step midpoint closure.
 struct StepUniPcCoeffs {
     float c0 = 0.0f;
     float c1 = 0.0f;
@@ -232,7 +244,7 @@ struct StepUniPcCoeffs {
     float delta_lambda = 0.0f;
     bool reset_history = false;
     bool is_final_closure = false;
-    int32_t order = 1; // 1 = Euler/startup, 2 = UniPC-bh2+
+    int32_t order = 1; // 1 = Euler/startup, 2 = UniPC-bh2+, 3 = UniPC-3M
 };
 
 struct H3UniPcScheduleConfig {
@@ -243,8 +255,12 @@ struct H3UniPcScheduleConfig {
     float gamma = 1.0f;
     bool lock_audio = false;
     bool use_pass2_curvature_grid = false;
+    bool use_curvature_grid_v2 = false;      // v0.6.0 Curvature-Grid 2.0 (dual-modality Jacobian density)
+    bool enable_unipc_3m = false;            // v0.6.0 3-point implicit UniC-3-lambda when max_order >= 3
+    float max_step_ratio_3m = 1.6f;          // Auto-fallback to bh2 when r_n = h_n / h_{n-1} > 1.6
+    float c2_euler_clamp_ratio = 0.20f;      // Hard clamp |c2| <= 0.20 * |dt_euler|
     std::vector<float> knot_pin_b_values;
-    int32_t max_order = 2; // 2 = UniPC-bh2+ (A-stable interior UniC-2 + regularized final closure)
+    int32_t max_order = 2; // 2 = UniPC-bh2+, 3 = UniPC-3M
     float tvd_beta = 0.0f; // 0.0 = off (100% lossless); >0 = 24-ch isotropic voxel soft TVD gate
 };
 

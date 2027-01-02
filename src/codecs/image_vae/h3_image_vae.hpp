@@ -527,6 +527,26 @@ public:
         hipStream_t stream = nullptr,
         std::string* err = nullptr);
 
+    // v0.6.0 Wave 2: Co-resident staging into a dedicated VmmAperture (e.g. Transient) or external VRAM view
+    // with B_tile=10 row-batched decoding (<= 21.73 GiB co-resident with H3-Image DiT).
+    bool stage_to_vmm_aperture(
+        VmmPool& pool,
+        VmmAperture aperture,
+        int32_t max_pixel_h = 2048,
+        int32_t max_pixel_w = 2048,
+        int32_t max_tile_batch = 10,
+        hipStream_t stream = nullptr,
+        std::string* err = nullptr);
+
+    bool stage_to_external_memory(
+        void* base_ptr,
+        size_t capacity_bytes,
+        int32_t max_pixel_h = 2048,
+        int32_t max_pixel_w = 2048,
+        int32_t max_tile_batch = 10,
+        hipStream_t stream = nullptr,
+        std::string* err = nullptr);
+
     // Pure native gfx1201 GPU decode of normalized latents [1, C, 1, H_lat, W_lat] (or [C, H_lat, W_lat])
     // for arbitrary 32-aligned output pixel resolutions (H = H_lat * 16, W = W_lat * 16).
     // Supports spatial tiling (tile_size=256, overlap>=64) with linear feathering.
@@ -719,6 +739,10 @@ private:
 
     // Staged GPU state (all device memory sub-allocated from VmmPool)
     bool gpu_staged_ = false;
+    bool staged_owns_pool_stage_ = true;
+    bool staged_uses_aperture_ = false;
+    VmmAperture staged_aperture_ = VmmAperture::Transient;
+    int32_t staged_tile_batch_ = 1;
     void* staged_pool_base_ = nullptr;
     int32_t staged_max_h_ = 0;
     int32_t staged_max_w_ = 0;

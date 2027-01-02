@@ -480,6 +480,21 @@ void compute_3d_laplacian_brick_priority(
     const std::vector<int32_t>& perm_idx,
     std::vector<float>& out_brick_priority);
 
+// v0.6.0 Wave 3: GPU 3D Laplacian brick priority directly from device Stage C z_up [1, C, T, H, W]
+// into normalized [0, 1] out_brick_priority [NK] (zero host copy).
+void launch_compute_3d_laplacian_brick_priority(
+    const float* d_z_up_ncthw,
+    int32_t C,
+    int32_t T,
+    int32_t H,
+    int32_t W,
+    const int32_t* d_perm_idx,
+    int32_t vid_seg_start,
+    int32_t vid_tokens,
+    int32_t total_nk,
+    float* d_out_brick_priority,
+    hipStream_t stream);
+
 // v0.5.0 16-token micro-brick DC-FBCache drift gate summary (544p Draft opt-in only; B2 forbidden).
 struct H3DcFbCacheGateMetrics {
     float max_brick16_drift = 0.0f; // Gate < 0.14
@@ -562,6 +577,18 @@ void build_full_sequence_cube_permutation(
     const std::vector<H3CubePermSegment>& segments,
     std::vector<int32_t>& out_perm_idx,
     std::vector<int32_t>* out_inv_perm_idx = nullptr);
+
+// v0.6.0 Wave 3: Full-sequence Cube-Sparse 2.0 permutation + [NQ * 2] (prev_qb, next_qb) temporal halo table
+// and causal t_lat=0 anchor query block range [out_anchor_qb_start, out_anchor_qb_end).
+void build_full_sequence_cube_permutation_v2(
+    int32_t seq_len,
+    const std::vector<H3CubePermSegment>& segments,
+    const H3CubePermV2Config& cfg,
+    std::vector<int32_t>& out_perm_idx,
+    std::vector<int32_t>* out_inv_perm_idx = nullptr,
+    std::vector<int32_t>* out_temporal_halo_prev_next = nullptr,
+    int32_t* out_anchor_qb_start = nullptr,
+    int32_t* out_anchor_qb_end = nullptr);
 
 // W4-MODULES: 128-bit vectorized forward token permutation (out_perm[p] = in_linear[perm_idx[p] - index_bias]).
 // Out-of-place (in_linear_bf16 != out_perm_bf16). Supports optional indirect linear d_ctrl_embed
@@ -689,6 +716,20 @@ void launch_restore_static_segments_bf16(
     int32_t span2_dst_offset,
     int32_t span2_rows,
     int32_t hidden,
+    hipStream_t stream);
+
+// v0.6.0 Wave 0: GPU-side PDD multi-head blend kernel over resident device [w_hi, w_lo, bias] bank.
+void launch_blend_pdd_video_head_f32_and_bf16split(
+    const float* w_bank_f32,
+    const float* b_bank_f32,
+    const float* block_weights_dev,
+    float* out_w_f32,
+    float* out_b_f32,
+    __hip_bfloat16* out_w_hi_bf16,
+    __hip_bfloat16* out_w_lo_bf16,
+    int32_t pdd_steps,
+    int32_t out_dim,
+    int32_t in_dim,
     hipStream_t stream);
 
 class H3NonBlockModules {
@@ -842,6 +883,7 @@ public:
 
     // 5b-fused. Wave32 0-spill fused FinalLayer v2 (offline pre-split [w_hi, w_lo], BM=64) modulate + linear + unpatchify.
     // Optional GPU mod_row pointers enable zero-recapture full-step HIP Graph capture.
+    // Optional audio_stream_opt enables concurrent Video/Audio FinalLayer execution (synchronized via events).
     bool forward_final_layer_fused_unpatchify(
         const __hip_bfloat16* x_bf16,
         const __hip_bfloat16* precomp_final_adaln_bf16,
@@ -858,7 +900,15 @@ public:
         hipStream_t stream,
         std::string* err = nullptr,
         const int32_t* d_vid_mod_row_opt = nullptr,
-        const int32_t* d_aud_mod_row_opt = nullptr) const;
+        const int32_t* d_aud_mod_row_opt = nullptr,
+        hipStream_t audio_stream_opt = nullptr) const;
+
+    // v0.6.0 Wave 0 GPU-side PDD 6-head blend kernel over resident device [w_hi, w_lo, bias] bank.
+    bool update_pdd_video_head_gpu(
+        const float* block_weights_host,
+        int32_t num_weights,
+        hipStream_t stream,
+        std::string* err = nullptr);
 
     // v0.5.1 PDD 6-head video_out bank dynamic per-step blend (fixed device pointers -> HIP Graph safe).
     // block_weights must have length == dims_.pdd_steps (block_weights[0] == 1.0f; delta weights 1..pdd_steps-1).
@@ -919,11 +969,16 @@ private:
     const float* final_video_b_ = nullptr;
     const __hip_bfloat16* final_video_w_hi_ = nullptr;
     const __hip_bfloat16* final_video_w_lo_ = nullptr;
-    // Mutable active 1-head device slot & host F32 bank for PDD multi-head checkpoints (pdd_steps > 1)
+    // Mutable active 1-head device slot & resident GPU PDD multi-head bank (pdd_steps > 1)
     float* final_video_w_mut_ = nullptr;
     float* final_video_b_mut_ = nullptr;
     __hip_bfloat16* final_video_w_hi_mut_ = nullptr;
     __hip_bfloat16* final_video_w_lo_mut_ = nullptr;
+    const float* pdd_video_w_bank_dev_ = nullptr;
+    const float* pdd_video_b_bank_dev_ = nullptr;
+    const __hip_bfloat16* pdd_video_w_hi_bank_dev_ = nullptr;
+    const __hip_bfloat16* pdd_video_w_lo_bank_dev_ = nullptr;
+    float* pdd_block_weights_dev_ = nullptr;
     std::vector<float> pdd_video_w_bank_host_;
     std::vector<float> pdd_video_b_bank_host_;
     const float* final_audio_w_ = nullptr;

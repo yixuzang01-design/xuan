@@ -1,8 +1,26 @@
 #include "r9700/arena.hpp"
 
+#include <atomic>
 #include <limits>
 
 namespace r9700 {
+
+namespace {
+
+uint64_t next_arena_epoch_digest(const void* base, size_t capacity, bool owns) noexcept {
+    static std::atomic<uint64_t> s_epoch_seq{0u};
+    const uint64_t seq = s_epoch_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    uint64_t h = seq * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base)) * 0xbf58476d1ce4e5b9ULL;
+    h ^= static_cast<uint64_t>(capacity) * 0x94d049bb133111ebULL;
+    h ^= owns ? 0x1ULL : 0x2ULL;
+    h = (h ^ (h >> 30u)) * 0xbf58476d1ce4e5b9ULL;
+    h = (h ^ (h >> 27u)) * 0x94d049bb133111ebULL;
+    h ^= (h >> 31u);
+    return (h != 0u) ? h : seq;
+}
+
+} // namespace
 
 size_t arena_estimate_coloring_overhead(size_t num_large_tensors) {
     constexpr size_t kMaxPadPerTensor = StaticArena::kCacheColorStride;
@@ -87,13 +105,17 @@ StaticArena::StaticArena(StaticArena&& other) noexcept
       offset_(other.offset_),
       large_alloc_color_(other.large_alloc_color_),
       coloring_overhead_bytes_(other.coloring_overhead_bytes_),
-      cache_coloring_enabled_(other.cache_coloring_enabled_) {
+      cache_coloring_enabled_(other.cache_coloring_enabled_),
+      owns_memory_(other.owns_memory_),
+      epoch_digest_(other.epoch_digest_) {
     other.base_ = nullptr;
     other.capacity_ = 0;
     other.offset_ = 0;
     other.large_alloc_color_ = 0;
     other.coloring_overhead_bytes_ = 0;
     other.cache_coloring_enabled_ = false;
+    other.owns_memory_ = true;
+    other.epoch_digest_ = 0;
 }
 
 StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
@@ -105,12 +127,16 @@ StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
         large_alloc_color_ = other.large_alloc_color_;
         coloring_overhead_bytes_ = other.coloring_overhead_bytes_;
         cache_coloring_enabled_ = other.cache_coloring_enabled_;
+        owns_memory_ = other.owns_memory_;
+        epoch_digest_ = other.epoch_digest_;
         other.base_ = nullptr;
         other.capacity_ = 0;
         other.offset_ = 0;
         other.large_alloc_color_ = 0;
         other.coloring_overhead_bytes_ = 0;
         other.cache_coloring_enabled_ = false;
+        other.owns_memory_ = true;
+        other.epoch_digest_ = 0;
     }
     return *this;
 }
@@ -118,7 +144,9 @@ StaticArena& StaticArena::operator=(StaticArena&& other) noexcept {
 bool StaticArena::init(size_t capacity_bytes, bool enable_cache_coloring) {
     release();
     cache_coloring_enabled_ = enable_cache_coloring;
+    owns_memory_ = true;
     if (capacity_bytes == 0) {
+        epoch_digest_ = next_arena_epoch_digest(nullptr, 0u, true);
         return true;
     }
     void* ptr = nullptr;
@@ -130,18 +158,40 @@ bool StaticArena::init(size_t capacity_bytes, bool enable_cache_coloring) {
     offset_ = 0;
     large_alloc_color_ = 0;
     coloring_overhead_bytes_ = 0;
+    owns_memory_ = true;
+    epoch_digest_ = next_arena_epoch_digest(base_, capacity_, true);
+    return true;
+}
+
+bool StaticArena::init_external_view(void* external_base, size_t capacity_bytes, bool enable_cache_coloring) {
+    release();
+    if (external_base == nullptr && capacity_bytes > 0u) {
+        return false;
+    }
+    base_ = static_cast<uint8_t*>(external_base);
+    capacity_ = capacity_bytes;
+    offset_ = 0;
+    large_alloc_color_ = 0;
+    coloring_overhead_bytes_ = 0;
+    cache_coloring_enabled_ = enable_cache_coloring;
+    owns_memory_ = false;
+    epoch_digest_ = next_arena_epoch_digest(base_, capacity_, false);
     return true;
 }
 
 void StaticArena::release() {
     if (base_ != nullptr) {
-        (void)hipFree(base_);
+        if (owns_memory_) {
+            (void)hipFree(base_);
+        }
         base_ = nullptr;
     }
     capacity_ = 0;
     offset_ = 0;
     large_alloc_color_ = 0;
     coloring_overhead_bytes_ = 0;
+    owns_memory_ = true;
+    epoch_digest_ = next_arena_epoch_digest(nullptr, 0u, true);
 }
 
 void* StaticArena::alloc(size_t bytes, size_t alignment) {

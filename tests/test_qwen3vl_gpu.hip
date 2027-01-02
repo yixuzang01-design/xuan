@@ -1,4 +1,5 @@
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "codecs/qwen3vl/qwen3vl_encoder.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/vmm_pool.hpp"
@@ -273,7 +274,7 @@ int main(int argc, char** argv) {
         ref_conds[i] = {H3RefKind::Image, decoded_rgbs[i].data(), 1, h, w, 3, {}};
     }
     QwenBPETokenizer tok;
-    CHECK_GATE(tok.load(r9700::default_tokenizer_dir(), true, &err), err.c_str());
+    CHECK_GATE(tok.load(r9700::models::h3::default_tokenizer_dir(), true, &err), err.c_str());
     const H3EncodedPrompt encoded = tok.encode_h3(prompt_text, ref_conds);
 
     Qwen3VLEncoder encoder; Qwen3VLEncoderLimits limits{};

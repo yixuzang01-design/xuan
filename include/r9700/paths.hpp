@@ -9,31 +9,15 @@
 
 namespace r9700 {
 
+// Model-agnostic default path helpers (model-specific env overrides live under include/<model>/).
 inline std::string default_models_dir() {
-    if (const char* env = std::getenv("H3_MODELS_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("R9700_MODELS_DIR"); env && env[0] != '\0') {
         return std::string(env);
     }
     if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
         return (std::filesystem::path(home) / "ComfyUI" / "models").string();
     }
     return "./models";
-}
-
-inline std::string default_tokenizer_dir() {
-    if (const char* env = std::getenv("H3_TOKENIZER_DIR"); env && env[0] != '\0') {
-        return std::string(env);
-    }
-    if (const char* mdir = std::getenv("H3_MODELS_DIR"); mdir && mdir[0] != '\0') {
-        std::error_code ec;
-        const auto cand = std::filesystem::path(mdir).parent_path() / "comfy" / "text_encoders" / "qwen25_tokenizer";
-        if (std::filesystem::exists(cand, ec)) {
-            return cand.string();
-        }
-    }
-    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        return (std::filesystem::path(home) / "ComfyUI" / "comfy" / "text_encoders" / "qwen25_tokenizer").string();
-    }
-    return "./tokenizer/qwen25_tokenizer";
 }
 
 inline constexpr uint64_t kDefaultCacheMaxBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL; // 8 GiB LRU ceiling
@@ -45,7 +29,7 @@ inline std::filesystem::path default_cache_dir(const char* subdir = "") {
         }
         return root;
     };
-    if (const char* env = std::getenv("H3_CACHE_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("R9700_CACHE_DIR"); env && env[0] != '\0') {
         return append_sub(std::filesystem::path(env));
     }
     if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
@@ -94,14 +78,14 @@ inline uint64_t enforce_cache_lru_budget(
     return total_bytes;
 }
 
-inline std::filesystem::path default_scratch_dir(const char* subdir = "r9700_h3_scratch") {
+inline std::filesystem::path default_scratch_dir(const char* subdir = "r9700_scratch") {
     auto append_sub = [&](const std::filesystem::path& root) {
         if (subdir && subdir[0] != '\0') {
             return root / subdir;
         }
         return root;
     };
-    if (const char* scratch = std::getenv("H3_SCRATCH_DIR"); scratch && scratch[0] != '\0') {
+    if (const char* scratch = std::getenv("R9700_SCRATCH_DIR"); scratch && scratch[0] != '\0') {
         return append_sub(std::filesystem::path(scratch));
     }
     if (const char* tmp = std::getenv("TMPDIR"); tmp && tmp[0] != '\0') {
@@ -116,10 +100,10 @@ inline std::filesystem::path default_scratch_dir(const char* subdir = "r9700_h3_
 }
 
 inline std::string default_input_dir() {
-    if (const char* env = std::getenv("H3_INPUT_DIR"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("R9700_INPUT_DIR"); env && env[0] != '\0') {
         return std::string(env);
     }
-    if (const char* mdir = std::getenv("H3_MODELS_DIR"); mdir && mdir[0] != '\0') {
+    if (const char* mdir = std::getenv("R9700_MODELS_DIR"); mdir && mdir[0] != '\0') {
         return (std::filesystem::path(mdir).parent_path() / "input").string();
     }
     if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
@@ -129,7 +113,7 @@ inline std::string default_input_dir() {
 }
 
 inline std::string default_python_exe() {
-    if (const char* env = std::getenv("H3_PYTHON"); env && env[0] != '\0') {
+    if (const char* env = std::getenv("R9700_PYTHON"); env && env[0] != '\0') {
         return std::string(env);
     }
     if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {

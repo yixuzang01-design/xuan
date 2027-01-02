@@ -501,7 +501,8 @@ void attn_dense_wmma_kernel(
     const float*   __restrict__ v_mean,
     __hip_bfloat16* __restrict__ out_bf16,
     int32_t S_q, int32_t S_kv, int32_t H, int32_t NQ, int32_t NK,
-    float attn_scale, int32_t q_row_start) {
+    float attn_scale, int32_t q_row_start,
+    int32_t out_head_offset, int32_t out_total_heads) {
     union alignas(16) SharedDense32K {
         struct {
             uint4 smem_k[2][64][8];   // 16,384 B
@@ -821,6 +822,8 @@ void attn_dense_wmma_kernel(
         const int32_t st_half = lane >> 4; // 0..1 (2 rows per iter)
         const int32_t st_col8 = lane & 15; // 0..15 (16 x uint4 = 256 B contiguous per row)
         const int32_t wave_q0 = qb128 * 128 + wave_id * 16;
+        const int32_t out_H   = (out_total_heads > 0) ? out_total_heads : H;
+        const int32_t out_h   = out_head_offset + h;
         #pragma unroll
         for (int32_t ri = 0; ri < 8; ++ri) {
             const int32_t r     = ri * 2 + st_half;
@@ -828,7 +831,7 @@ void attn_dense_wmma_kernel(
             if (q_out >= q_row_start && q_out < S_q) {
                 const uint4 v = sm.epilogue[wave_id][r][st_col8 ^ (r & 7)];
                 *reinterpret_cast<uint4*>(
-                    out_bf16 + (static_cast<size_t>(q_out) * H + h) * kAttnD + st_col8 * 8) = v;
+                    out_bf16 + (static_cast<size_t>(q_out) * out_H + out_h) * kAttnD + st_col8 * 8) = v;
             }
         }
     }
@@ -840,7 +843,9 @@ void launch_attn_dense_wmma_main(
     int32_t S, int32_t H, float scale,
     hipStream_t stream,
     int32_t q_row_start,
-    int32_t S_kv_override) {
+    int32_t S_kv_override,
+    int32_t out_head_offset,
+    int32_t out_total_heads) {
     const int32_t q_start = (q_row_start > 0) ? q_row_start : 0;
     if (q_start >= S) return;
     const int32_t S_kv = (S_kv_override > 0) ? S_kv_override : S;
@@ -854,11 +859,11 @@ void launch_attn_dense_wmma_main(
     if ((S_kv & 63) == 0) {
         attn_dense_wmma_kernel<true><<<grid, 256, 0, stream>>>(
             ws.q_i8, ws.q_scale, ws.k_i8, ws.k_scale, ws.v_t_fp8, ws.v_scale, ws.v_mean,
-            out_bf16, S, S_kv, H, nq, nk, scale, q_start);
+            out_bf16, S, S_kv, H, nq, nk, scale, q_start, out_head_offset, out_total_heads);
     } else {
         attn_dense_wmma_kernel<false><<<grid, 256, 0, stream>>>(
             ws.q_i8, ws.q_scale, ws.k_i8, ws.k_scale, ws.v_t_fp8, ws.v_scale, ws.v_mean,
-            out_bf16, S, S_kv, H, nq, nk, scale, q_start);
+            out_bf16, S, S_kv, H, nq, nk, scale, q_start, out_head_offset, out_total_heads);
     }
 }
 

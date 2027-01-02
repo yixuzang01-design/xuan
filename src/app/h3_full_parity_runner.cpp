@@ -22,6 +22,7 @@
 #include "models/h3/h3_latent_relay.hpp"
 #include "models/h3/h3_model.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 #include "r9700/pinned_copy.hpp"
 
 #include <algorithm>
@@ -73,12 +74,12 @@ std::string resolve_tokenizer_dir(const ParityCliRequest& req, const std::string
     for (const auto& cand : candidates) {
         if (fs::is_directory(cand, ec)) return cand.string();
     }
-    return r9700::default_tokenizer_dir();
+    return r9700::models::h3::default_tokenizer_dir();
 }
 
 ResolvedParityPaths resolve_live_paths(const ParityCliRequest& req) {
     ResolvedParityPaths p;
-    p.models_dir = req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir;
+    p.models_dir = req.models_dir.empty() ? r9700::models::h3::default_models_dir() : req.models_dir;
     p.tokenizer_dir = resolve_tokenizer_dir(req, p.models_dir);
     const fs::path base(p.models_dir);
     p.qwen_path = !req.qwen_model_path.empty()
@@ -134,7 +135,7 @@ std::string resolve_prompt_cache_dir_path(const ParityCliRequest& req, const Par
     if (const char* env = std::getenv("H3_PROMPT_CACHE_DIR"); env && env[0] != '\0') {
         return std::string(env);
     }
-    return r9700::default_cache_dir("prompt_cache").string();
+    return r9700::models::h3::default_cache_dir("prompt_cache").string();
 }
 
 std::string resolve_default_turbo_lora(const std::string& models_dir, H3GenerationMode mode) {
@@ -206,8 +207,10 @@ std::string build_encoded_prompt_extra_tag(
     const codecs::qwen3vl::H3EncodedPrompt& ep,
     const char* branch_label) {
     std::string buf;
-    buf.reserve(256);
-    buf += "v03_qwen3vl_branch=";
+    buf.reserve(288);
+    buf += "v06_qwen3vl_quant=";
+    buf += codecs::qwen3vl::kQwen3VLPromptCacheQuantTagV2;
+    buf += ";branch=";
     buf += branch_label;
     buf += ";ids=";
     buf += codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(
@@ -228,8 +231,74 @@ std::string build_encoded_prompt_extra_tag(
         buf += codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(
             sp.patch_data.flatten_patches.data(), sp.patch_data.flatten_patches.size() * sizeof(float));
     }
-    return codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(buf);
+    return std::string(codecs::qwen3vl::kQwen3VLPromptCacheQuantTagV2) + ":" +
+           codecs::qwen3vl::Qwen3VLPromptCache::sha256_hex(buf);
 }
+
+std::string resolve_standby_backbone_path(const std::string& models_dir, bool active_is_image) {
+    const fs::path base(models_dir.empty() ? r9700::models::h3::default_models_dir() : models_dir);
+    std::error_code ec;
+    if (active_is_image) {
+        const fs::path vid = base / "diffusion_models/minimax_h3_ref2va_int8_convrot.safetensors";
+        return fs::exists(vid, ec) ? vid.string() : std::string{};
+    }
+    const fs::path img_i8 = base / "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors";
+    if (fs::exists(img_i8, ec)) return img_i8.string();
+    const fs::path img_bf16 = base / "diffusion_models/minimax_h3_image_pruned_bf16.safetensors";
+    if (fs::exists(img_bf16, ec)) return img_bf16.string();
+    return {};
+}
+
+uint64_t query_file_size_bytes(const std::string& path) noexcept {
+    if (path.empty()) return 0ULL;
+    std::error_code ec;
+    const auto sz = fs::file_size(path, ec);
+    return ec ? 0ULL : static_cast<uint64_t>(sz);
+}
+
+struct HandoffRelaySlots {
+    float* d_slot0 = nullptr; // Stage B1 output / Stage C input
+    size_t slot0_bytes = 0;
+    float* d_slot1 = nullptr; // Stage C output / Stage B2 output / Stage D input
+    size_t slot1_bytes = 0;
+    size_t total_bytes = 0;
+
+    static size_t align256(size_t n) noexcept { return (n + 255ULL) & ~255ULL; }
+
+    bool ensure_slots(VmmPool& pool, size_t s0_bytes, size_t s1_bytes, std::string* err = nullptr) {
+        const size_t a0 = align256(std::max<size_t>(s0_bytes, 256ULL));
+        const size_t a1 = (s1_bytes > 0) ? align256(s1_bytes) : 0ULL;
+        const size_t need = a0 + a1;
+        void* base = pool.aperture_base(VmmAperture::Handoff);
+        if (!base || pool.aperture_mapped_bytes(VmmAperture::Handoff) < need) {
+            base = pool.allocate_aperture(VmmAperture::Handoff, need, err);
+            if (!base) {
+                reset_ptrs();
+                return false;
+            }
+        }
+        auto* b = static_cast<uint8_t*>(base);
+        d_slot0 = reinterpret_cast<float*>(b);
+        slot0_bytes = s0_bytes;
+        d_slot1 = (a1 > 0) ? reinterpret_cast<float*>(b + a0) : nullptr;
+        slot1_bytes = s1_bytes;
+        total_bytes = need;
+        return true;
+    }
+
+    void release(VmmPool& pool) noexcept {
+        pool.release_aperture(VmmAperture::Handoff, VmmReleasePolicy::ReleaseToOs);
+        reset_ptrs();
+    }
+
+    void reset_ptrs() noexcept {
+        d_slot0 = nullptr;
+        slot0_bytes = 0;
+        d_slot1 = nullptr;
+        slot1_bytes = 0;
+        total_bytes = 0;
+    }
+};
 
 }  // namespace
 
@@ -241,6 +310,12 @@ struct ParityWarmContext::Impl {
     std::unique_ptr<codecs::qwen3vl::Qwen3VLPromptCache> prompt_cache;
     std::unique_ptr<H3Model> resident_dit;
     uint64_t resident_dit_bytes = 0;
+    // v0.6.0 Wave 2 Decision #5: Co-resident H3ImageVAE in VmmAperture::Transient (<3.0s H3-Image)
+    std::shared_ptr<image_vae::H3ImageVAE> resident_image_vae;
+    std::string resident_image_vae_path;
+    int32_t resident_image_vae_max_h = 0;
+    int32_t resident_image_vae_max_w = 0;
+    uint64_t resident_image_vae_bytes = 0;
     H3StageManager stage_manager{};
 
     codecs::qwen3vl::Qwen3VLPromptCache* ensure_prompt_cache(const std::string& dir) {
@@ -250,6 +325,20 @@ struct ParityWarmContext::Impl {
             resolved_cache_dir = dir;
         }
         return prompt_cache.get();
+    }
+
+    void release_image_vae(VmmPool* pool = nullptr) noexcept {
+        if (resident_image_vae) {
+            resident_image_vae->release_gpu(nullptr);
+            resident_image_vae.reset();
+        }
+        if (pool) {
+            pool->release_aperture(VmmAperture::Transient, VmmReleasePolicy::ReleaseToOs);
+        }
+        resident_image_vae_path.clear();
+        resident_image_vae_max_h = 0;
+        resident_image_vae_max_w = 0;
+        resident_image_vae_bytes = 0;
     }
 
     void release_dit() noexcept {
@@ -264,14 +353,14 @@ struct ParityWarmContext::Impl {
 
 ParityWarmContext::ParityWarmContext(Options opts) : impl_(std::make_unique<Impl>()) {
     impl_->opts = std::move(opts);
-    if (impl_->opts.models_dir.empty()) impl_->opts.models_dir = r9700::default_models_dir();
+    if (impl_->opts.models_dir.empty()) impl_->opts.models_dir = r9700::models::h3::default_models_dir();
     if (!impl_->opts.no_prompt_cache) {
         if (!impl_->opts.prompt_cache_dir.empty()) {
             impl_->resolved_cache_dir = impl_->opts.prompt_cache_dir;
         } else if (const char* env = std::getenv("H3_PROMPT_CACHE_DIR"); env && env[0] != '\0') {
             impl_->resolved_cache_dir = env;
         } else {
-            impl_->resolved_cache_dir = r9700::default_cache_dir("prompt_cache").string();
+            impl_->resolved_cache_dir = r9700::models::h3::default_cache_dir("prompt_cache").string();
         }
     }
     StageResidencyPolicy sp{};
@@ -288,8 +377,10 @@ ParityWarmContext::ParityWarmContext(Options opts) : impl_(std::make_unique<Impl
         return true;
     };
     sh.release_vmm_blocks = [impl = impl_.get()]() {
+        VmmPool& pool = gpu_backend_vmm_pool();
+        impl->release_image_vae(&pool);
         impl->release_dit();
-        gpu_backend_vmm_pool().release_stage();
+        pool.release_to_idle();
         (void)hipDeviceGraphMemTrim(0);
         hipMemPool_t dp = nullptr;
         if (hipDeviceGetDefaultMemPool(&dp, 0) == hipSuccess && dp != nullptr) {
@@ -332,7 +423,10 @@ void ParityWarmContext::release_gpu_residency() noexcept {
     if (impl_->stage_manager.current_stage() != ActiveStage::IDLE) {
         (void)impl_->stage_manager.release_to_idle(nullptr, nullptr);
     } else {
+        VmmPool& pool = gpu_backend_vmm_pool();
+        impl_->release_image_vae(&pool);
         impl_->release_dit();
+        pool.release_to_idle();
     }
 }
 
@@ -491,9 +585,11 @@ bool encode_qwen_prompts_gpu(
         return true;
     }
 
-    // On cache miss, evict any warm resident DiT weights so Qwen3-VL 32B has full 32 GiB VRAM.
-    if (warm_ctx && warm_ctx->dit_currently_resident()) {
-        std::fprintf(stderr, "[STAGE-A-CACHE] Prompt cache MISS with resident DiT; evicting DiT before Qwen3-VL\n");
+    // On cache miss, evict any warm resident DiT / staged H3ImageVAE weights so Qwen3-VL 32B has full 32 GiB VRAM.
+    if (warm_ctx && (warm_ctx->dit_currently_resident() ||
+                     (warm_ctx->impl() && warm_ctx->impl()->resident_image_vae != nullptr &&
+                      warm_ctx->impl()->resident_image_vae->is_gpu_staged()))) {
+        std::fprintf(stderr, "[STAGE-A-CACHE] Prompt cache MISS with resident DiT/ImageVAE; evicting before Qwen3-VL\n");
         warm_ctx->release_gpu_residency();
     }
 
@@ -1075,6 +1171,43 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         dit_residency = std::make_shared<SharedDitResidency>();
         dit_residency->warm_ctx = warm_ctx;
     }
+    auto relay_slots = std::make_shared<HandoffRelaySlots>();
+    auto release_intermediate_keep_warm = [dit_residency](const std::string& stage_code) -> uint64_t {
+        VmmPool& pool = gpu_backend_vmm_pool();
+        (void)hipDeviceSynchronize();
+        // Release VMM stage + warm slabs back to OS before Stage B1/B2 DiT StaticArena allocations,
+        // while keeping Handoff relay slots and co-resident Transient apertures intact.
+        const bool release_to_os = (stage_code == "A" || stage_code == "C");
+        pool.release_stage(release_to_os ? VmmReleasePolicy::ReleaseToOs : VmmReleasePolicy::KeepSlabsWarm);
+        if (release_to_os) {
+            pool.release_warm_slabs();
+        }
+        hipMemPool_t dp = nullptr;
+        if (hipDeviceGetDefaultMemPool(&dp, 0) == hipSuccess && dp != nullptr) {
+            (void)hipMemPoolTrimTo(dp, 0);
+        }
+        (void)hipDeviceSynchronize();
+        const uint64_t expected_base =
+            gpu_backend_vram_base_bytes() +
+            gpu_backend_retained_vram_bytes() +
+            pool.mapped_total_bytes() +
+            pool.warm_slab_bytes();
+        uint64_t used = gpu_backend_read_vram_bytes();
+        for (int r = 0; r < 25 && used > expected_base && ((used - expected_base) >> 20) > 16; ++r) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            used = gpu_backend_read_vram_bytes();
+        }
+        const uint64_t delta_mib = (used > expected_base) ? ((used - expected_base) >> 20) : 0ULL;
+        std::fprintf(stderr,
+                     "[VRAM-GATE-WARM] stage=%s retained=%llu MiB handoff_transient=%llu MiB warm_slabs=%llu MiB post_used=%llu MiB delta=%llu MiB\n",
+                     stage_code.c_str(),
+                     static_cast<unsigned long long>(gpu_backend_retained_vram_bytes() >> 20),
+                     static_cast<unsigned long long>(pool.mapped_total_bytes() >> 20),
+                     static_cast<unsigned long long>(pool.warm_slab_bytes() >> 20),
+                     static_cast<unsigned long long>(used >> 20),
+                     static_cast<unsigned long long>(delta_mib));
+        return delta_mib;
+    };
 
     hooks.run_stage_a = [trace_sink, telem, warm_ctx, control_video_encode_fn, control_video_encode_u8_fn](
         const FullModeExecutionPlan& plan, StageACondArtifacts& io_cond, std::string* err) -> bool {
@@ -1591,7 +1724,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.run_dit_pass = [trace_sink, telem, dit_residency, warm_ctx, extend_ctx](
+    hooks.run_dit_pass = [trace_sink, telem, dit_residency, warm_ctx, extend_ctx, relay_slots](
         const FullModeExecutionPlan& plan, const DitPassInvokeContext& ctx, DitPassResult& out_res, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -1703,10 +1836,15 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
                 run_cfg.abm32_knot_pin_b.push_back(1.0f - eff_pin_end);
             }
-        } else if (plan.request.solver == "unipc" && !run_cfg.use_unipc) {
+        } else if ((plan.request.solver == "unipc" || plan.request.solver == "unipc3m" || plan.request.unipc_3m) &&
+                   !run_cfg.use_unipc) {
+            const bool req_unipc_3m = plan.request.unipc_3m || (plan.request.solver == "unipc3m");
             run_cfg.use_unipc = true;
+            run_cfg.use_unipc_3m = req_unipc_3m;
+            run_cfg.unipc_max_order = req_unipc_3m ? 3 : 2;
             run_cfg.use_abm32 = false;
             run_cfg.use_pass2_curvature_grid = (ctx.pass_index == 2) && plan.request.pass2_curvature_grid;
+            run_cfg.use_curvature_grid_v2 = plan.request.curvature_grid_v2;
             const float eff_pin_strength = (ctx.pass_index == 2)
                 ? plan.request.effective_pass2_control_strength()
                 : plan.request.control_strength;
@@ -1721,6 +1859,12 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (cn_pin_active && run_cfg.abm32_knot_pin_b.empty()) {
                 run_cfg.abm32_knot_pin_b.push_back(1.0f - eff_pin_end);
             }
+        }
+        if (run_cfg.use_unipc) {
+            const bool req_unipc_3m = plan.request.unipc_3m || (plan.request.solver == "unipc3m") || run_cfg.use_unipc_3m;
+            run_cfg.use_unipc_3m = req_unipc_3m;
+            run_cfg.unipc_max_order = req_unipc_3m ? 3 : std::max<int32_t>(2, run_cfg.unipc_max_order);
+            run_cfg.use_curvature_grid_v2 = run_cfg.use_curvature_grid_v2 || plan.request.curvature_grid_v2;
         }
         std::vector<float> effective_sigmas_v = ctx.schedule_table.sigmas_v;
         if (run_cfg.use_abm32 && !ctx.schedule_table.is_abm32) {
@@ -1750,8 +1894,10 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 : plan.request.abm32_gamma;
             u_cfg.lock_audio = run_cfg.lock_audio;
             u_cfg.use_pass2_curvature_grid = run_cfg.use_pass2_curvature_grid;
+            u_cfg.use_curvature_grid_v2 = run_cfg.use_curvature_grid_v2;
+            u_cfg.enable_unipc_3m = run_cfg.use_unipc_3m;
             u_cfg.knot_pin_b_values = run_cfg.abm32_knot_pin_b;
-            u_cfg.max_order = 2;
+            u_cfg.max_order = run_cfg.use_unipc_3m ? 3 : std::max<int32_t>(2, run_cfg.unipc_max_order);
             u_cfg.tvd_beta = run_cfg.tvd_beta;
             H3UniPcSchedule u_sched{};
             if (!build_unipc_schedule(u_cfg, u_sched, err)) {
@@ -1779,7 +1925,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         for (float tk : run_cfg.spark_topk_per_step) {
             max_topk_hint = std::max(max_topk_hint, tk);
         }
-        if (plan.request.outlier_protect) {
+        if (plan.request.outlier_protect || plan.request.layer_adaptive_topk || plan.request.cube_sparse_v2) {
             max_topk_hint = std::max(max_topk_hint, kDefaultOutlierB2Topk);
         }
 
@@ -1824,7 +1970,17 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.max_text_len_hint = use_cfg ? std::max(cond_pkg.text_len, uncond_pkg.text_len) : cond_pkg.text_len;
         lo.spark_layer_mask_reuse = run_cfg.spark_layer_mask_reuse;
         lo.spark_topk_max_hint = max_topk_hint;
-        lo.cube_sparse = plan.request.cube_sparse;
+        lo.cube_sparse = plan.request.cube_sparse || plan.request.cube_sparse_v2;
+        lo.cube_sparse_v2 = plan.request.cube_sparse_v2;
+        lo.layer_adaptive_topk = plan.request.layer_adaptive_topk;
+        lo.layer_adaptive_action = plan.request.layer_adaptive_topk &&
+                                   (cn_enabled_this_pass || plan.validated.controlnet_active);
+        lo.outlier_b1_topk = 0.36f;
+        lo.image_fast_prefix_kv = false;
+        lo.cn_cache_stride = cn_enabled_this_pass ? std::clamp(plan.request.cn_cache_stride, 1, 2) : 1;
+        lo.cn_share_spark_mask = cn_enabled_this_pass && plan.request.cn_share_spark_mask;
+        // Red-team Veto #22: taylorseer is hard-locked OFF in Stage B2 and when ControlNet is active
+        lo.taylorseer = (ctx.pass_index == 1) && !cn_enabled_this_pass && plan.request.taylorseer;
         lo.sink_decouple = plan.request.sink_decouple;
         lo.outlier_layer_protect = plan.request.outlier_protect;
         lo.outlier_qk_threshold = kDefaultOutlierQkThreshold;
@@ -1839,7 +1995,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         lo.attn_temp_scale = attn_temp_scale;
 
         const int32_t eff_dense = std::clamp(run_cfg.dense_steps, 0, run_cfg.steps);
-        const char* solver_name = run_cfg.use_unipc ? "unipc" : (run_cfg.use_abm32 ? "abm32" : "euler");
+        const char* solver_name = run_cfg.use_unipc
+            ? (run_cfg.use_unipc_3m ? "unipc3m" : "unipc")
+            : (run_cfg.use_abm32 ? "abm32" : "euler");
         std::fprintf(stderr,
                      "[STAGE-%s-DiT] %dx%d frames=%d S=%d steps=%d (%dD+%dS) spark_topk=%.2f mask_reuse=%d cfg=%.2f reuse_kv=%d lock_audio=%d solver=%s lora_compat=%s cfg_cache=%d dc_fbcache=%d tvd_beta=%.3f attn_temp=%.4f cube=%d sink_decouple=%d outlier_protect=%d\n",
                      ctx.stage_code.c_str(), ctx.width, ctx.height, ctx.frame_count, cond_pkg.seq_len,
@@ -1853,6 +2011,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                      lo.outlier_layer_protect ? 1 : 0);
 
         if (warm_ctx && warm_ctx->impl()) {
+            if (warm_ctx->impl()->resident_image_vae) {
+                warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
+            }
             StageTransitionRecord trec{};
             if (!warm_ctx->impl()->stage_manager.transition_to(ActiveStage::DIT_VIDEO, paths.dit_path, &trec, err)) {
                 dit_residency->release_all();
@@ -1877,8 +2038,62 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 return false;
             }
         }
+        // v0.6.0 Wave 2: Single-pass B1+B2 joint AdaLN precomputation + Swap==0B standby pagecache policy
+        if (ctx.pass_index == 1 && plan.is_twopass && plan.validated.twopass_plan.has_value()) {
+            const auto& tp = *plan.validated.twopass_plan;
+            H3DualPassScheduleConfig b2_sc = H3DualPassScheduler::make_stage_b2_config(
+                tp.stage2_sample_cfg.steps, tp.stage2_sample_cfg.denoise, tp.stage2_cfg_plan.cfg_scale,
+                true, tp.stage2_sample_cfg.shift_v, tp.stage2_sample_cfg.shift_a);
+            b2_sc.dense_steps = tp.stage2_sample_cfg.dense_steps;
+            b2_sc.spark_topk = tp.stage2_sample_cfg.spark_topk;
+            b2_sc.reuse_kv = tp.stage2_sample_cfg.reuse_kv;
+            b2_sc.use_abm32 = (plan.request.solver == "abm32");
+            b2_sc.use_unipc = (plan.request.solver == "unipc");
+            b2_sc.use_pass2_curvature_grid = plan.request.pass2_curvature_grid;
+            b2_sc.abm32_gamma = plan.request.pass2_abm32_gamma;
+            b2_sc.abm32_max_order = 3;
+            const float eff_p2_cn_strength = plan.request.effective_pass2_control_strength();
+            const float eff_p2_cn_end = plan.request.effective_pass2_control_end();
+            if ((b2_sc.use_abm32 || b2_sc.use_unipc) && plan.validated.controlnet_active && plan.request.pass2_controlnet &&
+                eff_p2_cn_strength > 0.0f && eff_p2_cn_end > 0.0f && eff_p2_cn_end < 1.0f) {
+                b2_sc.abm32_knot_pin_b.push_back(1.0f - eff_p2_cn_end);
+            }
+            H3DualPassScheduleTable b2_tbl{};
+            if (H3DualPassScheduler::build_schedule(b2_sc, b2_tbl, nullptr)) {
+                std::vector<float> combined_t = t_sched.unique_t;
+                for (const auto& sp2 : b2_tbl.steps) {
+                    combined_t.push_back(1.0f - sp2.sigma_v);
+                    combined_t.push_back(1.0f - sp2.sigma_a);
+                }
+                std::sort(combined_t.begin(), combined_t.end());
+                std::vector<float> dedup_t;
+                dedup_t.reserve(combined_t.size());
+                for (float tv : combined_t) {
+                    if (dedup_t.empty() || std::fabs(dedup_t.back() - tv) > 1e-6f) {
+                        dedup_t.push_back(tv);
+                    }
+                }
+                if (!dedup_t.empty() && !model.has_joint_adaln_for(dedup_t)) {
+                    if (!model.precompute_joint_adaln(dedup_t, err)) {
+                        dit_residency->release_all();
+                        return false;
+                    }
+                }
+            }
+        }
+        model.evict_model_pagecache();
+        if (warm_ctx && warm_ctx->impl()) {
+            const std::string standby_path = resolve_standby_backbone_path(paths.models_dir, /*active_is_image=*/false);
+            std::string policy_action;
+            (void)warm_ctx->impl()->stage_manager.advise_standby_backbone_policy(
+                paths.dit_path, standby_path, query_file_size_bytes(standby_path), &policy_action);
+        }
+        const bool want_362f_windowed =
+            (ctx.pass_index == 2) && plan.request.b2_windowed_362f &&
+            (vt >= kLongTakeB2MaxGlobalLatentT) && (vt > kLongTakeB2Window362fLatentT);
         const bool use_b2_sliding_window =
-            (ctx.pass_index == 2) && (vt > kLongTakeB2MaxGlobalLatentT) && (ctx.video_numel > 0);
+            (ctx.pass_index == 2) && (ctx.video_numel > 0) &&
+            ((vt > kLongTakeB2MaxGlobalLatentT) || want_362f_windowed);
         if (!use_b2_sliding_window) {
             if (!model.init_session(lo, cond_pkg, t_sched, err)) {
                 dit_residency->release_all();
@@ -1887,6 +2102,39 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (use_cfg && !model.init_uncond_branch(uncond_pkg, err)) {
                 dit_residency->release_all();
                 return false;
+            }
+            // v0.6.0 Wave 3: Inject Stage C z_up 3D Laplacian brick priority into Cube-Sparse 2.0
+            if (ctx.pass_index == 2 && lo.cube_sparse_v2 && ctx.video_init != nullptr && ctx.video_numel > 0) {
+                const int32_t vc_p = static_cast<int32_t>(ctx.video_shape[1]);
+                const size_t z_bytes = ctx.video_numel * sizeof(float);
+                const bool can_reuse_slot1 =
+                    (relay_slots && relay_slots->d_slot1 != nullptr &&
+                     relay_slots->slot1_bytes >= z_bytes &&
+                     vt <= kLongTakeStageCWindowT);
+                if (can_reuse_slot1) {
+                    if (!model.set_video_brick_priority_from_device_latent(
+                            relay_slots->d_slot1, vc_p, vt, lh, lw, 0.15f, err)) {
+                        dit_residency->release_all();
+                        return false;
+                    }
+                } else {
+                    float* d_z_up_tmp = nullptr;
+                    if (hipMalloc(&d_z_up_tmp, z_bytes) != hipSuccess || !d_z_up_tmp) {
+                        if (err) *err = "hipMalloc failed for Stage B2 z_up Laplacian priority buffer";
+                        dit_residency->release_all();
+                        return false;
+                    }
+                    const bool prio_ok =
+                        pinned_h2d_once(d_z_up_tmp, ctx.video_init, z_bytes, model.compute_stream()) &&
+                        model.set_video_brick_priority_from_device_latent(
+                            d_z_up_tmp, vc_p, vt, lh, lw, 0.15f, err) &&
+                        (hipStreamSynchronize(model.compute_stream()) == hipSuccess);
+                    (void)hipFree(d_z_up_tmp);
+                    if (!prio_ok) {
+                        dit_residency->release_all();
+                        return false;
+                    }
+                }
             }
         }
 
@@ -2006,8 +2254,40 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
 
         bool ok = false;
         if (use_b2_sliding_window) {
-            const auto windows = build_long_take_b2_windows(
-                vt, kLongTakeB2WindowLatentT, kLongTakeB2OverlapLatentT);
+            B2SlidingWindowPlanConfig wcfg{};
+            if (vt <= kLongTakeB2MaxGlobalLatentT && plan.request.b2_windowed_362f) {
+                wcfg.allow_362f_windowed = true;
+                wcfg.window_t = kLongTakeB2Window362fLatentT;
+                wcfg.overlap_t = (plan.request.b2_window_overlap_explicit && plan.request.b2_window_overlap > 0)
+                    ? plan.request.b2_window_overlap
+                    : kLongTakeB2Overlap362fLatentT;
+                wcfg.enforce_period5_lock = (wcfg.overlap_t >= kLongTakeB2OverlapLockedT);
+            } else {
+                wcfg.allow_362f_windowed = plan.request.b2_windowed_362f;
+                wcfg.window_t = kLongTakeB2WindowLatentT;
+                if (plan.request.b2_window_overlap == kLongTakeB2OverlapLockedT) {
+                    wcfg.overlap_t = kLongTakeB2OverlapLockedT;
+                    wcfg.enforce_period5_lock = true;
+                } else if (plan.request.b2_window_overlap == kLongTakeB2OverlapDraftT) {
+                    wcfg.overlap_t = kLongTakeB2OverlapDraftT;
+                    wcfg.enforce_period5_lock = false;
+                } else if (plan.request.b2_window_overlap > 0) {
+                    wcfg.overlap_t = plan.request.b2_window_overlap;
+                    wcfg.enforce_period5_lock = false;
+                } else {
+                    wcfg.overlap_t = kLongTakeB2OverlapLatentT;
+                    wcfg.enforce_period5_lock = false;
+                }
+            }
+            // Guardrail: when P2-CN is active, forbid expanding W > 62
+            if (cn_enabled_this_pass && wcfg.window_t > kLongTakeB2Window362fLatentT) {
+                wcfg.window_t = kLongTakeB2Window362fLatentT;
+            }
+            const auto windows = build_long_take_b2_windows_v2(vt, wcfg, err);
+            if (windows.empty()) {
+                dit_residency->release_all();
+                return false;
+            }
             const int32_t vc = static_cast<int32_t>(ctx.video_shape[1]);
             const size_t hw = static_cast<size_t>(lh) * static_cast<size_t>(lw);
             const int32_t ac = (at > 0) ? static_cast<int32_t>(ctx.audio_shape[1]) : 0;
@@ -2021,9 +2301,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             bool cn_loaded_for_win = false;
 
             std::fprintf(stderr,
-                         "[STAGE-B2-WINDOW] MultiDiffusion-in-Time active: vt=%d (>%d) windows=%zu W=%d O=%d steps=%d solver=%s",
-                         vt, kLongTakeB2MaxGlobalLatentT, windows.size(),
-                         kLongTakeB2WindowLatentT, kLongTakeB2OverlapLatentT,
+                         "[STAGE-B2-WINDOW] MultiDiffusion-in-Time (4xF32 GPU-resident) active: vt=%d windows=%zu W=%d O=%d p5_lock=%d steps=%d solver=%s",
+                         vt, windows.size(), wcfg.window_t, wcfg.overlap_t,
+                         wcfg.enforce_period5_lock ? 1 : 0,
                          run_cfg.steps, solver_name);
             for (size_t wi = 0; wi < windows.size(); ++wi) {
                 std::fprintf(stderr, " w%zu=[%d,%d)", wi, windows[wi].t_start, windows[wi].t_end);
@@ -2037,9 +2317,11 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 int32_t a_len = 0;
             };
             std::vector<WinAudioSlice> win_audio_slices(windows.size());
+            int32_t max_w_vt = 0;
             for (size_t m = 0; m < windows.size(); ++m) {
-                if (at <= 0) continue;
                 const int32_t wlen = windows[m].valid_len();
+                max_w_vt = std::max(max_w_vt, wlen);
+                if (at <= 0) continue;
                 int32_t alen = std::clamp<int32_t>(
                     static_cast<int32_t>(std::lround(static_cast<double>(at) * static_cast<double>(wlen) / static_cast<double>(vt))),
                     1, at);
@@ -2051,33 +2333,146 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 astart = std::clamp<int32_t>(astart, 0, std::max<int32_t>(0, at - alen));
                 win_audio_slices[m] = {astart, alen};
             }
-
-            // Initialize global noisy video state x_0 from shared global noise + upscaled init latent.
-            std::vector<float> video_x(ctx.video_numel, 0.0f);
-            const float sigma_v0 = b2_win_sched.sigmas_v.front();
-            const bool partial_denoise = (run_cfg.denoise < 0.9999f);
-            if (partial_denoise && ctx.video_init != nullptr) {
-                const double sv0 = static_cast<double>(sigma_v0);
-                const double one_m = 1.0 - sv0;
-                for (size_t i = 0; i < ctx.video_numel; ++i) {
-                    video_x[i] = static_cast<float>(sv0 * static_cast<double>(v_noise[i]) +
-                                                    one_m * static_cast<double>(ctx.video_init[i]));
-                }
-            } else {
-                std::memcpy(video_x.data(), v_noise.data(), ctx.video_numel * sizeof(float));
-            }
             if (ctx.audio_numel > 0 && ctx.audio_init != nullptr) {
                 std::memcpy(out_res.audio_latent.data(), ctx.audio_init, ctx.audio_numel * sizeof(float));
             }
 
-            const bool need_hist = (run_cfg.use_unipc || run_cfg.use_abm32);
-            std::vector<float> v_hist1(need_hist ? ctx.video_numel : 0, 0.0f);
-            std::vector<float> v_hist2(need_hist ? ctx.video_numel : 0, 0.0f);
-            std::vector<float> v_global(ctx.video_numel, 0.0f);
-            std::vector<std::vector<float>> win_vels(windows.size());
-            for (size_t m = 0; m < windows.size(); ++m) {
-                win_vels[m].resize(static_cast<size_t>(vc) * static_cast<size_t>(windows[m].valid_len()) * hw, 0.0f);
+            // Compute per-frame inverse Raised-Cosine weight sum [vt] on host (uploaded once to GPU).
+            std::vector<double> w_sum_f64(static_cast<size_t>(vt), 0.0);
+            for (const auto& w : windows) {
+                for (int32_t lt = 0; lt < w.valid_len(); ++lt) {
+                    w_sum_f64[static_cast<size_t>(w.t_start + lt)] += static_cast<double>(w.weights[static_cast<size_t>(lt)]);
+                }
             }
+            std::vector<float> inv_w_sum_f32(static_cast<size_t>(vt), 1.0f);
+            for (int32_t t = 0; t < vt; ++t) {
+                const double ws = w_sum_f64[static_cast<size_t>(t)];
+                if (!(ws > 0.0) || !std::isfinite(ws)) {
+                    if (err) *err = "Windowed Stage B2: zero or non-finite Raised-Cosine weight sum at t=" + std::to_string(t);
+                    dit_residency->release_all();
+                    return false;
+                }
+                inv_w_sum_f32[static_cast<size_t>(t)] = static_cast<float>(1.0 / ws);
+            }
+
+            // Device-resident 4xF32 global state (strictly FP32, never BF16):
+            // d_x_global, d_v_accum, d_v_hist1, d_v_hist2 + per-window slice/CFG/weight buffers.
+            const size_t video_bytes = ctx.video_numel * sizeof(float);
+            const size_t max_win_v_numel = static_cast<size_t>(vc) * static_cast<size_t>(std::max<int32_t>(max_w_vt, 1)) * hw;
+            const size_t max_win_v_bytes = max_win_v_numel * sizeof(float);
+            const bool partial_denoise = (run_cfg.denoise < 0.9999f);
+            const bool need_z_up_dev = (ctx.video_init != nullptr) && (partial_denoise || lo.cube_sparse_v2);
+
+            struct DeviceWindowBufs {
+                float* d_x_global = nullptr;
+                float* d_v_accum = nullptr;
+                float* d_v_hist1 = nullptr;
+                float* d_v_hist2 = nullptr;
+                float* d_win_vx = nullptr;
+                float* d_win_v_cond = nullptr;
+                float* d_win_v_guided = nullptr;
+                float* d_z_up_global = nullptr;
+                float* d_z_up_win = nullptr;
+                float* d_noise_init = nullptr;
+                float* d_inv_w_sum = nullptr;
+                float* d_win_weights_flat = nullptr;
+                uint32_t* d_nan_flag = nullptr;
+                ~DeviceWindowBufs() {
+                    if (d_nan_flag) (void)hipFree(d_nan_flag);
+                    if (d_win_weights_flat) (void)hipFree(d_win_weights_flat);
+                    if (d_inv_w_sum) (void)hipFree(d_inv_w_sum);
+                    if (d_noise_init) (void)hipFree(d_noise_init);
+                    if (d_z_up_win) (void)hipFree(d_z_up_win);
+                    if (d_z_up_global) (void)hipFree(d_z_up_global);
+                    if (d_win_v_guided) (void)hipFree(d_win_v_guided);
+                    if (d_win_v_cond) (void)hipFree(d_win_v_cond);
+                    if (d_win_vx) (void)hipFree(d_win_vx);
+                    if (d_v_hist2) (void)hipFree(d_v_hist2);
+                    if (d_v_hist1) (void)hipFree(d_v_hist1);
+                    if (d_v_accum) (void)hipFree(d_v_accum);
+                    if (d_x_global) (void)hipFree(d_x_global);
+                }
+            } dwb;
+
+            size_t total_win_weight_floats = 0;
+            std::vector<size_t> win_weight_offsets(windows.size(), 0);
+            for (size_t m = 0; m < windows.size(); ++m) {
+                win_weight_offsets[m] = total_win_weight_floats;
+                total_win_weight_floats += static_cast<size_t>(windows[m].valid_len());
+            }
+            std::vector<float> h_win_weights_flat(total_win_weight_floats, 1.0f);
+            for (size_t m = 0; m < windows.size(); ++m) {
+                std::memcpy(h_win_weights_flat.data() + win_weight_offsets[m],
+                            windows[m].weights.data(),
+                            static_cast<size_t>(windows[m].valid_len()) * sizeof(float));
+            }
+
+            auto alloc_dev_f32 = [](float** ptr, size_t bytes) -> bool {
+                return hipMalloc(ptr, std::max<size_t>(bytes, 256ULL)) == hipSuccess && (*ptr != nullptr);
+            };
+            hipStream_t win_stream = model.compute_stream();
+            if (!win_stream) win_stream = gpu_backend_compute_stream();
+
+            bool dev_alloc_ok =
+                alloc_dev_f32(&dwb.d_x_global, video_bytes) &&
+                alloc_dev_f32(&dwb.d_v_accum, video_bytes) &&
+                alloc_dev_f32(&dwb.d_v_hist1, video_bytes) &&
+                alloc_dev_f32(&dwb.d_v_hist2, video_bytes) &&
+                alloc_dev_f32(&dwb.d_win_vx, max_win_v_bytes) &&
+                alloc_dev_f32(&dwb.d_noise_init, video_bytes) &&
+                alloc_dev_f32(&dwb.d_inv_w_sum, static_cast<size_t>(vt) * sizeof(float)) &&
+                alloc_dev_f32(&dwb.d_win_weights_flat, total_win_weight_floats * sizeof(float)) &&
+                (hipMalloc(&dwb.d_nan_flag, sizeof(uint32_t)) == hipSuccess && dwb.d_nan_flag != nullptr);
+            if (dev_alloc_ok && use_cfg) {
+                dev_alloc_ok =
+                    alloc_dev_f32(&dwb.d_win_v_cond, max_win_v_bytes) &&
+                    alloc_dev_f32(&dwb.d_win_v_guided, max_win_v_bytes);
+            }
+            if (dev_alloc_ok && need_z_up_dev) {
+                dev_alloc_ok =
+                    alloc_dev_f32(&dwb.d_z_up_global, video_bytes) &&
+                    (!lo.cube_sparse_v2 || alloc_dev_f32(&dwb.d_z_up_win, max_win_v_bytes));
+            }
+            if (!dev_alloc_ok) {
+                if (err) *err = "Windowed Stage B2: failed to allocate device-resident 4xF32 buffers";
+                dit_residency->release_all();
+                return false;
+            }
+
+            // One-time H2D upload of noise, z_up, and window weights + GPU state init (0 per-step host ping-pong).
+            PinnedStagingBuffer win_io;
+            if (!win_io.init(std::min<size_t>(PinnedStagingBuffer::kDefaultChunkBytes,
+                                              std::max<size_t>(max_win_v_bytes, 4ULL << 20)))) {
+                if (err) *err = "Windowed Stage B2: failed to init PinnedStagingBuffer";
+                dit_residency->release_all();
+                return false;
+            }
+            bool init_ok =
+                win_io.h2d(dwb.d_noise_init, v_noise.data(), video_bytes, win_stream) &&
+                win_io.h2d(dwb.d_inv_w_sum, inv_w_sum_f32.data(), static_cast<size_t>(vt) * sizeof(float), win_stream) &&
+                win_io.h2d(dwb.d_win_weights_flat, h_win_weights_flat.data(), total_win_weight_floats * sizeof(float), win_stream) &&
+                (!need_z_up_dev || win_io.h2d(dwb.d_z_up_global, ctx.video_init, video_bytes, win_stream)) &&
+                (hipMemsetAsync(dwb.d_v_accum, 0, video_bytes, win_stream) == hipSuccess) &&
+                (hipMemsetAsync(dwb.d_v_hist1, 0, video_bytes, win_stream) == hipSuccess) &&
+                (hipMemsetAsync(dwb.d_v_hist2, 0, video_bytes, win_stream) == hipSuccess) &&
+                (hipMemsetAsync(dwb.d_nan_flag, 0, sizeof(uint32_t), win_stream) == hipSuccess);
+            if (!init_ok) {
+                if (err) *err = "Windowed Stage B2: failed to initialize device-resident 4xF32 state";
+                dit_residency->release_all();
+                return false;
+            }
+            const float sigma_v0 = b2_win_sched.sigmas_v.front();
+            launch_init_euler_state_f64acc(
+                dwb.d_noise_init,
+                (partial_denoise && need_z_up_dev) ? dwb.d_z_up_global : nullptr,
+                dwb.d_x_global,
+                ctx.video_numel,
+                sigma_v0,
+                partial_denoise && (ctx.video_init != nullptr),
+                win_stream);
+            (void)hipStreamSynchronize(win_stream);
+            (void)hipFree(dwb.d_noise_init);
+            dwb.d_noise_init = nullptr;
 
             const std::vector<float>* cn_latent_full = nullptr;
             int32_t cn_c_full = 0;
@@ -2095,10 +2490,10 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             int32_t active_win_at = -1;
             H3CondPackage active_win_cond_pkg{};
             H3CondPackage active_win_uncond_pkg{};
-            std::vector<float> win_vx;
+            std::vector<float> win_vx(max_win_v_numel, 0.0f);
             std::vector<float> win_ax;
-            std::vector<float> win_vv_cond;
-            std::vector<float> win_vv_uncond;
+            std::vector<float> win_vv_cond(max_win_v_numel, 0.0f);
+            std::vector<float> win_vv_uncond(use_cfg ? max_win_v_numel : 0, 0.0f);
             std::vector<float> win_cn;
 
             ok = true;
@@ -2162,14 +2557,27 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         lo_win.max_seq_len_hint = use_cfg
                             ? std::max(active_win_cond_pkg.seq_len, active_win_uncond_pkg.seq_len)
                             : active_win_cond_pkg.seq_len;
-                        lo_win.attn_temp_scale = 1.0f; // Inside <=192f golden RoPE training domain
+                        lo_win.attn_temp_scale = 1.0f; // Inside <=211f golden RoPE training domain
                         if (!model.init_session(lo_win, active_win_cond_pkg, t_sched, err) ||
                             (use_cfg && !model.init_uncond_branch(active_win_uncond_pkg, err))) {
                             ok = false;
                             break;
                         }
+                        win_stream = model.compute_stream();
                         active_win_vt = w_vt;
                         active_win_at = w_at;
+                    }
+
+                    // Inject per-window Stage C z_up 3D Laplacian brick priority on device when Cube-Sparse 2.0 is active.
+                    if (lo.cube_sparse_v2 && dwb.d_z_up_global != nullptr && dwb.d_z_up_win != nullptr) {
+                        r9700::kernels::launch_window_slice_copy_fp32(
+                            dwb.d_z_up_global, dwb.d_z_up_win,
+                            vc, vt, w.t_start, w_vt, static_cast<int64_t>(hw), win_stream);
+                        if (!model.set_video_brick_priority_from_device_latent(
+                                dwb.d_z_up_win, vc, w_vt, lh, lw, 0.15f, err)) {
+                            ok = false;
+                            break;
+                        }
                     }
 
                     if (cn_enabled_this_pass && cn_latent_full != nullptr && cn_c_full > 0) {
@@ -2227,13 +2635,14 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                     }
 
-                    // Slice video_x [vc, vt, lh, lw] -> win_vx [vc, w_vt, lh, lw]
-                    win_vx.resize(w_v_numel);
-                    for (int32_t c = 0; c < vc; ++c) {
-                        const float* src = video_x.data() +
-                            (static_cast<size_t>(c) * static_cast<size_t>(vt) + static_cast<size_t>(w.t_start)) * hw;
-                        float* dst = win_vx.data() + static_cast<size_t>(c) * static_cast<size_t>(w_vt) * hw;
-                        std::memcpy(dst, src, static_cast<size_t>(w_vt) * hw * sizeof(float));
+                    // Device-side slice: d_x_global [vc, vt, lh, lw] -> d_win_vx [vc, w_vt, lh, lw]
+                    r9700::kernels::launch_window_slice_copy_fp32(
+                        dwb.d_x_global, dwb.d_win_vx,
+                        vc, vt, w.t_start, w_vt, static_cast<int64_t>(hw), win_stream);
+                    if (!win_io.d2h(win_vx.data(), dwb.d_win_vx, w_v_numel * sizeof(float), win_stream)) {
+                        if (err) *err = "Windowed Stage B2: failed to stage window input slice";
+                        ok = false;
+                        break;
                     }
                     // Slice locked audio [ac, as, at] -> win_ax [ac, as, w_at]
                     win_ax.resize(w_a_numel);
@@ -2247,10 +2656,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                     }
 
-                    float* dst_win_v = win_vels[m].data();
+                    const float* d_win_v_out = nullptr;
                     if (sp.need_uncond_pass) {
-                        win_vv_cond.resize(w_v_numel);
-                        win_vv_uncond.resize(w_v_numel);
                         if (!model.run_step(sctx, win_vx.data(), w_a_numel > 0 ? win_ax.data() : nullptr,
                                             win_vv_cond.data(), nullptr, err)) {
                             ok = false;
@@ -2258,6 +2665,12 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                         ++out_res.cond_evals;
                         ++out_res.model_evals;
+                        if (hipMemcpyAsync(dwb.d_win_v_cond, model.last_video_out_device(),
+                                           w_v_numel * sizeof(float), hipMemcpyDeviceToDevice, win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: D2D copy cond velocity failed";
+                            ok = false;
+                            break;
+                        }
                         if (!model.run_step_branch(sctx, true, win_vx.data(), w_a_numel > 0 ? win_ax.data() : nullptr,
                                                    win_vv_uncond.data(), nullptr, err)) {
                             ok = false;
@@ -2265,56 +2678,106 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                         }
                         ++out_res.uncond_evals;
                         ++out_res.model_evals;
-                        if (!H3DualPassScheduler::apply_cfg_guidance(
-                                win_vv_cond.data(), win_vv_uncond.data(), dst_win_v,
-                                w_v_numel, run_cfg.cfg_scale, err)) {
+                        // Compute CFG-guided velocity on device in FP64 accumulation: 0 + 1.0 * (v_u + cfg*(v_c - v_u))
+                        if (hipMemsetAsync(dwb.d_win_v_guided, 0, w_v_numel * sizeof(float), win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: hipMemsetAsync d_win_v_guided failed";
                             ok = false;
                             break;
                         }
+                        launch_cfg_euler_step_f64acc(
+                            dwb.d_win_v_guided, nullptr,
+                            dwb.d_win_v_cond, model.last_video_out_device(),
+                            w_v_numel, run_cfg.cfg_scale, 0.0f, 1.0f,
+                            dwb.d_nan_flag, win_stream);
+                        d_win_v_out = dwb.d_win_v_guided;
                     } else {
                         if (!model.run_step(sctx, win_vx.data(), w_a_numel > 0 ? win_ax.data() : nullptr,
-                                            dst_win_v, nullptr, err)) {
+                                            win_vv_cond.data(), nullptr, err)) {
                             ok = false;
                             break;
                         }
                         ++out_res.cond_evals;
                         ++out_res.model_evals;
+                        d_win_v_out = model.last_video_out_device();
                     }
+
+                    // Device-side Raised-Cosine weighted accumulation directly into d_v_accum (0 host blend).
+                    r9700::kernels::launch_window_weighted_accum_fp32(
+                        d_win_v_out,
+                        dwb.d_win_weights_flat + win_weight_offsets[m],
+                        dwb.d_v_accum,
+                        vc, vt, w.t_start, w_vt, static_cast<int64_t>(hw),
+                        /*zero_first=*/(wi_ord == 0),
+                        win_stream);
                     if (telem) telem->record_peak(1, false);
                 }
                 if (!ok) break;
 
-                std::vector<const float*> win_ptrs(windows.size(), nullptr);
-                for (size_t m = 0; m < windows.size(); ++m) win_ptrs[m] = win_vels[m].data();
-                if (!blend_multidiffusion_velocities(
-                        windows, win_ptrs, v_global.data(), vc, vt, lh, lw, err)) {
-                    ok = false;
-                    break;
-                }
+                // Device-side partition-of-unity normalization & global 4xF32 ODE step.
+                r9700::kernels::launch_window_normalize_fp32(
+                    dwb.d_v_accum, dwb.d_inv_w_sum, vc, vt, static_cast<int64_t>(hw), win_stream);
+
                 if (run_cfg.use_unipc) {
                     const auto& uc = b2_win_sched.unipc_sched.steps[static_cast<size_t>(sp.step)].video;
                     if (uc.reset_history && sp.step > 0) {
-                        std::fill(v_hist1.begin(), v_hist1.end(), 0.0f);
-                        std::fill(v_hist2.begin(), v_hist2.end(), 0.0f);
+                        if (hipMemsetAsync(dwb.d_v_hist1, 0, video_bytes, win_stream) != hipSuccess ||
+                            hipMemsetAsync(dwb.d_v_hist2, 0, video_bytes, win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: hipMemsetAsync resetting UniPC history failed";
+                            ok = false;
+                            break;
+                        }
                     }
-                    unipc_step_host(video_x.data(), v_global.data(), v_hist1.data(), v_hist2.data(),
-                                    ctx.video_numel, uc, nullptr, true);
+                    launch_cfg_unipc_step_f64acc(
+                        dwb.d_x_global, nullptr, dwb.d_v_accum, nullptr,
+                        dwb.d_v_hist1, dwb.d_v_hist2,
+                        ctx.video_numel, vc, static_cast<int32_t>(hw),
+                        1.0f,
+                        static_cast<double>(uc.c0), static_cast<double>(uc.c1), static_cast<double>(uc.c2),
+                        static_cast<double>(uc.dt_euler),
+                        /*update_history=*/true,
+                        run_cfg.tvd_beta,
+                        nullptr, 0, 0,
+                        dwb.d_nan_flag, win_stream);
                 } else if (run_cfg.use_abm32) {
                     const auto& ac_step = b2_win_sched.abm32_sched.steps[static_cast<size_t>(sp.step)].video;
                     if (ac_step.reset_history && sp.step > 0) {
-                        std::fill(v_hist1.begin(), v_hist1.end(), 0.0f);
-                        std::fill(v_hist2.begin(), v_hist2.end(), 0.0f);
+                        if (hipMemsetAsync(dwb.d_v_hist1, 0, video_bytes, win_stream) != hipSuccess ||
+                            hipMemsetAsync(dwb.d_v_hist2, 0, video_bytes, win_stream) != hipSuccess) {
+                            if (err) *err = "Windowed Stage B2: hipMemsetAsync resetting ABM32 history failed";
+                            ok = false;
+                            break;
+                        }
                     }
-                    abm32_step_host(video_x.data(), v_global.data(), v_hist1.data(), v_hist2.data(),
-                                    ctx.video_numel, ac_step, nullptr);
+                    launch_cfg_abm32_pec_step_f64acc(
+                        dwb.d_x_global, nullptr, dwb.d_v_accum, nullptr,
+                        dwb.d_v_hist1, dwb.d_v_hist2,
+                        ctx.video_numel, 1.0f,
+                        static_cast<double>(ac_step.c0), static_cast<double>(ac_step.c1), static_cast<double>(ac_step.c2),
+                        static_cast<double>(ac_step.dt_euler),
+                        /*update_history=*/true,
+                        nullptr, 0, 0,
+                        dwb.d_nan_flag, win_stream);
                 } else {
-                    euler_step_av(video_x.data(), v_global.data(), ctx.video_numel,
-                                  sp.sigma_v, sp.sigma_v_next,
-                                  nullptr, nullptr, 0, 0.0f, 0.0f, true);
+                    launch_cfg_euler_step_f64acc(
+                        dwb.d_x_global, nullptr, dwb.d_v_accum, nullptr,
+                        ctx.video_numel, 1.0f,
+                        sp.sigma_v, sp.sigma_v_next,
+                        dwb.d_nan_flag, win_stream);
                 }
             }
             if (ok) {
-                out_res.video_latent = std::move(video_x);
+                uint32_t nan_flag_host = 0;
+                if (hipMemcpyAsync(&nan_flag_host, dwb.d_nan_flag, sizeof(uint32_t), hipMemcpyDeviceToHost, win_stream) != hipSuccess ||
+                    hipStreamSynchronize(win_stream) != hipSuccess) {
+                    if (err) *err = "Windowed Stage B2: failed syncing final 4xF32 state";
+                    ok = false;
+                } else if (nan_flag_host != 0u) {
+                    if (err) *err = "Windowed Stage B2: non-finite velocity/state detected on GPU";
+                    ok = false;
+                } else if (!win_io.d2h(out_res.video_latent.data(), dwb.d_x_global, video_bytes, win_stream)) {
+                    if (err) *err = "Windowed Stage B2: final D2H readout of d_x_global failed";
+                    ok = false;
+                }
             }
         } else if (extend_ctx && extend_ctx->active && extend_ctx->vid_shape[1] > 0 && extend_ctx->vid_shape[1] < vt) {
             // Route B Three-in-One Anti-Burn continuation loop:
@@ -2533,6 +2996,34 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                 a_noise.data(), ctx.audio_init, out_res.audio_latent.data(),
                 ctx.reinject_engine, &out_res.model_evals, &out_res.cond_evals, &out_res.uncond_evals, err);
         }
+        if (ok && ctx.video_numel > 0) {
+            const bool next_is_stage_c = (ctx.pass_index == 1 && plan.is_twopass && plan.validated.twopass_plan.has_value());
+            const bool next_is_stage_d = (!next_is_stage_c && plan.request.decode_enabled);
+            if (next_is_stage_c || next_is_stage_d) {
+                VmmPool& pool = gpu_backend_vmm_pool();
+                hipStream_t rs = gpu_backend_compute_stream();
+                const size_t cur_bytes = ctx.video_numel * sizeof(float);
+                if (next_is_stage_c) {
+                    const auto& sh2 = plan.validated.twopass_plan->stage2_video_latent_shape;
+                    const size_t b2_numel = static_cast<size_t>(std::max<int64_t>(1, sh2[0])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[1])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[2])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[3])) *
+                                            static_cast<size_t>(std::max<int64_t>(1, sh2[4]));
+                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, b2_numel * sizeof(float), nullptr) &&
+                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
+                        out_res.d_video_latent = relay_slots->d_slot0;
+                        out_res.device_relay_valid = true;
+                    }
+                } else if (next_is_stage_d) {
+                    if (rs && relay_slots->ensure_slots(pool, cur_bytes, 0ULL, nullptr) &&
+                        pinned_h2d_once(relay_slots->d_slot0, out_res.video_latent.data(), cur_bytes, rs)) {
+                        out_res.d_video_latent = relay_slots->d_slot0;
+                        out_res.device_relay_valid = true;
+                    }
+                }
+            }
+        }
         if (telem) telem->record_peak(1, false);
         if (cn_guard.active) {
             model.detach_controlnet();
@@ -2573,7 +3064,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.run_upscaler_3d = [trace_sink, telem](
+    hooks.run_upscaler_3d = [trace_sink, telem, relay_slots](
         const FullModeExecutionPlan& plan, const Upscale3DInvokeContext& ctx, std::vector<float>& out_up, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -2589,10 +3080,20 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
             if (err) *err = "Persistent compute stream is null in run_upscaler_3d";
             return false;
         }
-        out_up.assign(static_cast<size_t>(B) * C * T * oH * oW, 0.0f);
+        const size_t out_numel = static_cast<size_t>(B) * C * T * oH * oW;
+        out_up.assign(out_numel, 0.0f);
         VmmPool& pool = gpu_backend_vmm_pool();
         bool ok = false;
-        if (T > kLongTakeStageCWindowT) {
+        const bool can_d2d = (ctx.use_device_relay && ctx.d_input_video_latent != nullptr &&
+                              relay_slots->d_slot1 != nullptr &&
+                              relay_slots->slot1_bytes >= out_numel * sizeof(float) &&
+                              T <= kLongTakeStageCWindowT);
+        if (can_d2d) {
+            ok = up.stage_to_vmm(pool, B, T, H, W, oH, oW, s, err) &&
+                 up.upscale_device_to_device(ctx.d_input_video_latent, relay_slots->d_slot1, B, T, H, W, oH, oW, s, err) &&
+                 pinned_d2h_once(out_up.data(), relay_slots->d_slot1, out_numel * sizeof(float), s) &&
+                 sync_persistent_streams();
+        } else if (T > kLongTakeStageCWindowT) {
             std::fprintf(stderr,
                          "[STAGE-C-UP3D] Long-take chunked 3D upscale T=%d (>%d) window=%d halo=%d %dx%d->%dx%d\n",
                          T, kLongTakeStageCWindowT, kLongTakeStageCWindowT, kLongTakeStageCHaloT, W, H, oW, oH);
@@ -2607,7 +3108,9 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                  sync_persistent_streams();
         }
         if (telem) telem->record_peak(2, gpu_backend_retained_vram_bytes() > 0);
-        up.release_gpu(&pool);
+        up.release_gpu(nullptr);
+        pool.release_stage(VmmReleasePolicy::ReleaseToOs);
+        pool.release_warm_slabs();
         if (telem) telem->add_pf_delta(2, pf0, gpu_backend_read_pf_count());
         if (ok && telem && telem->total_card_peak_mib > kMaxStageVramSafeMiB) {
             if (err) {
@@ -2620,7 +3123,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return ok;
     };
 
-    hooks.run_vae_mux = [trace_sink, telem, dit_residency](
+    hooks.run_vae_mux = [trace_sink, telem, dit_residency, relay_slots](
         const FullModeExecutionPlan& plan, const VaeMuxInvokeContext& ctx, std::string* err) -> bool {
         if (!gpu_backend_ensure_baseline(err)) return false;
         const int64_t pf0 = gpu_backend_read_pf_count();
@@ -2667,7 +3170,7 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
                   pinned_d2h_once(pcm.data(), daout, aout, s) && sync_persistent_streams();
             if (telem) telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
             avae.release_device();
-            pool.release_stage();
+            pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
             if (!aok) {
                 if (telem) telem->add_pf_delta(3, pf0, gpu_backend_read_pf_count());
                 return false;
@@ -2758,15 +3261,18 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
 
         video_vae::VideoVaeGpuSession sess;
         int32_t nf = 0, oh = 0, ow = 0;
+        const bool use_dev_z = (ctx.use_device_relay && ctx.d_video_latent != nullptr);
+        const float* z_ptr = use_dev_z ? ctx.d_video_latent : ctx.video_latent;
         bool vok = video_vae::stage_video_vae_decoder_gpu(vae, pool, sess, 7, vae.config().tile_size, vae.config().tile_size, s, err) &&
                    video_vae::decode_video_vae_latents_u8_stream_gpu(
-                       sess, ctx.video_latent, vz_b, vz_c, vz_t, vz_h, vz_w,
-                       expected_out_frames, muxer, nf, oh, ow, s, err) &&
+                       sess, z_ptr, vz_b, vz_c, vz_t, vz_h, vz_w,
+                       expected_out_frames, muxer, nf, oh, ow, s, err, use_dev_z) &&
                    sync_persistent_streams() &&
                    muxer.wait_all_d2h(err);
         if (telem) telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
         video_vae::release_video_vae_decoder_gpu(sess);
-        pool.release_stage();
+        relay_slots->release(pool);
+        pool.release_to_idle();
         if (!vok) {
             muxer.abort();
             if (telem) telem->add_pf_delta(3, pf0, gpu_backend_read_pf_count());
@@ -2781,8 +3287,18 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         return true;
     };
 
-    hooks.release_stage_vmm = [](H3PipelineStageId, const std::string& stage_code, uint64_t* out_d, std::string*) -> bool {
-        const uint64_t d = gpu_backend_release_and_measure_delta_mib(stage_code);
+    hooks.release_stage_vmm = [relay_slots, release_intermediate_keep_warm](
+        H3PipelineStageId stage_id, const std::string& stage_code, uint64_t* out_d, std::string*) -> bool {
+        const bool is_final_release = (stage_id == H3PipelineStageId::StageD_DecodeMux || stage_code == "D");
+        if (is_final_release) {
+            VmmPool& pool = gpu_backend_vmm_pool();
+            relay_slots->release(pool);
+            pool.release_to_idle();
+            const uint64_t d = gpu_backend_release_and_measure_delta_mib(stage_code);
+            if (out_d) *out_d = d;
+            return true;
+        }
+        const uint64_t d = release_intermediate_keep_warm(stage_code);
         if (out_d) *out_d = d;
         return true;
     };
@@ -2818,10 +3334,32 @@ int execute_h3_image_gpu_render(
     if (!probe_h3_image_checkpoint(paths.dit_path, img_probe, err)) {
         return 1;
     }
-    image_vae::H3ImageVAE img_vae;
-    if (!img_vae.load_and_probe(paths.image_vae_path, err)) {
-        return 1;
+    std::shared_ptr<image_vae::H3ImageVAE> img_vae_holder;
+    const bool want_resident_image_vae =
+        (warm_ctx != nullptr && warm_ctx->impl() != nullptr &&
+         warm_ctx->resident_dit_enabled() && warm_ctx->impl()->opts.keep_image_vae_resident);
+    if (want_resident_image_vae) {
+        auto* wimpl = warm_ctx->impl();
+        if (!wimpl->resident_image_vae || wimpl->resident_image_vae_path != paths.image_vae_path) {
+            wimpl->release_image_vae(&gpu_backend_vmm_pool());
+            auto v = std::make_shared<image_vae::H3ImageVAE>();
+            if (!v->load_and_probe(paths.image_vae_path, err)) {
+                return 1;
+            }
+            wimpl->resident_image_vae = std::move(v);
+            wimpl->resident_image_vae_path = paths.image_vae_path;
+        }
+        img_vae_holder = wimpl->resident_image_vae;
+    } else {
+        if (warm_ctx && warm_ctx->impl() && warm_ctx->impl()->resident_image_vae) {
+            warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
+        }
+        img_vae_holder = std::make_shared<image_vae::H3ImageVAE>();
+        if (!img_vae_holder->load_and_probe(paths.image_vae_path, err)) {
+            return 1;
+        }
     }
+    image_vae::H3ImageVAE& img_vae = *img_vae_holder;
     const int32_t sc = std::max<int32_t>(1, img_vae.config().patch_size);
     const int32_t lat_c = std::max<int32_t>(1, img_vae.config().z_channels > 0 ? img_vae.config().z_channels : img_vae.config().embed_dim);
     if ((target_h % sc) != 0 || (target_w % sc) != 0) {
@@ -2945,60 +3483,110 @@ int execute_h3_image_gpu_render(
     };
 
     if (!loaded_refs.empty() || !req.canvas_path.empty()) {
-        if (warm_ctx && warm_ctx->dit_currently_resident()) {
-            size_t free_b = 0, total_b = 0;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
-                warm_ctx->release_gpu_residency();
-            }
-        }
-        bool enc_ok = img_vae.stage_encoder_to_vmm(pool, 256, 256, s, err);
-        if (enc_ok) {
-            for (size_t i = 0; i < loaded_refs.size(); ++i) {
-                const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
-                    loaded_refs[i].height, loaded_refs[i].width, 32, std::min(1024, std::max(target_h, target_w)));
-                video_vae::LoadedRgbImage rsz{};
-                if (vh == loaded_refs[i].height && vw == loaded_refs[i].width) {
-                    rsz = loaded_refs[i];
-                } else if (!video_vae::resize_rgb_hwc_lanczos_f32(loaded_refs[i], vw, vh, rsz, err)) {
-                    enc_ok = false;
-                    break;
-                }
-                const std::vector<float> chw = hwc01_to_chw_neg1_1(rsz.rgb_hwc.data(), vh, vw);
-                std::vector<float> rlat;
-                if (!img_vae.encode_gpu(chw.data(), vh, vw, rlat, false, false, nullptr, true, s, err)) {
-                    enc_ok = false;
-                    break;
-                }
-                ref_lat_shapes.emplace_back(vh / sc, vw / sc);
-                ref_latents.push_back(std::move(rlat));
-            }
-        }
-        if (enc_ok && !req.canvas_path.empty()) {
-            video_vae::LoadedRgbImage canvas_raw{}, canvas_fit{};
-            if (!video_vae::load_image_rgb_f32_ffmpeg(req.canvas_path, canvas_raw, err)) {
-                enc_ok = false;
+        LatentMediaCache img_ref_cache({}, r9700::kDefaultCacheMaxBytes, !req.no_prompt_cache);
+        const int32_t max_ref_dim = std::min(1024, std::max(target_h, target_w));
+        std::vector<std::string> ref_cache_keys(loaded_refs.size());
+        std::vector<uint8_t> ref_cache_hits(loaded_refs.size(), 0u);
+        ref_latents.resize(loaded_refs.size());
+        ref_lat_shapes.resize(loaded_refs.size(), {0, 0});
+        bool need_gpu_ref_enc = !req.canvas_path.empty();
+
+        for (size_t i = 0; i < loaded_refs.size(); ++i) {
+            const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
+                loaded_refs[i].height, loaded_refs[i].width, 32, max_ref_dim);
+            LatentMediaCacheKeyInput rkin{};
+            rkin.media_kind = "h3_image_ref";
+            rkin.media_path = req.ref_images[i];
+            rkin.vae_path = paths.image_vae_path;
+            rkin.target_width = vw;
+            rkin.target_height = vh;
+            rkin.target_frames = 1;
+            rkin.extract_audio = false;
+            rkin.extra_tag = "h3_image_vae_fp16";
+            EncodedRefVideoPayload cached{};
+            if (img_ref_cache.enabled() &&
+                LatentMediaCache::compute_key(rkin, ref_cache_keys[i], nullptr) &&
+                img_ref_cache.get_video(ref_cache_keys[i], cached, nullptr) &&
+                cached.video_shape[3] == (vh / sc) && cached.video_shape[4] == (vw / sc) &&
+                !cached.video_latent.empty()) {
+                ref_lat_shapes[i] = {static_cast<int32_t>(cached.video_shape[3]),
+                                     static_cast<int32_t>(cached.video_shape[4])};
+                ref_latents[i] = std::move(cached.video_latent);
+                ref_cache_hits[i] = 1u;
+                std::fprintf(stderr, "[H3-IMAGE-CACHE] LatentMediaCache HIT ref[%zu] [1,%lld,1,%lld,%lld]\n",
+                             i,
+                             static_cast<long long>(cached.video_shape[1]),
+                             static_cast<long long>(cached.video_shape[3]),
+                             static_cast<long long>(cached.video_shape[4]));
             } else {
-                if (canvas_raw.width == target_w && canvas_raw.height == target_h) {
-                    canvas_fit = std::move(canvas_raw);
-                } else if (!video_vae::resize_rgb_hwc_lanczos_f32(canvas_raw, target_w, target_h, canvas_fit, err)) {
-                    enc_ok = false;
-                }
-            }
-            if (enc_ok) {
-                const size_t rgb_elems = static_cast<size_t>(target_h) * static_cast<size_t>(target_w) * 3ULL;
-                canvas_rgb24_u8.resize(rgb_elems);
-                for (size_t i = 0; i < rgb_elems; ++i) {
-                    const float v = std::clamp(canvas_fit.rgb_hwc[i], 0.0f, 1.0f);
-                    canvas_rgb24_u8[i] = static_cast<uint8_t>(std::lround(v * 255.0f));
-                }
-                const std::vector<float> chw = hwc01_to_chw_neg1_1(canvas_fit.rgb_hwc.data(), target_h, target_w);
-                enc_ok = img_vae.encode_gpu(chw.data(), target_h, target_w, z_canvas_clean, false, false, nullptr, true, s, err);
+                need_gpu_ref_enc = true;
             }
         }
-        (void)sync_persistent_streams();
-        telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
-        img_vae.release_encoder_gpu(&pool);
-        if (!enc_ok) return 1;
+
+        if (need_gpu_ref_enc) {
+            if (warm_ctx && warm_ctx->dit_currently_resident()) {
+                size_t free_b = 0, total_b = 0;
+                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
+                    warm_ctx->release_gpu_residency();
+                }
+            }
+            bool enc_ok = img_vae.stage_encoder_to_vmm(pool, 256, 256, s, err);
+            if (enc_ok) {
+                for (size_t i = 0; i < loaded_refs.size(); ++i) {
+                    if (ref_cache_hits[i]) continue;
+                    const auto [vh, vw] = codecs::qwen3vl::compute_vae_aligned_dims(
+                        loaded_refs[i].height, loaded_refs[i].width, 32, max_ref_dim);
+                    video_vae::LoadedRgbImage rsz{};
+                    if (vh == loaded_refs[i].height && vw == loaded_refs[i].width) {
+                        rsz = loaded_refs[i];
+                    } else if (!video_vae::resize_rgb_hwc_lanczos_f32(loaded_refs[i], vw, vh, rsz, err)) {
+                        enc_ok = false;
+                        break;
+                    }
+                    const std::vector<float> chw = hwc01_to_chw_neg1_1(rsz.rgb_hwc.data(), vh, vw);
+                    std::vector<float> rlat;
+                    if (!img_vae.encode_gpu(chw.data(), vh, vw, rlat, false, false, nullptr, true, s, err)) {
+                        enc_ok = false;
+                        break;
+                    }
+                    ref_lat_shapes[i] = {vh / sc, vw / sc};
+                    ref_latents[i] = std::move(rlat);
+                    if (img_ref_cache.enabled() && !ref_cache_keys[i].empty()) {
+                        EncodedRefVideoPayload put_val{};
+                        put_val.video_shape = {1, lat_c, 1, vh / sc, vw / sc};
+                        put_val.video_latent = ref_latents[i];
+                        put_val.has_audio = false;
+                        (void)img_ref_cache.put_video(ref_cache_keys[i], put_val, nullptr);
+                    }
+                }
+            }
+            if (enc_ok && !req.canvas_path.empty()) {
+                video_vae::LoadedRgbImage canvas_raw{}, canvas_fit{};
+                if (!video_vae::load_image_rgb_f32_ffmpeg(req.canvas_path, canvas_raw, err)) {
+                    enc_ok = false;
+                } else {
+                    if (canvas_raw.width == target_w && canvas_raw.height == target_h) {
+                        canvas_fit = std::move(canvas_raw);
+                    } else if (!video_vae::resize_rgb_hwc_lanczos_f32(canvas_raw, target_w, target_h, canvas_fit, err)) {
+                        enc_ok = false;
+                    }
+                }
+                if (enc_ok) {
+                    const size_t rgb_elems = static_cast<size_t>(target_h) * static_cast<size_t>(target_w) * 3ULL;
+                    canvas_rgb24_u8.resize(rgb_elems);
+                    for (size_t i = 0; i < rgb_elems; ++i) {
+                        const float v = std::clamp(canvas_fit.rgb_hwc[i], 0.0f, 1.0f);
+                        canvas_rgb24_u8[i] = static_cast<uint8_t>(std::lround(v * 255.0f));
+                    }
+                    const std::vector<float> chw = hwc01_to_chw_neg1_1(canvas_fit.rgb_hwc.data(), target_h, target_w);
+                    enc_ok = img_vae.encode_gpu(chw.data(), target_h, target_w, z_canvas_clean, false, false, nullptr, true, s, err);
+                }
+            }
+            (void)sync_persistent_streams();
+            telem->record_peak(0, gpu_backend_retained_vram_bytes() > 0);
+            img_vae.release_encoder_gpu(&pool);
+            if (!enc_ok) return 1;
+        }
     }
 
     if (has_mask_inpaint) {
@@ -3177,10 +3765,20 @@ int execute_h3_image_gpu_render(
         }
     }
 
+    const bool keep_image_session_warm = dit_residency->persist_across_jobs();
     H3ModelLoadOptions lo{};
     lo.model_path = paths.dit_path;
     lo.lock_audio = true;
     lo.enable_step_megagraph = true;
+    lo.keep_session_arena_warm = keep_image_session_warm;
+    lo.image_fast_prefix_kv = req.image_fast;
+    model.evict_model_pagecache();
+    if (warm_ctx && warm_ctx->impl()) {
+        const std::string standby_path = resolve_standby_backbone_path(paths.models_dir, /*active_is_image=*/true);
+        std::string policy_action;
+        (void)warm_ctx->impl()->stage_manager.advise_standby_backbone_policy(
+            paths.dit_path, standby_path, query_file_size_bytes(standby_path), &policy_action);
+    }
     if (!model.init_session(lo, cond_pkg, t_sched, err)) {
         dit_residency->release_all();
         return 1;
@@ -3267,15 +3865,21 @@ int execute_h3_image_gpu_render(
     }
     telem->record_peak(1, false);
     if (dit_ok && dit_residency->persist_across_jobs()) {
-        model.release_session();
+        if (!keep_image_session_warm) {
+            model.release_session();
+            (void)hipDeviceGraphMemTrim(0);
+        }
         (void)sync_persistent_streams();
         (void)hipDeviceSynchronize();
-        (void)hipDeviceGraphMemTrim(0);
         const uint64_t used_now = gpu_backend_read_vram_bytes();
         const uint64_t base_now = gpu_backend_vram_base_bytes();
         const uint64_t actual_above_base = (used_now > base_now) ? (used_now - base_now) : 0ULL;
         const uint64_t w_bytes = static_cast<uint64_t>(model.weight_arena_bytes());
-        const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(w_bytes, actual_above_base), w_bytes + (256ULL << 20));
+        const uint64_t vae_res_bytes = (warm_ctx && warm_ctx->impl()) ? warm_ctx->impl()->resident_image_vae_bytes : 0ULL;
+        const uint64_t warm_cap = keep_image_session_warm
+            ? (w_bytes + vae_res_bytes + (4ULL << 30))
+            : (w_bytes + vae_res_bytes + (256ULL << 20));
+        const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(w_bytes + vae_res_bytes, actual_above_base), warm_cap);
         dit_residency->sync_retained_to_backend(retained);
     } else {
         dit_residency->release_all();
@@ -3310,19 +3914,67 @@ int execute_h3_image_gpu_render(
     FrameQaReport frame_qa{};
     frame_qa.passed = true;
     if (req.decode_enabled) {
-        if (dit_residency->persist_across_jobs() && gpu_backend_retained_vram_bytes() > 0) {
-            size_t free_b = 0, total_b = 0;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
-                dit_residency->release_all();
-            }
-        }
         std::vector<uint8_t> out_rgb24;
-        bool dec_ok = img_vae.stage_to_vmm(pool, target_h, target_w, s, err) &&
-                      img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
-                      sync_persistent_streams();
-        telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
-        img_vae.release_gpu(&pool);
-        delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+        bool dec_ok = false;
+        if (want_resident_image_vae && warm_ctx && warm_ctx->impl()) {
+            auto* wimpl = warm_ctx->impl();
+            if (!wimpl->resident_image_vae || wimpl->resident_image_vae.get() != img_vae_holder.get()) {
+                wimpl->resident_image_vae = img_vae_holder;
+                wimpl->resident_image_vae_path = paths.image_vae_path;
+            }
+            const int32_t stage_h = std::max(target_h, 2048);
+            const int32_t stage_w = std::max(target_w, 2048);
+            const bool need_stage =
+                !img_vae.is_gpu_staged() ||
+                pool.aperture_base(VmmAperture::Transient) == nullptr ||
+                wimpl->resident_image_vae_max_h < target_h ||
+                wimpl->resident_image_vae_max_w < target_w;
+            if (need_stage) {
+                img_vae.release_gpu(nullptr);
+                pool.release_aperture(VmmAperture::Transient, VmmReleasePolicy::ReleaseToOs);
+                dec_ok = img_vae.stage_to_vmm_aperture(
+                    pool, VmmAperture::Transient, stage_h, stage_w, /*max_tile_batch=*/10, s, err);
+                if (dec_ok) {
+                    wimpl->resident_image_vae_max_h = stage_h;
+                    wimpl->resident_image_vae_max_w = stage_w;
+                    wimpl->resident_image_vae_bytes = pool.aperture_mapped_bytes(VmmAperture::Transient);
+                }
+            } else {
+                dec_ok = true;
+            }
+            if (dec_ok) {
+                dec_ok = img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
+                         sync_persistent_streams();
+            }
+            telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
+            if (dec_ok) {
+                const uint64_t used_now = gpu_backend_read_vram_bytes();
+                const uint64_t base_now = gpu_backend_vram_base_bytes();
+                const uint64_t actual_above_base = (used_now > base_now) ? (used_now - base_now) : 0ULL;
+                const uint64_t min_ret = static_cast<uint64_t>(model.weight_arena_bytes()) + wimpl->resident_image_vae_bytes;
+                const uint64_t retained = std::min<uint64_t>(std::max<uint64_t>(min_ret, actual_above_base), min_ret + (4ULL << 30));
+                dit_residency->sync_retained_to_backend(retained);
+                delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+            } else {
+                wimpl->release_image_vae(&pool);
+                pool.release_to_idle();
+                delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+            }
+        } else {
+            if (dit_residency->persist_across_jobs() && gpu_backend_retained_vram_bytes() > 0) {
+                size_t free_b = 0, total_b = 0;
+                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < (4ULL << 30)) {
+                    dit_residency->release_all();
+                }
+            }
+            dec_ok = img_vae.stage_to_vmm(pool, target_h, target_w, s, err) &&
+                     img_vae.decode_gpu(z_lat.data(), false, lat_h, lat_w, &out_rgb24, nullptr, true, s, err) &&
+                     sync_persistent_streams();
+            telem->record_peak(3, gpu_backend_retained_vram_bytes() > 0);
+            img_vae.release_gpu(&pool);
+            pool.release_to_idle();
+            delta_d = gpu_backend_release_and_measure_delta_mib("D_image");
+        }
         telem->add_pf_delta(3, pf_d0, gpu_backend_read_pf_count());
         if (!dec_ok) return 1;
 
@@ -3769,9 +4421,13 @@ int execute_full_h3_parity_render(
     };
 
     const int64_t pf_before_all = gpu_backend_read_pf_count();
+    if (warm_ctx && warm_ctx->impl() && warm_ctx->impl()->resident_image_vae) {
+        warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
+    }
     Tier1ParityBridge bridge(std::move(bcfg));
     const bool exec_ok = bridge.execute_plan(plan, res, err);
     H3ControlNetGpu::release_shared_pinned_cache();
+    gpu_backend_vmm_pool().release_to_idle();
     const int64_t pf_after_all = gpu_backend_read_pf_count();
     const uint64_t total_pf_delta = (pf_after_all > pf_before_all)
         ? static_cast<uint64_t>(pf_after_all - pf_before_all)
@@ -4884,7 +5540,7 @@ int execute_multi_segment_decode_gpu(
         peak_vram_mib = std::max({peak_vram_mib, used_mib, mapped_mib});
     };
 
-    const fs::path base(req.models_dir.empty() ? r9700::default_models_dir() : req.models_dir);
+    const fs::path base(req.models_dir.empty() ? r9700::models::h3::default_models_dir() : req.models_dir);
     const std::string video_vae_path = !req.video_vae_path.empty()
         ? req.video_vae_path
         : (base / (req.video_vae_mode == "int8" ? "vae/minimax_h3_video_vae_int8_convrot.safetensors"
@@ -4923,7 +5579,7 @@ int execute_multi_segment_decode_gpu(
               sync_persistent_streams();
         track_peak();
         avae.release_device();
-        pool.release_stage();
+        pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
         if (!aok) {
             res.exit_code = 1;
             if (err) res.error = *err;
@@ -4984,7 +5640,7 @@ int execute_multi_segment_decode_gpu(
                muxer.wait_all_d2h(err);
     track_peak();
     video_vae::release_video_vae_decoder_gpu(sess);
-    pool.release_stage();
+    pool.release_to_idle();
     const uint64_t post_free_mib = gpu_backend_release_and_measure_delta_mib("MULTI_DECODE");
     const int64_t pf1 = gpu_backend_read_pf_count();
     const int64_t pf_delta = (pf1 > pf0) ? (pf1 - pf0) : 0;

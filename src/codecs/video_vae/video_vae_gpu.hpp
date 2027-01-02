@@ -26,6 +26,7 @@ struct VideoVaeGpuSession {
     std::vector<Vit3dDeviceLayerBindings> layers;
 
     int32_t max_tile_batch = 5;
+    int32_t attn_tile_batch = 3; // MALL-locked B_attn = 3 (33.34 MiB < 55 MiB MALL cliff)
     int32_t max_chunk_t = 0;
     int32_t max_lat_h = 0;
     int32_t max_lat_w = 0;
@@ -51,6 +52,9 @@ struct VideoVaeGpuSession {
     __half* d_tile_rgb_f16 = nullptr;
     uint8_t* d_blend_arena = nullptr;
     size_t blend_arena_bytes = 0;
+    void* d_attn_ws = nullptr;
+    size_t attn_ws_bytes = 0;
+    bool union_slab_active = false;
 };
 
 bool stage_video_vae_decoder_gpu(
@@ -94,6 +98,7 @@ bool decode_video_vae_latents_u8_stream_gpu(
     int32_t& out_height,
     int32_t& out_width,
     hipStream_t stream,
-    std::string* err = nullptr);
+    std::string* err = nullptr,
+    bool z_on_device = false);
 
 } // namespace r9700::video_vae

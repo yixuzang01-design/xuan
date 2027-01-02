@@ -67,7 +67,9 @@ bool upload_linear(
     VmmPool& pool, void* scratch, size_t scratch_cap, DoublePinnedStagingBuffer& h2d_stage,
     const VaeLinearHostDesc& h,
     const __hip_bfloat16*& d_w, const __hip_bfloat16*& d_b, QuantWeightView& qv,
-    hipStream_t stream, std::string* err)
+    hipStream_t stream, std::string* err,
+    bool preswizzle_i8 = false,
+    bool interleave_paired_64 = false)
 {
     const size_t n_elem = static_cast<size_t>(h.out_features) * static_cast<size_t>(h.in_features);
     if (!upload_as_bf16(pool, scratch, scratch_cap, h2d_stage, h.bias, h.bias_dtype,
@@ -84,9 +86,20 @@ bool upload_linear(
             if (err) *err = "i8.w/s: pinned H2D failed";
             return false;
         }
-        r9700::kernels::launch_repack_weight_i8_tiled(
-            static_cast<const int8_t*>(scratch), d_q, h.out_features, h.in_features, stream);
-        qv = QuantWeightView{d_q, d_s, d_b, h.out_features, h.in_features, static_cast<int16_t>(h.convrot_groupsize), true};
+        const bool do_interleave = interleave_paired_64 &&
+                                   ((h.out_features & 127) == 0) &&
+                                   (((h.out_features >> 1) & 63) == 0) &&
+                                   ((h.in_features & 63) == 0);
+        if (do_interleave) {
+            r9700::kernels::launch_repack_weight_i8_paired_interleaved(
+                static_cast<const int8_t*>(scratch), d_q, h.out_features, h.in_features, stream, preswizzle_i8);
+        } else {
+            r9700::kernels::launch_repack_weight_i8_tiled(
+                static_cast<const int8_t*>(scratch), d_q, h.out_features, h.in_features, stream, preswizzle_i8);
+        }
+        qv = QuantWeightView{d_q, d_s, d_b, h.out_features, h.in_features,
+                             static_cast<int16_t>(h.convrot_groupsize), /*weight_tiled=*/true,
+                             /*weight_preswizzled=*/preswizzle_i8};
         d_w = nullptr;
         return true;
     }
@@ -104,65 +117,164 @@ bool stage_video_vae_decoder_gpu(
     sess.vae = &vae;
     sess.pool = &pool;
     const auto& cfg = vae.config();
-    int32_t tile_batch = 15;
+    const bool is_i8 = (cfg.format == VideoVaeWeightFormat::INT8_CONVROT);
+    // Red-team #20 iron law: NEVER B_attn = 9 (100.02 MiB overflows 64 MiB MALL). Lock B_attn = 3 (33.34 MiB < 55 MiB).
+    sess.attn_tile_batch = 3;
+    // 3-State Union Slab unlocks B_tile up to 45 while staying <= 5.6 GiB standalone (and auto-downshifts if co-resident).
+    const bool use_union_slab = is_i8 && (std::getenv("R9700_VAE_FFN_SUBM") == nullptr);
+    int32_t tile_batch = use_union_slab ? 45 : 15;
     if (const char* env_tb = std::getenv("R9700_VAE_TILE_BATCH")) {
         int v = std::atoi(env_tb);
-        if (v >= 1 && v <= 30) tile_batch = v;
+        if (v >= 1 && v <= 64) tile_batch = v;
     }
-    sess.max_tile_batch = tile_batch;
+
     sess.max_chunk_t = max_chunk_t;
     sess.max_lat_h = ceil_div(tile_pixel_h, cfg.patch_size);
     sess.max_lat_w = ceil_div(tile_pixel_w, cfg.patch_size);
     sess.max_seq = sess.max_chunk_t * sess.max_lat_h * sess.max_lat_w + cfg.num_register_tokens + 1;
-    const int32_t max_batch_seq = sess.max_tile_batch * sess.max_seq;
-    sess.max_seq_pad = std::max(((max_batch_seq + 255) / 256) * 256,
-                                r9700::kernels::tiled_a_padded_rows(max_batch_seq));
-
-    VideoVaeVramBudget budget = vae.estimate_vram_budget(
-        sess.max_tile_batch, max_chunk_t, tile_pixel_h, tile_pixel_w, false, 96ULL << 20);
 
     const int32_t D = cfg.decoder_dim, F = cfg.decoder_ffn_inner;
+    const int32_t H = cfg.decoder_heads;
     const int32_t P_out = vae.decoder_proj_out().out_features;
-    const size_t s_pad = static_cast<size_t>(sess.max_seq_pad);
-    const size_t b_tiles = static_cast<size_t>(sess.max_tile_batch);
     const size_t scratch_cap = std::max<size_t>(96ULL << 20, static_cast<size_t>(2 * F) * D * 2ULL);
     const size_t tile_rgb_elems = static_cast<size_t>(max_chunk_t * cfg.patch_size_t) * tile_pixel_h * tile_pixel_w * cfg.out_channels;
-    const size_t act_needed =
-        align256(b_tiles * static_cast<size_t>(cfg.embed_dim) * max_chunk_t * sess.max_lat_h * sess.max_lat_w * 4ULL) +
-        align256(s_pad * cfg.z_channels * 2ULL) +
-        5ULL * align256(s_pad * D * 2ULL) +
-        align256(s_pad * 3ULL * D * 2ULL) +
-        align256(s_pad * 2ULL * F * 2ULL) +
-        align256(s_pad * F * 2ULL) +
-        align256(s_pad * P_out * 2ULL) +
-        align256(s_pad * std::max(D, F)) + align256(s_pad * 4ULL) +
-        2ULL * align256(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL) +
-        align256(b_tiles * tile_rgb_elems * 2ULL);
-    const size_t blend_arena_cap = 1088ULL << 20; // FP16 spatial blend + temporal finalize up to 1088p (saves ~750 MiB VRAM)
+    const size_t blend_arena_cap = 1088ULL << 20; // FP16 spatial blend + temporal finalize up to 1088p (>62 dB U8 PSNR)
     const size_t kGran = 2ULL << 20;
-    const size_t min_stage_bytes = ((budget.decoder_weights_bytes + act_needed + blend_arena_cap + budget.blas_workspace_bytes + scratch_cap + (64ULL << 20) + kGran - 1ULL) / kGran) * kGran;
-    if (!pool.allocate_stage(std::max(budget.vmm_aligned_bytes + blend_arena_cap, min_stage_bytes), err)) return false;
+
+    auto compute_plan = [&](int32_t tb, int32_t& out_s_pad, size_t& out_attn_ws, size_t& out_union_bytes,
+                            size_t& out_act_needed, size_t& out_stage_bytes, VideoVaeVramBudget& out_budget) {
+        const int32_t max_b_seq = tb * sess.max_seq;
+        out_s_pad = std::max(((max_b_seq + 255) / 256) * 256,
+                             r9700::kernels::tiled_a_padded_rows(max_b_seq));
+        out_budget = vae.estimate_vram_budget(
+            tb, max_chunk_t, tile_pixel_h, tile_pixel_w, false, 96ULL << 20);
+        const size_t sp = static_cast<size_t>(out_s_pad);
+        const size_t bt = static_cast<size_t>(tb);
+        const size_t b_attn = static_cast<size_t>(std::min<int32_t>(tb, sess.attn_tile_batch));
+        // Workspace sized strictly for B_attn <= 3 to lock Q+K+V^T inside 64 MiB MALL.
+        out_attn_ws = align256(b_attn * static_cast<size_t>(sess.max_seq) * 3ULL * static_cast<size_t>(H) * 64ULL * 2ULL);
+        if (use_union_slab) {
+            const size_t sz_patch_in  = align256(sp * cfg.z_channels * 2ULL);
+            const size_t sz_patch_emb = align256(sp * D * 2ULL);
+            const size_t sz_qkv       = align256(sp * 3ULL * D * 2ULL);
+            const size_t sz_attn_out  = align256(sp * D * 2ULL);
+            const size_t sz_ff_mid    = align256(sp * F * 2ULL);
+            const size_t sz_act_q     = align256(sp * static_cast<size_t>(std::max(D, F)));
+            const size_t sz_norm      = align256(sp * D * 2ULL);
+            const size_t sz_rgb_tok   = align256(sp * P_out * 2ULL);
+            const size_t sz_tile_f16  = align256(bt * tile_rgb_elems * 2ULL);
+            // State 0 (Pre-ViT): patch_in + patch_emb
+            const size_t state0 = sz_patch_in + sz_patch_emb;
+            // State 1 (Attn) & State 2 (FFN): [qkv+attn_out | ff_mid] + [act_q_i8 | attn_ws]
+            const size_t off_act_q = std::max(sz_qkv + sz_attn_out, sz_ff_mid);
+            const size_t state12 = off_act_q + std::max(sz_act_q, out_attn_ws);
+            // State 3 (Post-ViT): norm_buf + rgb_tokens + tile_rgb_f16
+            const size_t state3 = sz_norm + sz_rgb_tok + sz_tile_f16;
+            out_union_bytes = std::max(state0, std::max(state12, state3));
+            // Persistent activations: d_z_tile + d_x_seq + d_proj_buf + d_act_scale + d_rope_cos/sin + union_slab
+            out_act_needed =
+                align256(bt * static_cast<size_t>(cfg.embed_dim) * max_chunk_t * sess.max_lat_h * sess.max_lat_w * 4ULL) +
+                2ULL * align256(sp * D * 2ULL) +
+                align256(sp * 4ULL) +
+                2ULL * align256(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL) +
+                out_union_bytes;
+            out_stage_bytes = ((out_budget.decoder_weights_bytes + out_act_needed + blend_arena_cap +
+                                out_budget.blas_workspace_bytes + scratch_cap + (64ULL << 20) + kGran - 1ULL) / kGran) * kGran;
+        } else {
+            out_union_bytes = 0;
+            out_act_needed =
+                align256(bt * static_cast<size_t>(cfg.embed_dim) * max_chunk_t * sess.max_lat_h * sess.max_lat_w * 4ULL) +
+                align256(sp * cfg.z_channels * 2ULL) +
+                5ULL * align256(sp * D * 2ULL) +
+                align256(sp * 3ULL * D * 2ULL) +
+                align256(sp * 2ULL * F * 2ULL) +
+                align256(sp * F * 2ULL) +
+                align256(sp * P_out * 2ULL) +
+                align256(sp * static_cast<size_t>(std::max(D, F))) + align256(sp * 4ULL) +
+                out_attn_ws +
+                2ULL * align256(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL) +
+                align256(bt * tile_rgb_elems * 2ULL);
+            const size_t min_stage_bytes = ((out_budget.decoder_weights_bytes + out_act_needed + blend_arena_cap +
+                                             out_budget.blas_workspace_bytes + scratch_cap + (64ULL << 20) + kGran - 1ULL) / kGran) * kGran;
+            out_stage_bytes = std::max(out_budget.vmm_aligned_bytes + blend_arena_cap, min_stage_bytes);
+        }
+    };
+
+    int32_t planned_s_pad = 0;
+    size_t planned_attn_ws = 0, planned_union_bytes = 0, planned_act_needed = 0, stage_bytes = 0;
+    VideoVaeVramBudget budget{};
+    compute_plan(tile_batch, planned_s_pad, planned_attn_ws, planned_union_bytes, planned_act_needed, stage_bytes, budget);
+
+    // Respect standalone <= 5.6 GiB ceiling (when union slab active) and co-resident VMM free budget (never OOM 29 GiB).
+    const size_t kStandaloneCap = static_cast<size_t>(5.6 * 1024.0 * 1024.0 * 1024.0);
+    const size_t free_budget = pool.initialized() ? pool.free_budget_bytes() : 0;
+    while (tile_batch > 1) {
+        const bool over_standalone = use_union_slab && (stage_bytes > kStandaloneCap);
+        const bool over_vmm = (free_budget > 0) && (stage_bytes > free_budget);
+        if (!over_standalone && !over_vmm) break;
+        tile_batch = std::max(1, (tile_batch * 2) / 3);
+        compute_plan(tile_batch, planned_s_pad, planned_attn_ws, planned_union_bytes, planned_act_needed, stage_bytes, budget);
+    }
+
+    sess.max_tile_batch = tile_batch;
+    sess.max_seq_pad = planned_s_pad;
+    sess.attn_ws_bytes = planned_attn_ws;
+    sess.union_slab_active = use_union_slab;
+
+    const size_t s_pad = static_cast<size_t>(sess.max_seq_pad);
+    const size_t b_tiles = static_cast<size_t>(sess.max_tile_batch);
+    if (!pool.allocate_stage(stage_bytes, err)) return false;
 
     sess.d_z_tile = static_cast<float*>(pool.sub_alloc(
         b_tiles * static_cast<size_t>(cfg.embed_dim) * max_chunk_t * sess.max_lat_h * sess.max_lat_w * 4ULL, 256));
-    sess.d_patch_in = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * cfg.z_channels * 2ULL, 256));
-    sess.d_patch_emb = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
     sess.d_x_seq = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
-    sess.d_norm_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
-    sess.d_qkv_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * 3ULL * D * 2ULL, 256));
-    sess.d_attn_out = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
-    sess.d_ff1_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * 2ULL * F * 2ULL, 256));
-    sess.d_ff_mid = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * F * 2ULL, 256));
     sess.d_proj_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
-    sess.d_rgb_tokens = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * P_out * 2ULL, 256));
-    if (cfg.format == VideoVaeWeightFormat::INT8_CONVROT) {
-        sess.d_act_q_i8 = static_cast<int8_t*>(pool.sub_alloc(s_pad * std::max(D, F), 256));
+    if (is_i8) {
         sess.d_act_scale = static_cast<float*>(pool.sub_alloc(s_pad * 4ULL, 256));
+    } else {
+        sess.d_act_scale = nullptr;
     }
     sess.d_rope_cos = static_cast<float*>(pool.sub_alloc(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL, 256));
     sess.d_rope_sin = static_cast<float*>(pool.sub_alloc(static_cast<size_t>(sess.max_seq) * (cfg.rope_rot_dim / 2) * 4ULL, 256));
     sess.d_tile_rgb = nullptr;
-    sess.d_tile_rgb_f16 = static_cast<__half*>(pool.sub_alloc(b_tiles * tile_rgb_elems * 2ULL, 256));
+
+    if (use_union_slab) {
+        auto* slab = static_cast<uint8_t*>(pool.sub_alloc(planned_union_bytes, 256));
+        if (!slab) { if (err) *err = "sub_alloc union_slab failed"; return false; }
+        const size_t sz_patch_in  = align256(s_pad * cfg.z_channels * 2ULL);
+        const size_t sz_qkv       = align256(s_pad * 3ULL * D * 2ULL);
+        const size_t sz_attn_out  = align256(s_pad * D * 2ULL);
+        const size_t sz_ff_mid    = align256(s_pad * F * 2ULL);
+        const size_t sz_norm      = align256(s_pad * D * 2ULL);
+        const size_t sz_rgb_tok   = align256(s_pad * P_out * 2ULL);
+        const size_t off_act_q    = std::max(sz_qkv + sz_attn_out, sz_ff_mid);
+        // State 0 (Pre-ViT)
+        sess.d_patch_in  = reinterpret_cast<__hip_bfloat16*>(slab);
+        sess.d_patch_emb = reinterpret_cast<__hip_bfloat16*>(slab + sz_patch_in);
+        // State 1 (Attn) & State 2 (FFN) non-overlapping aliases
+        sess.d_qkv_buf   = reinterpret_cast<__hip_bfloat16*>(slab);
+        sess.d_attn_out  = reinterpret_cast<__hip_bfloat16*>(slab + sz_qkv);
+        sess.d_ff_mid    = reinterpret_cast<__hip_bfloat16*>(slab);
+        sess.d_ff1_buf   = sess.d_ff_mid;
+        sess.d_act_q_i8  = reinterpret_cast<int8_t*>(slab + off_act_q);
+        sess.d_attn_ws   = static_cast<void*>(slab + off_act_q);
+        // State 3 (Post-ViT Norm -> ProjOut -> Unpatchify FP16)
+        sess.d_norm_buf     = reinterpret_cast<__hip_bfloat16*>(slab);
+        sess.d_rgb_tokens   = reinterpret_cast<__hip_bfloat16*>(slab + sz_norm);
+        sess.d_tile_rgb_f16 = reinterpret_cast<__half*>(slab + sz_norm + sz_rgb_tok);
+    } else {
+        sess.d_patch_in = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * cfg.z_channels * 2ULL, 256));
+        sess.d_patch_emb = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
+        sess.d_norm_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
+        sess.d_qkv_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * 3ULL * D * 2ULL, 256));
+        sess.d_attn_out = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * D * 2ULL, 256));
+        sess.d_ff1_buf = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * 2ULL * F * 2ULL, 256));
+        sess.d_ff_mid = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * F * 2ULL, 256));
+        sess.d_rgb_tokens = static_cast<__hip_bfloat16*>(pool.sub_alloc(s_pad * P_out * 2ULL, 256));
+        sess.d_act_q_i8 = is_i8 ? static_cast<int8_t*>(pool.sub_alloc(s_pad * static_cast<size_t>(std::max(D, F)), 256)) : nullptr;
+        sess.d_attn_ws = pool.sub_alloc(planned_attn_ws, 256);
+        sess.d_tile_rgb_f16 = static_cast<__half*>(pool.sub_alloc(b_tiles * tile_rgb_elems * 2ULL, 256));
+    }
     sess.blend_arena_bytes = blend_arena_cap;
     sess.d_blend_arena = static_cast<uint8_t*>(pool.sub_alloc(blend_arena_cap, 256));
 
@@ -207,13 +319,18 @@ bool stage_video_vae_decoder_gpu(
     for (size_t i = 0; i < blocks.size(); ++i) {
         const auto& hs = blocks[i];
         auto& dv = sess.layers[i];
+        const bool can_ilv_w1 = hs.ff_w1.is_quantized &&
+                                ((hs.ff_w1.out_features & 127) == 0) &&
+                                (((hs.ff_w1.out_features >> 1) & 63) == 0) &&
+                                ((hs.ff_w1.in_features & 63) == 0);
+        dv.ff_w1_interleaved = can_ilv_w1;
         if (!upload_as_bf16(pool, sc, scratch_cap, h2d_stage, hs.norm1.weight, hs.norm1.weight_dtype, static_cast<size_t>(hs.norm1.dim), dv.norm1_w, stream, err) ||
-            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.attn_to_qkv, dv.qkv_bf16_w, dv.qkv_bf16_b, dv.qkv_i8, stream, err) ||
-            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.attn_to_out, dv.out_bf16_w, dv.out_bf16_b, dv.out_i8, stream, err) ||
+            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.attn_to_qkv, dv.qkv_bf16_w, dv.qkv_bf16_b, dv.qkv_i8, stream, err, /*preswizzle_i8=*/true, /*interleave_paired_64=*/false) ||
+            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.attn_to_out, dv.out_bf16_w, dv.out_bf16_b, dv.out_i8, stream, err, /*preswizzle_i8=*/true, /*interleave_paired_64=*/false) ||
             !upload_as_bf16(pool, sc, scratch_cap, h2d_stage, hs.scale1, hs.scale1_dtype, static_cast<size_t>(D), dv.scale1_bf16, stream, err) ||
             !upload_as_bf16(pool, sc, scratch_cap, h2d_stage, hs.norm2.weight, hs.norm2.weight_dtype, static_cast<size_t>(hs.norm2.dim), dv.norm2_w, stream, err) ||
-            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.ff_w1, dv.ff_w1_bf16_w, dv.ff_w1_bf16_b, dv.ff_w1_i8, stream, err) ||
-            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.ff_w2, dv.ff_w2_bf16_w, dv.ff_w2_bf16_b, dv.ff_w2_i8, stream, err) ||
+            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.ff_w1, dv.ff_w1_bf16_w, dv.ff_w1_bf16_b, dv.ff_w1_i8, stream, err, /*preswizzle_i8=*/true, /*interleave_paired_64=*/can_ilv_w1) ||
+            !upload_linear(pool, sc, scratch_cap, h2d_stage, hs.ff_w2, dv.ff_w2_bf16_w, dv.ff_w2_bf16_b, dv.ff_w2_i8, stream, err, /*preswizzle_i8=*/true, /*interleave_paired_64=*/false) ||
             !upload_as_bf16(pool, sc, scratch_cap, h2d_stage, hs.scale2, hs.scale2_dtype, static_cast<size_t>(D), dv.scale2_bf16, stream, err)) return false;
     }
     if (!h2d_stage.flush()) {
@@ -265,6 +382,10 @@ void release_video_vae_decoder_gpu(VideoVaeGpuSession& sess) {
     sess.d_tile_rgb_f16 = nullptr;
     sess.d_blend_arena = nullptr;
     sess.blend_arena_bytes = 0;
+    sess.d_attn_ws = nullptr;
+    sess.attn_ws_bytes = 0;
+    sess.union_slab_active = false;
+    sess.attn_tile_batch = 3;
 }
 
 namespace {
@@ -288,7 +409,8 @@ bool decode_video_vae_latents_core(
     StreamingMp4Muxer* stream_muxer,
     VaeDecodeImplResult& res,
     hipStream_t stream,
-    std::string* err)
+    std::string* err,
+    bool z_on_device = false)
 {
     if (!sess.vae || !sess.pool || !sess.pool->has_active_stage() || !h_z_ncthw || batch != 1 || latent_t <= 0) {
         if (err) *err = "invalid decode_video_vae_latents_gpu args or inactive VmmPool stage";
@@ -433,7 +555,8 @@ bool decode_video_vae_latents_core(
     }
 
     const size_t z_full_bytes = static_cast<size_t>(channels) * latent_t * latent_h * latent_w * sizeof(float);
-    auto* d_z_full = static_cast<float*>(ba_alloc(z_full_bytes));
+    float* d_z_full_alloc = z_on_device ? nullptr : static_cast<float*>(ba_alloc(z_full_bytes));
+    const float* d_z_full = z_on_device ? h_z_ncthw : d_z_full_alloc;
     const bool use_d_z_full = (d_z_full != nullptr);
 
     PinnedStagingBuffer io_stage;
@@ -441,7 +564,7 @@ bool decode_video_vae_latents_core(
         if (err) *err = "hipHostMalloc failed for VideoVAE decode IO staging";
         return false;
     }
-    {   // One-shot H2D for tile descriptors, blend weights, and full latent tensor.
+    {   // One-shot H2D for tile descriptors, blend weights, and (when host-resident) full latent tensor.
         auto tz0 = std::chrono::steady_clock::now();
         DoublePinnedStagingBuffer init_stage;
         if (!init_stage.init()) {
@@ -452,7 +575,7 @@ bool decode_video_vae_latents_core(
             !init_stage.h2d_async(d_gather_descs, h_gather_descs.data(), h_gather_descs.size() * sizeof(VaeTileGatherDesc), stream) ||
             !init_stage.h2d_async(d_tile_w, h_all_tile_w.data(), h_all_tile_w.size() * 4ULL, stream) ||
             !init_stage.h2d_async(d_inv_wsum, inv_wsum.data(), inv_wsum.size() * 4ULL, stream) ||
-            (use_d_z_full && !init_stage.h2d_async(d_z_full, h_z_ncthw, z_full_bytes, stream)) ||
+            (!z_on_device && d_z_full_alloc && !init_stage.h2d_async(d_z_full_alloc, h_z_ncthw, z_full_bytes, stream)) ||
             !init_stage.flush()) {
             if (err) *err = "h2d_init: pinned H2D failed";
             return false;
@@ -504,10 +627,16 @@ bool decode_video_vae_latents_core(
             clip_frames, chunk_dec, frame_pre_pad, out_num_frames, write_cursor, single_frame);
         int32_t active_start = 0;
         int32_t active_frames = 0;
+        int32_t skip_frame_start = -1;
+        int32_t skip_frame_end = -1;
         if (fplan.emit_len > 0 && fplan.needed_tail_frames > 0) {
             active_start = std::min(fplan.emit_start, fplan.tail_start);
             const int32_t active_end = std::max(fplan.emit_start + fplan.emit_len, fplan.tail_start + fplan.needed_tail_frames);
             active_frames = active_end - active_start;
+            if (fplan.tail_start > fplan.emit_start + fplan.emit_len) {
+                skip_frame_start = fplan.emit_start + fplan.emit_len;
+                skip_frame_end = fplan.tail_start;
+            }
         } else if (fplan.emit_len > 0) {
             active_start = fplan.emit_start;
             active_frames = fplan.emit_len;
@@ -589,11 +718,12 @@ bool decode_video_vae_latents_core(
                 if (!sess.blas.linear_bf16(sess.d_patch_in, sess.d_x_emb_w, sess.d_x_emb_b, sess.d_patch_emb, b_cur * np, D, cfg.z_channels, stream, err)) return false;
                 kernels::launch_append_register_and_zero_tokens_bf16(sess.d_patch_emb, sess.d_reg_tokens, sess.d_x_seq, b_cur, np, cfg.num_register_tokens, D, stream);
                 const __hip_bfloat16 *prev_res_delta = nullptr, *prev_res_scale = nullptr;
+                __hip_bfloat16* block_norm_buf = (cfg.format == VideoVaeWeightFormat::INT8_CONVROT) ? nullptr : sess.d_norm_buf;
                 for (int32_t l = 0; l < cfg.decoder_layers; ++l) {
                     if (!sess.vae->run_vit3d_block_gpu(l, sess.layers[static_cast<size_t>(l)],
-                            sess.d_x_seq, sess.d_norm_buf, sess.d_qkv_buf, sess.d_attn_out,
+                            sess.d_x_seq, block_norm_buf, sess.d_qkv_buf, sess.d_attn_out,
                             sess.d_ff1_buf, sess.d_ff_mid, sess.d_proj_buf,
-                            sess.d_act_q_i8, sess.d_act_scale, nullptr,
+                            sess.d_act_q_i8, sess.d_act_scale, sess.d_attn_ws,
                             sess.d_rope_cos, sess.d_rope_sin, seq_len, &sess.blas, stream, err, b_cur,
                             prev_res_delta, prev_res_scale)) return false;
                     if (cfg.format == VideoVaeWeightFormat::INT8_CONVROT) {
@@ -648,7 +778,8 @@ bool decode_video_vae_latents_core(
             if (active_frames > 0) {
                 kernels::launch_unpatchify_finalize_rgb_thwc_f16(
                     sess.d_rgb_tokens, sess.d_tile_rgb_f16, b_cur, seq_len, clip_t, ly_len, lx_len,
-                    cfg.out_channels, pt, p, false, active_start, active_frames, stream);
+                    cfg.out_channels, pt, p, false, active_start, active_frames, stream,
+                    skip_frame_start, skip_frame_end);
             }
 
             if (prof && !check_hip(hipStreamSynchronize(stream), "sync_vit", err)) return false;
@@ -802,12 +933,13 @@ bool decode_video_vae_latents_u8_stream_gpu(
     int32_t max_output_frames,
     StreamingMp4Muxer& muxer,
     int32_t& out_num_frames, int32_t& out_height, int32_t& out_width,
-    hipStream_t stream, std::string* err)
+    hipStream_t stream, std::string* err,
+    bool z_on_device)
 {
     VaeDecodeImplResult res{};
     if (!decode_video_vae_latents_core(
             sess, h_z_ncthw, batch, channels, latent_t, latent_h, latent_w,
-            max_output_frames, nullptr, &muxer, res, stream, err)) {
+            max_output_frames, nullptr, &muxer, res, stream, err, z_on_device)) {
         return false;
     }
     out_num_frames = res.out_num_frames;

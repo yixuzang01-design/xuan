@@ -179,6 +179,7 @@ struct Vit3dDeviceLayerBindings {
 
     const __hip_bfloat16* norm2_w = nullptr;
     QuantWeightView ff_w1_i8{};
+    bool ff_w1_interleaved = false;
     const __hip_bfloat16* ff_w1_bf16_w = nullptr;
     const __hip_bfloat16* ff_w1_bf16_b = nullptr;
     QuantWeightView ff_w2_i8{};
@@ -391,7 +392,9 @@ void launch_unpatchify_finalize_rgb_thwc_f16(
     bool finalize_imagenet_rgb,
     int32_t frame_start,
     int32_t frame_count,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t skip_frame_start = -1,
+    int32_t skip_frame_end = -1);
 
 void launch_patchify_rgb_thwc_to_bf16(
     const float* in_rgb_bthwc,         // [B, T*pt, H*p, W*p, C]
@@ -440,7 +443,8 @@ void launch_vit3d_flash_attn_d64_q8_fp8_batched(
     int32_t S,
     int32_t H,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t b_attn_chunk = 3);
 
 void launch_vit3d_qk_rope_q8_fp8_attn_d64(
     __hip_bfloat16* qkv_bf16,       // [B_tiles * S, 3 * H * 64]
@@ -455,7 +459,8 @@ void launch_vit3d_qk_rope_q8_fp8_attn_d64(
     int32_t rot_dim,
     float norm_eps,
     float scale,
-    hipStream_t stream);
+    hipStream_t stream,
+    int32_t b_attn_chunk = 3);
 
 void launch_vit3d_rmsnorm_convrot_quant_i8(
     __hip_bfloat16* x_inout,
@@ -576,7 +581,9 @@ void launch_vit3d_ff1_swiglu_bf16(
     __hip_bfloat16* out_mid_bf16,
     int32_t M,
     bool a_tiled,
-    hipStream_t stream);
+    hipStream_t stream,
+    bool interleaved_gate_up = false,
+    bool nt_store_out = false);
 
 } // namespace kernels
 
@@ -679,7 +686,7 @@ public:
         // 1. Pre-Attn RMSNorm + QKV projection
         if (is_i8) {
             kernels::launch_vit3d_rmsnorm_convrot_quant_i8(
-                x_seq, prev_res2_delta, prev_res2_scale, bind.norm1_w, norm_buf,
+                x_seq, prev_res2_delta, prev_res2_scale, bind.norm1_w, nullptr,
                 act_q_i8_scratch, act_scale_scratch,
                 M_total, D, cfg_.convrot_groupsize, cfg_.norm_eps, true, stream);
             r9700::kernels::launch_gemm_i8_bf16(
@@ -715,19 +722,21 @@ public:
                     qkv_desc, ob, attn_workspace, seq_len, H, Dh, attn_scale, stream);
             }
         } else if (use_fused_qk_q8_attn) {
-            const size_t ff1_ws_bytes = (ff1_buf != nullptr)
-                ? (static_cast<size_t>(M_total) * 2ULL * static_cast<size_t>(F) * sizeof(__hip_bfloat16))
-                : 0ULL;
+            void* q8_ws = (attn_workspace != nullptr) ? attn_workspace : static_cast<void*>(ff1_buf);
+            const size_t q8_ws_bytes = (attn_workspace != nullptr)
+                ? (static_cast<size_t>(std::min<int32_t>(batch_tiles, 3)) * static_cast<size_t>(seq_len) * 3ULL * static_cast<size_t>(H) * 64ULL * 2ULL)
+                : ((ff1_buf != nullptr) ? (static_cast<size_t>(M_total) * 2ULL * static_cast<size_t>(F) * sizeof(__hip_bfloat16)) : 0ULL);
             kernels::launch_vit3d_qk_rope_q8_fp8_attn_d64(
-                qkv_buf, rope_cos, rope_sin, attn_out_buf, ff1_buf, ff1_ws_bytes,
-                batch_tiles, seq_len, H, cfg_.rope_rot_dim, cfg_.norm_eps, attn_scale, stream);
+                qkv_buf, rope_cos, rope_sin, attn_out_buf, q8_ws, q8_ws_bytes,
+                batch_tiles, seq_len, H, cfg_.rope_rot_dim, cfg_.norm_eps, attn_scale, stream, /*b_attn_chunk=*/3);
         } else if (is_i8 && Dh == 64 && !use_bf16_override) {
-            const size_t ff1_ws_bytes = (ff1_buf != nullptr)
-                ? (static_cast<size_t>(M_total) * 2ULL * static_cast<size_t>(F) * sizeof(__hip_bfloat16))
-                : 0ULL;
+            void* q8_ws = (attn_workspace != nullptr) ? attn_workspace : static_cast<void*>(ff1_buf);
+            const size_t q8_ws_bytes = (attn_workspace != nullptr)
+                ? (static_cast<size_t>(std::min<int32_t>(batch_tiles, 3)) * static_cast<size_t>(seq_len) * 3ULL * static_cast<size_t>(H) * 64ULL * 2ULL)
+                : ((ff1_buf != nullptr) ? (static_cast<size_t>(M_total) * 2ULL * static_cast<size_t>(F) * sizeof(__hip_bfloat16)) : 0ULL);
             kernels::launch_vit3d_flash_attn_d64_q8_fp8_batched(
-                qkv_buf, attn_out_buf, ff1_buf, ff1_ws_bytes,
-                batch_tiles, seq_len, H, attn_scale, stream);
+                qkv_buf, attn_out_buf, q8_ws, q8_ws_bytes,
+                batch_tiles, seq_len, H, attn_scale, stream, /*b_attn_chunk=*/3);
         } else {
             kernels::launch_vit3d_flash_attn_d64_wmma_bf16_batched(
                 qkv_buf, attn_out_buf, batch_tiles, seq_len, H, attn_scale, stream);
@@ -751,7 +760,7 @@ public:
 
             // Fused x_seq += proj_out * scale1 -> RMSNorm(norm2) -> ConvRotQuant(I8)
             kernels::launch_vit3d_rmsnorm_convrot_quant_i8(
-                x_seq, proj_out_buf, bind.scale1_bf16, bind.norm2_w, norm_buf,
+                x_seq, proj_out_buf, bind.scale1_bf16, bind.norm2_w, nullptr,
                 act_q_i8_scratch, act_scale_scratch,
                 M_total, D, cfg_.convrot_groupsize, cfg_.norm_eps, true, stream);
 
@@ -760,7 +769,8 @@ public:
             if (ffn_sub_m >= M_total) {
                 __hip_bfloat16* mid_dst = (ff_mid_buf != nullptr) ? ff_mid_buf : ff1_buf;
                 kernels::launch_vit3d_ff1_swiglu_bf16(
-                    act_q_i8_scratch, bind.ff_w1_i8, act_scale_scratch, mid_dst, M_total, true, stream);
+                    act_q_i8_scratch, bind.ff_w1_i8, act_scale_scratch, mid_dst, M_total, true, stream,
+                    bind.ff_w1_interleaved, /*nt_store_out=*/true);
                 auto p5i = sync_now();
                 if (F == 8192 && cfg_.convrot_groupsize == 256) {
                     kernels::launch_vit3d_convrot_quant_f8192_i8(
@@ -784,7 +794,8 @@ public:
                     const float* sub_a_sc = act_scale_scratch + m0;
                     __hip_bfloat16* sub_proj = proj_out_buf + static_cast<int64_t>(m0) * D;
                     kernels::launch_vit3d_ff1_swiglu_bf16(
-                        sub_a_q, bind.ff_w1_i8, sub_a_sc, ff1_buf, cur_m, true, stream);
+                        sub_a_q, bind.ff_w1_i8, sub_a_sc, ff1_buf, cur_m, true, stream,
+                        bind.ff_w1_interleaved, /*nt_store_out=*/true);
                     auto p5i = sync_now();
                     r9700::kernels::launch_convrot_quant_i8(
                         ff1_buf, ffn_mid_q_i8, act_scale_scratch + m0, cur_m, F, cfg_.convrot_groupsize, false, true, stream);

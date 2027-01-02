@@ -42,15 +42,21 @@ if(NOT R9700_HIPBLASLT_LIB)
     find_library(R9700_HIPBLASLT_LIB NAMES hipblaslt)
 endif()
 
-set(R9700_HIP_FLAGS
-    --offload-arch=gfx1201
-    -O3
-    -mno-wavefrontsize64
-    -std=c++20
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-)
+find_library(R9700_ZLIB_LIB NAMES z)
+if(NOT R9700_ZLIB_LIB)
+    find_package(ZLIB REQUIRED)
+    set(R9700_ZLIB_LIB ZLIB::ZLIB)
+endif()
+
+# Single source of truth for gfx1201 HIP flags (shared with scripts/check_hip_obj.sh).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/hip_device_flags.txt" R9700_HIP_FLAGS_RAW)
+set(R9700_HIP_FLAGS "")
+foreach(_f IN LISTS R9700_HIP_FLAGS_RAW)
+    string(STRIP "${_f}" _f_clean)
+    if(NOT "${_f_clean}" STREQUAL "" AND NOT "${_f_clean}" MATCHES "^#")
+        list(APPEND R9700_HIP_FLAGS "${_f_clean}")
+    endif()
+endforeach()
 set(R9700_CXX_LTO_COMPILE_FLAGS "")
 set(R9700_CXX_LTO_LINK_FLAGS "")
 if(R9700_ENABLE_LTO)
@@ -59,9 +65,9 @@ if(R9700_ENABLE_LTO)
     list(APPEND R9700_CXX_LTO_LINK_FLAGS -flto -fuse-ld=lld)
 endif()
 
-# Scope -ffp-contract=off strictly to specific parity reference TUs
+# Scope -ffp-contract=off strictly to CPU parity reference TUs.
+# (h3_modules.hip uses localized #pragma clang fp contract(off) on Ozaki split functions.)
 set_source_files_properties(
-    src/models/h3/h3_modules.hip
     src/codecs/qwen3vl/qwen3vl_cpu_ref.cpp
     PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
 )
@@ -73,6 +79,8 @@ add_library(r9700_runtime STATIC
     src/runtime/arena.cpp
     src/runtime/vmm_pool.cpp
     src/runtime/pinned_copy.cpp
+    src/runtime/lifetime_planner.cpp
+    src/runtime/graph_lru_pool.cpp
 )
 target_include_directories(r9700_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -215,11 +223,33 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_runtime_cpu.cpp")
     target_link_libraries(test_runtime_cpu PRIVATE r9700_runtime)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vmm_lifetime_planner_cpu.cpp")
+    add_executable(test_vmm_lifetime_planner_cpu tests/test_vmm_lifetime_planner_cpu.cpp)
+    target_compile_options(test_vmm_lifetime_planner_cpu PRIVATE
+        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+        ${R9700_CXX_LTO_COMPILE_FLAGS}
+    )
+    target_link_options(test_vmm_lifetime_planner_cpu PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})
+    target_link_libraries(test_vmm_lifetime_planner_cpu PRIVATE r9700_runtime)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_graph_lru_pool_cpu.cpp")
+    add_executable(test_graph_lru_pool_cpu tests/test_graph_lru_pool_cpu.cpp)
+    target_compile_options(test_graph_lru_pool_cpu PRIVATE
+        -O3 -Wall -Wextra -Wno-unused-parameter -D__HIP_PLATFORM_AMD__
+        ${R9700_CXX_LTO_COMPILE_FLAGS}
+    )
+    target_link_options(test_graph_lru_pool_cpu PRIVATE ${R9700_CXX_LTO_LINK_FLAGS})
+    target_link_libraries(test_graph_lru_pool_cpu PRIVATE r9700_runtime)
+endif()
+
 # T1: Fused ConvRot / RMSNorm+Mod / QK-RoPE / Segmented Residual
 r9700_add_hip_executable(bench_fused_ops
     src/kernels/convrot_quant.hip
     src/kernels/rmsnorm_rope.hip
     src/kernels/residual.hip
+    src/kernels/attn_dense_wmma.hip
+    src/kernels/attn_spark_wmma.hip
     benches/bench_fused_ops.hip
 )
 
@@ -486,6 +516,7 @@ r9700_add_hip_executable(test_video_vae_gpu
     src/kernels/bf16_gemm.hip
     src/kernels/convrot_quant.hip
     src/kernels/gemm_i8_wmma.hip
+    src/kernels/gemm_i8_paired_swiglu.hip
     src/kernels/attn_dense_wmma.hip
     src/codecs/video_vae/video_vae.hip
     src/codecs/video_vae/video_vae_batched.hip
@@ -498,8 +529,11 @@ r9700_add_hip_executable(test_video_vae_gpu
     src/codecs/audio_vae/audio_vae.cpp
     tests/test_video_vae_gpu.hip
 )
-if(TARGET test_video_vae_gpu AND R9700_HIPBLASLT_LIB)
-    target_link_libraries(test_video_vae_gpu PRIVATE ${R9700_HIPBLASLT_LIB})
+if(TARGET test_video_vae_gpu)
+    target_link_libraries(test_video_vae_gpu PRIVATE ${R9700_ZLIB_LIB})
+    if(R9700_HIPBLASLT_LIB)
+        target_link_libraries(test_video_vae_gpu PRIVATE ${R9700_HIPBLASLT_LIB})
+    endif()
 endif()
 
 r9700_add_hip_executable(test_qwen3vl_gpu
@@ -618,6 +652,20 @@ r9700_add_cpu_exe(test_cli_plan_cpu
     tests/test_cli_plan_cpu.cpp)
 target_compile_definitions(test_cli_plan_cpu PRIVATE R9700_H3_CLI_NO_MAIN=1)
 target_link_libraries(test_cli_plan_cpu PRIVATE r9700_tier1_parity)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli_v060_flags_cpu.cpp")
+    r9700_add_cpu_exe(test_cli_v060_flags_cpu
+        src/app/h3_cli.cpp
+        tests/test_cli_v060_flags_cpu.cpp)
+    target_compile_definitions(test_cli_v060_flags_cpu PRIVATE R9700_H3_CLI_NO_MAIN=1)
+    target_link_libraries(test_cli_v060_flags_cpu PRIVATE r9700_tier1_parity)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_quantum_sliding_window_cpu.cpp")
+    r9700_add_cpu_exe(test_quantum_sliding_window_cpu
+        tests/test_quantum_sliding_window_cpu.cpp)
+    target_link_libraries(test_quantum_sliding_window_cpu PRIVATE r9700_tier1_parity)
+endif()
 
 r9700_add_cpu_exe(test_twopass_handoff_cpu
     src/app/h3_twopass_handoff.cpp
@@ -773,6 +821,27 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_v041_wave2a_gpu.hip")
     )
 endif()
 
+# v0.6.0 Wave 0 Gate 2: Pure CPU MALL / Head-Outer workspace layout & dead-branch regression proof
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_wave0_mall_plan_cpu.cpp")
+    r9700_add_hip_executable(test_wave0_mall_plan_cpu
+        src/kernels/bf16_gemm.hip
+        src/kernels/convrot_quant.hip
+        src/kernels/rmsnorm_rope.hip
+        src/kernels/residual.hip
+        src/kernels/gemm_i8_wmma.hip
+        src/kernels/gemm_i8_paired_swiglu.hip
+        src/kernels/attn_dense_wmma.hip
+        src/kernels/attn_spark_wmma.hip
+        src/kernels/lora_bypass.hip
+        src/models/h3/h3_adaln_split.hip
+        src/models/h3/h3_block.cpp
+        tests/test_wave0_mall_plan_cpu.cpp
+    )
+    if(TARGET test_wave0_mall_plan_cpu AND R9700_HIPBLASLT_LIB)
+        target_link_libraries(test_wave0_mall_plan_cpu PRIVATE "${R9700_HIPBLASLT_LIB}")
+    endif()
+endif()
+
 # 5) Single-binary CLI & Single-Queue HTTP Server with full GPU + Tier-1 parity backend
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HIPBLASLT_LIB)
     set(R9700_FULL_PIPELINE_COMMON_SRCS
@@ -834,7 +903,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/app/h3_cli.cpp)
     if(TARGET h3_cli)
         target_compile_definitions(h3_cli PRIVATE R9700_HAVE_FULL_PIPELINE=1 R9700_HAVE_H3_MODEL=1 R9700_HAS_HIPBLASLT=1)
-        target_link_libraries(h3_cli PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
+        target_link_libraries(h3_cli PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB} ${R9700_ZLIB_LIB})
     endif()
 
     r9700_add_hip_executable(h3_server
@@ -843,7 +912,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/app/h3_full_backend.cpp" AND R9700_HI
         src/app/h3_server.cpp)
     if(TARGET h3_server)
         target_compile_definitions(h3_server PRIVATE R9700_H3_CLI_NO_MAIN=1 R9700_HAVE_FULL_PIPELINE=1 R9700_HAVE_H3_MODEL=1 R9700_HAS_HIPBLASLT=1)
-        target_link_libraries(h3_server PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB})
+        target_link_libraries(h3_server PRIVATE r9700_tier1_parity ${R9700_HIPBLASLT_LIB} ${R9700_ZLIB_LIB})
     endif()
 else()
     r9700_add_cpu_exe(h3_cli src/app/h3_cli.cpp)

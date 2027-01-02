@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
@@ -21,6 +22,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <zlib.h>
 
 namespace r9700::video_vae {
 namespace {
@@ -290,6 +292,342 @@ void convert_rgb_f32_to_u8(const float* src_f32, uint8_t* dst_u8, size_t numel) 
     }
 }
 
+bool write_rgb24_png_zlib_mt(
+    const uint8_t* rgb24,
+    int32_t width,
+    int32_t height,
+    const std::string& out_png_path,
+    std::string* err,
+    int32_t num_threads,
+    int32_t compression_level)
+{
+    if (!rgb24 || width <= 0 || height <= 0) {
+        if (err) *err = "invalid arguments to write_rgb24_png_zlib_mt";
+        return false;
+    }
+    if (!ensure_parent_dir(out_png_path, err)) return false;
+
+    const int32_t level = std::max<int32_t>(0, std::min<int32_t>(9, compression_level));
+    const size_t row_bytes = static_cast<size_t>(width) * 3ULL;
+    const size_t scanline_bytes = row_bytes + 1ULL;
+    const size_t raw_total_bytes = scanline_bytes * static_cast<size_t>(height);
+    if (row_bytes / 3ULL != static_cast<size_t>(width) ||
+        raw_total_bytes / scanline_bytes != static_cast<size_t>(height)) {
+        if (err) *err = "image dimensions overflow in write_rgb24_png_zlib_mt";
+        return false;
+    }
+
+    int32_t n_threads = std::max<int32_t>(1, std::min<int32_t>(num_threads, height));
+    if (raw_total_bytes < 65536ULL) {
+        n_threads = 1;
+    }
+    if (n_threads > 64) {
+        n_threads = 64;
+    }
+
+    struct StripeResult {
+        std::vector<uint8_t> compressed;
+        uLong adler = 1;
+        uLong crc = 0;
+        size_t raw_len = 0;
+        bool ok = false;
+        std::string err;
+    };
+    std::vector<StripeResult> stripes(static_cast<size_t>(n_threads));
+
+    auto compute_adler32 = [](const uint8_t* data, size_t len) -> uLong {
+        uLong a = adler32(0L, Z_NULL, 0);
+        size_t off = 0;
+        constexpr size_t kChunk = 0x40000000ULL;
+        while (off < len) {
+            const uInt n = static_cast<uInt>(std::min<size_t>(len - off, kChunk));
+            a = adler32(a, data + off, n);
+            off += n;
+        }
+        return a;
+    };
+
+    auto compute_crc32 = [](uLong init_crc, const uint8_t* data, size_t len) -> uLong {
+        uLong c = init_crc;
+        size_t off = 0;
+        constexpr size_t kChunk = 0x40000000ULL;
+        while (off < len) {
+            const uInt n = static_cast<uInt>(std::min<size_t>(len - off, kChunk));
+            c = crc32(c, data + off, n);
+            off += n;
+        }
+        return c;
+    };
+
+    auto run_stripe = [&](int32_t tid) {
+        auto& res = stripes[static_cast<size_t>(tid)];
+        const int32_t y0 = static_cast<int32_t>((static_cast<int64_t>(tid) * height) / n_threads);
+        const int32_t y1 = static_cast<int32_t>((static_cast<int64_t>(tid + 1) * height) / n_threads);
+        const int32_t rows = y1 - y0;
+        if (rows <= 0) {
+            res.ok = true;
+            return;
+        }
+        const size_t stripe_raw_len = static_cast<size_t>(rows) * scanline_bytes;
+        res.raw_len = stripe_raw_len;
+
+        std::vector<uint8_t> filtered(stripe_raw_len);
+        for (int32_t r = 0; r < rows; ++r) {
+            const uint8_t* src = rgb24 + static_cast<size_t>(y0 + r) * row_bytes;
+            uint8_t* dst = filtered.data() + static_cast<size_t>(r) * scanline_bytes;
+            // PNG Filter Type 1 (Sub): bpp = 3 for 8-bit RGB, fully row-independent.
+            dst[0] = 1u;
+            dst[1] = src[0];
+            dst[2] = src[1];
+            dst[3] = src[2];
+            for (size_t x = 3; x < row_bytes; ++x) {
+                dst[1 + x] = static_cast<uint8_t>(src[x] - src[x - 3]);
+            }
+        }
+
+        res.adler = compute_adler32(filtered.data(), stripe_raw_len);
+
+        z_stream zs{};
+        const int init_rc = deflateInit2(&zs, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        if (init_rc != Z_OK) {
+            res.err = "deflateInit2 failed (rc=" + std::to_string(init_rc) + ")";
+            return;
+        }
+
+        const bool is_last = (tid == n_threads - 1);
+        const int flush_mode = is_last ? Z_FINISH : Z_FULL_FLUSH;
+        const uLong bound = deflateBound(&zs, static_cast<uLong>(stripe_raw_len));
+        res.compressed.resize(static_cast<size_t>(bound) + 128ULL);
+
+        size_t in_off = 0;
+        size_t out_off = 0;
+        constexpr size_t kMaxInChunk = 0x40000000ULL;
+        bool deflate_ok = true;
+
+        while (in_off < stripe_raw_len) {
+            const size_t rem = stripe_raw_len - in_off;
+            const uInt chunk_in = static_cast<uInt>(std::min<size_t>(rem, kMaxInChunk));
+            const bool final_chunk = (in_off + chunk_in == stripe_raw_len);
+            const int step_flush = final_chunk ? flush_mode : Z_NO_FLUSH;
+
+            zs.next_in = filtered.data() + in_off;
+            zs.avail_in = chunk_in;
+
+            for (;;) {
+                if (out_off == res.compressed.size()) {
+                    res.compressed.resize(res.compressed.size() + std::max<size_t>(res.compressed.size() / 2ULL, 65536ULL));
+                }
+                const size_t out_avail_sz = std::min<size_t>(res.compressed.size() - out_off, kMaxInChunk);
+                zs.next_out = res.compressed.data() + out_off;
+                zs.avail_out = static_cast<uInt>(out_avail_sz);
+
+                const int rc = deflate(&zs, step_flush);
+                out_off += out_avail_sz - static_cast<size_t>(zs.avail_out);
+
+                if (step_flush == Z_FINISH) {
+                    if (rc == Z_STREAM_END) {
+                        break;
+                    }
+                    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                        res.err = "deflate(Z_FINISH) failed (rc=" + std::to_string(rc) + ")";
+                        deflate_ok = false;
+                        break;
+                    }
+                    if (rc == Z_BUF_ERROR && zs.avail_out > 0) {
+                        res.err = "deflate(Z_FINISH) stalled with Z_BUF_ERROR";
+                        deflate_ok = false;
+                        break;
+                    }
+                } else if (step_flush == Z_FULL_FLUSH) {
+                    if (rc == Z_OK && zs.avail_in == 0 && zs.avail_out > 0) {
+                        break;
+                    }
+                    if (rc == Z_BUF_ERROR && zs.avail_in == 0 && zs.avail_out > 0) {
+                        break;
+                    }
+                    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                        res.err = "deflate(Z_FULL_FLUSH) failed (rc=" + std::to_string(rc) + ")";
+                        deflate_ok = false;
+                        break;
+                    }
+                } else {
+                    if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                        res.err = "deflate(Z_NO_FLUSH) failed (rc=" + std::to_string(rc) + ")";
+                        deflate_ok = false;
+                        break;
+                    }
+                    if (zs.avail_in == 0 && zs.avail_out > 0) {
+                        break;
+                    }
+                }
+            }
+            if (!deflate_ok) break;
+            in_off += chunk_in;
+        }
+
+        deflateEnd(&zs);
+        if (!deflate_ok) return;
+        res.compressed.resize(out_off);
+        res.crc = compute_crc32(0L, res.compressed.data(), res.compressed.size());
+        res.ok = true;
+    };
+
+    if (n_threads == 1) {
+        run_stripe(0);
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(n_threads - 1));
+        for (int32_t t = 1; t < n_threads; ++t) {
+            workers.emplace_back(run_stripe, t);
+        }
+        run_stripe(0);
+        for (auto& w : workers) {
+            w.join();
+        }
+    }
+
+    size_t total_deflate_bytes = 0;
+    for (int32_t t = 0; t < n_threads; ++t) {
+        const auto& s = stripes[static_cast<size_t>(t)];
+        if (!s.ok) {
+            if (err) *err = "write_rgb24_png_zlib_mt stripe " + std::to_string(t) + " failed: " + s.err;
+            return false;
+        }
+        total_deflate_bytes += s.compressed.size();
+    }
+
+    const size_t zlib_stream_bytes = 2ULL + total_deflate_bytes + 4ULL;
+    if (zlib_stream_bytes > 0x7FFFFFFFULL) {
+        if (err) *err = "compressed PNG IDAT exceeds 2 GiB chunk limit";
+        return false;
+    }
+
+    // RFC 1950 2-byte zlib header (CM=8, CINFO=7 => 32K window, FDICT=0, FCHECK makes CMF*256+FLG % 31 == 0).
+    const uint8_t cmf = 0x78u;
+    const uint8_t flevel = (level <= 1) ? 0u : (level <= 5 ? 1u : (level == 6 ? 2u : 3u));
+    uint8_t flg = static_cast<uint8_t>(flevel << 6);
+    const uint32_t rem31 = (static_cast<uint32_t>(cmf) * 256u + flg) % 31u;
+    flg = static_cast<uint8_t>(flg + ((31u - rem31) % 31u));
+    const uint8_t zlib_hdr[2] = {cmf, flg};
+
+    uLong total_adler = stripes[0].adler;
+    for (int32_t t = 1; t < n_threads; ++t) {
+        if (stripes[static_cast<size_t>(t)].raw_len > 0) {
+            total_adler = adler32_combine(
+                total_adler,
+                stripes[static_cast<size_t>(t)].adler,
+                static_cast<z_off_t>(stripes[static_cast<size_t>(t)].raw_len));
+        }
+    }
+    const uint32_t adler_u32 = static_cast<uint32_t>(total_adler);
+    const uint8_t adler_be[4] = {
+        static_cast<uint8_t>((adler_u32 >> 24) & 0xFFu),
+        static_cast<uint8_t>((adler_u32 >> 16) & 0xFFu),
+        static_cast<uint8_t>((adler_u32 >> 8) & 0xFFu),
+        static_cast<uint8_t>(adler_u32 & 0xFFu)
+    };
+
+    auto append_be32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    };
+
+    // Assemble full PNG buffer: 8B sig + 25B IHDR + (12 + zlib_stream_bytes) IDAT + 12B IEND.
+    std::vector<uint8_t> png;
+    png.reserve(8ULL + 25ULL + 12ULL + zlib_stream_bytes + 12ULL);
+
+    static constexpr uint8_t kPngSig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    png.insert(png.end(), kPngSig, kPngSig + 8);
+
+    // IHDR chunk
+    append_be32(png, 13u);
+    const size_t ihdr_type_off = png.size();
+    const uint8_t ihdr_body[17] = {
+        'I', 'H', 'D', 'R',
+        static_cast<uint8_t>((static_cast<uint32_t>(width) >> 24) & 0xFFu),
+        static_cast<uint8_t>((static_cast<uint32_t>(width) >> 16) & 0xFFu),
+        static_cast<uint8_t>((static_cast<uint32_t>(width) >> 8) & 0xFFu),
+        static_cast<uint8_t>(static_cast<uint32_t>(width) & 0xFFu),
+        static_cast<uint8_t>((static_cast<uint32_t>(height) >> 24) & 0xFFu),
+        static_cast<uint8_t>((static_cast<uint32_t>(height) >> 16) & 0xFFu),
+        static_cast<uint8_t>((static_cast<uint32_t>(height) >> 8) & 0xFFu),
+        static_cast<uint8_t>(static_cast<uint32_t>(height) & 0xFFu),
+        8u, // bit depth
+        2u, // color type: Truecolour RGB
+        0u, // compression method: deflate
+        0u, // filter method: adaptive 0
+        0u  // interlace method: none
+    };
+    png.insert(png.end(), ihdr_body, ihdr_body + sizeof(ihdr_body));
+    append_be32(png, static_cast<uint32_t>(crc32(0L, png.data() + ihdr_type_off, 17u)));
+
+    // IDAT chunk (parallel CRC combine)
+    append_be32(png, static_cast<uint32_t>(zlib_stream_bytes));
+    static constexpr uint8_t kIdatTag[4] = {'I', 'D', 'A', 'T'};
+    png.insert(png.end(), kIdatTag, kIdatTag + 4);
+    png.insert(png.end(), zlib_hdr, zlib_hdr + 2);
+
+    uLong idat_crc = crc32(0L, kIdatTag, 4u);
+    idat_crc = crc32(idat_crc, zlib_hdr, 2u);
+    for (int32_t t = 0; t < n_threads; ++t) {
+        const auto& s = stripes[static_cast<size_t>(t)];
+        if (!s.compressed.empty()) {
+            png.insert(png.end(), s.compressed.begin(), s.compressed.end());
+            idat_crc = crc32_combine(idat_crc, s.crc, static_cast<z_off_t>(s.compressed.size()));
+        }
+    }
+    png.insert(png.end(), adler_be, adler_be + 4);
+    idat_crc = crc32(idat_crc, adler_be, 4u);
+    append_be32(png, static_cast<uint32_t>(idat_crc));
+
+    // IEND chunk
+    append_be32(png, 0u);
+    static constexpr uint8_t kIendTag[4] = {'I', 'E', 'N', 'D'};
+    png.insert(png.end(), kIendTag, kIendTag + 4);
+    append_be32(png, static_cast<uint32_t>(crc32(0L, kIendTag, 4u)));
+
+    // Atomic write via temp sibling + rename.
+    static std::atomic<uint64_t> tmp_seq{0};
+    const std::string tmp_path =
+        out_png_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(tmp_seq.fetch_add(1, std::memory_order_relaxed));
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        if (err) *err = "failed to open temp PNG path " + tmp_path + ": " + std::strerror(errno);
+        return false;
+    }
+    size_t off = 0;
+    bool write_ok = true;
+    int write_errno = 0;
+    while (off < png.size()) {
+        const ssize_t nw = ::write(fd, png.data() + off, png.size() - off);
+        if (nw > 0) {
+            off += static_cast<size_t>(nw);
+        } else if (nw < 0 && errno == EINTR) {
+            continue;
+        } else {
+            write_ok = false;
+            write_errno = (nw < 0) ? errno : EIO;
+            break;
+        }
+    }
+    const int close_rc = ::close(fd);
+    if (!write_ok || close_rc != 0) {
+        const int saved_err = !write_ok ? write_errno : errno;
+        ::unlink(tmp_path.c_str());
+        if (err) *err = "failed writing PNG " + out_png_path + ": " + std::strerror(saved_err);
+        return false;
+    }
+    if (::rename(tmp_path.c_str(), out_png_path.c_str()) != 0) {
+        const int saved_err = errno;
+        ::unlink(tmp_path.c_str());
+        if (err) *err = "failed renaming temp PNG to " + out_png_path + ": " + std::strerror(saved_err);
+        return false;
+    }
+    return true;
+}
+
 bool write_rgb24_png_ffmpeg(
     const uint8_t* rgb24,
     int32_t width,
@@ -300,6 +638,10 @@ bool write_rgb24_png_ffmpeg(
     if (!rgb24 || width <= 0 || height <= 0) {
         if (err) *err = "invalid arguments to write_rgb24_png_ffmpeg";
         return false;
+    }
+    std::string zlib_err;
+    if (write_rgb24_png_zlib_mt(rgb24, width, height, out_png_path, &zlib_err)) {
+        return true;
     }
     if (!ensure_parent_dir(out_png_path, err)) return false;
 
@@ -655,6 +997,7 @@ struct StreamingMp4Muxer::Impl {
     std::string out_mp4_path_;
     std::string tmp_pcm_path_;
     StreamingChunkHostCallback on_host_chunk_;
+    std::vector<int32_t> qa_sample_frames_;
     std::vector<uint8_t> qa_rgb24_scratch_;
 
     hipStream_t d2h_stream_ = nullptr;
@@ -794,8 +1137,15 @@ struct StreamingMp4Muxer::Impl {
 
             if (on_host_chunk_) {
                 if (pix_fmt_ == MuxPixelFormat::Yuv420pBt709) {
-                    convert_yuv420p_bt709_chunk_to_rgb24(pinned_[slot], f_cnt, height_, width_, qa_rgb24_scratch_);
-                    on_host_chunk_(qa_rgb24_scratch_.data(), f_start, f_cnt, height_, width_);
+                    const int32_t f_end = f_start + f_cnt;
+                    auto it = std::lower_bound(qa_sample_frames_.begin(), qa_sample_frames_.end(), f_start);
+                    for (; it != qa_sample_frames_.end() && *it < f_end; ++it) {
+                        const int32_t hit_f = *it;
+                        const size_t local_idx = static_cast<size_t>(hit_f - f_start);
+                        const uint8_t* single_yuv = pinned_[slot] + local_idx * frame_bytes_;
+                        convert_yuv420p_bt709_chunk_to_rgb24(single_yuv, 1, height_, width_, qa_rgb24_scratch_);
+                        on_host_chunk_(qa_rgb24_scratch_.data(), hit_f, 1, height_, width_);
+                    }
                 } else {
                     on_host_chunk_(pinned_[slot], f_start, f_cnt, height_, width_);
                 }
@@ -934,7 +1284,8 @@ bool StreamingMp4Muxer::open(
     hipStream_t d2h_stream,
     StreamingChunkHostCallback on_host_chunk,
     std::string* err,
-    MuxPixelFormat pix_fmt)
+    MuxPixelFormat pix_fmt,
+    std::vector<int32_t> qa_sample_frames)
 {
     abort();
     if (total_frames <= 0 || height <= 0 || width <= 0 || fps <= 0 || max_chunk_frames <= 0) {
@@ -972,6 +1323,21 @@ bool StreamingMp4Muxer::open(
     st.has_audio_ = has_audio;
     st.out_mp4_path_ = out_mp4_path;
     st.on_host_chunk_ = std::move(on_host_chunk);
+    st.qa_sample_frames_.clear();
+    if (st.on_host_chunk_ && st.pix_fmt_ == MuxPixelFormat::Yuv420pBt709) {
+        const std::vector<int32_t> defaults = {0, total_frames / 2, total_frames - 1};
+        const std::vector<int32_t>& src_samples = qa_sample_frames.empty() ? defaults : qa_sample_frames;
+        st.qa_sample_frames_.reserve(src_samples.size());
+        for (int32_t idx : src_samples) {
+            if (idx >= 0 && idx < total_frames) {
+                st.qa_sample_frames_.push_back(idx);
+            }
+        }
+        std::sort(st.qa_sample_frames_.begin(), st.qa_sample_frames_.end());
+        st.qa_sample_frames_.erase(
+            std::unique(st.qa_sample_frames_.begin(), st.qa_sample_frames_.end()),
+            st.qa_sample_frames_.end());
+    }
     st.work_queue_.clear();
     st.eof_requested_ = false;
     st.abort_requested_ = false;

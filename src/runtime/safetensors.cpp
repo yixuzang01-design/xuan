@@ -234,6 +234,48 @@ void SafetensorsMmap::advise_file_dontneed() const noexcept {
     }
 }
 
+void SafetensorsMmap::advise_range_dontneed(size_t offset, size_t len) const noexcept {
+    if (fd_ < 0 || map_size_ == 0 || len == 0 || offset >= map_size_) {
+        return;
+    }
+    const size_t clamped_len = (len > map_size_ - offset) ? (map_size_ - offset) : len;
+    const size_t end = offset + clamped_len;
+
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    const size_t page_size =
+        (ps > 0 && (static_cast<size_t>(ps) & (static_cast<size_t>(ps) - 1ULL)) == 0)
+            ? static_cast<size_t>(ps)
+            : 4096ULL;
+
+    const size_t aligned_off = offset & ~(page_size - 1ULL);
+    const size_t aligned_end = (end < map_size_) ? end : map_size_;
+    if (aligned_end <= aligned_off) {
+        return;
+    }
+    const size_t aligned_len = aligned_end - aligned_off;
+
+    if (map_base_ != nullptr) {
+        // Unmap only full interior pages (plus final file tail) so neighbor ranges sharing a page
+        // are undisturbed while Linux invalidate_mapping_pages() can evict the backing pages.
+        const size_t madv_off = (offset + page_size - 1ULL) & ~(page_size - 1ULL);
+        const size_t madv_end = (aligned_end == map_size_)
+            ? aligned_end
+            : (aligned_end & ~(page_size - 1ULL));
+        if (madv_end > madv_off) {
+            (void)::madvise(
+                const_cast<uint8_t*>(map_base_ + madv_off),
+                madv_end - madv_off,
+                MADV_DONTNEED);
+        }
+    }
+
+    (void)::posix_fadvise(
+        fd_,
+        static_cast<off_t>(aligned_off),
+        static_cast<off_t>(aligned_len),
+        POSIX_FADV_DONTNEED);
+}
+
 void SafetensorsMmap::advise(int posix_advice) const noexcept {
     if (posix_advice == POSIX_MADV_DONTNEED) {
         advise_file_dontneed();

@@ -1373,7 +1373,7 @@ void kv_reduce_stats_head_slice_d128_kernel(
 // Grid: (nk_chunk, h_count, 1), Block: 256, LDS = 8,736 B.
 template <bool WriteKBlkMean, bool WriteVBlkSum, bool AlignedVec>
 __global__
-__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
+__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)))
 void kv_preprocess_head_slice_d128_kernel(
     const __hip_bfloat16* __restrict__ k_bf16,
     int64_t k_row_stride_elems,
@@ -1413,149 +1413,102 @@ void kv_preprocess_head_slice_d128_kernel(
     const int32_t valid_len   = max(0, min(64, valid_local));
 
     const size_t stat_off = static_cast<size_t>(h_local) * D + col8;
-    float km[8], vm[8], vs[8], inv_vs[8];
-    load_f32_8_reg(k_mean,  static_cast<int32_t>(stat_off), km);
-    if (v_mean != nullptr) {
-        load_f32_8_reg(v_mean, static_cast<int32_t>(stat_off), vm);
-    } else {
+
+    // Phase 1: V center + FP8 transpose + optional V_blk_sum (disjoint live range from K -> <= 96 VGPR, 16w/SIMD).
+    {
+        float vm[8], inv_vs[8];
+        if (v_mean != nullptr) {
+            load_f32_8_reg(v_mean, static_cast<int32_t>(stat_off), vm);
+        } else {
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) vm[c] = 0.0f;
+        }
+        {
+            float vs[8];
+            load_f32_8_reg(v_scale, static_cast<int32_t>(stat_off), vs);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                inv_vs[c] = fast_rcp_f32(vs[c]);
+            }
+        }
+
+        const int64_t v_hd_off = static_cast<int64_t>(h_src) * v_head_stride_elems + col8;
+        float v_sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float vf_even[8];
+        int   fp8_lo[8];
+
         #pragma unroll
-        for (int c = 0; c < 8; ++c) vm[c] = 0.0f;
-    }
-    load_f32_8_reg(v_scale, static_cast<int32_t>(stat_off), vs);
-    #pragma unroll
-    for (int c = 0; c < 8; ++c) {
-        inv_vs[c] = fast_rcp_f32(vs[c]);
-    }
+        for (int32_t j = 0; j < 4; ++j) {
+            const int32_t r = k4 * 4 + j;
+            float vv[8];
+            if (r < valid_len) {
+                const int32_t t_local = t0_local + r;
+                const __hip_bfloat16* vp = v_bf16 + static_cast<int64_t>(t_local) * v_row_stride_elems + v_hd_off;
+                if constexpr (AlignedVec) {
+                    unpack_u4_bf16x8(*reinterpret_cast<const uint4*>(vp), vv);
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        vv[c] = __bfloat162float(vp[c]);
+                    }
+                }
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float vc = vv[c] - vm[c];
+                    if constexpr (WriteVBlkSum) {
+                        v_sum[c] += vc;
+                    }
+                    vv[c] = vc * inv_vs[c];
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) vv[c] = 0.0f;
+            }
 
-    const int64_t k_hd_off = static_cast<int64_t>(h_src) * k_head_stride_elems + col8;
-    const int64_t v_hd_off = static_cast<int64_t>(h_src) * v_head_stride_elems + col8;
-
-    float k_reg[4][8];
-    float kc_sum[8]  = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float v_sum[8]   = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float vf_even[8];
-    int   fp8_lo[8];
-    float cmax = 0.0f;
-
-    #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
-        const int32_t r = k4 * 4 + j;
-        float vv[8];
-        if (r < valid_len) {
-            const int32_t t_local = t0_local + r;
-            const __hip_bfloat16* kp = k_bf16 + static_cast<int64_t>(t_local) * k_row_stride_elems + k_hd_off;
-            const __hip_bfloat16* vp = v_bf16 + static_cast<int64_t>(t_local) * v_row_stride_elems + v_hd_off;
-            float kv[8];
-            if constexpr (AlignedVec) {
-                unpack_u4_bf16x8(*reinterpret_cast<const uint4*>(kp), kv);
-                unpack_u4_bf16x8(*reinterpret_cast<const uint4*>(vp), vv);
+            if (j == 0 || j == 2) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    vf_even[c] = vv[c];
+                }
+            } else if (j == 1) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    fp8_lo[c] = pack_2xf32_to_fp8_lo(vf_even[c], vv[c]);
+                }
             } else {
                 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
-                    kv[c] = __bfloat162float(kp[c]);
-                    vv[c] = __bfloat162float(vp[c]);
+                    smem_vt[col8 + c][k4] = pack_2xf32_to_fp8_hi(vf_even[c], vv[c], fp8_lo[c]);
                 }
-            }
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const float kc = kv[c] - km[c];
-                const float vc = vv[c] - vm[c];
-                k_reg[j][c] = kc;
-                cmax = fmaxf(cmax, fabsf(kc));
-                if constexpr (WriteKBlkMean) {
-                    kc_sum[c] += kc;
-                }
-                if constexpr (WriteVBlkSum) {
-                    v_sum[c] += vc;
-                }
-                vv[c] = vc * inv_vs[c];
-            }
-        } else {
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                k_reg[j][c] = 0.0f;
-                vv[c]       = 0.0f;
             }
         }
 
-        if (j == 0 || j == 2) {
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                vf_even[c] = vv[c];
-            }
-        } else if (j == 1) {
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                fp8_lo[c] = pack_2xf32_to_fp8_lo(vf_even[c], vv[c]);
-            }
-        } else {
-            #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                smem_vt[col8 + c][k4] = pack_2xf32_to_fp8_hi(vf_even[c], vv[c], fp8_lo[c]);
-            }
+        attn_detail::lds_barrier_gfx12();
+
+        // Coalesced preswizzled 128-bit (uint4) write of V_T_fp8 [h_count, NK, 128, 64] (512 uint4 = 2 per thread)
+        uint4* vt_dst_u4 = reinterpret_cast<uint4*>(
+            out_v_t_fp8 + (static_cast<size_t>(h_local) * NK + kb) * (D * attn_detail::kAttnBc));
+        #pragma unroll
+        for (int32_t step = 0; step < 2; ++step) {
+            const int32_t linear4 = step * 256 + tid;
+            const int32_t d_out   = linear4 >> 2;
+            const int32_t c16     = linear4 & 3;
+            const int32_t k4_base = c16 * 4;
+            const uint4 raw_u4 = make_uint4(
+                smem_vt[d_out][k4_base + 0],
+                smem_vt[d_out][k4_base + 1],
+                smem_vt[d_out][k4_base + 2],
+                smem_vt[d_out][k4_base + 3]);
+            int32_t out_pc = c16;
+            const uint4 sw_u4 = attn_detail::kAttnKvPreswizzled
+                ? attn_detail::preswizzle_vt_u4(d_out, c16, raw_u4, out_pc)
+                : raw_u4;
+            vt_dst_u4[d_out * 4 + out_pc] = sw_u4;
         }
-    }
 
-    const float wmax = wave32_max(cmax);
-    if ((tid & 31) == 0) {
-        smem_wmax[tid >> 5] = wmax;
-    }
-    attn_detail::lds_barrier_gfx12();
-
-    float bmax = fmaxf(fmaxf(smem_wmax[0], smem_wmax[1]), fmaxf(smem_wmax[2], smem_wmax[3]));
-    bmax       = fmaxf(bmax, fmaxf(fmaxf(smem_wmax[4], smem_wmax[5]), fmaxf(smem_wmax[6], smem_wmax[7])));
-    const float ks     = fmaxf(bmax * kInv127, 1e-12f);
-    const float inv_ks = fast_rcp_f32(ks);
-    if (tid == 0) {
-        out_k_scale[static_cast<size_t>(h_local) * NK + kb] = ks;
-    }
-
-    // Coalesced preswizzled 64-bit (uint2) write of K_i8 [h_count, NK*64, 128] directly from registers
-    const size_t k_base = (static_cast<size_t>(h_local) * NK + kb) * 64 * D;
-    #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
-        const int32_t r = k4 * 4 + j;
-        const uint2 pk = (r < valid_len) ? pack_8xf32_to_i8_u2(k_reg[j], inv_ks) : make_uint2(0u, 0u);
-        reinterpret_cast<uint2*>(out_k_i8 + k_base + static_cast<size_t>(r) * D)[preswizzle_k_sub_u2(r, sub)] = pk;
-    }
-
-    // Coalesced preswizzled 128-bit (uint4) write of V_T_fp8 [h_count, NK, 128, 64] (512 uint4 = 2 per thread)
-    uint4* vt_dst_u4 = reinterpret_cast<uint4*>(
-        out_v_t_fp8 + (static_cast<size_t>(h_local) * NK + kb) * (D * attn_detail::kAttnBc));
-    #pragma unroll
-    for (int32_t step = 0; step < 2; ++step) {
-        const int32_t linear4 = step * 256 + tid;
-        const int32_t d_out   = linear4 >> 2;
-        const int32_t c16     = linear4 & 3;
-        const int32_t k4_base = c16 * 4;
-        const uint4 raw_u4 = make_uint4(
-            smem_vt[d_out][k4_base + 0],
-            smem_vt[d_out][k4_base + 1],
-            smem_vt[d_out][k4_base + 2],
-            smem_vt[d_out][k4_base + 3]);
-        int32_t out_pc = c16;
-        const uint4 sw_u4 = attn_detail::kAttnKvPreswizzled
-            ? attn_detail::preswizzle_vt_u4(d_out, c16, raw_u4, out_pc)
-            : raw_u4;
-        vt_dst_u4[d_out * 4 + out_pc] = sw_u4;
-    }
-
-    if constexpr (WriteKBlkMean || WriteVBlkSum) {
-        float (*smem_stat)[D] = reinterpret_cast<float (*)[D]>(&smem_vt[0][0]);
-        const size_t blk_off = (static_cast<size_t>(h_local) * NK + kb) * D + tid;
-        if constexpr (WriteKBlkMean) {
-            attn_detail::lds_barrier_gfx12();
-            store_f32x8_lds(&smem_stat[k4][col8], kc_sum);
-            attn_detail::lds_barrier_gfx12();
-            if (tid < D) {
-                float total_k = 0.0f;
-                #pragma unroll
-                for (int32_t r = 0; r < 16; ++r) total_k += smem_stat[r][tid];
-                const float inv_len = (valid_len > 0) ? fast_rcp_f32(static_cast<float>(valid_len)) : 0.0f;
-                out_k_blk_mean[blk_off] = total_k * inv_len;
-            }
-        }
         if constexpr (WriteVBlkSum) {
+            float (*smem_stat)[D] = reinterpret_cast<float (*)[D]>(&smem_vt[0][0]);
+            const size_t blk_off = (static_cast<size_t>(h_local) * NK + kb) * D + tid;
             attn_detail::lds_barrier_gfx12();
             store_f32x8_lds(&smem_stat[k4][col8], v_sum);
             attn_detail::lds_barrier_gfx12();
@@ -1564,6 +1517,88 @@ void kv_preprocess_head_slice_d128_kernel(
                 #pragma unroll
                 for (int32_t r = 0; r < 16; ++r) total_v += smem_stat[r][tid];
                 out_v_blk_sum[blk_off] = total_v;
+            }
+        }
+    }
+
+    // Phase 2: K center + per-block INT8 quant + optional K_blk_mean.
+    {
+        float km[8];
+        load_f32_8_reg(k_mean, static_cast<int32_t>(stat_off), km);
+        const int64_t k_hd_off = static_cast<int64_t>(h_src) * k_head_stride_elems + col8;
+
+        float k_reg[4][8];
+        float cmax = 0.0f;
+
+        #pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+            const int32_t r = k4 * 4 + j;
+            if (r < valid_len) {
+                const int32_t t_local = t0_local + r;
+                const __hip_bfloat16* kp = k_bf16 + static_cast<int64_t>(t_local) * k_row_stride_elems + k_hd_off;
+                float kv[8];
+                if constexpr (AlignedVec) {
+                    unpack_u4_bf16x8(*reinterpret_cast<const uint4*>(kp), kv);
+                } else {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        kv[c] = __bfloat162float(kp[c]);
+                    }
+                }
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const float kc = kv[c] - km[c];
+                    k_reg[j][c] = kc;
+                    cmax = fmaxf(cmax, fabsf(kc));
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    k_reg[j][c] = 0.0f;
+                }
+            }
+        }
+
+        const float wmax = wave32_max(cmax);
+        if ((tid & 31) == 0) {
+            smem_wmax[tid >> 5] = wmax;
+        }
+        // Also guarantees Phase 1 smem_vt / smem_stat reads finished before WriteKBlkMean reuses smem_vt.
+        attn_detail::lds_barrier_gfx12();
+
+        float bmax = fmaxf(fmaxf(smem_wmax[0], smem_wmax[1]), fmaxf(smem_wmax[2], smem_wmax[3]));
+        bmax       = fmaxf(bmax, fmaxf(fmaxf(smem_wmax[4], smem_wmax[5]), fmaxf(smem_wmax[6], smem_wmax[7])));
+        const float ks     = fmaxf(bmax * kInv127, 1e-12f);
+        const float inv_ks = fast_rcp_f32(ks);
+        if (tid == 0) {
+            out_k_scale[static_cast<size_t>(h_local) * NK + kb] = ks;
+        }
+
+        // Coalesced preswizzled 64-bit (uint2) write of K_i8 [h_count, NK*64, 128] directly from registers
+        const size_t k_base = (static_cast<size_t>(h_local) * NK + kb) * 64 * D;
+        #pragma unroll
+        for (int32_t j = 0; j < 4; ++j) {
+            const int32_t r = k4 * 4 + j;
+            const uint2 pk = (r < valid_len) ? pack_8xf32_to_i8_u2(k_reg[j], inv_ks) : make_uint2(0u, 0u);
+            reinterpret_cast<uint2*>(out_k_i8 + k_base + static_cast<size_t>(r) * D)[preswizzle_k_sub_u2(r, sub)] = pk;
+        }
+
+        if constexpr (WriteKBlkMean) {
+            float kc_sum[8];
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                kc_sum[c] = ((k_reg[0][c] + k_reg[1][c]) + k_reg[2][c]) + k_reg[3][c];
+            }
+            float (*smem_stat)[D] = reinterpret_cast<float (*)[D]>(&smem_vt[0][0]);
+            const size_t blk_off = (static_cast<size_t>(h_local) * NK + kb) * D + tid;
+            store_f32x8_lds(&smem_stat[k4][col8], kc_sum);
+            attn_detail::lds_barrier_gfx12();
+            if (tid < D) {
+                float total_k = 0.0f;
+                #pragma unroll
+                for (int32_t r = 0; r < 16; ++r) total_k += smem_stat[r][tid];
+                const float inv_len = (valid_len > 0) ? fast_rcp_f32(static_cast<float>(valid_len)) : 0.0f;
+                out_k_blk_mean[blk_off] = total_k * inv_len;
             }
         }
     }
@@ -2282,7 +2317,7 @@ void k_row_direct_quant_d128_kernel(
 // Grid: (nk_chunk, H, 1), Block: 256.
 template <bool WriteKBlkMean, bool Aligned16>
 __global__
-__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 12)))
+__attribute__((amdgpu_flat_work_group_size(256, 256), amdgpu_waves_per_eu(8, 16)))
 void k_rmsnorm_rope_direct_quant_d128_r96_kernel(
     const __hip_bfloat16* __restrict__ k_row_bf16,
     int64_t row_stride_elems,

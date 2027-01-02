@@ -1,4 +1,5 @@
 #include "codecs/image_vae/h3_image_vae.hpp"
+#include "r9700/cache_hints.cuh"
 #include <cmath>
 
 namespace r9700::image_vae::kernels {
@@ -363,8 +364,9 @@ void k_qk_unit_rmsnorm_2d_rope_bf16(
 }
 
 // Pure native gfx1201 Wave32 BF16->FP32 16x16x16 WMMA Online-Softmax FlashAttention for D_head == 64.
-// Grid: (ceil(S / 64), H, B_tiles), Block: 128 threads (4 Wave32s, 16 query rows per wave).
-__global__ __launch_bounds__(128)
+// v0.6.0 Wave 2: uint4 (128-bit) vectorized K/V load, 8 Wave32s (256 threads, 128 Q rows/CTA),
+// 5.25 KiB LDS, VGPR <= 114 locked via R9700_LAUNCH_BOUNDS_W12 (12w/SIMD32), 0 spill, 0 ds_bpermute.
+__global__ R9700_LAUNCH_BOUNDS_W12
 void k_image_vit_flash_attn_d64_wmma_bf16(
     const __hip_bfloat16* __restrict__ qkv_bf16,
     __hip_bfloat16* __restrict__ out_bf16,
@@ -373,36 +375,36 @@ void k_image_vit_flash_attn_d64_wmma_bf16(
     float scale)
 {
     constexpr int32_t kD = 64;
-    constexpr int32_t kBc = 32;
-    __shared__ alignas(16) short smem_k[kBc][72];
-    __shared__ alignas(16) short smem_vt[kD][40];
+    constexpr int32_t kBc = 16;
+    __shared__ alignas(16) short smem_k[kBc][72];  // 2304 B (+8 pad -> 0 bank conflict ds_load_b128)
+    __shared__ alignas(16) short smem_vt[kD][24];  // 3072 B (48 B/row = 12 banks -> 0 bank conflict)
 
-    const int32_t qb64 = static_cast<int32_t>(blockIdx.x);
+    const int32_t qb128 = static_cast<int32_t>(blockIdx.x);
     const int32_t h = static_cast<int32_t>(blockIdx.y);
     const int32_t b_tile = static_cast<int32_t>(blockIdx.z);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
-    const int32_t wave_id = tid >> 5; // 0..3
+    const int32_t wave_id = tid >> 5; // 0..7
     const int32_t lane = tid & 31;
     const int32_t half = lane >> 4;   // 0..1
     const int32_t idx16 = lane & 15;  // 0..15
 
     const int64_t qkv_stride = static_cast<int64_t>(3) * H * kD;
     const int64_t out_stride = static_cast<int64_t>(H) * kD;
-    const __hip_bfloat16* qkv_tile = qkv_bf16 + static_cast<int64_t>(b_tile) * S * qkv_stride;
-    __hip_bfloat16* out_tile = out_bf16 + static_cast<int64_t>(b_tile) * S * out_stride;
+    const short* qkv_tile = reinterpret_cast<const short*>(qkv_bf16 + static_cast<int64_t>(b_tile) * S * qkv_stride);
+    short* out_tile = reinterpret_cast<short*>(out_bf16 + static_cast<int64_t>(b_tile) * S * out_stride);
 
     const int64_t q_off_h = static_cast<int64_t>(3 * h + 0) * kD;
     const int64_t k_off_h = static_cast<int64_t>(3 * h + 1) * kD;
     const int64_t v_off_h = static_cast<int64_t>(3 * h + 2) * kD;
 
-    const int32_t q_row = qb64 * 64 + wave_id * 16 + idx16;
+    const int32_t q_row = qb128 * 128 + wave_id * 16 + idx16;
     const int32_t q_clamped = (q_row < S) ? q_row : (S - 1);
 
     s16x8 q_reg[4];
-    const short* q_ptr = reinterpret_cast<const short*>(qkv_tile + static_cast<int64_t>(q_clamped) * qkv_stride + q_off_h);
+    const short* q_ptr = qkv_tile + static_cast<int64_t>(q_clamped) * qkv_stride + q_off_h;
     #pragma unroll
     for (int32_t ds = 0; ds < 4; ++ds) {
-        q_reg[ds] = *reinterpret_cast<const s16x8*>(q_ptr + ds * 16 + half * 8);
+        q_reg[ds] = __builtin_bit_cast(s16x8, *reinterpret_cast<const uint4*>(q_ptr + ds * 16 + half * 8));
     }
 
     f32x8 o_acc[4];
@@ -414,88 +416,87 @@ void k_image_vit_flash_attn_d64_wmma_bf16(
     float l_i = 0.0f;
     const float scale_log2e = scale * kLog2E;
 
+    // 256 threads split into two 128-thread halves: tid < 128 loads K[16,64] (1x uint4/thread),
+    // tid >= 128 loads V[16,64] (1x uint4/thread) and scatters transposed into smem_vt[64][24].
+    const bool load_v = (tid >= 128);
+    const int32_t l_id = tid & 127;
+    const int32_t l_r = l_id >> 3;        // 0..15
+    const int32_t l_c = (l_id & 7) << 3;  // 0, 8, ..., 56
+    const int64_t kv_col_off = (load_v ? v_off_h : k_off_h) + l_c;
+
     for (int32_t kb = 0; kb < S; kb += kBc) {
-        #pragma unroll
-        for (int32_t p = 0; p < 16; ++p) {
-            int32_t lin = tid + p * 128;
-            int32_t r = lin >> 6;
-            int32_t d = lin & 63;
-            int32_t gk = kb + r;
-            short kv = 0;
-            short vv = 0;
-            if (gk < S) {
-                const short* row_base = reinterpret_cast<const short*>(qkv_tile + static_cast<int64_t>(gk) * qkv_stride);
-                kv = row_base[k_off_h + d];
-                vv = row_base[v_off_h + d];
+        const int32_t gk = kb + l_r;
+        const uint4 raw = (gk < S)
+            ? *reinterpret_cast<const uint4*>(qkv_tile + static_cast<int64_t>(gk) * qkv_stride + kv_col_off)
+            : make_uint4(0u, 0u, 0u, 0u);
+        if (!load_v) {
+            *reinterpret_cast<uint4*>(&smem_k[l_r][l_c]) = raw;
+        } else {
+            const s16x8 vv = __builtin_bit_cast(s16x8, raw);
+            #pragma unroll
+            for (int32_t i = 0; i < 8; ++i) {
+                smem_vt[l_c + i][l_r] = vv[i];
             }
-            smem_k[r][d] = kv;
-            smem_vt[d][r] = vv;
         }
         lds_barrier_gfx12();
 
+        f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
-        for (int32_t ks = 0; ks < 2; ++ks) {
-            const int32_t k_sub_base = kb + ks * 16;
-            if (k_sub_base < S) {
-                f32x8 s_acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                #pragma unroll
-                for (int32_t ds = 0; ds < 4; ++ds) {
-                    s16x8 a_k = *reinterpret_cast<const s16x8*>(&smem_k[ks * 16 + idx16][ds * 16 + half * 8]);
-                    s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_k, q_reg[ds], s_acc);
-                }
+        for (int32_t ds = 0; ds < 4; ++ds) {
+            const s16x8 a_k = __builtin_bit_cast(s16x8, *reinterpret_cast<const uint4*>(&smem_k[idx16][ds * 16 + half * 8]));
+            s_acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_k, q_reg[ds], s_acc);
+        }
 
-                const int32_t k_lane_base = k_sub_base + half * 8;
-                float m_local = -1e30f;
-                #pragma unroll
-                for (int32_t r = 0; r < 8; ++r) {
-                    float sv = (k_lane_base + r < S) ? (s_acc[r] * scale_log2e) : -1e30f;
-                    s_acc[r] = sv;
-                    m_local = fmaxf(m_local, sv);
-                }
-                float m_sub = fmaxf(m_local, swap_half_wave32(m_local));
-                if (m_sub > m_i) {
-                    float alpha = __builtin_amdgcn_exp2f(m_i - m_sub);
-                    l_i *= alpha;
-                    #pragma unroll
-                    for (int32_t dt = 0; dt < 4; ++dt) {
-                        o_acc[dt] *= alpha;
-                    }
-                    m_i = m_sub;
-                }
-
-                s16x8 p_bf16;
-                float p_sum = 0.0f;
-                #pragma unroll
-                for (int32_t r = 0; r < 8; ++r) {
-                    float p_val = (k_lane_base + r < S) ? __builtin_amdgcn_exp2f(s_acc[r] - m_i) : 0.0f;
-                    p_sum += p_val;
-                    __hip_bfloat16 pb = __float2bfloat16(p_val);
-                    p_bf16[r] = __builtin_bit_cast(short, pb);
-                }
-                l_i += p_sum + swap_half_wave32(p_sum);
-
-                #pragma unroll
-                for (int32_t dt = 0; dt < 4; ++dt) {
-                    s16x8 a_vt = *reinterpret_cast<const s16x8*>(&smem_vt[dt * 16 + idx16][ks * 16 + half * 8]);
-                    o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_vt, p_bf16, o_acc[dt]);
-                }
+        const int32_t k_lane_base = kb + half * 8;
+        float m_local = -1e30f;
+        #pragma unroll
+        for (int32_t r = 0; r < 8; ++r) {
+            const float sv = (k_lane_base + r < S) ? (s_acc[r] * scale_log2e) : -1e30f;
+            s_acc[r] = sv;
+            m_local = fmaxf(m_local, sv);
+        }
+        const float m_sub = fmaxf(m_local, swap_half_wave32(m_local));
+        if (m_sub > m_i) {
+            const float alpha = __builtin_amdgcn_exp2f(m_i - m_sub);
+            l_i *= alpha;
+            #pragma unroll
+            for (int32_t dt = 0; dt < 4; ++dt) {
+                o_acc[dt] *= alpha;
             }
+            m_i = m_sub;
+        }
+
+        s16x8 p_bf16;
+        float p_sum = 0.0f;
+        #pragma unroll
+        for (int32_t r = 0; r < 8; ++r) {
+            const float p_val = (k_lane_base + r < S) ? __builtin_amdgcn_exp2f(s_acc[r] - m_i) : 0.0f;
+            p_sum += p_val;
+            const __hip_bfloat16 pb = __float2bfloat16(p_val);
+            p_bf16[r] = __builtin_bit_cast(short, pb);
+        }
+        l_i += p_sum + swap_half_wave32(p_sum);
+
+        #pragma unroll
+        for (int32_t dt = 0; dt < 4; ++dt) {
+            const s16x8 a_vt = __builtin_bit_cast(s16x8, *reinterpret_cast<const uint4*>(&smem_vt[dt * 16 + idx16][half * 8]));
+            o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a_vt, p_bf16, o_acc[dt]);
         }
         lds_barrier_gfx12();
     }
 
     if (q_row < S) {
-        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        short* out_row = reinterpret_cast<short*>(out_tile + static_cast<int64_t>(q_row) * out_stride + static_cast<int64_t>(h) * kD);
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        short* out_row = out_tile + static_cast<int64_t>(q_row) * out_stride + static_cast<int64_t>(h) * kD;
         #pragma unroll
         for (int32_t dt = 0; dt < 4; ++dt) {
             s16x8 out_vec;
             #pragma unroll
             for (int32_t r = 0; r < 8; ++r) {
-                __hip_bfloat16 ob = __float2bfloat16(o_acc[dt][r] * inv_l);
+                const __hip_bfloat16 ob = __float2bfloat16(o_acc[dt][r] * inv_l);
                 out_vec[r] = __builtin_bit_cast(short, ob);
             }
-            *reinterpret_cast<s16x8*>(out_row + dt * 16 + half * 8) = out_vec;
+            *reinterpret_cast<uint4*>(out_row + dt * 16 + half * 8) = __builtin_bit_cast(uint4, out_vec);
         }
     }
 }
@@ -1040,8 +1041,8 @@ void launch_image_vit_flash_attn_d64_wmma_bf16(
     hipStream_t stream)
 {
     if (B_tiles <= 0 || S <= 0 || H <= 0) return;
-    dim3 block(128);
-    dim3 grid(static_cast<uint32_t>((S + 63) / 64), static_cast<uint32_t>(H), static_cast<uint32_t>(B_tiles));
+    dim3 block(256);
+    dim3 grid(static_cast<uint32_t>((S + 127) / 128), static_cast<uint32_t>(H), static_cast<uint32_t>(B_tiles));
     hipLaunchKernelGGL(k_image_vit_flash_attn_d64_wmma_bf16, grid, block, 0, stream,
                        qkv_bf16, out_bf16, S, H, scale);
 }

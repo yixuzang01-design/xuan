@@ -86,4 +86,36 @@ void gaussian_feather_2d_fp32_cpu(
     float sigma,
     bool preserve_zero_guard);
 
+// v0.6.0 Wave 3: Device-resident temporal sliding-window slice / weighted accumulate / normalize primitives.
+// All buffers reside on device in [C, T, spatial_elems] FP32 layout (0 host ping-pong).
+void launch_window_slice_copy_fp32(
+    const float* src_global,
+    float* dst_win,
+    int32_t channels,
+    int32_t total_t,
+    int32_t t_start,
+    int32_t win_t,
+    int64_t spatial_elems,
+    hipStream_t stream);
+
+void launch_window_weighted_accum_fp32(
+    const float* src_win,
+    const float* d_win_weights_t,
+    float* accum_global,
+    int32_t channels,
+    int32_t total_t,
+    int32_t t_start,
+    int32_t win_t,
+    int64_t spatial_elems,
+    bool zero_first,
+    hipStream_t stream);
+
+void launch_window_normalize_fp32(
+    float* accum_global,
+    const float* d_inv_weight_sum_t,
+    int32_t channels,
+    int32_t total_t,
+    int64_t spatial_elems,
+    hipStream_t stream);
+
 } // namespace r9700::kernels

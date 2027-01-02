@@ -6,6 +6,7 @@
 #include "models/h3/h3_cond_io.hpp"
 #include "models/h3/h3_mode_runtime.hpp"
 #include "r9700/paths.hpp"
+#include "h3/h3_paths.hpp"
 
 #include <array>
 #include <cstddef>
@@ -83,6 +84,10 @@ struct DitPassResult {
     int32_t model_evals = 0;
     int32_t cond_evals = 0;
     int32_t uncond_evals = 0;
+    // v0.6.0 Wave 2: Optional device-resident RelaySlot pointers (zero-copy B1->C->B2->D handoff)
+    const float* d_video_latent = nullptr;
+    const float* d_audio_latent = nullptr;
+    bool device_relay_valid = false;
 };
 
 struct Upscale3DInvokeContext {
@@ -91,6 +96,9 @@ struct Upscale3DInvokeContext {
     const float* input_video_latent = nullptr;
     size_t input_numel = 0;
     std::string upscaler_path;
+    const float* d_input_video_latent = nullptr;
+    float* d_output_video_latent = nullptr;
+    bool use_device_relay = false;
 };
 
 struct VaeMuxInvokeContext {
@@ -106,6 +114,8 @@ struct VaeMuxInvokeContext {
     size_t audio_numel = 0;
     std::string out_path;
     bool mux_rgb24 = false; // v0.5.0: false -> GPU BT.709 left-chroma yuv420p; true -> RGB24 frame-audit path
+    const float* d_video_latent = nullptr;
+    bool use_device_relay = false;
 };
 
 struct TwoPassStageMetric {
@@ -228,14 +238,36 @@ struct TemporalSlidingWindow {
 
 inline constexpr int32_t kLongTakeB2MaxGlobalLatentT = 107; // 362f -> T_lat = 107; >107 triggers sliding window
 inline constexpr int32_t kLongTakeB2WindowLatentT = 57;     // 192f golden RoPE domain
-inline constexpr int32_t kLongTakeB2OverlapLatentT = 15;    // 51f overlap
-inline constexpr int32_t kLongTakeStageCWindowT = 64;
+inline constexpr int32_t kLongTakeB2OverlapLatentT = 15;    // 51f overlap (Track A lossless default)
+inline constexpr int32_t kLongTakeB2OverlapLockedT = 12;    // 40.8f overlap -> stride=45 (Track A+ 3W-Locked, 45 % 15 == 0)
+inline constexpr int32_t kLongTakeB2Window362fLatentT = 62; // 211f -> stride=45 with O=17 (--b2-windowed-362f)
+inline constexpr int32_t kLongTakeB2Overlap362fLatentT = 17;
+inline constexpr int32_t kLongTakeB2OverlapDraftT = 7;      // Draft-only narrow overlap
+inline constexpr int32_t kLongTakeStageCWindowT = 192;
 inline constexpr int32_t kLongTakeStageCHaloT = 12;
+
+// v0.6.0 Wave 3: Period-5 integer audio/video phase lock check: delta_t % 15 == 0 <=> 51q video px == 85q audio latents.
+inline constexpr bool is_period5_av_locked_stride(int32_t stride_t) noexcept {
+    return stride_t > 0 && (stride_t % 15) == 0;
+}
+
+struct B2SlidingWindowPlanConfig {
+    int32_t window_t = kLongTakeB2WindowLatentT;
+    int32_t overlap_t = kLongTakeB2OverlapLatentT;
+    int32_t max_global_latent_t = kLongTakeB2MaxGlobalLatentT;
+    bool enforce_period5_lock = false; // Track A+ requires stride % 15 == 0 and overlap >= 12
+    bool allow_362f_windowed = false;  // Explicit --b2-windowed-362f opt-in
+};
 
 std::vector<TemporalSlidingWindow> build_long_take_b2_windows(
     int32_t total_latent_t,
     int32_t window_t = kLongTakeB2WindowLatentT,
     int32_t overlap_t = kLongTakeB2OverlapLatentT);
+
+std::vector<TemporalSlidingWindow> build_long_take_b2_windows_v2(
+    int32_t total_latent_t,
+    const B2SlidingWindowPlanConfig& cfg,
+    std::string* err = nullptr);
 
 // Fuse per-window velocity predictions [1, C, W_m, H, W] into global [1, C, T, H, W] via
 // partition-of-unity Raised-Cosine weights: v_bar[:, t] = sum_m w_m(t) v_m[:, t] / sum_m w_m(t).
@@ -264,7 +296,7 @@ void apply_cross_shot_latent_color_anchor(
 float compute_long_take_attn_temp(int32_t seq_len, int32_t ref_seq_362) noexcept;
 
 // Controlled disk deduplication cache for VAE-encoded reference / ControlNet media latents.
-// Stored under r9700::default_cache_dir("latent_media") and bounded by 8 GiB LRU.
+// Stored under r9700::models::h3::default_cache_dir("latent_media") and bounded by 8 GiB LRU.
 struct LatentMediaCacheKeyInput {
     std::string media_kind; // "ref_image", "ref_video", "control_video", "ref_audio"
     std::string media_path;

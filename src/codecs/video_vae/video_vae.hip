@@ -705,7 +705,9 @@ void k_unpatchify_finalize_rgb_thwc_p16t4_f16(
     r9700::kernels::FastDivmod fd_n_lt,
     int32_t frame_start,
     int32_t frame_count,
-    bool finalize_imagenet_rgb)
+    bool finalize_imagenet_rgb,
+    int32_t skip_frame_start,
+    int32_t skip_frame_end)
 {
     const int32_t lw = static_cast<int32_t>(blockIdx.x);
     const int32_t lh = static_cast<int32_t>(blockIdx.y);
@@ -718,6 +720,7 @@ void k_unpatchify_finalize_rgb_thwc_p16t4_f16(
     const int32_t dt  = tid >> 5;
     const int32_t ft  = (lt << 2) + dt;
     if (ft < frame_start || ft >= frame_start + frame_count) return;
+    if (ft >= skip_frame_start && ft < skip_frame_end) return;
 
     const int32_t dh      = (tid >> 1) & 15;
     const int32_t dw_half = tid & 1;
@@ -772,7 +775,9 @@ void k_unpatchify_finalize_rgb_thwc_f16(
     int32_t out_channels, int32_t patch_size_t, int32_t patch_size,
     bool finalize_imagenet_rgb,
     int32_t frame_start,
-    int32_t frame_count)
+    int32_t frame_count,
+    int32_t skip_frame_start,
+    int32_t skip_frame_end)
 {
     int32_t out_h = latent_h * patch_size;
     int32_t out_w = latent_w * patch_size;
@@ -789,6 +794,7 @@ void k_unpatchify_finalize_rgb_thwc_f16(
     int32_t out_ft = static_cast<int32_t>(rem % frame_count);
     int32_t b = static_cast<int32_t>(rem / frame_count);
     int32_t ft = frame_start + out_ft;
+    if (ft >= skip_frame_start && ft < skip_frame_end) return;
 
     int32_t lt = ft / patch_size_t;
     int32_t dt = ft % patch_size_t;
@@ -878,8 +884,12 @@ void k_convert_f32_to_bf16(
 
 // Native gfx1201 Wave32 BF16 16x16x16 WMMA Online-Softmax FlashAttention for ViT3D D_head == 64.
 // Grid: (ceil(S / 64), H, 1), Block: 128 threads (4 Wave32s, 16 query rows per wave).
-// Streams KV in tiles of Bc = 32 using LDS smem_k[32][72] and transposed smem_vt[64][40].
+// Streams KV in tiles of Bc = 32 using vectorized 128-bit loads and LDS smem_k[32][72] / smem_vt[64][40].
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1201__)
+__global__ __attribute__((amdgpu_flat_work_group_size(128, 128), amdgpu_waves_per_eu(12, 12)))
+#else
 __global__ __launch_bounds__(128)
+#endif
 void k_vit3d_flash_attn_d64_wmma_bf16(
     const __hip_bfloat16* __restrict__ qkv_bf16,
     __hip_bfloat16* __restrict__ out_bf16,
@@ -926,22 +936,26 @@ void k_vit3d_flash_attn_d64_wmma_bf16(
     const float scale_log2e = scale * kLog2E;
 
     for (int32_t kb = 0; kb < S; kb += kBc) {
-        // Cooperative load of K[32, 64] and V[32, 64] -> smem_vt[64, 32] across 128 threads (16 elems/thread)
+        // Vectorized 128-bit cooperative load of K[32, 64] and V[32, 64] -> smem_vt[64, 32] (2 passes x 128 threads)
+        const s16x8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
         #pragma unroll
-        for (int32_t p = 0; p < 16; ++p) {
-            int32_t lin = tid + p * 128; // 0..2047
-            int32_t r = lin >> 6;        // 0..31
-            int32_t d = lin & 63;        // 0..63
-            int32_t gk = kb + r;
-            short kv = 0;
-            short vv = 0;
+        for (int32_t p = 0; p < 2; ++p) {
+            const int32_t v_idx = tid + p * 128; // 0..255
+            const int32_t r = v_idx >> 3;        // 0..31
+            const int32_t d0 = (v_idx & 7) << 3; // 0, 8, ..., 56
+            const int32_t gk = kb + r;
+            s16x8 kv = zero8;
+            s16x8 vv = zero8;
             if (gk < S) {
-                const short* row_base = reinterpret_cast<const short*>(qkv_bf16 + static_cast<int64_t>(gk) * qkv_stride);
-                kv = row_base[k_off_h + d];
-                vv = row_base[v_off_h + d];
+                const short* row_base = reinterpret_cast<const short*>(qkv_bf16 + static_cast<int64_t>(gk) * qkv_stride) + d0;
+                kv = *reinterpret_cast<const s16x8*>(row_base + k_off_h);
+                vv = *reinterpret_cast<const s16x8*>(row_base + v_off_h);
             }
-            smem_k[r][d] = kv;
-            smem_vt[d][r] = vv;
+            *reinterpret_cast<s16x8*>(&smem_k[r][d0]) = kv;
+            #pragma unroll
+            for (int32_t j = 0; j < 8; ++j) {
+                smem_vt[d0 + j][r] = vv[j];
+            }
         }
         lds_barrier_gfx12();
 
@@ -1208,7 +1222,9 @@ void launch_unpatchify_finalize_rgb_thwc_f16(
     bool finalize_imagenet_rgb,
     int32_t frame_start,
     int32_t frame_count,
-    hipStream_t stream)
+    hipStream_t stream,
+    int32_t skip_frame_start,
+    int32_t skip_frame_end)
 {
     if (batch <= 0 || latent_t <= 0 || latent_h <= 0 || latent_w <= 0 ||
         out_channels <= 0 || patch_size_t <= 0 || patch_size <= 0) return;
@@ -1232,7 +1248,8 @@ void launch_unpatchify_finalize_rgb_thwc_f16(
             dim3 grid(static_cast<uint32_t>(latent_w), static_cast<uint32_t>(latent_h), static_cast<uint32_t>(b_nlt));
             hipLaunchKernelGGL(k_unpatchify_finalize_rgb_thwc_p16t4_f16, grid, dim3(128), 0, stream,
                                proj_tokens, out_rgb_bthwc_f16, seq_stride, latent_h, latent_w,
-                               lt_start, fd_n_lt, frame_start, n_frames, finalize_imagenet_rgb);
+                               lt_start, fd_n_lt, frame_start, n_frames, finalize_imagenet_rgb,
+                               skip_frame_start, skip_frame_end);
             return;
         }
     }
@@ -1244,7 +1261,7 @@ void launch_unpatchify_finalize_rgb_thwc_f16(
     hipLaunchKernelGGL(k_unpatchify_finalize_rgb_thwc_f16, grid, block, 0, stream,
                        proj_tokens, out_rgb_bthwc_f16, batch, seq_stride,
                        latent_t, latent_h, latent_w, out_channels, patch_size_t, patch_size,
-                       finalize_imagenet_rgb, frame_start, n_frames);
+                       finalize_imagenet_rgb, frame_start, n_frames, skip_frame_start, skip_frame_end);
 }
 
 void launch_patchify_rgb_thwc_to_bf16(

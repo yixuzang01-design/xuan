@@ -276,6 +276,20 @@ void launch_group_norm_stats_ndhwc(
     float* group_sq_sum,
     int32_t batch, int32_t t, int32_t h, int32_t w,
     int32_t channels, int32_t num_groups,
+    hipStream_t stream,
+    bool accumulate = false);
+
+void launch_fused_gn_silu_dwconv_ndhwc(
+    const __hip_bfloat16* x_ndhwc_slab,
+    const __hip_bfloat16* norm_weight,
+    const __hip_bfloat16* norm_bias,
+    const float* clip_mean,
+    const float* clip_rstd,
+    const __hip_bfloat16* dw_weight,
+    const __hip_bfloat16* dw_bias,
+    __hip_bfloat16* out_ndhwc_valid,
+    int32_t batch, int32_t t_slab, int32_t t_valid_offset, int32_t t_valid_len,
+    int32_t h, int32_t w, int32_t channels, int32_t num_groups, int32_t k_t,
     hipStream_t stream);
 
 void launch_group_norm_finalize_stats(
@@ -472,8 +486,9 @@ public:
         hipStream_t stream,
         std::string* err = nullptr);
 
-    // v0.5.0 Stage C segmented temporal halo upscaling (W_c=64, Halo=12) for >362f (up to 617f+).
-    // Automatically delegates to upscale_host_to_host when t <= window_t.
+    // v0.5.0 / v0.6.0 Stage C temporal upscaling:
+    // Single-pass W_c=192 when VRAM allows; two-pass streaming global exact GroupNorm otherwise
+    // (eliminates t=64 statistical jump and 22%-34% halo recomputation).
     bool upscale_chunked_host_to_host(
         VmmPool& pool,
         const float* h_in_ncthw,
@@ -485,7 +500,7 @@ public:
         int32_t out_h,
         int32_t out_w,
         hipStream_t stream,
-        int32_t window_t = 64,
+        int32_t window_t = 192,
         int32_t halo_t = 12,
         std::string* err = nullptr);
 

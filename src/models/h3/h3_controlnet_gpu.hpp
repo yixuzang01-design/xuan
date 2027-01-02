@@ -60,6 +60,15 @@ struct H3ControlNetRowSpan {
     int32_t stop  = 0;
 };
 
+// v0.6.0 Wave 2: Adaptive ControlNet residency plan under 29.00 GiB (29,696 MiB) hard ceiling.
+// 124f (S<=84k): K_res<=10 (0 B Pinned); 243f (84k<S<=160k): K_res<=1; 362f (S>160k): K_res==0.
+struct H3ControlNetResidencyPlan {
+    int32_t k_resident_blocks = 0;
+    int32_t streaming_slots = 0;
+    bool crop_active_stream = false;
+    size_t estimated_vram_bytes = 0;
+};
+
 // Per-branch (cond or uncond) GPU session state for Fun-ControlNet Union 2.0.
 // Owns d_ctrl_stream [S, hidden], d_non_audio_mask [S], d_row_kind [S], and d_mod_segments.
 struct H3ControlNetBranchState {
@@ -222,6 +231,26 @@ public:
         int32_t hidden,
         int32_t inner,
         int32_t ffn) noexcept;
+
+    static H3ControlNetResidencyPlan plan_safe_residency(
+        int32_t seq_len,
+        int32_t num_blocks,
+        size_t block_packet_bytes,
+        size_t current_used_vram_bytes,
+        size_t expected_branch_vram_bytes,
+        size_t hard_ceiling_bytes = 29696ULL * 1024ULL * 1024ULL) noexcept;
+
+    int32_t resident_block_count() const noexcept { return k_resident_blocks_; }
+    bool is_block_resident(int32_t ctrl_idx) const noexcept {
+        return ctrl_idx >= 0 && ctrl_idx < k_resident_blocks_;
+    }
+    hipEvent_t dma_fork_event() const noexcept { return dma_fork_ev_; }
+    hipEvent_t slot_ready_event(int slot) const noexcept {
+        return (slot >= 0 && slot < 2) ? slot_ready_ev_[slot] : nullptr;
+    }
+    hipEvent_t slot_done_event(int slot) const noexcept {
+        return (slot >= 0 && slot < 2) ? slot_done_ev_[slot] : nullptr;
+    }
 
     // Stage 1 (call BEFORE H3Model::act_arena_.init()):
     //   1) Validate Union 2.0 safetensors header via validate_h3_fun_controlnet_union20().
@@ -468,6 +497,7 @@ private:
     bool enabled_ = false;
     bool embed_ready_ = false;
     bool resident_blocks_mode_ = false;
+    int32_t k_resident_blocks_ = 0;
     bool pinned_blocks_mode_ = false;
     bool fc1_interleaved_ = false;
     bool keep_pinned_cache_for_b2_ = false;
