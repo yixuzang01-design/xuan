@@ -33,7 +33,13 @@ __device__ __forceinline__ float bf16_round_f32(float x) {
 
 __device__ __forceinline__ int32_t preswizzle_k_sub_u2(int32_t r, int32_t sub) {
     if constexpr (attn_detail::kAttnKvPreswizzled) {
+#if defined(__gfx1100__)
+        // RDNA3 Wave A4: no (r >> 3) & 1 half-swap bit — matches the gfx1100
+        // loaders that no longer swap the 64-bit halves per tile.
+        return ((((sub >> 1) ^ (r & 7)) << 1) | (sub & 1));
+#else
         return ((((sub >> 1) ^ (r & 7)) << 1) | ((sub & 1) ^ ((r >> 3) & 1)));
+#endif
     }
     return sub;
 }

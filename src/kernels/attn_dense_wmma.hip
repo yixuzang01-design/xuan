@@ -365,7 +365,12 @@ void attn_preprocess_kv_kernel(
                     (static_cast<uint32_t>(static_cast<uint8_t>(quant_f32_to_i8(kv_reg[pass][j][3] * inv_ks))) << 24);
             }
             const int32_t out_lane = kAttnKvPreswizzled
+#if defined(__gfx1100__)
+                // RDNA3 Wave A4: drop the ((r >> 3) & 1) half-swap bit here too.
+                ? ((((lane >> 2) ^ (r & 7)) << 2) | (lane & 3))
+#else
                 ? ((((lane >> 2) ^ (r & 7)) << 2) | ((((lane >> 1) & 1) ^ ((r >> 3) & 1)) << 1) | (lane & 1))
+#endif
                 : lane;
             reinterpret_cast<uint32_t*>(k_i8 + k_base + static_cast<size_t>(r) * kAttnD)[out_lane] = packed;
         }

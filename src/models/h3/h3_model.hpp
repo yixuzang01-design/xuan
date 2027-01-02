@@ -421,6 +421,12 @@ private:
 
     H3NonBlockModules non_block_;
     std::vector<H3DiTBlock> blocks_;
+#if defined(XUAN_ARCH_GFX1100)
+    int blk_resident_layers_ = 0;
+    StaticArena blk_slot_arena_;
+    uint8_t* d_blk_slot_base_ = nullptr;
+    std::vector<std::vector<uint8_t>> h_blk_overflow_;
+#endif
     H3AdalnTable adaln_table_;
     std::vector<H3BlockWorkspace> block_ws_;
     H3ModulesWorkspace mod_ws_{};
