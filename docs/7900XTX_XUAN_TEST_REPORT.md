@@ -111,7 +111,7 @@ echo 'jimmy soft memlock unlimited' | sudo tee /etc/security/limits.d/99-xuan-me
 | `bench_phase0_block` Oracle | Full Block Dense `cos=0.999969, relL2=0.007842` PASS；Spark `cos=0.999728, relL2=0.025480` PASS；**HIP Graph vs Eager `relL2=0.000000e+00`** PASS；MLP chunk 256 vs 1024 `relL2=0` PASS |
 | 端到端 manifest | `PF_DELTA=0`、`Swap=0`、`vmm_post_free=0 MiB`、`zero_int4_verified=true`、`passed=true` |
 
-> ⚠️ `bench_attn` 的 Spark 20% Oracle（相对 sol_attn）在 gfx1100 上只有 `cos 0.9918`，未过 0.998 门槛；Dense 是过的。Spark 20% 只在 20 步中的后 15 步生效，端到端成片画面正常。结合 §4.2 的 ISA Gate，`attn_spark_wmma.hip` 在本机 Clang 21.1 下有 VGPR spill，疑为同一根因，建议在 ROCm 10.2 / Clang 24 工具链上复测。
+> ⚠️ `bench_attn` 的 Spark 20% Oracle（相对 sol_attn）在 gfx1100 上只有 `cos 0.9918`，未过 0.998 门槛；Dense 是过的。Spark 20% 只在 20 步中的后 15 步生效，端到端成片画面正常。**ROCm 10.2 / Clang 24 复测：spill 已归零，但 Oracle 数值与 Clang 21 完全一致（cos=0.991783）→ 已排除编译器/spill 因素，属待查项（见 §十）。**
 
 ### 4.2 ISA Gate 1（`scripts/check_hip_obj_gfx1100.sh`，本机 Clang 21.1.8 / HIP 7.1）
 
