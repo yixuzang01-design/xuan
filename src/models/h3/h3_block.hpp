@@ -269,6 +269,34 @@ public:
     void set_paired_swiglu(bool enable) noexcept { use_paired_swiglu_ = enable; }
     bool paired_swiglu() const noexcept { return use_paired_swiglu_; }
     bool fc1_interleaved() const noexcept { return fc1_interleaved_; }
+    // Rebind all block body weight pointers (loaded relative to `old_base`) to `new_base`
+    // for zero-copy BlockStreamer 2-slot ring execution.
+    void set_weight_base(void* base) noexcept { weight_base_ = static_cast<uint8_t*>(base); }
+    void rebind_weight_base(void* new_base) noexcept {
+        uint8_t* dst = static_cast<uint8_t*>(new_base);
+        if (weight_base_ == nullptr || dst == nullptr || dst == weight_base_) return;
+        const ptrdiff_t delta = dst - weight_base_;
+        auto shift = [delta](const auto*& ptr) {
+            if (ptr != nullptr) {
+                ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(
+                    reinterpret_cast<const uint8_t*>(ptr) + delta);
+            }
+        };
+        auto shift_qw = [&](QuantWeightView& qw) {
+            shift(qw.qdata);
+            shift(qw.scale);
+            shift(qw.bias);
+        };
+        shift(norm1_w_);
+        shift(norm2_w_);
+        shift(q_norm_w_);
+        shift(k_norm_w_);
+        shift_qw(qkv_w_);
+        shift_qw(out_w_);
+        shift_qw(fc1_w_);
+        shift_qw(fc2_w_);
+        weight_base_ = dst;
+    }
     // Toggle fc1_w_ (qdata, scale, bias) in-place between [Gate_F, Up_F] and 64-row interleaved [Gate_64, Up_64].
     // Call set_fc1_interleaved(false, stream) before in-place INT8 LoRA fold and true after.
     bool set_fc1_interleaved(bool enable, hipStream_t stream);
@@ -387,6 +415,7 @@ private:
     const __hip_bfloat16* norm2_w_  = nullptr;
     const __hip_bfloat16* q_norm_w_ = nullptr;
     const __hip_bfloat16* k_norm_w_ = nullptr;
+    uint8_t* weight_base_ = nullptr;
 
     QuantWeightView qkv_w_{};
     QuantWeightView out_w_{};

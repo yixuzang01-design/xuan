@@ -191,6 +191,10 @@ void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
     // Always 100% release transient in-VRAM PrefixKvCache so Stage A unload guarantees post_free <= +32 MiB.
     prefix_kv_cache_.release_gpu();
 #ifndef R9700_QWEN3VL_CPU_ONLY
+#if defined(XUAN_ARCH_GFX1100)
+    lm_streamer_.release();
+    d_lm_layer_bases_.clear();
+#endif
     blas_.release();
     pool.release_stage();
 #else
@@ -219,6 +223,304 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     if (!probed_) { if (err) *err = "open_and_probe must succeed before load_stage_a"; return false; }
     release_stage_a(pool);
     st_.advise(POSIX_MADV_WILLNEED);
+
+#if defined(XUAN_ARCH_GFX1100)
+    {
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            ledger_.total_mapped_bytes + (1536ULL << 20) > free_b) {
+            auto calc_lm_layer_bytes = [&](int32_t i) -> size_t {
+                const auto lk = lm_layer_keys(i);
+                size_t cur = 0;
+                auto add_b = [&](size_t n) { cur = align_up_sz(cur, 256) + align_up_sz(n, 256); };
+                auto add_qw = [&](const Qwen3VLQuantLinearKeys& ql) {
+                    const auto& we = st_.at(ql.weight);
+                    add_b(calc_tiled_i8_bytes(static_cast<int32_t>(we.shape[0]), static_cast<int32_t>(we.shape[1]), limits_.tile_int8_weights));
+                    add_b(st_.at(ql.weight_scale).nbytes());
+                };
+                add_qw(lk.q_proj); add_qw(lk.k_proj); add_qw(lk.v_proj); add_qw(lk.o_proj);
+                const auto& g_we = st_.at(lk.gate_proj.weight);
+                const auto& u_we = st_.at(lk.up_proj.weight);
+                if (g_we.shape.size() == 2 && u_we.shape.size() == 2 && g_we.shape == u_we.shape) {
+                    const size_t one_b = calc_tiled_i8_bytes(static_cast<int32_t>(g_we.shape[0]), static_cast<int32_t>(g_we.shape[1]), limits_.tile_int8_weights);
+                    add_b(one_b * 2ULL);
+                    add_b(st_.at(lk.gate_proj.weight_scale).nbytes() + st_.at(lk.up_proj.weight_scale).nbytes());
+                } else {
+                    add_qw(lk.gate_proj); add_qw(lk.up_proj);
+                }
+                add_qw(lk.down_proj);
+                add_b(st_.at(lk.input_layernorm_weight).nbytes());
+                add_b(st_.at(lk.post_attention_layernorm_weight).nbytes());
+                add_b(st_.at(lk.q_norm_weight).nbytes());
+                add_b(st_.at(lk.k_norm_weight).nbytes());
+                return align_up_sz(cur + (64ULL << 10), 256);
+            };
+            size_t lm_layer_stride = 0;
+            for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+                lm_layer_stride = std::max(lm_layer_stride, calc_lm_layer_bytes(i));
+            }
+            const size_t act_alloc_bytes = std::max<size_t>(ledger_.lm_activation_bytes, 64ULL << 20);
+            const size_t non_lm_bytes = align_up_sz(
+                ledger_.embed_tokens_bytes + ledger_.vision_weight_bytes + act_alloc_bytes +
+                ledger_.lm_attn_workspace_bytes + ledger_.vision_activation_bytes +
+                ledger_.blas_workspace_bytes + (32ULL << 20),
+                VmmPool::kDefaultGranularity);
+            const size_t vram_budget = (free_b > (1536ULL << 20)) ? (free_b - (1536ULL << 20)) : 0;
+            const HybridBlockPlan plan = plan_hybrid_blocks(
+                static_cast<uint32_t>(cfg_.num_hidden_layers),
+                lm_layer_stride, vram_budget, non_lm_bytes, /*repack_scratch=*/0, /*avail_host=*/0, /*ring_slots=*/2);
+            if (!plan.valid) {
+                if (err) *err = "Qwen3VL BlockStreamer plan failed: " + plan.note;
+                return false;
+            }
+            if (!pool.allocate_stage(non_lm_bytes, err)) return false;
+            if (!lm_streamer_.init_unpopulated(plan, err)) {
+                pool.release_stage();
+                return false;
+            }
+            std::fprintf(stderr,
+                         "[Qwen3VL-BlockStreamer] K=%u resident + %u streamed (%zu MiB/L, LM_VRAM=%zu MiB, NonLM=%zu MiB, Pinned=%zu MiB)\n",
+                         plan.resident_blocks, plan.streamed_blocks,
+                         plan.block_stride_bytes >> 20, plan.total_vram_bytes >> 20,
+                         non_lm_bytes >> 20, plan.host_pinned_bytes >> 20);
+
+            auto sub_raw = [&](size_t nb) -> void* { return pool.sub_alloc(align_up_sz(nb, 256), 256); };
+            std::vector<WeightStreamItem> non_lm_items;
+            bool alloc_ok = true;
+            auto alloc_raw = [&](const std::string& k) -> const void* {
+                const auto& e = st_.at(k);
+                void* d = sub_raw(e.nbytes());
+                if (!d) { alloc_ok = false; return nullptr; }
+                WeightStreamItem item{};
+                item.src_host = e.host_ptr; item.dst_dev = d; item.nbytes = e.nbytes();
+                non_lm_items.push_back(item);
+                return d;
+            };
+            auto up_bf16 = [&](const std::string& k) { return static_cast<const __hip_bfloat16*>(alloc_raw(k)); };
+            const auto gk = global_keys();
+            if (!(d_embed_tokens_ = up_bf16(gk.embed_tokens_weight))) {
+                release_stage_a(pool);
+                if (err) *err = "Stage A sub_alloc failed for embed_tokens (BlockStreamer)";
+                return false;
+            }
+            if (limits_.max_vision_patches > 0) {
+                d_vis_patch_w_ = up_bf16(gk.visual_patch_embed_proj_weight);
+                d_vis_patch_b_ = up_bf16(gk.visual_patch_embed_proj_bias);
+                d_vis_pos_w_ = up_bf16(gk.visual_pos_embed_weight);
+                auto load_merger = [&](const Qwen3VLMergerKeySet& mk, Qwen3VLMergerDeviceViews& mv) {
+                    mv.norm_w = up_bf16(mk.norm_weight); mv.norm_b = up_bf16(mk.norm_bias);
+                    mv.fc1_w = up_bf16(mk.linear_fc1_weight); mv.fc1_b = up_bf16(mk.linear_fc1_bias);
+                    mv.fc2_w = up_bf16(mk.linear_fc2_weight); mv.fc2_b = up_bf16(mk.linear_fc2_bias);
+                };
+                load_merger(gk.visual_merger, d_vis_merger_);
+                d_vis_blocks_.resize(static_cast<size_t>(cfg_.vision.depth));
+                for (int32_t b = 0; b < cfg_.vision.depth; ++b) {
+                    const auto vk = vision_block_keys(b); auto& vb = d_vis_blocks_[b];
+                    vb.norm1_w = up_bf16(vk.norm1_weight); vb.norm1_b = up_bf16(vk.norm1_bias);
+                    vb.norm2_w = up_bf16(vk.norm2_weight); vb.norm2_b = up_bf16(vk.norm2_bias);
+                    vb.attn_qkv_w = up_bf16(vk.attn_qkv_weight); vb.attn_qkv_b = up_bf16(vk.attn_qkv_bias);
+                    vb.attn_proj_w = up_bf16(vk.attn_proj_weight); vb.attn_proj_b = up_bf16(vk.attn_proj_bias);
+                    vb.mlp_fc1_w = up_bf16(vk.mlp_fc1_weight); vb.mlp_fc1_b = up_bf16(vk.mlp_fc1_bias);
+                    vb.mlp_fc2_w = up_bf16(vk.mlp_fc2_weight); vb.mlp_fc2_b = up_bf16(vk.mlp_fc2_bias);
+                }
+                d_deepstack_mergers_.resize(static_cast<size_t>(cfg_.vision.num_deepstack_mergers));
+                for (int32_t m = 0; m < cfg_.vision.num_deepstack_mergers; ++m) load_merger(deepstack_merger_keys(m), d_deepstack_mergers_[m]);
+            }
+            if (!alloc_ok) { release_stage_a(pool); if (err) *err = "Stage A non-LM weight sub_alloc failed"; return false; }
+
+            const size_t S = static_cast<size_t>(limits_.max_seq_len), M_pad = align_up_sz(S, 128);
+            const size_t max_k = static_cast<size_t>(std::max({cfg_.hidden_size, cfg_.q_dim, cfg_.intermediate_size}));
+            const size_t P = static_cast<size_t>(limits_.max_vision_patches);
+            const size_t ms = static_cast<size_t>(std::max(1, cfg_.vision.spatial_merge_size)), P_merged = P / (ms * ms);
+            const size_t patch_dim = static_cast<size_t>(cfg_.vision.in_channels * cfg_.vision.temporal_patch_size * cfg_.vision.patch_size * cfg_.vision.patch_size);
+            const size_t vis_vh = static_cast<size_t>(cfg_.vision.hidden_size), vis_vi = static_cast<size_t>(cfg_.vision.intermediate_size);
+            const size_t vis_md = static_cast<size_t>(cfg_.vision.merge_hidden_size), vis_oh = static_cast<size_t>(cfg_.vision.out_hidden_size);
+            const size_t max_vis_w_elems = std::max({vis_vh * patch_dim, 3 * vis_vh * vis_vh, vis_vi * vis_vh, vis_md * vis_md, vis_oh * vis_md});
+            const size_t max_vis_b_elems = std::max({3 * vis_vh, vis_vi, vis_md, vis_oh});
+
+            uint8_t* act_base = static_cast<uint8_t*>(sub_raw(act_alloc_bytes));
+            if (!act_base) { release_stage_a(pool); if (err) *err = "Stage A activation sub_alloc failed"; return false; }
+            size_t ac = 0;
+            auto bump = [&](size_t nb) -> void* { ac = align_up_sz(ac, 256); void* p = act_base + ac; ac += nb; return p; };
+            d_hidden_f32_ = static_cast<float*>(bump(S * cfg_.hidden_size * 4)); d_norm_buf_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.hidden_size * 2));
+            d_quant_a_ = static_cast<int8_t*>(bump(M_pad * max_k)); d_quant_scale_ = static_cast<float*>(bump(M_pad * 4));
+            d_q_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.q_dim * 2)); d_k_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.kv_dim * 2)); d_v_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.kv_dim * 2));
+            d_attn_out_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.q_dim * 2)); d_proj_out_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.hidden_size * 2));
+            d_mlp_gate_ = static_cast<__hip_bfloat16*>(bump(S * 2 * cfg_.intermediate_size * 2)); d_mlp_up_ = d_mlp_gate_ + S * cfg_.intermediate_size; d_mlp_act_ = static_cast<__hip_bfloat16*>(bump(S * cfg_.intermediate_size * 2));
+            d_token_ids_ = static_cast<int32_t*>(bump(S * 4)); d_vis_positions_ = static_cast<int32_t*>(bump(S * 4)); d_pos_ids_3xs_ = static_cast<int64_t*>(bump(3 * S * 8));
+            d_rope_cos_ = static_cast<float*>(bump(S * (cfg_.head_dim / 2) * 4)); d_rope_sin_ = static_cast<float*>(bump(S * (cfg_.head_dim / 2) * 4));
+            d_attn_workspace_ = sub_raw(ledger_.lm_attn_workspace_bytes);
+            if (limits_.max_vision_patches > 0) {
+                d_vis_w_f32_ = static_cast<float*>(sub_raw(max_vis_w_elems * 4));
+                d_vis_b_f32_ = static_cast<float*>(sub_raw(max_vis_b_elems * 4));
+                d_vis_in_f32_ = static_cast<float*>(sub_raw(P * patch_dim * 4));
+                d_vis_x_f32_ = static_cast<float*>(sub_raw(P * vis_vh * 4));
+                d_vis_norm_f32_ = static_cast<float*>(sub_raw(std::max(P * vis_vh, P_merged * vis_md) * 4));
+                d_vis_qkv_f32_ = static_cast<float*>(sub_raw(std::max(P * 3 * vis_vh, P_merged * vis_oh) * 4));
+                d_vis_mlp_mid_f32_ = static_cast<float*>(sub_raw(std::max({P * vis_vi, P_merged * vis_md, (P * 3 * vis_vh + 1) / 2}) * 4));
+                d_vis_qkv_bf16_ = reinterpret_cast<__hip_bfloat16*>(d_vis_mlp_mid_f32_);
+                d_vis_attn_out_ = static_cast<__hip_bfloat16*>(sub_raw(P * vis_vh * 2));
+                d_vis_merged_ = static_cast<float*>(sub_raw(P_merged * vis_oh * 4));
+                d_vis_cos_ = static_cast<float*>(sub_raw(P * static_cast<size_t>(cfg_.vision.head_dim / 2) * 4));
+                d_vis_sin_ = static_cast<float*>(sub_raw(P * static_cast<size_t>(cfg_.vision.head_dim / 2) * 4));
+                d_vis_cu_seqlens_ = static_cast<int32_t*>(sub_raw((S + 1) * 4));
+                d_deepstack_feats_.resize(static_cast<size_t>(cfg_.vision.num_deepstack_mergers));
+                for (int32_t m = 0; m < cfg_.vision.num_deepstack_mergers; ++m) d_deepstack_feats_[m] = static_cast<float*>(sub_raw(P_merged * vis_oh * 4));
+            }
+            if (!blas_.init(ledger_.blas_workspace_bytes, ledger_.blas_workspace_bytes ? sub_raw(ledger_.blas_workspace_bytes) : nullptr, err)) {
+                release_stage_a(pool);
+                return false;
+            }
+
+            hipStream_t eff_dma_stream = dma_stream;
+            if (eff_dma_stream == nullptr && (&r9700::app::gpu_backend_dma_stream_0 != nullptr)) {
+                eff_dma_stream = r9700::app::gpu_backend_dma_stream_0();
+            }
+            if (eff_dma_stream == nullptr) eff_dma_stream = stream;
+
+            constexpr size_t kStageSlotBytes = 32ULL << 20;
+            const size_t stage_slot_aligned = align_up_sz(kStageSlotBytes, 256);
+            void* d_stage0 = limits_.tile_int8_weights ? static_cast<void*>(act_base) : nullptr;
+            void* d_stage1 = limits_.tile_int8_weights ? static_cast<void*>(act_base + stage_slot_aligned) : nullptr;
+            const size_t d_stage_cap = limits_.tile_int8_weights ? kStageSlotBytes : 0;
+
+            PipelinedWeightStreamer streamer;
+            if (!streamer.init(kStageSlotBytes, d_stage0, d_stage1, d_stage_cap, eff_dma_stream, stream, 0, err, &kernels::launch_repack_weight_i8_tiled)) {
+                release_stage_a(pool);
+                return false;
+            }
+
+            auto pack_lm_layer = [&](int32_t i, uint8_t* dst_base, std::vector<WeightStreamItem>& items) -> bool {
+                size_t cur = 0;
+                auto b_alloc = [&](size_t nb) -> void* {
+                    cur = align_up_sz(cur, 256);
+                    if (cur + nb > lm_layer_stride) return nullptr;
+                    void* p = dst_base + cur;
+                    cur += align_up_sz(nb, 256);
+                    return p;
+                };
+                auto add_raw = [&](const std::string& k) -> const void* {
+                    const auto& e = st_.at(k);
+                    void* d = b_alloc(e.nbytes());
+                    if (!d) return nullptr;
+                    WeightStreamItem it{}; it.src_host = e.host_ptr; it.dst_dev = d; it.nbytes = e.nbytes();
+                    items.push_back(it);
+                    return d;
+                };
+                const auto lk = lm_layer_keys(i);
+                auto& ly = d_lm_layers_[i];
+                d_lm_layer_bases_[i] = dst_base;
+                auto add_qw = [&](const Qwen3VLQuantLinearKeys& ql, QuantWeightView& qv, void* pre) -> bool {
+                    const auto& we = st_.at(ql.weight);
+                    qv.N = static_cast<int32_t>(we.shape[0]); qv.K = static_cast<int32_t>(we.shape[1]);
+                    qv.convrot_group = static_cast<int16_t>(cfg_.quant.convrot_groupsize);
+                    qv.weight_tiled = limits_.tile_int8_weights;
+                    qv.weight_preswizzled = limits_.tile_int8_weights && ((qv.K & 63) == 0);
+                    qv.qdata = pre ? static_cast<int8_t*>(pre) : static_cast<int8_t*>(b_alloc(calc_tiled_i8_bytes(qv.N, qv.K, qv.weight_tiled)));
+                    if (!qv.qdata) return false;
+                    WeightStreamItem it{};
+                    it.src_host = we.host_ptr; it.dst_dev = const_cast<int8_t*>(qv.qdata); it.nbytes = we.nbytes();
+                    it.repack_i8_btiled = qv.weight_tiled; it.N = qv.N; it.K = qv.K; it.repack_preswizzle = qv.weight_preswizzled;
+                    items.push_back(it);
+                    return true;
+                };
+                if (!add_qw(lk.q_proj, ly.q_proj, nullptr) || !add_qw(lk.k_proj, ly.k_proj, nullptr) ||
+                    !add_qw(lk.v_proj, ly.v_proj, nullptr) || !add_qw(lk.o_proj, ly.o_proj, nullptr)) return false;
+                const auto& g_we = st_.at(lk.gate_proj.weight);
+                const auto& u_we = st_.at(lk.up_proj.weight);
+                if (g_we.shape.size() == 2 && u_we.shape.size() == 2 && g_we.shape == u_we.shape) {
+                    const size_t one_b = calc_tiled_i8_bytes(static_cast<int32_t>(g_we.shape[0]), static_cast<int32_t>(g_we.shape[1]), limits_.tile_int8_weights);
+                    uint8_t* gu_base = static_cast<uint8_t*>(b_alloc(one_b * 2ULL));
+                    if (!gu_base || !add_qw(lk.gate_proj, ly.gate_proj, gu_base) || !add_qw(lk.up_proj, ly.up_proj, gu_base + one_b)) return false;
+                    ly.gate_up_proj = ly.gate_proj;
+                    ly.gate_up_proj.N = ly.gate_proj.N + ly.up_proj.N;
+                } else {
+                    if (!add_qw(lk.gate_proj, ly.gate_proj, nullptr) || !add_qw(lk.up_proj, ly.up_proj, nullptr)) return false;
+                }
+                if (!add_qw(lk.down_proj, ly.down_proj, nullptr)) return false;
+
+                ly.input_layernorm_w = static_cast<const __hip_bfloat16*>(add_raw(lk.input_layernorm_weight));
+                ly.post_attention_layernorm_w = static_cast<const __hip_bfloat16*>(add_raw(lk.post_attention_layernorm_weight));
+                ly.q_norm_w = static_cast<const __hip_bfloat16*>(add_raw(lk.q_norm_weight));
+                ly.k_norm_w = static_cast<const __hip_bfloat16*>(add_raw(lk.k_norm_weight));
+                ly.q_proj.scale = static_cast<const float*>(add_raw(lk.q_proj.weight_scale));
+                ly.k_proj.scale = static_cast<const float*>(add_raw(lk.k_proj.weight_scale));
+                ly.v_proj.scale = static_cast<const float*>(add_raw(lk.v_proj.weight_scale));
+                ly.o_proj.scale = static_cast<const float*>(add_raw(lk.o_proj.weight_scale));
+                const auto& gs_e = st_.at(lk.gate_proj.weight_scale);
+                const auto& us_e = st_.at(lk.up_proj.weight_scale);
+                if (ly.gate_up_proj.qdata != nullptr && gs_e.nbytes() == us_e.nbytes() &&
+                    gs_e.nbytes() == static_cast<size_t>(ly.gate_proj.N) * sizeof(float)) {
+                    uint8_t* gu_sc = static_cast<uint8_t*>(b_alloc(gs_e.nbytes() + us_e.nbytes()));
+                    if (!gu_sc) return false;
+                    items.push_back(WeightStreamItem{gs_e.host_ptr, gu_sc, gs_e.nbytes(), false, 0, 0, false});
+                    items.push_back(WeightStreamItem{us_e.host_ptr, gu_sc + gs_e.nbytes(), us_e.nbytes(), false, 0, 0, false});
+                    ly.gate_proj.scale = reinterpret_cast<const float*>(gu_sc);
+                    ly.up_proj.scale = reinterpret_cast<const float*>(gu_sc + gs_e.nbytes());
+                    ly.gate_up_proj.scale = ly.gate_proj.scale;
+                } else {
+                    ly.gate_proj.scale = static_cast<const float*>(add_raw(lk.gate_proj.weight_scale));
+                    ly.up_proj.scale = static_cast<const float*>(add_raw(lk.up_proj.weight_scale));
+                    ly.gate_up_proj = {};
+                }
+                ly.down_proj.scale = static_cast<const float*>(add_raw(lk.down_proj.weight_scale));
+                return ly.input_layernorm_w && ly.post_attention_layernorm_w && ly.q_norm_w && ly.k_norm_w &&
+                       ly.q_proj.scale && ly.k_proj.scale && ly.v_proj.scale && ly.o_proj.scale &&
+                       ly.gate_proj.scale && ly.up_proj.scale && ly.down_proj.scale;
+            };
+
+            d_lm_layers_.assign(static_cast<size_t>(cfg_.num_hidden_layers), Qwen3VLLayerDeviceViews{});
+            d_lm_layer_bases_.assign(static_cast<size_t>(cfg_.num_hidden_layers), nullptr);
+
+            // 1. Batch-upload non-LM + resident LM layers [0..K-1] sorted by safetensors offset
+            std::vector<WeightStreamItem> res_items = std::move(non_lm_items);
+            for (uint32_t i = 0; i < plan.resident_blocks; ++i) {
+                uint8_t* dst = static_cast<uint8_t*>(lm_streamer_.resident_block_dev_ptr(i));
+                if (!pack_lm_layer(static_cast<int32_t>(i), dst, res_items)) {
+                    streamer.release(); release_stage_a(pool);
+                    if (err) *err = "Stage A resident LM layer pack failed";
+                    return false;
+                }
+            }
+            std::sort(res_items.begin(), res_items.end(),
+                      [](const WeightStreamItem& a, const WeightStreamItem& b) noexcept {
+                          return reinterpret_cast<uintptr_t>(a.src_host) < reinterpret_cast<uintptr_t>(b.src_host);
+                      });
+            for (const auto& it : res_items) {
+                if (!streamer.enqueue(it, err)) { streamer.release(); release_stage_a(pool); return false; }
+            }
+            if (!streamer.flush(err)) { streamer.release(); release_stage_a(pool); return false; }
+
+            // 2. GPU-repack each overflow LM layer [K..N-1] via slot 0 and copy D2H into pinned host ring
+            uint8_t* slot0 = static_cast<uint8_t*>(lm_streamer_.slot_dev_ptr(0));
+            for (uint32_t i = plan.resident_blocks; i < plan.total_blocks; ++i) {
+                std::vector<WeightStreamItem> ov_items;
+                if (!pack_lm_layer(static_cast<int32_t>(i), slot0, ov_items)) {
+                    streamer.release(); release_stage_a(pool);
+                    if (err) *err = "Stage A overflow LM layer pack failed";
+                    return false;
+                }
+                std::sort(ov_items.begin(), ov_items.end(),
+                          [](const WeightStreamItem& a, const WeightStreamItem& b) noexcept {
+                              return reinterpret_cast<uintptr_t>(a.src_host) < reinterpret_cast<uintptr_t>(b.src_host);
+                          });
+                for (const auto& it : ov_items) {
+                    if (!streamer.enqueue(it, err)) { streamer.release(); release_stage_a(pool); return false; }
+                }
+                if (!streamer.flush(err) ||
+                    !hip_ok(hipStreamSynchronize(stream), "qwen3vl_ov_sync", err) ||
+                    !hip_ok(hipMemcpy(lm_streamer_.overflow_block_host_ptr(i), slot0, lm_layer_stride, hipMemcpyDeviceToHost),
+                            "qwen3vl_ov_d2h", err)) {
+                    streamer.release(); release_stage_a(pool);
+                    return false;
+                }
+            }
+            streamer.release();
+            return (stage_loaded_ = true);
+        }
+    }
+#endif
+
     if (!pool.allocate_stage(ledger_.total_requested_bytes, err)) return false;
     auto sub_raw = [&](size_t nb) -> void* { return pool.sub_alloc(align_up_sz(nb, 256), 256); };
 
@@ -686,7 +988,11 @@ bool Qwen3VLEncoder::encode(
         span_keys.push_back(compute_span_asset_key(sp));
     }
 
-    const bool allow_prefix_kv = prefix_kv_cache_enabled_ && !ab_bf16_gemm && !ab_tensorwise && !ab_f32_lm_attn && !ab_bf16_res;
+    const bool allow_prefix_kv = prefix_kv_cache_enabled_ && !ab_bf16_gemm && !ab_tensorwise && !ab_f32_lm_attn && !ab_bf16_res
+#if defined(XUAN_ARCH_GFX1100)
+        && !lm_streamer_.initialized()
+#endif
+        ;
     const PrefixMatchResult prefix_match = allow_prefix_kv
         ? prefix_kv_cache_.match_prefix(prompt, span_keys, cfg_.num_hidden_layers, cfg_.kv_dim, cfg_.hidden_size)
         : PrefixMatchResult{};
@@ -838,7 +1144,36 @@ bool Qwen3VLEncoder::encode(
         run_qw_gemm(w, y_out, cur_preswiz);
         prof_end();
     };
+#if defined(XUAN_ARCH_GFX1100)
+    const bool use_lm_streamer = lm_streamer_.initialized() && lm_streamer_.plan().streamed_blocks > 0;
+    auto rebind_lm_layer = [](Qwen3VLLayerDeviceViews& ly_ref, uint8_t*& cur_base, void* new_base) {
+        uint8_t* dst = static_cast<uint8_t*>(new_base);
+        if (cur_base == nullptr || dst == nullptr || dst == cur_base) return;
+        const ptrdiff_t delta = dst - cur_base;
+        auto sh = [delta](const auto*& p) {
+            if (p != nullptr) {
+                p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(
+                    reinterpret_cast<const uint8_t*>(p) + delta);
+            }
+        };
+        auto sh_qw = [&](QuantWeightView& qw) { sh(qw.qdata); sh(qw.scale); sh(qw.bias); };
+        sh(ly_ref.input_layernorm_w); sh(ly_ref.post_attention_layernorm_w);
+        sh(ly_ref.q_norm_w); sh(ly_ref.k_norm_w);
+        sh_qw(ly_ref.q_proj); sh_qw(ly_ref.k_proj); sh_qw(ly_ref.v_proj); sh_qw(ly_ref.o_proj);
+        sh_qw(ly_ref.gate_proj); sh_qw(ly_ref.up_proj); sh_qw(ly_ref.gate_up_proj); sh_qw(ly_ref.down_proj);
+        cur_base = dst;
+    };
+    if (use_lm_streamer) {
+        lm_streamer_.begin_pass(stream);
+    }
+#endif
     for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+#if defined(XUAN_ARCH_GFX1100)
+        if (use_lm_streamer) {
+            void* blk_base = lm_streamer_.acquire_block(static_cast<uint32_t>(l), stream);
+            rebind_lm_layer(d_lm_layers_[l], d_lm_layer_bases_[l], blk_base);
+        }
+#endif
         const auto& ly = d_lm_layers_[l];
         const bool qkv_preswiz = a_preswizzle && ly.q_proj.weight_preswizzled;
         if (ab_bf16_gemm || ab_tensorwise) {
@@ -959,7 +1294,17 @@ bool Qwen3VLEncoder::encode(
             round_hidden_bf16();
         }
         prof_end();
+#if defined(XUAN_ARCH_GFX1100)
+        if (use_lm_streamer) {
+            lm_streamer_.release_block(static_cast<uint32_t>(l), stream);
+        }
+#endif
     }
+#if defined(XUAN_ARCH_GFX1100)
+    if (use_lm_streamer) {
+        lm_streamer_.end_pass(stream);
+    }
+#endif
     prof_begin(kProfOther);
     const size_t prefix_elems = static_cast<size_t>(prefix_len) * static_cast<size_t>(cfg_.hidden_size);
     const size_t suffix_elems = static_cast<size_t>(q_len) * static_cast<size_t>(cfg_.hidden_size);

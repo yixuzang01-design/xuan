@@ -33,7 +33,11 @@ __device__ __forceinline__ float bf16_round_f32(float x) {
 
 __device__ __forceinline__ int32_t preswizzle_k_sub_u2(int32_t r, int32_t sub) {
     if constexpr (attn_detail::kAttnKvPreswizzled) {
+#if defined(__gfx1100__)
+        return ((((sub >> 1) ^ (r & 7)) << 1) | (sub & 1));
+#else
         return ((((sub >> 1) ^ (r & 7)) << 1) | ((sub & 1) ^ ((r >> 3) & 1)));
+#endif
     }
     return sub;
 }

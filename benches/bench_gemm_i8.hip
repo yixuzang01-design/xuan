@@ -127,8 +127,13 @@ void cpu_pack_tiled_a(
     for (int32_t m = 0; m < M; ++m) {
         const int32_t mb = m / 128;
         const int32_t mi = m % 128;
+#if defined(XUAN_ARCH_GFX1100)
+        const int32_t x16 = (mi >> 1) & 3;
+        const bool swap8 = false;
+#else
         const int32_t x16 = (mi >> 2) & 3;
         const bool swap8 = ((mi >> 1) & 1) != 0;
+#endif
         for (int32_t kb = 0; kb < num_k_tiles; ++kb) {
             const int8_t* row_src = src + static_cast<size_t>(m) * K + kb * 64;
             int8_t* row_dst =

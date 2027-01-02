@@ -111,12 +111,12 @@ __host__ __device__ __forceinline__ size_t align256(size_t x) {
 // On RDNA3 (gfx1100) without hardware FP8, packs 4 signed int8 bytes (Smooth-V 1B INT8 path).
 __device__ __forceinline__ int pack_4xf32_to_fp8_e4m3(float a, float b, float c, float d) {
 #if defined(__gfx1100__)
-    auto q8 = [](float x) __attribute__((always_inline)) -> uint32_t {
+    auto i8 = [](float x) __attribute__((always_inline)) -> uint32_t {
         int q = static_cast<int>(__builtin_rintf(x));
         q = q < -127 ? -127 : (q > 127 ? 127 : q);
         return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q)));
     };
-    return static_cast<int>(q8(a) | (q8(b) << 8) | (q8(c) << 16) | (q8(d) << 24));
+    return static_cast<int>(i8(a) | (i8(b) << 8) | (i8(c) << 16) | (i8(d) << 24));
 #else
     a = fminf(fmaxf(a, -kFp8Max), kFp8Max);
     b = fminf(fmaxf(b, -kFp8Max), kFp8Max);
@@ -202,12 +202,20 @@ static constexpr bool kAttnKvPreswizzled = true;
 
 __device__ __forceinline__ uint4 preswizzle_k_u4(int32_t row, int32_t c16, uint4 v, int32_t& out_pc) {
     out_pc = c16 ^ (row & 7);
+#if defined(__gfx1100__)
+    return v;
+#else
     return ((row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
+#endif
 }
 
 __device__ __forceinline__ uint4 preswizzle_vt_u4(int32_t d_row, int32_t c16, uint4 v, int32_t& out_pc) {
     out_pc = c16 ^ ((d_row >> 1) & 3);
+#if defined(__gfx1100__)
+    return v;
+#else
     return ((d_row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
+#endif
 }
 
 // Pure linear LDS stores (inputs already preswizzled in global k_i8 / v_t_fp8)
@@ -240,15 +248,14 @@ __device__ __forceinline__ uint32_t swap_half_wave32_u32(uint32_t u) {
     return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
 }
 
-__device__ __forceinline__ uint4 lds_load_b128_unswiz_gfx11(
-    const uint8_t* lds_base, uint32_t byte_off, bool swap64) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(lds_base + byte_off);
-    return swap64 ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+__device__ __forceinline__ uint4 lds_load_b128_gfx11(
+    const uint8_t* lds_base, uint32_t byte_off) {
+    return *reinterpret_cast<const uint4*>(lds_base + byte_off);
 }
 
 __device__ __forceinline__ r9700::arch::i32x4 load_k_lds_off_gfx11(
-    const uint8_t* k_stage_ptr, uint32_t byte_off, bool swap64) {
-    const uint4 u = lds_load_b128_unswiz_gfx11(k_stage_ptr, byte_off, swap64);
+    const uint8_t* k_stage_ptr, uint32_t byte_off, bool /*swap64*/ = false) {
+    const uint4 u = lds_load_b128_gfx11(k_stage_ptr, byte_off);
     r9700::arch::i32x4 out;
     __builtin_memcpy(&out, &u, sizeof(out));
     return out;
@@ -258,16 +265,15 @@ __device__ __forceinline__ r9700::arch::i32x4 load_k_lds_gfx11(
     const uint4 (&smem_k)[64][8], int32_t ks, int32_t idx16, int32_t ds) {
     const int32_t row = ks * 16 + idx16;
     const int32_t pc  = ds ^ (idx16 & 7);
-    const uint4 raw   = smem_k[row][pc];
-    const uint4 u     = ((idx16 & 8) != 0) ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    const uint4 u     = smem_k[row][pc];
     r9700::arch::i32x4 out;
     __builtin_memcpy(&out, &u, sizeof(out));
     return out;
 }
 
 __device__ __forceinline__ r9700::arch::f16x16 load_vt_lds_off_gfx11(
-    const uint8_t* vt_stage_ptr, uint32_t byte_off, bool swap64) {
-    const uint4 u = lds_load_b128_unswiz_gfx11(vt_stage_ptr, byte_off, swap64);
+    const uint8_t* vt_stage_ptr, uint32_t byte_off, bool /*swap64*/ = false) {
+    const uint4 u = lds_load_b128_gfx11(vt_stage_ptr, byte_off);
     return r9700::arch::unpack_i8x16_to_f16x16(u.x, u.y, u.z, u.w);
 }
 
@@ -275,9 +281,94 @@ __device__ __forceinline__ r9700::arch::f16x16 load_vt_lds_gfx11(
     const uint4 (&smem_vt)[128][4], int32_t dt, int32_t idx16, int32_t ks) {
     const int32_t d_row = dt * 16 + idx16;
     const int32_t pc    = ks ^ ((idx16 >> 1) & 3);
-    const uint4 raw     = smem_vt[d_row][pc];
-    const uint4 u       = ((idx16 & 8) != 0) ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    const uint4 u       = smem_vt[d_row][pc];
     return r9700::arch::unpack_i8x16_to_f16x16(u.x, u.y, u.z, u.w);
+}
+
+__device__ __forceinline__ r9700::arch::i32x4 load_vt_i8_lds_off_gfx11(
+    const uint8_t* vt_stage_ptr, uint32_t byte_off) {
+    const uint4 u = lds_load_b128_gfx11(vt_stage_ptr, byte_off);
+    r9700::arch::i32x4 out;
+    __builtin_memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+__device__ __forceinline__ r9700::arch::i32x4 load_vt_i8_lds_gfx11(
+    const uint4 (&smem_vt)[128][4], int32_t dt, int32_t idx16, int32_t ks) {
+    const int32_t d_row = dt * 16 + idx16;
+    const int32_t pc    = ks ^ ((idx16 >> 1) & 3);
+    const uint4 u       = smem_vt[d_row][pc];
+    r9700::arch::i32x4 out;
+    __builtin_memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+// Cooperative int8 -> FP16 unpack directly into bank-conflict-free smem_vt_f16[128][8] (16 KiB).
+// Each thread unpacks 16 int8 elements once per CTA instead of every wave unpacking 8x redundantly.
+__device__ __forceinline__ void store_vt_f16_lds_gfx11(
+    uint4 (&smem_vt_f16)[128][8], int32_t d_row, int32_t pc_in, uint4 v_i8) {
+    const int32_t ks = pc_in ^ ((d_row >> 1) & 3);
+    const r9700::arch::f16x16 f16 = r9700::arch::unpack_i8x16_to_f16x16(v_i8.x, v_i8.y, v_i8.z, v_i8.w);
+    uint4 lo, hi;
+    __builtin_memcpy(&lo, reinterpret_cast<const uint8_t*>(&f16) + 0, 16);
+    __builtin_memcpy(&hi, reinterpret_cast<const uint8_t*>(&f16) + 16, 16);
+    const int32_t sw = d_row & 7;
+    smem_vt_f16[d_row][(ks * 2 + 0) ^ sw] = lo;
+    smem_vt_f16[d_row][(ks * 2 + 1) ^ sw] = hi;
+}
+
+__device__ __forceinline__ r9700::arch::f16x16 load_vt_f16_lds_off_gfx11(
+    const uint8_t* vt_f16_base, uint32_t off_lo, uint32_t off_hi) {
+    const uint4 lo = lds_load_b128_gfx11(vt_f16_base, off_lo);
+    const uint4 hi = lds_load_b128_gfx11(vt_f16_base, off_hi);
+    r9700::arch::f16x16 out;
+    __builtin_memcpy(reinterpret_cast<uint8_t*>(&out) + 0, &lo, 16);
+    __builtin_memcpy(reinterpret_cast<uint8_t*>(&out) + 16, &hi, 16);
+    return out;
+}
+
+__device__ __forceinline__ r9700::arch::f16x16 load_vt_f16_lds_gfx11(
+    const uint4 (&smem_vt_f16)[128][8], int32_t dt, int32_t idx16, int32_t ks) {
+    const int32_t d_row = dt * 16 + idx16;
+    const int32_t sw    = idx16 & 7;
+    const uint4 lo      = smem_vt_f16[d_row][(ks * 2 + 0) ^ sw];
+    const uint4 hi      = smem_vt_f16[d_row][(ks * 2 + 1) ^ sw];
+    r9700::arch::f16x16 out;
+    __builtin_memcpy(reinterpret_cast<uint8_t*>(&out) + 0, &lo, 16);
+    __builtin_memcpy(reinterpret_cast<uint8_t*>(&out) + 16, &hi, 16);
+    return out;
+}
+
+__device__ __forceinline__ uint32_t pack_4xf32_to_u8_u32_gfx11(float a, float b, float c, float d) {
+    uint32_t u = __builtin_amdgcn_cvt_pk_u8_f32(a + 0.5f, 0, 0u);
+    u = __builtin_amdgcn_cvt_pk_u8_f32(b + 0.5f, 1, u);
+    u = __builtin_amdgcn_cvt_pk_u8_f32(c + 0.5f, 2, u);
+    u = __builtin_amdgcn_cvt_pk_u8_f32(d + 0.5f, 3, u);
+    return u;
+}
+
+// Pack Wave32 RDNA3 interleaved probabilities in [0, 255] (half=0: even k; half=1: odd k)
+// into sequential k=0..15 uint8x16 (i32x4) replicated on both halves for wmma_i32_16x16x16_i8_u8.
+__device__ __forceinline__ r9700::arch::i32x4 pack_prob8_to_u8x16_gfx11(
+    float p0, float p1, float p2, float p3,
+    float p4, float p5, float p6, float p7,
+    int32_t half) {
+    const uint32_t u0 = pack_4xf32_to_u8_u32_gfx11(p0, p1, p2, p3);
+    const uint32_t u1 = pack_4xf32_to_u8_u32_gfx11(p4, p5, p6, p7);
+    const uint32_t o0 = swap_half_wave32_u32(u0);
+    const uint32_t o1 = swap_half_wave32_u32(u1);
+    const uint32_t e0 = (half == 0) ? u0 : o0;
+    const uint32_t d0 = (half == 0) ? o0 : u0;
+    const uint32_t e1 = (half == 0) ? u1 : o1;
+    const uint32_t d1 = (half == 0) ? o1 : u1;
+    uint32_t words[4];
+    words[0] = r9700::arch::v_perm_b32(d0, e0, 0x05010400u);
+    words[1] = r9700::arch::v_perm_b32(d0, e0, 0x07030602u);
+    words[2] = r9700::arch::v_perm_b32(d1, e1, 0x05010400u);
+    words[3] = r9700::arch::v_perm_b32(d1, e1, 0x07030602u);
+    r9700::arch::i32x4 out;
+    __builtin_memcpy(&out, words, sizeof(out));
+    return out;
 }
 
 __device__ __forceinline__ uint32_t pack_2xf32_to_f16_u32_gfx11(float a, float b) {

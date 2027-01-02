@@ -459,6 +459,109 @@ bool BlockStreamer::init(const HybridBlockPlan& plan,
     return true;
 }
 
+bool BlockStreamer::init_unpopulated(const HybridBlockPlan& plan,
+                                     std::string* err_out) {
+    release();
+
+    if (!plan.valid || plan.total_blocks == 0 || plan.block_stride_bytes == 0 ||
+        (plan.block_stride_bytes % kBlockAlignBytes) != 0 ||
+        plan.resident_blocks + plan.streamed_blocks != plan.total_blocks ||
+        (plan.streamed_blocks > 0 && plan.ring_slots < 2)) {
+        if (err_out) {
+            *err_out = "cannot initialize unpopulated BlockStreamer with invalid HybridBlockPlan: " + plan.note;
+        }
+        return false;
+    }
+
+    plan_ = plan;
+    // Unpopulated GPU-repacked streaming uses PinnedContiguousRing directly.
+    plan_.backing_mode = StreamBackingMode::PinnedContiguousRing;
+    packets_.assign(plan_.total_blocks, BlockPacket{});
+    for (uint32_t i = 0; i < plan_.total_blocks; ++i) {
+        packets_[i].block_id = i;
+        packets_[i].byte_size = plan_.block_stride_bytes;
+    }
+    dry_run_ = false;
+    pass_primed_ = false;
+    next_slot_ = 0;
+    dma_copies_ = 0;
+    wrap_prefetches_ = 0;
+    resident_hits_ = 0;
+
+    const size_t stride = plan_.block_stride_bytes;
+
+    if (plan_.resident_blocks > 0) {
+        const size_t res_bytes = static_cast<size_t>(plan_.resident_blocks) * stride;
+        if (!hip_check(hipMalloc(&d_resident_, res_bytes), "hipMalloc(d_resident_)", err_out)) {
+            release();
+            return false;
+        }
+    }
+
+    if (plan_.streamed_blocks > 0) {
+        d_slots_.assign(plan_.ring_slots, nullptr);
+        slot_loaded_block_.assign(plan_.ring_slots, -1);
+        slot_free_recorded_.assign(plan_.ring_slots, false);
+
+        for (uint32_t s = 0; s < plan_.ring_slots; ++s) {
+            if (!hip_check(hipMalloc(&d_slots_[s], stride), "hipMalloc(d_slots_)", err_out)) {
+                release();
+                return false;
+            }
+        }
+
+        const size_t overflow_bytes = static_cast<size_t>(plan_.streamed_blocks) * stride;
+        if (!hip_check(hipHostMalloc(&h_pinned_overflow_, overflow_bytes, hipHostMallocDefault),
+                       "hipHostMalloc(h_pinned_overflow_)", err_out)) {
+            release();
+            return false;
+        }
+
+        if (!hip_check(hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking),
+                       "hipStreamCreateWithFlags(dma_stream_)", err_out)) {
+            release();
+            return false;
+        }
+        slot_ready_ev_.assign(plan_.ring_slots, nullptr);
+        slot_free_ev_.assign(plan_.ring_slots, nullptr);
+        for (uint32_t s = 0; s < plan_.ring_slots; ++s) {
+            if (!hip_check(hipEventCreateWithFlags(&slot_ready_ev_[s], hipEventDisableTiming),
+                           "hipEventCreateWithFlags(slot_ready_ev_)", err_out) ||
+                !hip_check(hipEventCreateWithFlags(&slot_free_ev_[s], hipEventDisableTiming),
+                           "hipEventCreateWithFlags(slot_free_ev_)", err_out)) {
+                release();
+                return false;
+            }
+        }
+    }
+
+    initialized_ = true;
+    return true;
+}
+
+void* BlockStreamer::resident_block_dev_ptr(uint32_t block_idx) const noexcept {
+    if (!initialized_ || d_resident_ == nullptr || block_idx >= plan_.resident_blocks) {
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(d_resident_) + static_cast<size_t>(block_idx) * plan_.block_stride_bytes;
+}
+
+void* BlockStreamer::slot_dev_ptr(uint32_t slot) const noexcept {
+    if (!initialized_ || slot >= d_slots_.size()) {
+        return nullptr;
+    }
+    return d_slots_[slot];
+}
+
+void* BlockStreamer::overflow_block_host_ptr(uint32_t block_idx) const noexcept {
+    if (!initialized_ || h_pinned_overflow_ == nullptr ||
+        block_idx < plan_.resident_blocks || block_idx >= plan_.total_blocks) {
+        return nullptr;
+    }
+    const uint32_t j = block_idx - plan_.resident_blocks;
+    return static_cast<uint8_t*>(h_pinned_overflow_) + static_cast<size_t>(j) * plan_.block_stride_bytes;
+}
+
 void BlockStreamer::enqueue_prefetch(uint32_t block_idx, uint32_t slot, bool is_wrap) {
     if (block_idx < plan_.resident_blocks || block_idx >= plan_.total_blocks ||
         slot >= d_slots_.size()) {

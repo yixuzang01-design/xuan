@@ -286,7 +286,11 @@ __device__ __forceinline__ void store_q_u64(
         const int32_t m_in  = row & 127;
         const int32_t k_blk = col >> 6;
         const int32_t logical_k8 = (col & 63) >> 3;
+#if defined(__gfx1100__)
+        const int32_t phys_k8 = preswizzle_a ? (logical_k8 ^ (m_in & 6)) : logical_k8;
+#else
         const int32_t phys_k8 = preswizzle_a ? (logical_k8 ^ ((m_in >> 1) & 7)) : logical_k8;
+#endif
         const int32_t num_k_tiles = K >> 6;
         const int64_t tile_base = (static_cast<int64_t>(m_blk) * num_k_tiles + k_blk) << 13;
         *reinterpret_cast<uint64_t*>(out_q_i8 + tile_base + (m_in << 6) + (phys_k8 << 3)) = packed;
@@ -479,7 +483,11 @@ void fused_convrot_quant_tiled_multirow_kernel(
     for (int r = 0; r < ROWS_PER_CTA; ++r) {
         const int32_t row     = row_base + r;
         const int32_t m_in    = m_in_base + r;
+#if defined(__gfx1100__)
+        const int32_t swiz    = preswizzle_a ? (m_in & 6) : 0;
+#else
         const int32_t swiz    = preswizzle_a ? ((m_in >> 1) & 7) : 0;
+#endif
         const int32_t phys_k8 = logical_k8 ^ swiz;
 
         if (row >= S) {
@@ -820,6 +828,18 @@ void fused_convrot_quant_tiled_multirow_kernel(
                         const int32_t col = it * 2048 + wave_id * 256 + lane * 8;
                         if (col < K) {
                             const int32_t k_local = d * 32 + lane_k_off;
+#if defined(__gfx1100__)
+                            const int32_t sw0 = preswizzle_a ? ((m_in_base + 0) & 6) : 0;
+                            const int32_t sw1 = preswizzle_a ? ((m_in_base + 1) & 6) : 0;
+                            sh.tile[k_local][0 ^ (k_local & 1)][logical_k8 ^ sw0] = q_buf0[bi];
+                            sh.tile[k_local][1 ^ (k_local & 1)][logical_k8 ^ sw1] = q_buf1[bi];
+                            if constexpr (ROWS_PER_CTA == 4) {
+                                const int32_t sw2 = preswizzle_a ? ((m_in_base + 2) & 6) : 0;
+                                const int32_t sw3 = preswizzle_a ? ((m_in_base + 3) & 6) : 0;
+                                sh.tile[k_local][2 ^ (k_local & 1)][logical_k8 ^ sw2] = q_buf2[bi];
+                                sh.tile[k_local][3 ^ (k_local & 1)][logical_k8 ^ sw3] = q_buf3[bi];
+                            }
+#else
                             const int32_t sw0 = preswizzle_a ? (((m_in_base + 0) >> 1) & 7) : 0;
                             const int32_t sw1 = preswizzle_a ? (((m_in_base + 1) >> 1) & 7) : 0;
                             sh.tile[k_local][0 ^ (k_local & 1)][logical_k8 ^ sw0] = q_buf0[bi];
@@ -830,6 +850,7 @@ void fused_convrot_quant_tiled_multirow_kernel(
                                 sh.tile[k_local][2 ^ (k_local & 1)][logical_k8 ^ sw2] = q_buf2[bi];
                                 sh.tile[k_local][3 ^ (k_local & 1)][logical_k8 ^ sw3] = q_buf3[bi];
                             }
+#endif
                         }
                     }
                 }

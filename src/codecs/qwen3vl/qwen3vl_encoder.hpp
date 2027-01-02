@@ -5,6 +5,7 @@
 #include "codecs/qwen3vl/qwen3vl_weight_map.hpp"
 #include "codecs/qwen3vl/qwen_bpe_tokenizer.hpp"
 #include "r9700/bf16_gemm.hpp"
+#include "r9700/block_streamer.hpp"
 #include "r9700/kernels.hpp"
 #include "r9700/safetensors.hpp"
 #include "r9700/types.hpp"
@@ -740,6 +741,10 @@ private:
 
 #ifndef R9700_QWEN3VL_CPU_ONLY
     kernels::BlasLtContext blas_;
+#if defined(XUAN_ARCH_GFX1100)
+    r9700::BlockStreamer lm_streamer_;
+    std::vector<uint8_t*> d_lm_layer_bases_;
+#endif
 #endif
 };
 

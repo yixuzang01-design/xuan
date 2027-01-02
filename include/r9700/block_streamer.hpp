@@ -78,6 +78,16 @@ public:
               bool cpu_dry_run = false,
               std::string* err_out = nullptr);
 
+    // Allocate resident VRAM, streaming ring slots, and pinned host overflow backing
+    // without copying raw packets yet so callers can GPU-repack/preswizzle each block
+    // directly into resident_block_dev_ptr(i) or slot_dev_ptr(0) -> overflow_block_host_ptr(i).
+    bool init_unpopulated(const HybridBlockPlan& plan,
+                          std::string* err_out = nullptr);
+
+    void* resident_block_dev_ptr(uint32_t block_idx) const noexcept;
+    void* slot_dev_ptr(uint32_t slot) const noexcept;
+    void* overflow_block_host_ptr(uint32_t block_idx) const noexcept;
+
     // Begin a full forward pass over blocks [0, total_blocks - 1].
     // Pre-enqueues block K into slot 0 on the first pass; subsequent passes rely on
     // cross-pass wrap-around already prefetched at the end of the previous pass.

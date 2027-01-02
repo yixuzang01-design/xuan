@@ -2,6 +2,7 @@
 
 #include "r9700/arena.hpp"
 #include "r9700/bf16_gemm.hpp"
+#include "r9700/block_streamer.hpp"
 #include "r9700/kernels.hpp"
 #include "r9700/pinned_copy.hpp"
 #include "r9700/safetensors.hpp"
@@ -254,7 +255,13 @@ public:
     bool session_ready() const noexcept { return session_ready_; }
     const std::string& loaded_model_path() const noexcept { return loaded_model_path_; }
     const std::vector<H3LoraSpec>& applied_loras() const noexcept { return applied_loras_; }
-    size_t weight_arena_bytes() const noexcept { return weight_arena_.capacity(); }
+    size_t weight_arena_bytes() const noexcept {
+#if defined(XUAN_ARCH_GFX1100)
+        return weight_arena_.capacity() + (block_streamer_.initialized() ? block_streamer_.plan().total_vram_bytes : 0ULL);
+#else
+        return weight_arena_.capacity();
+#endif
+    }
 
     hipStream_t compute_stream() const noexcept { return stream_; }
     const kernels::BlasLtContext& blas_context() const noexcept { return blas_; }
@@ -415,6 +422,9 @@ private:
     kernels::BlasLtContext blas_;
 
     StaticArena weight_arena_;
+#if defined(XUAN_ARCH_GFX1100)
+    BlockStreamer block_streamer_;
+#endif
     StaticArena lora_bypass_arena_;
     StaticArena adaln_arena_;
     StaticArena act_arena_;
