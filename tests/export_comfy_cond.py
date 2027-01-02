@@ -509,6 +509,17 @@ def run_dry_run(args: argparse.Namespace) -> None:
         tensors[f"cond_video_{idx}"] = cv
 
     metadata = {
+        "format_version": "h3_cond_v1",
+        "bundle_kind": "h3_cond_v1",
+        "mode": "ref2va",
+        "width": str(args.width),
+        "height": str(args.height),
+        "frames": str(frame_count),
+        "cfg": "1.0",
+        "text_tokens": str(text_embeds.shape[-2]),
+        "text_dim": str(text_embeds.shape[-1]),
+        "neg_text_tokens": "0",
+        "neg_text_dim": "0",
         "seed": str(args.seed),
         "steps": str(steps),
         "denoise": f"{denoise:.4f}",
@@ -580,17 +591,30 @@ def export_real_cond(args: argparse.Namespace) -> None:
             tw, th = compute_match_ref_size(iw, ih, args.width, args.height)
             samples = img[..., :3].movedim(-1, 1)
             resized = comfy.utils.common_upscale(samples, tw, th, "lanczos", "disabled").movedim(1, -1).contiguous()
-            resized_refs.append(resized)
+            resized_refs.append(resized.to(device="cpu"))
 
         # Step 1: Qwen3-VL text+vision encoding -> offload immediately
         print(f"[1/3] Encoding prompt + {len(resized_refs)} refs with Qwen3-VL: {args.qwen_model}", flush=True)
         clip = comfy.sd.load_clip(
             ckpt_paths=[str(args.qwen_model)],
             clip_type=comfy.sd.CLIPType.MINIMAX,
+            model_options={"load_device": torch.device("cpu") if getattr(args, "cpu_encode", False) else torch.device("cuda"), "offload_device": torch.device("cpu")},
         )
-        ref_items = [{"type": "image", "data": r} for r in resized_refs]
+        ref_items = [{"type": "image", "data": (r.to(device="cuda") if (not getattr(args, "cpu_encode", False) and torch.cuda.is_available()) else r)} for r in resized_refs]
         tokens = clip.tokenize(prompt_text, minimax_ref_items=ref_items)
-        cond = clip.encode_from_tokens_scheduled(tokens)
+        try:
+            cond = clip.encode_from_tokens_scheduled(tokens)
+        except torch.cuda.OutOfMemoryError:
+            import comfy.model_management as _mm
+            if hasattr(_mm, "VRAMState"):
+                _mm.vram_state = _mm.VRAMState.LOW_VRAM
+            _free_gpu_memory(comfy_mm)
+            # Force CPU execution for the retry: dequantize 500 MiB chunks on CPU.
+            clip.patcher.load_device = torch.device("cpu")
+            clip.cond_stage_model.set_clip_options({"execution_device": torch.device("cpu")})
+            cond = clip.encode_from_tokens_scheduled(tokens)
+        _free_gpu_memory(comfy_mm)
+        gc.collect()
         raw_te = cond[0][0]
         if raw_te.ndim == 3 and raw_te.shape[0] == 1:
             raw_te = raw_te[0]
@@ -710,6 +734,17 @@ def export_real_cond(args: argparse.Namespace) -> None:
         tensors[f"cond_video_{idx}"] = cv
 
     metadata = {
+        "format_version": "h3_cond_v1",
+        "bundle_kind": "h3_cond_v1",
+        "mode": "ref2va",
+        "width": str(args.width),
+        "height": str(args.height),
+        "frames": str(frame_count),
+        "cfg": "1.0",
+        "text_tokens": str(text_embeds.shape[-2]),
+        "text_dim": str(text_embeds.shape[-1]),
+        "neg_text_tokens": "0",
+        "neg_text_dim": "0",
         "seed": str(args.seed),
         "steps": str(args.steps),
         "denoise": f"{args.denoise:.4f}",
@@ -725,8 +760,13 @@ def export_real_cond(args: argparse.Namespace) -> None:
         "stage": args.stage,
     }
 
+    if getattr(args, "artifact", False):
+        tensors["text_embed_bf16"] = tensors.pop("text_embeds")
+        md_out = dict(metadata)
+    else:
+        md_out = metadata
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    save_file(tensors, str(args.out), metadata=metadata)
+    save_file(tensors, str(args.out), metadata=md_out)
     validate_cond_safetensors(args.out, expected_stage=args.stage)
     print(
         f"[OK] Exported {args.stage} cond_in to {args.out} "
@@ -770,6 +810,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--video-vae", type=Path, default=Path(DEFAULT_VIDEO_VAE))
     parser.add_argument("--upscaler-model", type=Path, default=Path(DEFAULT_UPSCALER_MODEL))
     parser.add_argument("--device", type=str, default="cuda:0")
+    parser.add_argument("--artifact", action="store_true", help="Emit the xuan --from-cond artifact layout (text_embed_bf16 key; metadata aligned with H3CondIO::load_cond_artifact)")
+    parser.add_argument("--cpu-encode", action="store_true", help="Load/encode Qwen3-VL on CPU (needed on 24 GiB cards; the 27 GB encoder does not fit in VRAM)")
     parser.add_argument("--dry-run", action="store_true", help="CPU-only validation & synthetic schema export")
 
     args = parser.parse_args()

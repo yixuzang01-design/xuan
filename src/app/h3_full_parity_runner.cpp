@@ -3533,12 +3533,20 @@ int execute_full_h3_parity_render(
     video_vae::VideoVaeMultiFrameEncoderCpu v_enc_cpu;
     audio_vae::AudioVaeEncoderCpu a_enc_cpu;
 
-    if (use_gpu_enc && (need_venc || need_aenc)) {
-        if (need_venc && !v_enc_gpu.load(paths.video_vae_enc_path, err)) return 1;
-        if (need_aenc && !a_enc_gpu.load(paths.audio_vae_path, err)) return 1;
+    // gfx1100/24GiB: --from-cond may still trigger lazy reference-image encodes inside the
+    // Stage-A hook; load encoders eagerly whenever any reference media exists, not only when
+    // the top-level need flags are set (RDNA3 VRAM is tight, keep CPU encoders by default).
+    const bool any_ref_media = !plan.request.ref_images.empty() || !plan.request.ref_videos.empty() ||
+                               !plan.request.first_frame_path.empty() || !plan.request.last_frame_path.empty() ||
+                               !plan.request.guides.empty();
+    const bool need_venc_eff = need_venc || (from_cond && any_ref_media);
+    const bool need_aenc_eff = need_aenc || (from_cond && !plan.request.ref_audios.empty());
+    if (use_gpu_enc && (need_venc_eff || need_aenc_eff)) {
+        if (need_venc_eff && !v_enc_gpu.load(paths.video_vae_enc_path, err)) return 1;
+        if (need_aenc_eff && !a_enc_gpu.load(paths.audio_vae_path, err)) return 1;
     } else {
-        if (need_venc && !v_enc_cpu.load(paths.video_vae_enc_path, err)) return 1;
-        if (need_aenc && !a_enc_cpu.load(paths.audio_vae_path, err)) return 1;
+        if (need_venc_eff && !v_enc_cpu.load(paths.video_vae_enc_path, err)) return 1;
+        if (need_aenc_eff && !a_enc_cpu.load(paths.audio_vae_path, err)) return 1;
     }
 
     auto run_video_encode = [&](const float* ncthw, int32_t nf, int32_t h, int32_t w,
