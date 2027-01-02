@@ -1,6 +1,6 @@
 # xuan @ RX 7900 XTX (gfx1100 / 24 GiB) 真卡实测报告
 
-> 测试时间：2026-01-02 ｜ 分支 `7900xtx` @ `fa459c6` ｜ 测试人：iaiaiai2026
+> 测试时间：2026-01-02 ｜ 分支 `7900xtx` @ `fa459c6` ｜ 测试人：iaiaiai2026 ｜ PR：https://github.com/yixuzang01-design/xuan/pull/1
 > 硬件：AMD Radeon RX 7900 XTX 24 GiB（gfx1100 / Navi31 / 96 CU，PCI `1002:744c`），Intel Xeon E5-2686 v4（36 线程），121 GiB RAM
 > 系统：Ubuntu 26.04.1 LTS，Linux 7.0.0-48-generic，功耗墙 303.0 W（默认，未改）
 > 工具链：ROCm HIP 7.1.52801（Ubuntu 包 `hipcc 7.1.1+dfsg-0ubuntu1`）、Clang 21.1.8（`/usr/lib/llvm-21/bin/clang++`）、CMake 4.2.3、ffmpeg 8.0.1、`libhipblaslt` 7.1.1 + `libhipblas-common-dev`
