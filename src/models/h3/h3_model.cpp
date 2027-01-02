@@ -478,6 +478,12 @@ void H3Model::release() {
     ctrl_ = nullptr;
     io_stage_.release();
     lora_bypass_arena_.release();
+#if defined(XUAN_ARCH_GFX1100)
+    blk_slot_arena_.release();
+    h_blk_overflow_.clear();
+    d_blk_slot_base_ = nullptr;
+    blk_resident_layers_ = 0;
+#endif
     weight_arena_.release();
     blas_.release();
 
@@ -977,10 +983,30 @@ bool H3Model::load_persistent_weights(
         return false;
     }
 
-    const size_t weight_cap = compute_exact_weight_arena_bytes(model_mmap_, cfg_, err);
+    size_t weight_cap = compute_exact_weight_arena_bytes(model_mmap_, cfg_, err);
     if (weight_cap == 0) {
         return false;
     }
+#if defined(XUAN_ARCH_GFX1100)
+    constexpr int kGfx1100MaxResidentBlocks = 35;
+    size_t gfx11_max_block_bytes = 0;
+    if (cfg_.num_layers > kGfx1100MaxResidentBlocks) {
+        // Reserve 16 GiB max for resident non-block + K=35 blocks, leaving ~8 GiB for Stage B2 act_arena (5925 MiB).
+        blk_resident_layers_ = kGfx1100MaxResidentBlocks;
+        const size_t approx_per_blk = 384ull * 1024ull * 1024ull; // slight upper bound over 367.75 MiB
+        gfx11_max_block_bytes = 400ull * 1024ull * 1024ull;
+        const size_t saved = static_cast<size_t>(cfg_.num_layers - blk_resident_layers_) * (360ull * 1024ull * 1024ull);
+        if (weight_cap > saved + approx_per_blk) {
+            weight_cap -= saved;
+        }
+        std::printf("[StageB-gfx1100] BlockStreamer hybrid: total=%d, resident K=%d, streamed=%d (weight_arena=%.0f MiB)\n",
+                    cfg_.num_layers, blk_resident_layers_, cfg_.num_layers - blk_resident_layers_,
+                    static_cast<double>(weight_cap) / (1024.0 * 1024.0));
+        std::fflush(stdout);
+    } else {
+        blk_resident_layers_ = cfg_.num_layers;
+    }
+#endif
     if (!weight_arena_.init(weight_cap)) {
         if (err) {
             *err = "Failed allocating weight_arena (" +
@@ -1032,6 +1058,49 @@ bool H3Model::load_persistent_weights(
             if (!non_block_.load_weights(model_mmap_, cfg_, weight_arena_, stream_, err, nullptr, &streamer)) {
                 return false;
             }
+#if defined(XUAN_ARCH_GFX1100)
+            for (int l = 0; l < blk_resident_layers_; ++l) {
+                if (!blocks_[static_cast<size_t>(l)].load_weights(
+                        model_mmap_, cfg_, l, weight_arena_, repack_scratch, stream_, err,
+                        /*alloc_adaln_slots=*/false, nullptr, &streamer, /*preswizzle=*/true)) {
+                    return false;
+                }
+            }
+            if (blk_resident_layers_ < cfg_.num_layers) {
+                if (!streamer.flush(err)) return false;
+                if (hipStreamSynchronize(stream_) != hipSuccess) {
+                    if (err) *err = "hipStreamSynchronize failed before gfx1100 overflow load";
+                    return false;
+                }
+                if (!blk_slot_arena_.init(gfx11_max_block_bytes)) {
+                    if (err) *err = "Failed allocating blk_slot_arena_ for gfx1100";
+                    return false;
+                }
+                d_blk_slot_base_ = static_cast<uint8_t*>(blk_slot_arena_.alloc(1, 256));
+                const int n_ov = cfg_.num_layers - blk_resident_layers_;
+                h_blk_overflow_.resize(static_cast<size_t>(n_ov));
+                for (int l = blk_resident_layers_; l < cfg_.num_layers; ++l) {
+                    blk_slot_arena_.reset(0);
+                    if (!blocks_[static_cast<size_t>(l)].load_weights(
+                            model_mmap_, cfg_, l, blk_slot_arena_, repack_scratch, stream_, err,
+                            /*alloc_adaln_slots=*/false, nullptr, &streamer, /*preswizzle=*/true)) {
+                        return false;
+                    }
+                    if (!streamer.flush(err)) return false;
+                    if (hipStreamSynchronize(stream_) != hipSuccess) {
+                        if (err) *err = "hipStreamSynchronize failed during gfx1100 overflow load";
+                        return false;
+                    }
+                    const size_t used_b = blk_slot_arena_.used();
+                    auto& dst = h_blk_overflow_[static_cast<size_t>(l - blk_resident_layers_)];
+                    dst.resize(used_b);
+                    if (hipMemcpy(dst.data(), d_blk_slot_base_, used_b, hipMemcpyDeviceToHost) != hipSuccess) {
+                        if (err) *err = "hipMemcpy D2H failed for gfx1100 overflow block";
+                        return false;
+                    }
+                }
+            }
+#else
             for (int l = 0; l < cfg_.num_layers; ++l) {
                 if (!blocks_[static_cast<size_t>(l)].load_weights(
                         model_mmap_, cfg_, l, weight_arena_, repack_scratch, stream_, err,
@@ -1039,6 +1108,7 @@ bool H3Model::load_persistent_weights(
                     return false;
                 }
             }
+#endif
             if (!streamer.flush(err)) {
                 return false;
             }
@@ -2257,7 +2327,12 @@ bool H3Model::run_step_branch_device(
     // Path 1: Full-step HIP Graph (S <= 96k, no KV reuse, ControlNet graph-safe)
     // Captures: static D2D + PatchEmbed + [ControlNet] + 50L DiT + FinalLayer.
     // -------------------------------------------------------------------------
-    const bool can_use_full_graph = !use_chunked_attn && !kv_reuse_session &&
+#if defined(XUAN_ARCH_GFX1100)
+    const bool gfx11_stream_active = (blk_resident_layers_ < cfg_.num_layers);
+#else
+    const bool gfx11_stream_active = false;
+#endif
+    const bool can_use_full_graph = !gfx11_stream_active && !use_chunked_attn && !kv_reuse_session &&
                                     (!ctrl_active || ctrl_->supports_graph_capture());
     if (can_use_full_graph) {
         if (d_video_x != d_video_in_ && video_numel_ > 0) {
@@ -2873,7 +2948,7 @@ bool H3Model::run_step_branch_device(
                 return false;
             }
         }
-    } else if (use_chunked_attn && !ctrl_active) {
+    } else if (!gfx11_stream_active && use_chunked_attn && !ctrl_active) {
         int32_t& cap_mr = is_uncond ? uncond_.captured_spark_mask_reuse : captured_spark_mask_reuse_;
         auto& runners = is_uncond
                             ? (ctx.use_spark ? uncond_.chunked_graphs_spark : uncond_.chunked_graphs_dense)
@@ -2905,6 +2980,16 @@ bool H3Model::run_step_branch_device(
             }
         }
         for (int l = 0; l < cfg_.num_layers; ++l) {
+#if defined(XUAN_ARCH_GFX1100)
+            if (l >= blk_resident_layers_) {
+                const auto& ov = h_blk_overflow_[static_cast<size_t>(l - blk_resident_layers_)];
+                if (hipMemcpyAsync(d_blk_slot_base_, ov.data(), ov.size(),
+                                   hipMemcpyHostToDevice, stream_) != hipSuccess) {
+                    if (err) *err = "gfx1100 blk_ov_h2d failed at layer " + std::to_string(l);
+                    return false;
+                }
+            }
+#endif
             const H3BlockWorkspace lws = get_layer_ws(l);
             bool layer_use_spark = ctx.use_spark;
             float layer_topk = effective_topk;

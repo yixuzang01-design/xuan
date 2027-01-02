@@ -165,6 +165,27 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     }
     out_ledger.blas_workspace_bytes = align_up_sz(limits.blas_workspace_bytes, 256);
 
+#if defined(XUAN_ARCH_GFX1100)
+    // On 24 GiB RX 7900 XTX, keep K prefix LM layers resident in VRAM and stream overflow via 2-slot ring.
+    const size_t per_layer_i8 = (cfg.num_hidden_layers > 0)
+        ? align_up_sz(out_ledger.lm_int8_weight_bytes / static_cast<size_t>(cfg.num_hidden_layers), 256)
+        : 0;
+    const size_t non_lm_bytes = out_ledger.embed_tokens_bytes + out_ledger.lm_scale_and_norm_bytes +
+                                out_ledger.vision_weight_bytes + out_ledger.lm_activation_bytes +
+                                out_ledger.lm_attn_workspace_bytes + out_ledger.vision_activation_bytes +
+                                out_ledger.blas_workspace_bytes;
+    constexpr size_t kGfx1100StageABudget = 21ULL << 30; // 21.0 GiB safe cap (desktop 22.3 GiB / headless 23.3 GiB)
+    const size_t eff_lm_budget = (kGfx1100StageABudget > non_lm_bytes + 2 * per_layer_i8)
+        ? (kGfx1100StageABudget - non_lm_bytes - 2 * per_layer_i8) : 0;
+    int32_t k_res = (per_layer_i8 > 0) ? static_cast<int32_t>(eff_lm_budget / per_layer_i8) : cfg.num_hidden_layers;
+    if (k_res > cfg.num_hidden_layers) k_res = cfg.num_hidden_layers;
+    if (k_res < 0) k_res = 0;
+    const int32_t n_stream = cfg.num_hidden_layers - k_res;
+    const size_t lm_vram_bytes = static_cast<size_t>(k_res) * per_layer_i8 +
+                                 ((n_stream > 0) ? (2ULL * per_layer_i8) : 0ULL);
+    const size_t mapped_lm_bytes = (n_stream > 0) ? lm_vram_bytes : out_ledger.lm_int8_weight_bytes;
+    out_ledger.lm_int8_weight_bytes = mapped_lm_bytes;
+#endif
     size_t cursor = 0;
     for (size_t r : {out_ledger.embed_tokens_bytes, out_ledger.lm_int8_weight_bytes, out_ledger.lm_scale_and_norm_bytes,
                      out_ledger.vision_weight_bytes, out_ledger.lm_activation_bytes, out_ledger.lm_attn_workspace_bytes,
@@ -178,7 +199,7 @@ bool Qwen3VLEncoder::plan_stage_a_ledger(
     out_ledger.total_mapped_bytes = align_up_sz(cursor, VmmPool::kDefaultGranularity);
     out_ledger.within_budget = (out_ledger.total_mapped_bytes > 0 && out_ledger.total_mapped_bytes < out_ledger.budget_limit_bytes &&
                                 (out_ledger.total_mapped_bytes % VmmPool::kDefaultGranularity) == 0);
-    if (!out_ledger.within_budget && err) *err = "Stage A VRAM exceeds 29.0 GiB ceiling";
+    if (!out_ledger.within_budget && err) *err = "Stage A VRAM exceeds budget ceiling";
     return out_ledger.within_budget;
 }
 
@@ -198,6 +219,12 @@ void Qwen3VLEncoder::release_stage_a(VmmPool& pool) {
 #endif
     d_embed_tokens_ = d_vis_patch_w_ = d_vis_patch_b_ = d_vis_pos_w_ = nullptr;
     d_vis_merger_ = {}; d_deepstack_mergers_.clear(); d_vis_blocks_.clear(); d_lm_layers_.clear(); d_deepstack_feats_.clear();
+#if defined(XUAN_ARCH_GFX1100)
+    d_lm_stream_slot_[0] = d_lm_stream_slot_[1] = nullptr;
+    h_lm_overflow_weights_.clear();
+    lm_resident_layers_ = 0;
+    lm_block_stride_bytes_ = 0;
+#endif
     d_hidden_f32_ = nullptr;
     d_norm_buf_ = d_q_ = d_k_ = d_v_ = d_attn_out_ = d_proj_out_ = d_mlp_gate_ = d_mlp_up_ = d_mlp_act_ = nullptr;
     d_quant_a_ = nullptr; d_quant_scale_ = d_rope_cos_ = d_rope_sin_ = d_vis_cos_ = d_vis_sin_ = nullptr;
@@ -242,7 +269,45 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
     const auto gk = global_keys();
     if (!(d_embed_tokens_ = up_bf16(gk.embed_tokens_weight))) { if (err) *err = "Stage A sub_alloc failed for embed_tokens"; return false; }
     d_lm_layers_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
-    for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
+#if defined(XUAN_ARCH_GFX1100)
+    // Compute exact per-layer packed offsets (same order as resident allocation).
+    {
+        const auto lk0 = lm_layer_keys(0);
+        auto sz_q = [&](const Qwen3VLQuantLinearKeys& ql) {
+            const auto& we = st_.at(ql.weight);
+            return align_up_sz(calc_tiled_i8_bytes(static_cast<int32_t>(we.shape[0]), static_cast<int32_t>(we.shape[1]), limits_.tile_int8_weights), 256);
+        };
+        size_t o = 0;
+        lm_off_q_ = o; o += sz_q(lk0.q_proj);
+        lm_off_k_ = o; o += sz_q(lk0.k_proj);
+        lm_off_v_ = o; o += sz_q(lk0.v_proj);
+        lm_off_o_ = o; o += sz_q(lk0.o_proj);
+        lm_off_g_ = o; o += sz_q(lk0.gate_proj);
+        lm_off_u_ = o; o += sz_q(lk0.up_proj);
+        lm_off_d_ = o; o += sz_q(lk0.down_proj);
+        lm_block_stride_bytes_ = align_up_sz(o, 256);
+        const size_t total_lm_i8 = static_cast<size_t>(cfg_.num_hidden_layers) * lm_block_stride_bytes_;
+        if (ledger_.lm_int8_weight_bytes < total_lm_i8 && lm_block_stride_bytes_ > 0) {
+            lm_resident_layers_ = static_cast<int32_t>((ledger_.lm_int8_weight_bytes / lm_block_stride_bytes_) - 2);
+            if (lm_resident_layers_ < 0) lm_resident_layers_ = 0;
+        } else {
+            lm_resident_layers_ = cfg_.num_hidden_layers;
+        }
+        std::printf("[StageA-gfx1100] BlockStreamer hybrid: total=%d, resident K=%d, streamed=%d, block=%.1f MiB\n",
+                    cfg_.num_hidden_layers, lm_resident_layers_, cfg_.num_hidden_layers - lm_resident_layers_,
+                    static_cast<double>(lm_block_stride_bytes_) / (1024.0 * 1024.0));
+        std::fflush(stdout);
+        if (lm_resident_layers_ < cfg_.num_hidden_layers) {
+            d_lm_stream_slot_[0] = static_cast<uint8_t*>(sub_raw(lm_block_stride_bytes_));
+            d_lm_stream_slot_[1] = static_cast<uint8_t*>(sub_raw(lm_block_stride_bytes_));
+            if (!d_lm_stream_slot_[0] || !d_lm_stream_slot_[1]) { alloc_ok = false; }
+        }
+    }
+    const int32_t res_limit = lm_resident_layers_;
+#else
+    const int32_t res_limit = cfg_.num_hidden_layers;
+#endif
+    for (int32_t i = 0; i < res_limit; ++i) {
         const auto lk = lm_layer_keys(i); auto& ly = d_lm_layers_[i];
         auto enqueue_qw = [&](const Qwen3VLQuantLinearKeys& ql, QuantWeightView& qv, void* prealloc_qdata) {
             const auto& we = st_.at(ql.weight);
@@ -288,6 +353,25 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
         }
         enqueue_qw(lk.down_proj, ly.down_proj, nullptr);
     }
+#if defined(XUAN_ARCH_GFX1100)
+    // Populate metadata for overflow layers [lm_resident_layers_, cfg_.num_hidden_layers)
+    for (int32_t i = lm_resident_layers_; i < cfg_.num_hidden_layers; ++i) {
+        const auto lk = lm_layer_keys(i); auto& ly = d_lm_layers_[i];
+        auto set_meta = [&](const Qwen3VLQuantLinearKeys& ql, QuantWeightView& qv) {
+            const auto& we = st_.at(ql.weight);
+            qv.N = static_cast<int32_t>(we.shape[0]); qv.K = static_cast<int32_t>(we.shape[1]);
+            qv.convrot_group = static_cast<int16_t>(cfg_.quant.convrot_groupsize);
+            qv.weight_tiled = limits_.tile_int8_weights;
+            qv.weight_preswizzled = limits_.tile_int8_weights && ((qv.K & 63) == 0);
+            qv.qdata = nullptr;
+        };
+        set_meta(lk.q_proj, ly.q_proj); set_meta(lk.k_proj, ly.k_proj); set_meta(lk.v_proj, ly.v_proj);
+        set_meta(lk.o_proj, ly.o_proj); set_meta(lk.gate_proj, ly.gate_proj); set_meta(lk.up_proj, ly.up_proj);
+        set_meta(lk.down_proj, ly.down_proj);
+        ly.gate_up_proj = ly.gate_proj;
+        ly.gate_up_proj.N = ly.gate_proj.N + ly.up_proj.N;
+    }
+#endif
     for (int32_t i = 0; i < cfg_.num_hidden_layers; ++i) {
         const auto lk = lm_layer_keys(i); auto& ly = d_lm_layers_[i];
         ly.input_layernorm_w = up_bf16(lk.input_layernorm_weight); ly.post_attention_layernorm_w = up_bf16(lk.post_attention_layernorm_weight);
@@ -419,6 +503,46 @@ bool Qwen3VLEncoder::load_stage_a(VmmPool& pool, hipStream_t stream, std::string
         if (!streamer.enqueue(item, err)) return false;
     }
     if (!streamer.flush(err)) return false;
+#if defined(XUAN_ARCH_GFX1100)
+    if (lm_resident_layers_ < cfg_.num_hidden_layers) {
+        const int32_t n_ov = cfg_.num_hidden_layers - lm_resident_layers_;
+        h_lm_overflow_weights_.resize(static_cast<size_t>(n_ov));
+        for (int32_t idx = 0; idx < n_ov; ++idx) {
+            const int32_t i = lm_resident_layers_ + idx;
+            const auto lk = lm_layer_keys(i);
+            const auto& ly = d_lm_layers_[i];
+            auto enq_ov = [&](const Qwen3VLQuantLinearKeys& ql, const QuantWeightView& qv, size_t off) -> bool {
+                const auto& we = st_.at(ql.weight);
+                WeightStreamItem item{};
+                item.src_host = we.host_ptr;
+                item.dst_dev = reinterpret_cast<int8_t*>(d_lm_stream_slot_[0] + off);
+                item.nbytes = we.nbytes();
+                item.repack_i8_btiled = qv.weight_tiled;
+                item.N = qv.N; item.K = qv.K;
+                item.repack_preswizzle = qv.weight_preswizzled;
+                return streamer.enqueue(item, err);
+            };
+            if (!enq_ov(lk.q_proj, ly.q_proj, lm_off_q_) ||
+                !enq_ov(lk.k_proj, ly.k_proj, lm_off_k_) ||
+                !enq_ov(lk.v_proj, ly.v_proj, lm_off_v_) ||
+                !enq_ov(lk.o_proj, ly.o_proj, lm_off_o_) ||
+                !enq_ov(lk.gate_proj, ly.gate_proj, lm_off_g_) ||
+                !enq_ov(lk.up_proj, ly.up_proj, lm_off_u_) ||
+                !enq_ov(lk.down_proj, ly.down_proj, lm_off_d_) ||
+                !streamer.flush(err)) {
+                streamer.release();
+                return false;
+            }
+            h_lm_overflow_weights_[idx].resize(lm_block_stride_bytes_);
+            if (!hip_ok(hipMemcpyAsync(h_lm_overflow_weights_[idx].data(), d_lm_stream_slot_[0],
+                                       lm_block_stride_bytes_, hipMemcpyDeviceToHost, stream), "ov_d2h", err) ||
+                !hip_ok(hipStreamSynchronize(stream), "ov_d2h_sync", err)) {
+                streamer.release();
+                return false;
+            }
+        }
+    }
+#endif
     streamer.release();
     return (stage_loaded_ = true);
 #endif
@@ -839,7 +963,29 @@ bool Qwen3VLEncoder::encode(
         prof_end();
     };
     for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
+#if defined(XUAN_ARCH_GFX1100)
+        Qwen3VLLayerDeviceViews ly_streamed;
+        if (l >= lm_resident_layers_) {
+            uint8_t* slot = d_lm_stream_slot_[l & 1];
+            const auto& host_buf = h_lm_overflow_weights_[static_cast<size_t>(l - lm_resident_layers_)];
+            if (!hip_ok(hipMemcpyAsync(slot, host_buf.data(), lm_block_stride_bytes_, hipMemcpyHostToDevice, stream),
+                        "lm_ov_h2d", err)) {
+                return false;
+            }
+            ly_streamed = d_lm_layers_[l];
+            ly_streamed.q_proj.qdata    = reinterpret_cast<int8_t*>(slot + lm_off_q_);
+            ly_streamed.k_proj.qdata    = reinterpret_cast<int8_t*>(slot + lm_off_k_);
+            ly_streamed.v_proj.qdata    = reinterpret_cast<int8_t*>(slot + lm_off_v_);
+            ly_streamed.o_proj.qdata    = reinterpret_cast<int8_t*>(slot + lm_off_o_);
+            ly_streamed.gate_proj.qdata = reinterpret_cast<int8_t*>(slot + lm_off_g_);
+            ly_streamed.up_proj.qdata   = reinterpret_cast<int8_t*>(slot + lm_off_u_);
+            ly_streamed.down_proj.qdata = reinterpret_cast<int8_t*>(slot + lm_off_d_);
+            ly_streamed.gate_up_proj.qdata = ly_streamed.gate_proj.qdata;
+        }
+        const auto& ly = (l >= lm_resident_layers_) ? ly_streamed : d_lm_layers_[l];
+#else
         const auto& ly = d_lm_layers_[l];
+#endif
         const bool qkv_preswiz = a_preswizzle && ly.q_proj.weight_preswizzled;
         if (ab_bf16_gemm || ab_tensorwise) {
             prof_begin(kProfNormRope);

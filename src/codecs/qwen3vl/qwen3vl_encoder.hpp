@@ -701,6 +701,14 @@ private:
     std::vector<Qwen3VLMergerDeviceViews> d_deepstack_mergers_;
     std::vector<Qwen3VLVisionBlockDeviceViews> d_vis_blocks_;
     std::vector<Qwen3VLLayerDeviceViews> d_lm_layers_;
+#if defined(XUAN_ARCH_GFX1100)
+    int32_t lm_resident_layers_ = 0;
+    size_t lm_block_stride_bytes_ = 0;
+    size_t lm_off_q_ = 0, lm_off_k_ = 0, lm_off_v_ = 0, lm_off_o_ = 0;
+    size_t lm_off_g_ = 0, lm_off_u_ = 0, lm_off_d_ = 0;
+    uint8_t* d_lm_stream_slot_[2] = {nullptr, nullptr};
+    std::vector<std::vector<uint8_t>> h_lm_overflow_weights_;
+#endif
 
     // Device activation & workspace pointers (all inside VmmPool Stage A)
     float* d_hidden_f32_ = nullptr;            // [max_seq, hidden] FP32 residual stream
