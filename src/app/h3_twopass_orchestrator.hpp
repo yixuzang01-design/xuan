@@ -243,7 +243,7 @@ inline constexpr int32_t kLongTakeB2OverlapLockedT = 12;    // 40.8f overlap -> 
 inline constexpr int32_t kLongTakeB2Window362fLatentT = 62; // 211f -> stride=45 with O=17 (--b2-windowed-362f)
 inline constexpr int32_t kLongTakeB2Overlap362fLatentT = 17;
 inline constexpr int32_t kLongTakeB2OverlapDraftT = 7;      // Draft-only narrow overlap
-inline constexpr int32_t kLongTakeStageCWindowT = 64;
+inline constexpr int32_t kLongTakeStageCWindowT = 192;
 inline constexpr int32_t kLongTakeStageCHaloT = 12;
 
 // v0.6.0 Wave 3: Period-5 integer audio/video phase lock check: delta_t % 15 == 0 <=> 51q video px == 85q audio latents.

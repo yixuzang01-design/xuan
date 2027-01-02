@@ -691,11 +691,7 @@ void VmmPool::release_aperture(VmmAperture aperture, VmmReleasePolicy policy) {
     ap.slabs.clear();
 }
 
-void VmmPool::release_to_idle() {
-    release_stage(VmmReleasePolicy::ReleaseToOs);
-    release_aperture(VmmAperture::Persistent, VmmReleasePolicy::ReleaseToOs);
-    release_aperture(VmmAperture::Transient, VmmReleasePolicy::ReleaseToOs);
-    release_aperture(VmmAperture::Handoff, VmmReleasePolicy::ReleaseToOs);
+void VmmPool::release_warm_slabs() {
     if (!warm_slabs_.empty()) {
         ScopedHipDevice dev_guard(device_id_);
         (void)hipDeviceSynchronize();
@@ -705,6 +701,14 @@ void VmmPool::release_to_idle() {
         warm_slabs_.clear();
         (void)hipDeviceSynchronize();
     }
+}
+
+void VmmPool::release_to_idle() {
+    release_stage(VmmReleasePolicy::ReleaseToOs);
+    release_aperture(VmmAperture::Persistent, VmmReleasePolicy::ReleaseToOs);
+    release_aperture(VmmAperture::Transient, VmmReleasePolicy::ReleaseToOs);
+    release_aperture(VmmAperture::Handoff, VmmReleasePolicy::ReleaseToOs);
+    release_warm_slabs();
 }
 
 void* VmmPool::aperture_base(VmmAperture aperture) const noexcept {

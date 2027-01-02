@@ -1783,7 +1783,7 @@ bool H3Model::capture_backbone_graph(
             if (ci >= 0) {
                 const auto& lws_ref = block_ws_[static_cast<size_t>(l)];
                 const bool reuse_base_spark_mask =
-                    use_spark && layer_use_spark && (!lws_ref.chunked_attn || opts_.cn_share_spark_mask) && lws_ref.preserve_spark_mask;
+                    use_spark && layer_use_spark && !lws_ref.chunked_attn && lws_ref.preserve_spark_mask;
                 if (!ctrl_->after_block(
                         ci, /*is_uncond=*/false, d_h_work_, d_cos_, d_sin_,
                         lws_ref, blas_,
@@ -2272,6 +2272,64 @@ bool H3Model::init_session(
         if (err) *err = "Failed allocating adaln_arena";
         return false;
     }
+    // Slice joint B1+B2 AdaLN cache into adaln_arena_ BEFORE allocating act_arena_
+    // so ultra-long non-windowed Pass 2 (S > 170k, e.g. 362f) can free the ~498 MiB
+    // joint_adaln_arena_ before peak Stage B2 activation allocation.
+    bool adaln_sliced_from_joint = false;
+    double joint_adaln_copy_ms = 0.0;
+    if (has_joint_adaln_for(sched.unique_t)) {
+        const auto t_jp0 = std::chrono::steady_clock::now();
+        if (!adaln_table_.allocate(adaln_arena_, cfg_.num_layers, unique_t_count_, n_mod, cfg_.hidden_size)) {
+            if (err) *err = "Failed allocating adaln_table_ from adaln_arena_ during joint slice copy";
+            return false;
+        }
+        std::vector<int32_t> src_idx(static_cast<size_t>(unique_t_count_), -1);
+        for (int32_t m = 0; m < unique_t_count_; ++m) {
+            for (size_t j = 0; j < joint_adaln_unique_t_.size(); ++j) {
+                if (std::abs(joint_adaln_unique_t_[j] - sched.unique_t[static_cast<size_t>(m)]) <= 1e-5f) {
+                    src_idx[static_cast<size_t>(m)] = static_cast<int32_t>(j);
+                    break;
+                }
+            }
+            if (src_idx[static_cast<size_t>(m)] < 0) {
+                if (err) *err = "Joint AdaLN index lookup failed";
+                return false;
+            }
+        }
+        const size_t row_group_elems = static_cast<size_t>(n_mod) * static_cast<size_t>(cfg_.hidden_size);
+        for (int l = 0; l < cfg_.num_layers; ++l) {
+            const auto src_ptrs = joint_adaln_table_.layer_ptrs(l);
+            const auto dst_ptrs = adaln_table_.layer_ptrs(l);
+            for (int k = 0; k < 6; ++k) {
+                int32_t m = 0;
+                while (m < unique_t_count_) {
+                    int32_t run = 1;
+                    while (m + run < unique_t_count_ &&
+                           src_idx[static_cast<size_t>(m + run)] == src_idx[static_cast<size_t>(m)] + run) {
+                        ++run;
+                    }
+                    const size_t copy_bytes = static_cast<size_t>(run) * row_group_elems * sizeof(__hip_bfloat16);
+                    if (hipMemcpyAsync(dst_ptrs[k] + static_cast<size_t>(m) * row_group_elems,
+                                       src_ptrs[k] + static_cast<size_t>(src_idx[static_cast<size_t>(m)]) * row_group_elems,
+                                       copy_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+                        if (err) *err = "GPU D2D slice copy from joint_adaln_table_ failed";
+                        return false;
+                    }
+                    m += run;
+                }
+            }
+        }
+        if (hipStreamSynchronize(stream_) != hipSuccess) {
+            if (err) *err = "hipStreamSynchronize failed after joint AdaLN D2D slice copy";
+            return false;
+        }
+        if (opts.is_pass2_stage && alloc_seq_len > 170000) {
+            clear_joint_adaln_cache();
+        }
+        adaln_sliced_from_joint = true;
+        const auto t_jp1 = std::chrono::steady_clock::now();
+        joint_adaln_copy_ms = std::chrono::duration<double, std::milli>(t_jp1 - t_jp0).count();
+    }
 
     int32_t max_vid_patch_tok = vid_tokens_;
     for (const auto& cv : pkg.cond_videos) {
@@ -2408,52 +2466,7 @@ bool H3Model::init_session(
         }
         act_arena_.reset(after_temb_mark);
 
-        if (has_joint_adaln_for(sched.unique_t)) {
-            if (!adaln_table_.allocate(adaln_arena_, cfg_.num_layers, unique_t_count_, n_mod, cfg_.hidden_size)) {
-                if (err) *err = "Failed allocating adaln_table_ from adaln_arena_ during joint slice copy";
-                return false;
-            }
-            std::vector<int32_t> src_idx(static_cast<size_t>(unique_t_count_), -1);
-            for (int32_t m = 0; m < unique_t_count_; ++m) {
-                for (size_t j = 0; j < joint_adaln_unique_t_.size(); ++j) {
-                    if (std::abs(joint_adaln_unique_t_[j] - sched.unique_t[static_cast<size_t>(m)]) <= 1e-5f) {
-                        src_idx[static_cast<size_t>(m)] = static_cast<int32_t>(j);
-                        break;
-                    }
-                }
-                if (src_idx[static_cast<size_t>(m)] < 0) {
-                    if (err) *err = "Joint AdaLN index lookup failed";
-                    return false;
-                }
-            }
-            const size_t row_group_elems = static_cast<size_t>(n_mod) * static_cast<size_t>(cfg_.hidden_size);
-            for (int l = 0; l < cfg_.num_layers; ++l) {
-                const auto src_ptrs = joint_adaln_table_.layer_ptrs(l);
-                const auto dst_ptrs = adaln_table_.layer_ptrs(l);
-                for (int k = 0; k < 6; ++k) {
-                    int32_t m = 0;
-                    while (m < unique_t_count_) {
-                        int32_t run = 1;
-                        while (m + run < unique_t_count_ &&
-                               src_idx[static_cast<size_t>(m + run)] == src_idx[static_cast<size_t>(m)] + run) {
-                            ++run;
-                        }
-                        const size_t copy_bytes = static_cast<size_t>(run) * row_group_elems * sizeof(__hip_bfloat16);
-                        if (hipMemcpyAsync(dst_ptrs[k] + static_cast<size_t>(m) * row_group_elems,
-                                           src_ptrs[k] + static_cast<size_t>(src_idx[static_cast<size_t>(m)]) * row_group_elems,
-                                           copy_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
-                            if (err) *err = "GPU D2D slice copy from joint_adaln_table_ failed";
-                            return false;
-                        }
-                        m += run;
-                    }
-                }
-            }
-            if (hipStreamSynchronize(stream_) != hipSuccess) {
-                if (err) *err = "hipStreamSynchronize failed after joint AdaLN D2D slice copy";
-                return false;
-            }
-        } else {
+        if (!adaln_sliced_from_joint) {
             H3AdalnPrecomputer precomp;
             precomp.set_pack_threads(12);
             if (!precomp.precompute(model_mmap_, cfg_, d_t_emb_all_, unique_t_count_,
@@ -2463,7 +2476,7 @@ bool H3Model::init_session(
         }
         act_arena_.reset(after_temb_mark);
         const auto t_pre1 = std::chrono::steady_clock::now();
-        adaln_precomp_ms_ = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+        adaln_precomp_ms_ = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count() + joint_adaln_copy_ms;
     }
 
     // -------------------------------------------------------------------------
@@ -3605,7 +3618,7 @@ bool H3Model::run_step_branch_device(
                     const int32_t ci = ctrl_->control_index_for_base_layer(l);
                     if (ci >= 0) {
                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
+                                                      !lws.chunked_attn && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
@@ -4009,7 +4022,7 @@ bool H3Model::run_step_branch_device(
                             inj_l, S, ctx.use_spark, effective_topk, has_aud, aud_seg,
                             spark_boundary_qb, ctrl_active, layer_use_spark, layer_topk, sopts);
                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
+                                                      !lws.chunked_attn && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 sp.pre_ctrl_idx, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,
@@ -4105,7 +4118,7 @@ bool H3Model::run_step_branch_device(
                     const int32_t ci = ctrl_->control_index_for_base_layer(l);
                     if (ci >= 0) {
                         const bool share_spark_mask = ctx.use_spark && layer_use_spark &&
-                                                      (!lws.chunked_attn || opts_.cn_share_spark_mask) && lws.preserve_spark_mask;
+                                                      !lws.chunked_attn && lws.preserve_spark_mask;
                         if (!ctrl_->after_block(
                                 ci, is_uncond, d_h_work, d_cos, d_sin, lws, blas_,
                                 ctx.use_spark, effective_topk, /*spark_sink_kv0=*/0, spark_sink_kv1,

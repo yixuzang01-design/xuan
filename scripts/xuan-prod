@@ -411,14 +411,10 @@ def cmd_run(args) -> int:
     spark_topk = args.spark_topk if args.spark_topk is not None else p["spark_topk"]
     vae_mode = args.video_vae_mode or cfg.get("default_video_vae_mode", "int8")
 
-    # v0.6.0 opt-in --fast-master preset overrides (default presets without --fast-master remain 100% unchanged)
-    cn_preset_active = bool((args.controlnet if args.controlnet is not None else p.get("controlnet")) and not args.no_controlnet)
+    # v0.6.0 opt-in --fast-master preset overrides (post-Discipline-D: UniPC bh2+ 14+3 + Cube-Sparse 2.0; default Track A unchanged)
     if args.fast_master:
         if args.steps is None:
-            if cn_preset_active or args.preset in ("combat", "combat-cn"):
-                steps = 14
-            else:
-                steps = 12
+            steps = 14
         if args.dense_steps is None:
             dense_steps = 2
     if args.spark_topk is None:
@@ -597,22 +593,6 @@ def cmd_run(args) -> int:
         cli += ["--cn-share-spark-mask"]
     if args.dc_fbcache is not None:
         cli += ["--dc-fbcache", str(args.dc_fbcache)]
-    if getattr(args, "unipc_3m", False):
-        cli += ["--unipc-3m"]
-    if getattr(args, "curvature_grid_v2", False):
-        cli += ["--curvature-grid-v2"]
-    if getattr(args, "cube_sparse_v2", False):
-        cli += ["--cube-sparse-v2"]
-    if getattr(args, "layer_adaptive_topk", False):
-        cli += ["--layer-adaptive-topk"]
-    if getattr(args, "b2_windowed_362f", False):
-        cli += ["--b2-windowed-362f"]
-    if getattr(args, "b2_window_overlap", None) is not None:
-        cli += ["--b2-window-overlap", str(args.b2_window_overlap)]
-    if getattr(args, "cn_cache_stride", None) is not None:
-        cli += ["--cn-cache-stride", str(args.cn_cache_stride)]
-    if getattr(args, "cn_share_spark_mask", False):
-        cli += ["--cn-share-spark-mask"]
     if getattr(args, "taylorseer", False):
         cli += ["--taylorseer"]
     if args.save_cond:
@@ -1175,7 +1155,10 @@ def cmd_decode(args) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) == 2 and sys.argv[1] in ("--version", "-V"):
+        return cmd_version(None)
     ap = argparse.ArgumentParser(prog="xuan-prod", description="xuan R9700 frozen production runner")
+    ap.add_argument("--version", "-V", action="store_true", help="Show active frozen production release and exit")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("version", help="Show active frozen production release").set_defaults(func=cmd_version)
@@ -1249,16 +1232,16 @@ def main() -> int:
     runp.add_argument("--cube-keep", type=float, help="Opt-in Spark keep ratio for --cube-sparse (default 0.15)")
     runp.add_argument("--sink-decouple", action=argparse.BooleanOptionalAction, default=None, help="Opt-in Spark Sink segment-order decoupling")
     runp.add_argument("--outlier-protect", action=argparse.BooleanOptionalAction, default=None, help="Opt-in outlier layer protection")
-    runp.add_argument("--fast-master", action="store_true", help="Opt-in Track A+ fast preset (v0.6.0: UniPC-3M + CurvGrid 2.0 + Cube-Sparse 2.0 + U-shaped Top-K; non-CN 12+3 / CN 14+3)")
-    runp.add_argument("--unipc-3m", action="store_true", help="Opt-in Dual-Clock UniPC-3M 3rd-order implicit corrector")
-    runp.add_argument("--curvature-grid-v2", action="store_true", help="Opt-in Dual-Clock Curvature-Grid 2.0")
+    runp.add_argument("--fast-master", action="store_true", help="Opt-in Track A+ fast preset (v0.6.0: UniPC bh2+ 14+3 + Cube-Sparse 2.0 + sink-decouple + outlier-protect)")
+    runp.add_argument("--unipc-3m", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-05 Kill Gate] Dual-Clock UniPC-3M")
+    runp.add_argument("--curvature-grid-v2", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-05 Kill Gate] Curvature-Grid 2.0")
     runp.add_argument("--cube-sparse-v2", action="store_true", help="Opt-in Cube-Sparse 2.0 (3D temporal halo + t0>=0.35 + z_up Laplacian prior)")
-    runp.add_argument("--layer-adaptive-topk", action="store_true", help="Opt-in U-shaped high-freq preserving Layer-Adaptive Spark Top-K")
+    runp.add_argument("--layer-adaptive-topk", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-06 Kill Gate] Layer-Adaptive Spark Top-K")
     runp.add_argument("--b2-windowed-362f", action="store_true", help="Opt-in 362f B2 sliding window (W=62, O=17, stride=45)")
-    runp.add_argument("--b2-window-overlap", type=int, choices=[7, 12, 15], help="Opt-in B2 sliding window overlap (15=Track A, 12=Track A+ 3W-Locked, 7=Draft)")
-    runp.add_argument("--cn-cache-stride", type=int, choices=[1, 2], help="Opt-in Track A+ ControlNet stride-2 INT8 residual reuse")
-    runp.add_argument("--cn-share-spark-mask", action="store_true", help="Opt-in Track A+ S>48k backbone->ControlNet Spark mask sharing")
-    runp.add_argument("--taylorseer", action="store_true", help="Draft-only L06..43 odd-step skip (hard-locked OFF in B2 & CN)")
+    runp.add_argument("--b2-window-overlap", type=int, choices=[7, 12, 15], help="Opt-in B2 sliding window overlap (15=Track A/A+; 12/7 rejected with --fast-master per EXP-02)")
+    runp.add_argument("--cn-cache-stride", type=int, choices=[1, 2], help="ControlNet cache stride (1=exact; 2 disabled by v0.6.0 Discipline-D EXP-07 Kill Gate)")
+    runp.add_argument("--cn-share-spark-mask", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-07 Kill Gate] CN Spark mask sharing")
+    runp.add_argument("--taylorseer", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-04 Kill Gate] TaylorSeer layer skip")
     runp.add_argument("--prompt-cache-dir", help="Prompt cache directory for Qwen3-VL reuse")
     runp.add_argument("--no-prompt-cache", action="store_true", help="Disable Qwen3-VL prompt cache")
     runp.add_argument("--mode", choices=["t2va", "ref2va", "fl2va", "rv2v"])
@@ -1335,15 +1318,15 @@ def main() -> int:
     refp.add_argument("--cube-keep", type=float, help="Opt-in Spark keep ratio for --cube-sparse (default 0.15)")
     refp.add_argument("--sink-decouple", action=argparse.BooleanOptionalAction, default=None, help="Opt-in Spark Sink segment-order decoupling")
     refp.add_argument("--outlier-protect", action=argparse.BooleanOptionalAction, default=None, help="Opt-in outlier layer protection")
-    refp.add_argument("--fast-master", action="store_true", help="Opt-in Track A+ fast preset")
-    refp.add_argument("--unipc-3m", action="store_true", help="Opt-in Dual-Clock UniPC-3M")
-    refp.add_argument("--curvature-grid-v2", action="store_true", help="Opt-in Dual-Clock Curvature-Grid 2.0")
+    refp.add_argument("--fast-master", action="store_true", help="Opt-in Track A+ fast preset (UniPC bh2+ 14+3 + Cube-Sparse 2.0)")
+    refp.add_argument("--unipc-3m", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-05 Kill Gate]")
+    refp.add_argument("--curvature-grid-v2", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-05 Kill Gate]")
     refp.add_argument("--cube-sparse-v2", action="store_true", help="Opt-in Cube-Sparse 2.0")
-    refp.add_argument("--layer-adaptive-topk", action="store_true", help="Opt-in U-shaped Layer-Adaptive Spark Top-K")
+    refp.add_argument("--layer-adaptive-topk", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-06 Kill Gate]")
     refp.add_argument("--b2-windowed-362f", action="store_true", help="Opt-in 362f B2 sliding window")
-    refp.add_argument("--b2-window-overlap", type=int, choices=[7, 12, 15], help="Opt-in B2 sliding window overlap")
-    refp.add_argument("--cn-cache-stride", type=int, choices=[1, 2], help="Opt-in ControlNet stride-2 residual reuse")
-    refp.add_argument("--cn-share-spark-mask", action="store_true", help="Opt-in backbone->ControlNet Spark mask sharing")
+    refp.add_argument("--b2-window-overlap", type=int, choices=[7, 12, 15], help="Opt-in B2 sliding window overlap (15=Track A/A+)")
+    refp.add_argument("--cn-cache-stride", type=int, choices=[1, 2], help="ControlNet cache stride (1=exact; 2 disabled by EXP-07)")
+    refp.add_argument("--cn-share-spark-mask", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-07 Kill Gate]")
     refp.add_argument("--video-vae-mode", choices=["fp16", "int8"])
     refp.add_argument("--stop-comfyui", action="store_true", help="Stop comfyui-r9700-video.service automatically if active")
     refp.add_argument("--no-systemd-run", action="store_true", help="Invoke xuan-cli directly without systemd-run wrapper")
@@ -1364,7 +1347,7 @@ def main() -> int:
     imgp.add_argument("--denoise", type=float, help="Inpaint denoise strength in (0, 1] (e.g. 0.85)")
     imgp.add_argument("--negative", "--negative-prompt", dest="negative", default="", help="Optional negative prompt")
     imgp.add_argument("--dynamic-shift", action="store_true", help="Enable resolution-adaptive Flow Shift")
-    imgp.add_argument("--image-fast", action="store_true", help="Opt-in Track A+ VRAM Prefix-KV cache for multi-ref H3-Image")
+    imgp.add_argument("--image-fast", action="store_true", help="[Disabled by v0.6.0 Discipline-D EXP-08p2 Kill Gate]")
     imgp.add_argument("--prompt-cache-dir", help="Prompt cache directory for Qwen3-VL reuse")
     imgp.add_argument("--no-prompt-cache", action="store_true", help="Disable Qwen3-VL prompt cache")
     imgp.add_argument("--save-latent", nargs="?", const="auto", default=None, help="Optional path or 'auto' to save image latent")

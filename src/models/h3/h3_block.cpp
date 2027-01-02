@@ -1075,11 +1075,15 @@ int32_t H3DiTBlock::resolve_attn_chunk_tokens(int32_t seq_len) noexcept {
 int32_t H3DiTBlock::resolve_ho_q_chunk_tokens(int32_t seq_len, bool ctrl_active) noexcept {
     if (seq_len <= 0) return 0;
     if (seq_len <= kLongSeqAttnThreshold) return seq_len;
-    // Wave 2-A Plan 4B: 2 balanced Q super-chunks (e.g. 73,984 @ 243f; 109,824 @ 362f).
-    // Guardrail for 362f + P2-CN: cap ho_q_chunk to 65536 when ctrl_active && seq_len > 150000 (< 29.5 GiB).
+    // Wave 2-A Plan 4B: 2 balanced Q super-chunks (e.g. 74,240 @ 243f).
+    // For S > 170k (362f, S~220k), align ho_q_chunk to the 36,864 MALL sub-chunk
+    // (-1,001 MiB slab0) so 1.00x Norm1 stays enabled strictly within 28 GiB Stage B budget.
+    // Guardrail for S > 150k + P2-CN: cap ho_q_chunk to 65536.
     const int32_t half = (seq_len + 1) / 2;
     int32_t aligned = ((half + 255) / 256) * 256;
-    if (ctrl_active && seq_len > 150000 && aligned > 65536) {
+    if (seq_len > 170000 && aligned > 36864) {
+        aligned = 36864;
+    } else if (ctrl_active && seq_len > 150000 && aligned > 65536) {
         aligned = 65536;
     }
     if (aligned < 256) aligned = 256;

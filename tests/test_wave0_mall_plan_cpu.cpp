@@ -87,10 +87,12 @@ int main() {
         require(s.chunked_attn, "362f ctrl=false must use chunked_attn");
         require(s.use_head_outer_1x, "362f ctrl=false must use head_outer_1x");
         require(s.ho_cache_norm1_full, "362f ctrl=false must unlock 1.00x Norm1 full cache");
+        require(s.ho_q_chunk_tokens == 36864,
+                "362f ctrl=false must align ho_q_chunk_tokens == 36864 for 28 GiB Stage B budget");
         require(s.ho_q_sub_chunk_tokens == 36864,
                 "362f ctrl=false must resolve ho_q_sub_chunk_tokens == 36864");
-        require(s.total_bytes <= 6400ull * kMiB,
-                "362f ctrl=false total_bytes must fit within 6400 MiB");
+        require(s.total_bytes <= 5760ull * kMiB,
+                "362f ctrl=false total_bytes must fit within 5760 MiB");
     }
 
     // 4. 362f with ControlNet (S = 220k, ctrl=true): guardrail keeps ho_cache_norm1_full=false & <= 5760 MiB.

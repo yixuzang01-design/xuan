@@ -88,6 +88,7 @@ public:
     // 64 MiB huge-page prefix + 2 MiB tail micro-blocks and optional warm slab retention.
     void* allocate_aperture(VmmAperture aperture, size_t bytes, std::string* err = nullptr);
     void release_aperture(VmmAperture aperture, VmmReleasePolicy policy = VmmReleasePolicy::ReleaseToOs);
+    void release_warm_slabs();
     void release_to_idle();
 
     void* aperture_base(VmmAperture aperture) const noexcept;

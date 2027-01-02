@@ -610,9 +610,10 @@ bool H3AdalnPrecomputer::precompute(
         const auto t_pipe_begin = std::chrono::steady_clock::now();
         (void)hipEventRecord(tmp.ev_gpu_start, compute_stream);
         if (!pack_pruned(0, tmp.host_buf[0])) return false;
-        if (hipMemcpyAsync(tmp.dev_slot[0], tmp.host_buf[0], pkt_bytes,
-                           hipMemcpyHostToDevice, tmp.dma_stream) != hipSuccess) {
-            if (err) *err = "hipMemcpyAsync failed on pruned AdaLN layer 0";
+        if (const hipError_t st_h2d0 = hipMemcpyAsync(tmp.dev_slot[0], tmp.host_buf[0], pkt_bytes,
+                                                      hipMemcpyHostToDevice, tmp.dma_stream);
+            st_h2d0 != hipSuccess) {
+            if (err) *err = std::string("hipMemcpyAsync failed on pruned AdaLN layer 0: ") + hipGetErrorString(st_h2d0);
             return false;
         }
         (void)hipEventRecord(tmp.h2d_done[0], tmp.dma_stream);
@@ -625,11 +626,18 @@ bool H3AdalnPrecomputer::precompute(
             const void* d_w = tmp.dev_slot[cur];
             const void* d_b = has_bias ? (tmp.dev_slot[cur] + w_off_end) : nullptr;
             const bool apply_silu = !st.has("adaln_t_table");
-            if (launch_pruned_adaln_linear_bf16(
+            if (const hipError_t st_lin = launch_pruned_adaln_linear_bf16(
                     t_emb_all_dev, d_w, w_dtype, d_b, b_dtype,
                     tmp.dev_adaln_raw, M_all, cfg.adaln_in_dim, cfg.adaln_out_features,
-                    compute_stream, apply_silu, t_emb_all_f32_dev) != hipSuccess) {
-                if (err) *err = "launch_pruned_adaln_linear_bf16 failed";
+                    compute_stream, apply_silu, t_emb_all_f32_dev);
+                st_lin != hipSuccess) {
+                if (err) {
+                    *err = std::string("launch_pruned_adaln_linear_bf16 failed at layer ") +
+                           std::to_string(L) + " (M=" + std::to_string(M_all) +
+                           ", in=" + std::to_string(cfg.adaln_in_dim) +
+                           ", out=" + std::to_string(cfg.adaln_out_features) +
+                           "): " + hipGetErrorString(st_lin);
+                }
                 return false;
             }
             (void)hipEventRecord(tmp.compute_done[cur], compute_stream);
@@ -642,8 +650,11 @@ bool H3AdalnPrecomputer::precompute(
 
             if (L + 1 < cfg.num_layers) {
                 if (L + 1 >= 2) {
-                    if (hipEventSynchronize(tmp.h2d_done[nxt]) != hipSuccess) {
-                        if (err) *err = "hipEventSynchronize failed on pruned AdaLN";
+                    if (const hipError_t st_ev = hipEventSynchronize(tmp.h2d_done[nxt]); st_ev != hipSuccess) {
+                        if (err) {
+                            *err = std::string("hipEventSynchronize failed on pruned AdaLN layer ") +
+                                   std::to_string(L + 1) + ": " + hipGetErrorString(st_ev);
+                        }
                         return false;
                     }
                 }
@@ -651,9 +662,13 @@ bool H3AdalnPrecomputer::precompute(
                 if (L + 1 >= 2) {
                     (void)hipStreamWaitEvent(tmp.dma_stream, tmp.compute_done[nxt], 0);
                 }
-                if (hipMemcpyAsync(tmp.dev_slot[nxt], tmp.host_buf[nxt], pkt_bytes,
-                                   hipMemcpyHostToDevice, tmp.dma_stream) != hipSuccess) {
-                    if (err) *err = "hipMemcpyAsync failed on pruned AdaLN";
+                if (const hipError_t st_h2d = hipMemcpyAsync(tmp.dev_slot[nxt], tmp.host_buf[nxt], pkt_bytes,
+                                                             hipMemcpyHostToDevice, tmp.dma_stream);
+                    st_h2d != hipSuccess) {
+                    if (err) {
+                        *err = std::string("hipMemcpyAsync failed on pruned AdaLN layer ") +
+                               std::to_string(L + 1) + ": " + hipGetErrorString(st_h2d);
+                    }
                     return false;
                 }
                 (void)hipEventRecord(tmp.h2d_done[nxt], tmp.dma_stream);

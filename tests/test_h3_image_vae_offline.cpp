@@ -226,6 +226,20 @@ int main() {
                 budget.decoder_weights_bytes / 1048576.0, budget.activation_bytes / 1048576.0,
                 budget.tile_canvas_bytes / 1048576.0, budget.vmm_aligned_bytes / 1048576.0);
     if (real_vae.decode_gpu(nullptr, false, 2, 2, nullptr, nullptr, false, nullptr, &err)) return 1;
+    // Step 1 regression guard: shared_ptr residency + is_gpu_staged() remains false after CPU probe / release_gpu.
+    {
+        auto holder = std::make_shared<H3ImageVAE>();
+        if (!holder->load_and_probe(real_path, &err)) { std::cerr << "Shared probe failed: " << err << "\n"; return 1; }
+        if (holder->is_gpu_staged()) { std::cerr << "Unstaged H3ImageVAE reported is_gpu_staged()==true!\n"; return 1; }
+        auto alias = holder;
+        holder->release_gpu(nullptr);
+        holder.reset(); // Simulate warm_ctx eviction while active render holds alias.
+        if (alias->is_gpu_staged() || alias->config().patch_size != 16) {
+            std::cerr << "Shared alias invalid after cache eviction!\n";
+            return 1;
+        }
+        std::printf("[Step1 Guard] H3ImageVAE shared_ptr eviction + is_gpu_staged()=false regression PASS\n");
+    }
 
     const fs::path scratch = fs::path(r9700::default_scratch_dir().string()) / ("h3_img_vae_p2_v6_" + std::to_string(::getpid()));
     struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } };

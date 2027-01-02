@@ -311,7 +311,7 @@ struct ParityWarmContext::Impl {
     std::unique_ptr<H3Model> resident_dit;
     uint64_t resident_dit_bytes = 0;
     // v0.6.0 Wave 2 Decision #5: Co-resident H3ImageVAE in VmmAperture::Transient (<3.0s H3-Image)
-    std::unique_ptr<image_vae::H3ImageVAE> resident_image_vae;
+    std::shared_ptr<image_vae::H3ImageVAE> resident_image_vae;
     std::string resident_image_vae_path;
     int32_t resident_image_vae_max_h = 0;
     int32_t resident_image_vae_max_w = 0;
@@ -585,9 +585,10 @@ bool encode_qwen_prompts_gpu(
         return true;
     }
 
-    // On cache miss, evict any warm resident DiT / H3ImageVAE weights so Qwen3-VL 32B has full 32 GiB VRAM.
+    // On cache miss, evict any warm resident DiT / staged H3ImageVAE weights so Qwen3-VL 32B has full 32 GiB VRAM.
     if (warm_ctx && (warm_ctx->dit_currently_resident() ||
-                     (warm_ctx->impl() && warm_ctx->impl()->resident_image_vae != nullptr))) {
+                     (warm_ctx->impl() && warm_ctx->impl()->resident_image_vae != nullptr &&
+                      warm_ctx->impl()->resident_image_vae->is_gpu_staged()))) {
         std::fprintf(stderr, "[STAGE-A-CACHE] Prompt cache MISS with resident DiT/ImageVAE; evicting before Qwen3-VL\n");
         warm_ctx->release_gpu_residency();
     }
@@ -1174,13 +1175,28 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
     auto release_intermediate_keep_warm = [dit_residency](const std::string& stage_code) -> uint64_t {
         VmmPool& pool = gpu_backend_vmm_pool();
         (void)hipDeviceSynchronize();
-        pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
+        // Release VMM stage + warm slabs back to OS before Stage B1/B2 DiT StaticArena allocations,
+        // while keeping Handoff relay slots and co-resident Transient apertures intact.
+        const bool release_to_os = (stage_code == "A" || stage_code == "C");
+        pool.release_stage(release_to_os ? VmmReleasePolicy::ReleaseToOs : VmmReleasePolicy::KeepSlabsWarm);
+        if (release_to_os) {
+            pool.release_warm_slabs();
+        }
+        hipMemPool_t dp = nullptr;
+        if (hipDeviceGetDefaultMemPool(&dp, 0) == hipSuccess && dp != nullptr) {
+            (void)hipMemPoolTrimTo(dp, 0);
+        }
+        (void)hipDeviceSynchronize();
         const uint64_t expected_base =
             gpu_backend_vram_base_bytes() +
             gpu_backend_retained_vram_bytes() +
             pool.mapped_total_bytes() +
             pool.warm_slab_bytes();
-        const uint64_t used = gpu_backend_read_vram_bytes();
+        uint64_t used = gpu_backend_read_vram_bytes();
+        for (int r = 0; r < 25 && used > expected_base && ((used - expected_base) >> 20) > 16; ++r) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            used = gpu_backend_read_vram_bytes();
+        }
         const uint64_t delta_mib = (used > expected_base) ? ((used - expected_base) >> 20) : 0ULL;
         std::fprintf(stderr,
                      "[VRAM-GATE-WARM] stage=%s retained=%llu MiB handoff_transient=%llu MiB warm_slabs=%llu MiB post_used=%llu MiB delta=%llu MiB\n",
@@ -3093,7 +3109,8 @@ TwoPassBackendHooks make_gpu_parity_backend_hooks_impl(
         }
         if (telem) telem->record_peak(2, gpu_backend_retained_vram_bytes() > 0);
         up.release_gpu(nullptr);
-        pool.release_stage(VmmReleasePolicy::KeepSlabsWarm);
+        pool.release_stage(VmmReleasePolicy::ReleaseToOs);
+        pool.release_warm_slabs();
         if (telem) telem->add_pf_delta(2, pf0, gpu_backend_read_pf_count());
         if (ok && telem && telem->total_card_peak_mib > kMaxStageVramSafeMiB) {
             if (err) {
@@ -3317,32 +3334,32 @@ int execute_h3_image_gpu_render(
     if (!probe_h3_image_checkpoint(paths.dit_path, img_probe, err)) {
         return 1;
     }
-    image_vae::H3ImageVAE local_img_vae;
+    std::shared_ptr<image_vae::H3ImageVAE> img_vae_holder;
     const bool want_resident_image_vae =
         (warm_ctx != nullptr && warm_ctx->impl() != nullptr &&
          warm_ctx->resident_dit_enabled() && warm_ctx->impl()->opts.keep_image_vae_resident);
-    image_vae::H3ImageVAE* img_vae_ptr = &local_img_vae;
     if (want_resident_image_vae) {
         auto* wimpl = warm_ctx->impl();
         if (!wimpl->resident_image_vae || wimpl->resident_image_vae_path != paths.image_vae_path) {
             wimpl->release_image_vae(&gpu_backend_vmm_pool());
-            auto v = std::make_unique<image_vae::H3ImageVAE>();
+            auto v = std::make_shared<image_vae::H3ImageVAE>();
             if (!v->load_and_probe(paths.image_vae_path, err)) {
                 return 1;
             }
             wimpl->resident_image_vae = std::move(v);
             wimpl->resident_image_vae_path = paths.image_vae_path;
         }
-        img_vae_ptr = wimpl->resident_image_vae.get();
+        img_vae_holder = wimpl->resident_image_vae;
     } else {
         if (warm_ctx && warm_ctx->impl() && warm_ctx->impl()->resident_image_vae) {
             warm_ctx->impl()->release_image_vae(&gpu_backend_vmm_pool());
         }
-        if (!local_img_vae.load_and_probe(paths.image_vae_path, err)) {
+        img_vae_holder = std::make_shared<image_vae::H3ImageVAE>();
+        if (!img_vae_holder->load_and_probe(paths.image_vae_path, err)) {
             return 1;
         }
     }
-    image_vae::H3ImageVAE& img_vae = *img_vae_ptr;
+    image_vae::H3ImageVAE& img_vae = *img_vae_holder;
     const int32_t sc = std::max<int32_t>(1, img_vae.config().patch_size);
     const int32_t lat_c = std::max<int32_t>(1, img_vae.config().z_channels > 0 ? img_vae.config().z_channels : img_vae.config().embed_dim);
     if ((target_h % sc) != 0 || (target_w % sc) != 0) {
@@ -3901,6 +3918,10 @@ int execute_h3_image_gpu_render(
         bool dec_ok = false;
         if (want_resident_image_vae && warm_ctx && warm_ctx->impl()) {
             auto* wimpl = warm_ctx->impl();
+            if (!wimpl->resident_image_vae || wimpl->resident_image_vae.get() != img_vae_holder.get()) {
+                wimpl->resident_image_vae = img_vae_holder;
+                wimpl->resident_image_vae_path = paths.image_vae_path;
+            }
             const int32_t stage_h = std::max(target_h, 2048);
             const int32_t stage_w = std::max(target_w, 2048);
             const bool need_stage =

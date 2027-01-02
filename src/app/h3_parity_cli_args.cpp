@@ -663,26 +663,20 @@ void resolve_wave3_defaults(ParityCliRequest& req) {
         req.cube_sparse = true;
     }
     if (req.fast_master) {
-        const bool has_cn = !req.controlnet_path.empty() || req.pass2_controlnet ||
-                            !req.control_video_path.empty() || !req.control_image_path.empty() ||
-                            !req.pass2_control_video_path.empty();
+        // Post-Discipline-D v0.6.0 Track A+ (--fast-master): only EXP-verified winners retained.
+        // UniPC bh2+ (14+3, dense_steps=2, pass2_abm32_gamma=1.25) + Cube-Sparse 2.0 + sink_decouple + outlier_protect.
+        // Killed by real R9700 EXP-02/04/05/06/07/08p2: unipc_3m, curvature_grid_v2, layer_adaptive_topk, O=12, taylorseer, image_fast, cn_share/stride2.
         if (!req.solver_explicit) {
             req.solver = "unipc";
-            req.unipc_3m = true;
         }
-        if (!req.curvature_grid_v2_explicit) req.curvature_grid_v2 = true;
         if (!req.pass2_abm32_gamma_explicit) req.pass2_abm32_gamma = 1.25f;
         if (!req.cube_sparse_explicit) req.cube_sparse = true;
         if (!req.cube_sparse_v2_explicit) req.cube_sparse_v2 = true;
-        if (!req.layer_adaptive_topk_explicit) req.layer_adaptive_topk = true;
         if (!req.sink_decouple_explicit) req.sink_decouple = true;
         if (!req.outlier_protect_explicit) req.outlier_protect = true;
         if (!req.dense_steps_explicit) req.dense_steps = 2;
-        if (!req.steps_explicit) req.steps = has_cn ? 14 : 12;
+        if (!req.steps_explicit) req.steps = 14;
         if (!req.pass2_steps_explicit) req.pass2_steps = 3;
-        if (!req.b2_window_overlap_explicit && req.frames >= 481) {
-            req.b2_window_overlap = 12;
-        }
     }
     if (req.cube_sparse) {
         if (!req.outlier_protect_explicit) req.outlier_protect = true;
@@ -709,12 +703,29 @@ bool validate_wave3_guardrails(const ParityCliRequest& req, std::string* err) {
         set_err(err, "--b2-window-overlap must be 0, 7, 12, or 15");
         return false;
     }
-    if (req.fast_master && req.taylorseer) {
-        set_err(err, "cannot combine --taylorseer with --fast-master (TaylorSeer is Draft-only)");
+    // Discipline-D v0.6.0 Kill-Gate hard locks (failed real R9700 falsification):
+    if (req.taylorseer) {
+        set_err(err, "--taylorseer disabled by Discipline-D Kill Gate (EXP-04: PSNR 19.73 dB < 28.5 dB)");
         return false;
     }
-    if (req.fast_master && req.b2_window_overlap == 7) {
-        set_err(err, "cannot combine --b2-window-overlap 7 with --fast-master (overlap=7 is Draft-only)");
+    if (req.image_fast) {
+        set_err(err, "--image-fast disabled by Discipline-D Kill Gate (EXP-08p2: PSNR 17.67 dB < 35.0 dB & 30397 MiB > 28672 MiB)");
+        return false;
+    }
+    if (req.unipc_3m || req.curvature_grid_v2) {
+        set_err(err, "--unipc-3m / --curvature-grid-v2 disabled by Discipline-D Kill Gate (EXP-05: +8.08% highlight saturation overshoot, PSNR 12.91 dB)");
+        return false;
+    }
+    if (req.layer_adaptive_topk) {
+        set_err(err, "--layer-adaptive-topk disabled by Discipline-D Kill Gate (EXP-06: +12.85s slower & PSNR 21.68 dB < 38.5 dB)");
+        return false;
+    }
+    if (req.cn_share_spark_mask || req.cn_cache_stride == 2) {
+        set_err(err, "--cn-share-spark-mask / --cn-cache-stride 2 disabled by Discipline-D Kill Gate (EXP-07: HSA memory fault / sobel_corr 0.518 < 0.990)");
+        return false;
+    }
+    if (req.fast_master && (req.b2_window_overlap == 7 || req.b2_window_overlap == 12)) {
+        set_err(err, "cannot combine --b2-window-overlap 7 or 12 with --fast-master (EXP-02: O=12 PSNR 25.68 dB < 36.5 dB; Track A+ locked to O=15)");
         return false;
     }
     return true;
