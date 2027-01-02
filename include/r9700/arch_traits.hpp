@@ -131,8 +131,8 @@ R9700_ARCH_DEVICE constexpr int wmma_acc_row(int half, int r) {
 //   (1024.0 + x + 128.0) - 1152.0 = x (0-ULP exact)
 R9700_ARCH_DEVICE f16x4 unpack_i8x4_to_f16x4(uint32_t packed_i8x4) {
     const uint32_t ux4 = packed_i8x4 ^ 0x80808080u;
-    const uint32_t lo_bits = v_perm_b32(0x64646464u, ux4, 0x4140u);
-    const uint32_t hi_bits = v_perm_b32(0x64646464u, ux4, 0x4342u);
+    const uint32_t lo_bits = v_perm_b32(0x64646464u, ux4, 0x04010400u);
+    const uint32_t hi_bits = v_perm_b32(0x64646464u, ux4, 0x04030402u);
     const f16x2 bias = {static_cast<_Float16>(-1152.0f), static_cast<_Float16>(-1152.0f)};
     f16x2 lo_v;
     f16x2 hi_v;
