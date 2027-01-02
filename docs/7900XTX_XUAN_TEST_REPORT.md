@@ -12,17 +12,21 @@
 
 **能跑。** 34 GB 未剪枝 DiT 在 24 GiB 的 7900 XTX 上真实出片（no INT4，no pruned）。但两条边界必须说清楚：
 
-| 用例 | 规格 | 结果 | 总墙钟 | 峰值显存 |
-|---|---|---|---:|---:|
-| 热身 544p | 960×544 · 73f (3.0s) · 20步 (4D+16S) · Euler · spark 0.20 · fp16 VAE | ✅ 跑通 | **2m58s** | 22,519 MiB |
-| 544p 长片 | 960×544 · 243f (10.1s) · 20步 (4D+16S) · int8 VAE | ✅ 跑通 | **10m53s** | 24,540 MiB |
-| 1088p 124f | 1920×1088 · 124f (5.2s) · 20步 (5D+15S) · int8 VAE | ✅ 跑通 | **32m34s** | 24,549 MiB |
-| 1088p 长片（主榜 Case 3 规格） | 1920×1088 · 243f (10.1s) · 20步 (5D+15S) | ❌ OOM | — | `Failed allocating act_arena (6021 MiB)` |
+**以下为 ROCm 10.2（Clang 24）复测后的最终数字**（并列 Clang 21 首轮，逐项对比见 §十）：
+
+| 用例 | 规格 | 结果 | 总墙钟（ROCm 10.2 最终） | 首轮（Clang 21） | 峰值显存（10.2 / 21） |
+|---|---|---|---:|---:|---:|
+| 热身 544p | 960×544 · 73f (3.0s) · 20步 (4D+16S) · fp16 VAE | ✅ 跑通 | **2m39s** | 2m58s | 22,820 / 22,519 MiB |
+| 1088p 124f | 1920×1088 · 124f (5.2s) · 20步 (5D+15S) · int8 VAE | ✅ 跑通 | **30m07s** | 32m34s | 24,463 / 24,549 MiB |
+| 544p 长片 | 960×544 · 243f (10.1s) · 20步 (4D+16S) · int8 VAE | ✅ 跑通 | 未复测 | 10m53s | 24,540 MiB |
+| 官方 1.0MP 档 | 1344×768 · 243f (10.1s) · 20步 (5D+15S) · int8 VAE | ✅ 跑通 | 未复测 | 31m30s | 24,381 MiB |
+| 1088p 长片（主榜 Case 3 规格） | 1920×1088 · 243f (10.1s) · 20步 (5D+15S) | ❌ OOM | — | — | `Failed allocating act_arena (6021 MiB)` |
 
 - 成功用例全部满足：`PF_DELTA = 0`、`Swap = 0`、`vmm_post_free = 0 MiB`、BT.709 四绿（`color_space/primaries/transfer=bt709`）、24 fps、AAC 32 kHz 立体声。
 - **Stage A（Qwen3-VL 32B，27.14 GB）在 24 GiB 卡上直接 OOM**（`fallback_hipMalloc_failed: out of memory`）：分支当前没有把 `BlockStreamer` 接进 Stage A。本报告全部用 `--from-cond` 走预导出条件，绕开 Stage A。
 - **1088p·243f 需要把 `BlockStreamer` 接到 Stage B**（论坛 @g-d 的实测帖里是他自己补接的）。分支当前代码下 Stage B 的 `act_arena` 需要 6021 MiB，加上 21 GB 权重 arena 超 24 GiB。
 - 同时**抓出并修复了 1 个阻断级 NaN bug**（见 §二）。修复后 `bench_attn` PosTest / Dense Oracle 通过，端到端画质正常。
+- 按作者建议升级到 **ROCm 10.2 / Clang 24** 后复测：**ISA Gate 26/26 PASS（0 spill）**，`bench_fused_ops` 的 B0 Norm1 数值错也修复（6.1% → 99.999%，整项 PASS），端到端 544p −10.5% / 1088p −7.5%（详见 §十）；§四~§五 为 Clang 21 首轮数据，保留作对比。
 
 ### 分辨率口径对照（给习惯 H3 官方 0.4–1.0 MP 的人）
 
@@ -99,7 +103,7 @@ echo 'jimmy soft memlock unlimited' | sudo tee /etc/security/limits.d/99-xuan-me
 
 | 闸门 | 实测结果 |
 |---|---|
-| `bench_fused_ops` | 全 PASS：SwiGLU+ConvRot exact 99.999%；SegGatedResid relL2=0；FusedQK 全对齐（K_relL2=0, pad=OK）；HIP Graph Workload-A 7.480 ms / B 26.712 ms（门槛 12.0 / 35.0 ms） |
+| `bench_fused_ops` | ⚠️ **Clang 21 首轮 FAIL**：`B0 Norm1+Mod+ConvRot exact=6.126%`（数值闸不过）；其余通过；**Clang 24 下该项 99.999%，整项 PASS（见 §十）** |
 | `bench_gemm_i8` ExactI8 | **全部 4 个 GEMM `relL2 = 0.0000e+00`**（580–709 dB）：qkv / out / fc1 / fc2；adaln_proj GEMV `relL2=3.7e-12` |
 | `bench_attn` PosTest S=160 | Dense & Spark(topk=1.0) 均 `cos_sim=0.999999, relL2=0.001240, NaN=0` **PASS** |
 | `bench_attn` Oracle Dense | `cos_sim=0.999978, relL2=0.006618, PSNR=68.14 dB` **PASS**（门槛 cos>0.999, relL2<0.020） |
@@ -111,7 +115,7 @@ echo 'jimmy soft memlock unlimited' | sudo tee /etc/security/limits.d/99-xuan-me
 
 ### 4.2 ISA Gate 1（`scripts/check_hip_obj_gfx1100.sh`，本机 Clang 21.1.8 / HIP 7.1）
 
-- **24 / 26 PASS**（wave32、`ds_bpermute=0`、`gl_inv=0`、`gfx12_fp8=0` 全部通过）
+- 首轮 Clang 21：**24 / 26 PASS**（wave32、`ds_bpermute=0`、`gl_inv=0`、`gfx12_fp8=0` 全部通过）；**Clang 24 下 26/26 PASS，0 spill（见 §十）**
 - ❌ `src/kernels/attn_dense_wmma.hip`：`max_vgpr=256, max_vgpr_spill=28, max_priv=100`（`max_lds=32768`）
 - ❌ `src/kernels/attn_spark_wmma.hip`：`max_vgpr=256, max_vgpr_spill=61, max_priv=212`（`max_lds=32768`）
 
@@ -271,17 +275,104 @@ ulimit -l unlimited
 
 ---
 
-## 十、ROCm 10.2（Clang 24）复测
+## 十、ROCm 10.2（Clang 24）复测：前后对比
 
-首轮实测用的是 Ubuntu 26.04 自带 ROCm 7.1（HIP 7.1.52801 / Clang 21.1.8）。按仓库作者建议换到 AMD 官方 stable 源（`stable.repo.amd.com/rocm/core/packages/ubuntu2604`）的 **ROCm 10.2（HIP 7.17.26434，AMD clang 24.0.0git）** 后复测（`build_gfx1100_rocm102`）：
+> 首轮实测用的是 Ubuntu 26.04 自带 ROCm 7.1（HIP 7.1.52801 / Clang 21.1.8）。按仓库作者（@g-d）建议，换到 AMD 官方 stable 源（`stable.repo.amd.com/rocm/core/packages/ubuntu2604`）的 ROCm 10.2 复测。复测用独立构建目录 `build_gfx1100_rocm102`，未改动系统自带的 7.1 包（两者共存）。
 
-- **ISA Gate 1：26/26 PASS，全部 0 spill**（Clang 21 时 24/26：`attn_dense_wmma.hip` spill 28 / `attn_spark_wmma.hip` spill 61）。
-- `bench_fused_ops`：**全部通过（PASS）**；HIP Graph 7.267 / 25.802 ms。
-- `bench_gemm_i8`：544p 4-GEMM **144.78 ms / 114.5 TOPS**（原 150.65 / 110.0）；1088p **532.20 ms / 112.7 TOPS**（原 556.38 / 107.8）；HiEnt 1088p 603.16 ms / 99.4 TOPS。
-- `bench_attn`：544p Dense **193.33 ms**（原 226.81，**−14.8%**）/ Spark 49.24 ms（原 53.16）；1088p Dense **2473.74 ms**（原 2870.90，**−13.8%**）/ Spark 552.63 ms（原 598.67）。Oracle Dense PASS；Oracle Spark20% 仍是 PASS 之外的 `cos=0.991783`（与 Clang 21 数值完全一致 → 该偏差与编译器无关）。
-- `bench_phase0_block`：544p 20 步 **252.42 s**（原 261.30）；1088p 4 步 **335.81 s**（原 355.46，**−5.5%**）；H2D exposed −0.619 ms/layer PASS。
-- 端到端 **544p·73f：159 s（2m39s）**（原 177.6 s，**−10.5%**，Stage D 27.5s→12.4s）。
-- 端到端 **1088p·124f：1807 s（30m07s）**（原 1953.8 s，**−7.5%**；Stage B1 1765.1s，D 40.9s，峰值 24,463 MiB）。
+### 10.1 工具链
+
+| | 首轮 | 复测 |
+|---|---|---|
+| ROCm | 7.1（Ubuntu 26.04 自带包） | **10.2.0-2**（AMD stable 源，装到 `/opt/rocm/core-10.2`） |
+| HIP | 7.1.52801 | **7.17.26434** |
+| 编译器 | Ubuntu clang 21.1.8 | **AMD clang 24.0.0git** |
+| 构建目录 | `build_gfx1100` | `build_gfx1100_rocm102` |
+
+### 10.2 ISA Gate 1（26 个 `.hip`）
+
+| 指标 | Clang 21 | Clang 24 | 变化 |
+|---|---|---|---|
+| 通过数 | 24 / 26 | **26 / 26** | +2 |
+| `attn_dense_wmma.hip` | ❌ `max_vgpr=256, vgpr_spill=28, priv=100` | ✅ `max_vgpr=198, vgpr_spill=0, priv=0` | spill 28→0 |
+| `attn_spark_wmma.hip` | ❌ `max_vgpr=256, vgpr_spill=61, priv=212` | ✅ `max_vgpr=215, vgpr_spill=0, priv=0` | spill 61→0 |
+| 其余 24 核 | 全部 PASS | 全部 PASS | — |
+| wave32 / ds_bpermute / gl_inv / gfx12_fp8 | 全 0 | 全 0 | — |
+
+### 10.3 `bench_fused_ops`
+
+**重点：Clang 21 下这一项是 FAIL（B0 Norm1 数值错），换成 Clang 24 后修复，全 PASS。**
+
+| 指标 | Clang 21 | Clang 24 | 变化 |
+|---|---|---|---|
+| B0 Norm1+Mod+ConvRot exact | **6.126%** ❌ | **99.999%** ✅ | 修复 |
+| └ scale_relL2 / deq_relL2 | 4.862e-02 / 2.177e-01 | 2.394e-07 / 9.876e-05 | — |
+| Workload-A S=21504 HIP Graph | 7.480 ms | 7.267 ms | −2.8% |
+| Workload-B S=77824 HIP Graph | 26.712 ms | 25.802 ms | −3.4% |
+| R2-3 544p 2-pass / 1-pass | 8.109 / 4.960 ms | 7.167 / 4.905 ms | −11.6% / −1.1% |
+| R2-3 Chunk32k 2-pass / 1-pass | 12.160 / 7.760 ms | 11.864 / 8.136 ms | −2.4% / +4.8% |
+| R2-3 1088p 2-pass / 1-pass | 29.886 / 19.597 ms | 28.539 / 19.770 ms | −4.5% / +0.9% |
+| **总体** | **FAIL** | **PASS** | — |
+
+### 10.4 `bench_gemm_i8`
+
+| 指标 | Clang 21 | Clang 24 | 变化 |
+|---|---|---|---|
+| ExactI8 relL2（qkv/out/fc1/fc2） | 0.0 | 0.0 | 不变 |
+| Workload-A 544p 4-GEMM | 150.650 ms / 110.0 TOPS | **144.775 ms / 114.5 TOPS** | −3.9% / +4.1% |
+| Workload-B 1088p 4-GEMM | 556.375 ms / 107.8 TOPS | **532.200 ms / 112.7 TOPS** | −4.3% / +4.5% |
+| HiEnt Workload-A | 168.372 ms / 98.4 TOPS | 164.873 ms / 100.5 TOPS | −2.1% / +2.1% |
+| HiEnt Workload-B | 619.377 ms / 96.8 TOPS | 603.158 ms / 99.4 TOPS | −2.6% / +2.7% |
+
+### 10.5 `bench_attn`
+
+数值与 Clang 21 **完全相同**：PosTest `0.999999`、Oracle Dense `0.999978` PASS、Oracle Spark20% `0.991783` FAIL —— 说明 Spark Oracle 偏差与编译器无关。
+
+| 负载 | Clang 21 | Clang 24 | 变化 |
+|---|---|---|---|
+| 544p Dense | 226.81 ms（58.46 TFLOPS） | **193.33 ms（68.58 TFLOPS）** | **−14.8%** |
+| 544p Spark(20%) | 53.16 ms（4.27×） | **49.24 ms（3.93×）** | −7.4% |
+| 1088p Dense | 2870.90 ms（60.49 TFLOPS） | **2473.74 ms（70.20 TFLOPS）** | **−13.8%** |
+| 1088p Spark(20%) | 598.67 ms（4.80×） | **552.63 ms（4.48×）** | −7.7% |
+| 544p-unaligned Dense | 691.66 ms | 600.09 ms | −13.2% |
+| 544p-unaligned Spark | 159.99 ms | 140.93 ms | −11.9% |
+| 1088p-unaligned Dense | 3029.61 ms | 2645.83 ms | −12.7% |
+| 1088p-unaligned Spark | 696.99 ms | 589.84 ms | −15.4% |
+
+### 10.6 `bench_phase0_block`
+
+| 指标 | Clang 21 | Clang 24 | 变化 |
+|---|---|---|---|
+| 544p 单层 Dense | 397.08 ms | 376.89 ms | −5.1% |
+| 544p 单层 Spark(20%) | 227.35 ms | 221.30 ms | −2.7% |
+| 544p 20 步（4D+16S） | 261.30 s | **252.42 s** | −3.4% |
+| 1088p 单层 Dense | 3437.30 ms | 3204.77 ms | −6.8% |
+| 1088p 单层 Spark(20%) | 1223.97 ms | 1170.46 ms | −4.4% |
+| 1088p 4 步（1D+3S） | 355.46 s | **335.81 s** | −5.5% |
+| 544p Spark 纯驻留 | 227.96 ms/层 | 220.54 ms/层 | −3.3% |
+| Exposed H2D DMA | −0.497 ms/层 | −0.619 ms/层 | PASS |
+| Oracle Full Block Dense / Spark | 0.999969 / 0.999728 | 同左 | PASS |
+| HIP Graph vs Eager relL2 | 0 | 0 | PASS |
+
+### 10.7 端到端（同 cond、同 seed 20261220、同参数）
+
+| 用例 | 指标 | Clang 21 | Clang 24 | 变化 |
+|---|---|---|---|---|
+| **544p·73f**<br>960×544 · 20步(4D+16S) · fp16 VAE | 总墙钟 | 177.6 s（2m58s） | **159 s（2m39s）** | **−10.5%** |
+| | Stage A / B1 / D | 0.24 / 149.85 / 27.51 s | 0.26 / 144.42 / **12.42** s | D −54.9% |
+| | 峰值显存 | 22,519 MiB | 22,820 MiB | +301 MiB |
+| **1088p·124f**<br>1920×1088 · 20步(5D+15S) · int8 VAE | 总墙钟 | 1953.8 s（32m34s） | **1807 s（30m07s）** | **−7.5%** |
+| | Stage A / B1 / D | 0.29 / 1912.03 / 41.50 s | 0.29 / 1765.15 / 40.90 s | B1 −7.7% |
+| | 峰值显存 | 24,549 MiB | 24,463 MiB | −86 MiB |
+
+> 两个用例都 `passed=true`、`PF_DELTA=0`、`vmm_post_free=0 MiB`、BT.709 四绿。
+> 帧数边界结论不变（1088p 最大 124f / 5.17 s 跑通，141f OOM）——那是 24 GiB 显存 / `act_arena` 的硬边界，与编译器无关。
+
+### 10.8 复测结论
+
+1. ROCm 10.2 / Clang 24 后：**ISA Gate 26/26 PASS（0 spill）**，**`bench_fused_ops` 的数值错修复**（B0 Norm1 6.1% → 99.999%，整项 PASS）。
+2. 性能普遍提升：Attention Dense **−14%**、GEMM **+4.5%**、block 级 **−5.5%**、端到端 544p **−10.5%** / 1088p **−7.5%**。
+3. `bench_attn` Oracle Spark(20%) 仍 FAIL（数值与 Clang 21 完全一致）→ 不是编译器问题，是待查项。
+4. **以本节（ROCm 10.2）为最终结果**；§四~§五 的旧数据保留做前后对比。
 
 *本报告所有耗时/显存均为本机 RX 7900 XTX 24 GiB 实测，非推算。*
 
