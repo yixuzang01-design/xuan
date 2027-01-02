@@ -202,12 +202,24 @@ static constexpr bool kAttnKvPreswizzled = true;
 
 __device__ __forceinline__ uint4 preswizzle_k_u4(int32_t row, int32_t c16, uint4 v, int32_t& out_pc) {
     out_pc = c16 ^ (row & 7);
+#if defined(__gfx1100__)
+    // RDNA3 Wave A4: drop the (row & 8) 64-bit half-swap here AND the matching
+    // per-load conditional swap in load_k_lds_off_gfx11(); the register data
+    // order is unchanged, the tile loop loses the branch + 6x v_dual_mov.
+    return v;
+#else
     return ((row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
+#endif
 }
 
 __device__ __forceinline__ uint4 preswizzle_vt_u4(int32_t d_row, int32_t c16, uint4 v, int32_t& out_pc) {
     out_pc = c16 ^ ((d_row >> 1) & 3);
+#if defined(__gfx1100__)
+    // RDNA3 Wave A4: same as preswizzle_k_u4 — no (d_row & 8) half-swap.
+    return v;
+#else
     return ((d_row & 8) != 0) ? make_uint4(v.z, v.w, v.x, v.y) : v;
+#endif
 }
 
 // Pure linear LDS stores (inputs already preswizzled in global k_i8 / v_t_fp8)
@@ -240,10 +252,13 @@ __device__ __forceinline__ uint32_t swap_half_wave32_u32(uint32_t u) {
     return __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false);
 }
 
+// RDNA3 Wave A4: the global preswizzle no longer applies the (row & 8) half-swap
+// to gfx1100 data, so these loads return the raw 128-bit chunk unconditionally.
+// (Keeping the parameter keeps call sites unchanged; swap64 is ignored.)
 __device__ __forceinline__ uint4 lds_load_b128_unswiz_gfx11(
     const uint8_t* lds_base, uint32_t byte_off, bool swap64) {
-    const uint4 raw = *reinterpret_cast<const uint4*>(lds_base + byte_off);
-    return swap64 ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    (void)swap64;
+    return *reinterpret_cast<const uint4*>(lds_base + byte_off);
 }
 
 __device__ __forceinline__ r9700::arch::i32x4 load_k_lds_off_gfx11(
@@ -258,8 +273,8 @@ __device__ __forceinline__ r9700::arch::i32x4 load_k_lds_gfx11(
     const uint4 (&smem_k)[64][8], int32_t ks, int32_t idx16, int32_t ds) {
     const int32_t row = ks * 16 + idx16;
     const int32_t pc  = ds ^ (idx16 & 7);
-    const uint4 raw   = smem_k[row][pc];
-    const uint4 u     = ((idx16 & 8) != 0) ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    // RDNA3 Wave A4: gfx1100 global K no longer carries the (row & 8) half-swap.
+    const uint4 u     = smem_k[row][pc];
     r9700::arch::i32x4 out;
     __builtin_memcpy(&out, &u, sizeof(out));
     return out;
@@ -275,8 +290,8 @@ __device__ __forceinline__ r9700::arch::f16x16 load_vt_lds_gfx11(
     const uint4 (&smem_vt)[128][4], int32_t dt, int32_t idx16, int32_t ks) {
     const int32_t d_row = dt * 16 + idx16;
     const int32_t pc    = ks ^ ((idx16 >> 1) & 3);
-    const uint4 raw     = smem_vt[d_row][pc];
-    const uint4 u       = ((idx16 & 8) != 0) ? make_uint4(raw.z, raw.w, raw.x, raw.y) : raw;
+    // RDNA3 Wave A4: gfx1100 global V_T no longer carries the (d_row & 8) half-swap.
+    const uint4 u       = smem_vt[d_row][pc];
     return r9700::arch::unpack_i8x16_to_f16x16(u.x, u.y, u.z, u.w);
 }
 
