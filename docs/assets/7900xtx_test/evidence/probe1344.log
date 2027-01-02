@@ -1,0 +1,31 @@
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=16 N=16 K=16 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=16 N=16 K=16 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=9 N=5376 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=5376 K=32 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=5376 K=32 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=2048 N=5376 K=96 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=2048 N=5376 K=96 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=4080 N=96 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=4080 N=96 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=32 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=250 N=32 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=256 N=2048 K=2048 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=256 N=2048 K=2048 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=512 N=96 K=7 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=512 N=96 K=7 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=128 N=3072 K=1024 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=128 N=3072 K=1024 a_dt=0 b_dt=0 c_dt=0 bias=0 b_trans=1)
+[VRAM-BASELINE] eager_warmed=1 g_vram_base=1394.50 MiB (1462239232 B)
+[STAGE-A-ENC] VideoVaeEncoderGpu T=1 768x1344 -> [1,24,1,84,48] in 583.59 ms
+[STAGE-A-COND] Loaded Stage A condition artifact /home/jimmy/xuan_work/cond_1344x768_243f.safetensors (text=1065 neg=0 mm_vid=0 mm_aud=0 ctrl=0)
+[VRAM-GATE] stage=A (idx=99) g_vram_base=1394.50 MiB retained=0.00 MiB post_free_used=818.51 MiB (858267648 B) delta_mib=0 MiB
+[STAGE-B1-DiT] 1344x768 frames=243 S=74451 steps=1 (0D+1S) spark_topk=0.20 mask_reuse=1 cfg=1.00 reuse_kv=0 lock_audio=0 solver=euler lora_compat=exact cfg_cache=0 dc_fbcache=0 tvd_beta=0.000 attn_temp=1.0000 cube=0 sink_decouple=0 outlier_protect=0
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=5376 K=256 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[r9700::kernels::BlasLtContext] WARNING: hipBLASLt fallback to scalar GEMM kernel (M=1 N=2688 K=5376 a_dt=0 b_dt=0 c_dt=0 bias=1 b_trans=1)
+[VRAM-GATE] stage=B1 (idx=99) g_vram_base=1394.50 MiB retained=0.00 MiB post_free_used=837.81 MiB (878510080 B) delta_mib=0 MiB
+[STAGE-METRICS] A=1271.919ms B1=84411.086ms C=0.000ms B2=0.000ms D=0.000ms | raw_peak_vram_mib: A=1754 B=24173 C=0 D=0 card_peak=24173

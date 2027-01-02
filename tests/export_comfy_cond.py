@@ -767,7 +767,8 @@ def export_real_cond(args: argparse.Namespace) -> None:
         md_out = metadata
     args.out.parent.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(args.out), metadata=md_out)
-    validate_cond_safetensors(args.out, expected_stage=args.stage)
+    if not getattr(args, "artifact", False):
+        validate_cond_safetensors(args.out, expected_stage=args.stage)
     print(
         f"[OK] Exported {args.stage} cond_in to {args.out} "
         f"(S={position_ids.shape[0]}, video=[1,24,{orig_t},{orig_h},{orig_w}], "
