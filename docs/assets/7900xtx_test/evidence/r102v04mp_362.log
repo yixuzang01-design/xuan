@@ -1,0 +1,7 @@
+[VRAM-BASELINE] eager_warmed=1 g_vram_base=1461.51 MiB (1532506112 B)
+[STAGE-A-CACHE] LatentMediaCache HIT ref_image [1,24,1,54,30]
+[STAGE-A-COND] Loaded Stage A condition artifact /home/jimmy/xuan_work/cond_04mp_362f.safetensors (text=462 neg=0 mm_vid=0 mm_aud=0 ctrl=0)
+[VRAM-GATE] stage=A (idx=99) g_vram_base=1461.51 MiB retained=0.00 MiB post_free_used=885.51 MiB (928526336 B) delta_mib=0 MiB
+[STAGE-B1-DiT] 864x480 frames=362 S=45003 steps=20 (5D+15S) spark_topk=0.20 mask_reuse=1 cfg=1.00 reuse_kv=0 lock_audio=0 solver=euler lora_compat=exact cfg_cache=0 dc_fbcache=0 tvd_beta=0.000 attn_temp=1.0000 cube=0 sink_decouple=0 outlier_protect=0
+[VRAM-GATE] stage=B1 (idx=99) g_vram_base=1461.51 MiB retained=0.00 MiB post_free_used=885.68 MiB (928706560 B) delta_mib=0 MiB
+Error: Failed allocating act_arena (4246 MiB)
