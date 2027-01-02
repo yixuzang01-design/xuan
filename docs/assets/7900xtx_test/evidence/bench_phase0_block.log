@@ -1,0 +1,40 @@
+=== Phase 0 T4 Full DiTBlock Benchmark & Verification ===
+  Device: AMD Radeon RX 7900 XTX (gfx1100, 48 CUs, 23.98 GiB VRAM)
+  Probed H3Config: layers=50, hidden=5376, heads=56, head_dim=128 (inner=7168), ffn=14336, adaln_in=2688, adaln_out=96768, rot_dim=96, pruned=0
+  Loaded blocks.0 into weight_arena: 864.99 MiB used (includes 2x 248.62 MiB AdaLN slots)
+  Allocated H3BlockWorkspace (max_s=77824, mlp_chunk=29696): ws_bytes=2520240896 (2403.49 MiB / 2.347 GiB) in act_arena
+
+=== [1/3] Real blocks.0 Oracle Numerical Verification (S=1024, M=3, 5 ModSegments) ===
+  --- Authentic H3 TimeEmbedder Oracle (t=[0.85, 0.50, 0.0], HARD GATE) ---
+  [AdaLN-6 Split (9x5376x6)] cos_sim=0.999998, relL2=0.001796, MAE=0.000296, PSNR=71.95 dB, NaN=0
+  [Full Block Dense  S=1024] cos_sim=0.999969 (gate >0.998), relL2=0.007842 (gate <0.030), MAE=0.083838, PSNR=89.29 dB, NaN=0 -> PASS
+  [Full Block Spark  S=1024] cos_sim=0.999728 (gate >0.998), relL2=0.025480 (gate <0.030), MAE=0.316641, PSNR=78.93 dB, NaN=0 -> PASS
+  [HIP Graph vs Eager Exact] cos_sim=1.000000, relL2=0.000000e+00, NaN=0 -> PASS
+  [MLP Chunk=256 vs 1024   ] cos_sim=1.000000, relL2=0.000000e+00, GraphExact_relL2=0.000000e+00, NaN=0 -> PASS
+  --- Legacy Synthetic randn*0.5 Oracle (oracle_b0_s1024.safetensors, DIAGNOSTIC) ---
+  [AdaLN-6 Split (9x5376x6)] cos_sim=0.999902, relL2=0.014032, MAE=0.017538, PSNR=54.77 dB, NaN=0
+  [Legacy Synth Dense S=1024] cos_sim=0.999037, relL2=0.044208, MAE=575.546997, PSNR=62.39 dB, NaN=0 (DIAGNOSTIC: randn*0.5 25.8x t_emb std)
+  [Legacy Synth Spark S=1024] cos_sim=0.989068, relL2=0.148255, MAE=1687.808178, PSNR=52.41 dB, NaN=0 (DIAGNOSTIC: randn*0.5 25.8x t_emb std)
+
+=== [2/3] HIP Graph Single-Layer Replay Benchmarks (3 Warmup + 10 Timed) ===
+  [Memory Gate] ws_bytes=2520240896 (2403.49 MiB / 2.347 GiB), act_arena.used()=3386905408 (3230.00 MiB / 3.154 GiB) [H=56 inner=7168 zero-MLP-overhead bound < 7.350 GiB; saved 1860 MiB vs Phase0] -> PASS
+  [Workload A: 544p, S=21504, M=3, 5 ModSegments]
+    Single-Layer Dense      : median= 397.08 ms, P90= 397.51 ms, min= 396.04 ms
+    Single-Layer Spark(20%) : median= 227.35 ms, P90= 227.89 ms, min= 227.10 ms
+    -> 20-step x 50-layer (4 Dense + 16 Spark): median=261.30 s (P90=261.82 s) [Gate < 175.0 s | ComfyUI Spark=256.6 s | Speedup=0.98x] -> FAIL
+  [Workload B: 1088p, S=77824, M=3, 5 ModSegments]
+    Single-Layer Dense      : median=3437.30 ms, P90=3439.98 ms, min=3430.92 ms
+    Single-Layer Spark(20%) : median=1223.97 ms, P90=1225.25 ms, min=1222.13 ms
+    ->  4-step x 50-layer (1 Dense +  3 Spark): median=355.46 s (P90=355.79 s) [Gate < 195.0 s | ComfyUI Spark=254.6 s | Speedup=0.72x] -> FAIL
+
+=== [3/3] Async Pinned Dual-Buffer AdaLN H2D DMA Prefetch (blocks.0..3 Simulation) ===
+  AdaLN Packet Size          : 248.62 MiB (260692992 bytes, 2 pinned buffers = 497.23 MiB host)
+  Standalone H2D PCIe DMA    : median= 20.17 ms, P90= 20.27 ms (12.92 GB/s)
+  544p Spark Pure Resident   : 227.96 ms/layer (8-layer AB/BA total=1823.71 ms)
+  544p Spark Sync Unprefetch : 245.33 ms/layer (+17.94 ms/layer blocking H2D)
+  544p Spark Async Dual-Buf  : 227.53 ms/layer (8-layer total=1820.23 ms, 7 H2Ds overlapped)
+  Exposed H2D DMA Latency    : -0.497 ms/layer [Gate < 2.000 ms] -> PASS
+
+  Arena Summary: weight_arena=864.99 MiB, act_arena=3230.00 MiB | Device VRAM Used=8944.00 / 24560.00 MiB
+
+[OVERALL T4] FAILED ONE OR MORE GATES.

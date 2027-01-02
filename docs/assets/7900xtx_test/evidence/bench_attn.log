@@ -1,0 +1,36 @@
+=== [1/3] Position-Sensitive Peaked Delta + Unaligned S Slot Test ===
+  [PosTest Dense S=160 packed-QKV] cos_sim=0.999999, relL2=0.001240, MAE=0.000142, PSNR=62.65 dB, NaN=0
+  [PosTest Spark(topk=1.0) S=160]  cos_sim=0.999999, relL2=0.001240, MAE=0.000142, PSNR=62.65 dB, NaN=0
+  -> Position-Sensitive Gate: PASS
+
+=== [2/3] Real H3 blocks.0 Oracle Verification (S=1024, H=56, D=128) ===
+  [Oracle Dense vs FP32 Softmax]  cos_sim=0.999978 (gate >0.999), relL2=0.006618 (gate <0.020), MAE=0.027857, PSNR=68.14 dB, NaN=0
+  [Oracle Spark20% vs sol_attn]   cos_sim=0.991783 (gate >0.998), relL2=0.128095, MAE=0.401593, PSNR=41.84 dB, NaN=0
+  [Oracle Spark20% vs FP32 Dense] cos_sim=0.942284, relL2=0.358300, PSNR=33.47 dB
+  [Oracle Smooth-V OFF A/B]       Dense: cos=0.999978 relL2=0.006617 PSNR=68.14 dB | Spark20%: cos=0.991790 relL2=0.128038 PSNR=41.85 dB
+  -> Oracle Gate: Dense=PASS, Spark=FAIL
+
+=== [3/3] R9700 Performance Benchmarks (H=56, D=128, Packed QKV Stride) ===
+  [Workload A (544p), S=21504] ws_dense=459.7 MiB, ws_spark=520.8 MiB
+    Dense Attention : median= 226.81 ms, P90= 227.23 ms, min= 226.13 ms (eff 58.46 TFLOPS) [gate <= 95.0 ms] FAIL
+      -> breakdown  : preprocess=10.83 ms, wmma_main=217.94 ms
+    Spark(20%) Attn : median=  53.16 ms, P90=  53.73 ms, min=  52.78 ms (4.27x vs Dense) [gate <= 40.0 ms] FAIL
+      -> breakdown  : preprocess=10.99 ms, proxy=0.05 ms, select=0.21 ms, wmma_main=42.34 ms
+  [Workload B (1088p), S=77824] ws_dense=1627.0 MiB, ws_spark=2076.6 MiB
+    Dense Attention : median=2870.90 ms, P90=2872.31 ms, min=2865.41 ms (eff 60.49 TFLOPS) [gate <= 1050.0 ms] FAIL
+      -> breakdown  : preprocess=49.04 ms, wmma_main=2769.60 ms
+    Spark(20%) Attn : median= 598.67 ms, P90= 599.30 ms, min= 597.38 ms (4.80x vs Dense) [gate <= 320.0 ms] FAIL
+      -> breakdown  : preprocess=49.20 ms, proxy=0.49 ms, select=2.20 ms, wmma_main=535.98 ms
+  [Workload C (544p-unaligned), S=37580] ws_dense=794.0 MiB, ws_spark=932.8 MiB
+    Dense Attention : median= 691.66 ms, P90= 692.55 ms, min= 690.65 ms (eff 58.54 TFLOPS) [gate <= 290.0 ms] FAIL
+      -> breakdown  : preprocess=22.17 ms, wmma_main=651.42 ms
+    Spark(20%) Attn : median= 159.99 ms, P90= 162.32 ms, min= 158.94 ms (4.32x vs Dense) [gate <= 110.0 ms] FAIL
+      -> breakdown  : preprocess=22.39 ms, proxy=0.14 ms, select=0.57 ms, wmma_main=139.45 ms
+  [Workload D (1088p-unaligned), S=79778] ws_dense=1668.1 MiB, ws_spark=2137.6 MiB
+    Dense Attention : median=3029.61 ms, P90=3030.34 ms, min=3028.82 ms (eff 60.23 TFLOPS) [gate <= 1120.0 ms] FAIL
+      -> breakdown  : preprocess=50.22 ms, wmma_main=2928.10 ms
+    Spark(20%) Attn : median= 696.99 ms, P90= 697.62 ms, min= 695.32 ms (4.35x vs Dense) [gate <= 350.0 ms] FAIL
+      -> breakdown  : preprocess=50.27 ms, proxy=0.56 ms, select=2.31 ms, wmma_main=640.02 ms
+  Peak Arena Used: 6500.45 MiB | Device VRAM Used: 6804.25 / 24560.00 MiB
+
+[OVERALL T3] SOME GATES FAILED (pos=1, oracle=0, perf=0).
